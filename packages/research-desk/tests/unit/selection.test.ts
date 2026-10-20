@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { ParsedPage } from '../../src/shared/documents'
-import { findLineAtOffset, normalizeCharRange, toScreenRect } from '../../src/shared/selection'
+import {
+  findLineAtOffset,
+  normalizeCharRange,
+  pageMarginRegions,
+  placePanelInMargin,
+  toScreenRect,
+} from '../../src/shared/selection'
 
 const page: ParsedPage = {
   page: 1,
@@ -81,5 +87,63 @@ describe('normalizeCharRange', () => {
 
   it('rejects empty ranges', () => {
     expect(normalizeCharRange(page, 5, 5)).toBeUndefined()
+  })
+})
+
+describe('pageMarginRegions / placePanelInMargin', () => {
+  const bodyPage: ParsedPage = {
+    page: 1,
+    width: 600,
+    height: 800,
+    text: 'body',
+    lines: [
+      {
+        page: 1,
+        text: 'body',
+        start: 0,
+        end: 4,
+        rect: { x: 220, y: 700, width: 160, height: 12 },
+        fontSize: 12,
+      },
+    ],
+    blocks: [],
+  }
+
+  it('derives the four margins from the text bounding box', () => {
+    const regions = pageMarginRegions(bodyPage, 1)
+    const keys = regions.map((region) => region.key)
+    expect(keys).toEqual(['left', 'right', 'top', 'bottom'])
+    const left = regions.find((region) => region.key === 'left')
+    const right = regions.find((region) => region.key === 'right')
+    expect(left?.width).toBeCloseTo(220)
+    expect(right?.x).toBeCloseTo(380)
+    expect(right?.width).toBeCloseTo(220)
+  })
+
+  it('places the panel into the margin nearest to the selection', () => {
+    const regions = pageMarginRegions(bodyPage, 1)
+    const side = placePanelInMargin(regions, { x: 60, y: 300 }, { width: 320, maxHeight: 160 })
+    expect(side?.region.key).toBe('left')
+    expect(side?.x).toBeGreaterThanOrEqual(0)
+    expect(side?.x).toBeLessThan(220)
+    expect(side?.width).toBeLessThanOrEqual(320)
+
+    const bottom = placePanelInMargin(regions, { x: 300, y: 795 }, { width: 320, maxHeight: 160 })
+    expect(bottom?.region.key).toBe('bottom')
+    expect(bottom?.y).toBeGreaterThanOrEqual(0)
+  })
+
+  it('returns undefined when every margin is too narrow', () => {
+    const narrow: ParsedPage = {
+      ...bodyPage,
+      lines: [
+        { ...bodyPage.lines[0]!, rect: { x: 4, y: 790, width: 592, height: 12 } },
+        { ...bodyPage.lines[0]!, start: 4, end: 8, rect: { x: 4, y: 20, width: 592, height: 12 } },
+      ],
+    }
+    const regions = pageMarginRegions(narrow, 1)
+    expect(
+      placePanelInMargin(regions, { x: 300, y: 400 }, { width: 320, maxHeight: 160 }),
+    ).toBeUndefined()
   })
 })

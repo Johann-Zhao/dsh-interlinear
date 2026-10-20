@@ -8,7 +8,12 @@ import {
   type PingResult,
   RPC_CHANNEL,
 } from '../shared/rpc.js'
-import { isWordLikeSelection } from '../shared/selection.js'
+import {
+  isWordLikeSelection,
+  type MarginRegion,
+  pageMarginRegions,
+  placePanelInMargin,
+} from '../shared/selection.js'
 
 const h = React.createElement
 
@@ -273,32 +278,30 @@ interface WorkbenchProps {
 }
 
 interface SelectionPopover {
-  /** Viewport coordinates (position: fixed). */
-  x: number
-  y: number
   text: string
+  /** Translation (or dictionary sense) shown in the panel. */
   body: string
-  mode: 'translate' | 'term'
+  /** Page-margin placement (CSS space relative to the page container). */
+  place?:
+    | { kind: 'page'; x: number; y: number; width: number; maxHeight: number }
+    | { kind: 'fixed'; x: number; y: number; width: number }
 }
 
-/** Place the popover next to the selection: right margin first, then left, clamped. */
-function popoverAnchorFromRect(rect: DOMRect): { x: number; y: number } {
-  const width = 380
-  const height = 220
-  const gap = 12
+/** Current DOM selection rect in viewport coordinates. */
+function currentSelectionRect(): DOMRect | undefined {
+  const selection = window.getSelection()
+  if (selection === null || selection.rangeCount === 0) return undefined
+  const rect = selection.getRangeAt(0).getBoundingClientRect()
+  return rect.width > 0 || rect.height > 0 ? rect : undefined
+}
+
+function fixedFallbackAnchor(rect: DOMRect): { x: number; y: number } {
+  const width = 300
+  const gap = 10
   let x = rect.right + gap
   if (x + width > window.innerWidth - 12) x = Math.max(12, rect.left - width - gap)
-  const y = Math.max(12, Math.min(rect.top - 8, window.innerHeight - height - 12))
+  const y = Math.max(12, Math.min(rect.top - 8, window.innerHeight - 200))
   return { x, y }
-}
-
-function selectionAnchor(): { x: number; y: number } {
-  const selection = window.getSelection()
-  if (selection !== null && selection.rangeCount > 0) {
-    const rect = selection.getRangeAt(0).getBoundingClientRect()
-    if (rect.width > 0 || rect.height > 0) return popoverAnchorFromRect(rect)
-  }
-  return { x: Math.max(12, window.innerWidth - 420), y: 120 }
 }
 
 function Workbench(props: WorkbenchProps): React.ReactElement {
@@ -329,6 +332,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
   const readerPaneRef = React.useRef<HTMLDivElement | null>(null)
   const [readerPaneWidth, setReaderPaneWidth] = React.useState(0)
+  const pageLayoutRef = React.useRef<{ regions: MarginRegion[] } | undefined>(undefined)
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [currentPage, setCurrentPage] = React.useState(1)
@@ -470,14 +474,16 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           setReaderStatus('阅读器容器未就绪')
           return
         }
+        const scale = computeScale(result.page.width)
         await chunk.renderPage({
           bytes,
           pageNumber: result.page.page,
-          scale: computeScale(result.page.width),
+          scale,
           canvas,
           overlay,
           page: result.page,
         })
+        pageLayoutRef.current = { regions: pageMarginRegions(result.page, scale) }
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
       } catch (error) {
@@ -511,14 +517,16 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           setReaderStatus(`第 ${pageNumber} 页不存在`)
           return
         }
+        const scale = computeScale(page.width)
         await chunk.renderPage({
           bytes,
           pageNumber,
-          scale: computeScale(page.width),
+          scale,
           canvas,
           overlay,
           page,
         })
+        pageLayoutRef.current = { regions: pageMarginRegions(page, scale) }
         setCurrentPage(pageNumber)
         setPopover(undefined)
         if (highlightQuote !== undefined) applyQuoteHighlight(overlay, page.text, highlightQuote)
@@ -638,14 +646,42 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     fiveCMeta,
   ])
 
+  const placeForSelection = React.useCallback(
+    (rect: DOMRect | undefined): SelectionPopover['place'] => {
+      const pageEl = readerPaneRef.current
+      const layout = pageLayoutRef.current
+      if (rect !== undefined && pageEl !== null && layout !== undefined) {
+        const pageRect = pageEl.getBoundingClientRect()
+        const point = { x: rect.left + rect.width / 2 - pageRect.left, y: rect.top - pageRect.top }
+        const margin = placePanelInMargin(layout.regions, point, { width: 320, maxHeight: 170 })
+        if (margin !== undefined) {
+          return {
+            kind: 'page',
+            x: margin.x,
+            y: margin.y,
+            width: margin.width,
+            maxHeight: margin.maxHeight,
+          }
+        }
+      }
+      if (rect !== undefined) {
+        const fixed = fixedFallbackAnchor(rect)
+        return { kind: 'fixed', x: fixed.x, y: fixed.y, width: 300 }
+      }
+      return { kind: 'fixed', x: 16, y: 80, width: 300 }
+    },
+    [],
+  )
+
   const autoTranslate = React.useCallback(
-    async (text: string, anchor: { x: number; y: number }) => {
+    async (text: string, rect: DOMRect | undefined) => {
       const trimmed = text.trim()
       if (trimmed.length < 2) return
+      const place = placeForSelection(rect)
 
       // Single words are answered by the bundled offline dictionary: no model call.
       if (isWordLikeSelection(trimmed)) {
-        setPopover({ ...anchor, text: trimmed, body: '查词典…', mode: 'term' })
+        setPopover({ text: trimmed, body: '查词中…', place })
         try {
           const hit = await rpc<{
             layer: string
@@ -653,13 +689,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           } | null>('lookup.term', { term: trimmed })
           if (hit !== null && hit !== undefined && hit.layer !== 'model') {
             setPopover((current) =>
-              current === undefined
-                ? current
-                : {
-                    ...current,
-                    mode: 'term',
-                    body: `${hit.entry.zh}${hit.entry.oneLine === hit.entry.zh ? '' : `\n${hit.entry.oneLine}`}\n\n（离线词典命中，未调用大模型）`,
-                  },
+              current === undefined ? current : { ...current, body: hit.entry.zh },
             )
             setReaderStatus(`词典命中（${hit.layer}）· 未调用模型`)
             return
@@ -669,7 +699,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }
       }
 
-      setPopover({ ...anchor, text: trimmed, body: '翻译中…', mode: 'translate' })
+      setPopover({ text: trimmed, body: '翻译中…', place })
       try {
         const result = await rpc<{
           translation: string
@@ -684,12 +714,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           return
         }
         setPopover((current) =>
-          current === undefined
-            ? current
-            : {
-                ...current,
-                body: result.cached ? `${result.translation}（缓存命中）` : result.translation,
-              },
+          current === undefined ? current : { ...current, body: result.translation },
         )
         setReaderStatus(
           `已翻译${result.cached ? '（缓存命中）' : ''} · 术语 ${result.termsUsed.length} 个${
@@ -709,13 +734,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         )
       }
     },
-    [rpc],
+    [placeForSelection, rpc],
   )
-
-  const retranslatePopover = React.useCallback(async () => {
-    if (popover === undefined) return
-    await autoTranslate(popover.text, { x: popover.x, y: popover.y })
-  }, [autoTranslate, popover])
 
   // Watch the document selection so double-click and keyboard selections translate
   // too (mouseup alone fires before the browser finalises a double-click range).
@@ -729,44 +749,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         if (chunk === undefined || overlay === null) return
         const range = chunk.selectionToCharRange(overlay)
         if (range === undefined || range.text.trim().length < 2) return
-        void autoTranslate(range.text, selectionAnchor())
+        void autoTranslate(range.text, currentSelectionRect())
       }, 350)
     }
     document.addEventListener('selectionchange', onChange)
     return () => document.removeEventListener('selectionchange', onChange)
   }, [opened, autoTranslate])
-
-  const lookupPopoverTerm = React.useCallback(async () => {
-    if (popover === undefined) return
-    const term = popover.text.trim().slice(0, 60)
-    if (term.length === 0) return
-    setPopover({ ...popover, body: '查词中…', mode: 'term' })
-    try {
-      const result = await rpc<{
-        layer: string
-        entry: { zh: string; oneLine: string; explanation?: string }
-      } | null>('lookup.term', { term })
-      const body =
-        result === undefined || result === null
-          ? `${term}：（词典未命中，模型也未给出解释）`
-          : `${term} → ${result.entry.zh || '（模型解释）'}｜${result.entry.oneLine}（来源层：${result.layer}）`
-      setPopover((current) => (current === undefined ? current : { ...current, body }))
-      setReaderStatus('查词完成')
-    } catch (error) {
-      setPopover((current) =>
-        current === undefined
-          ? current
-          : {
-              ...current,
-              body: `查词失败：${error instanceof Error ? error.message : String(error)}`,
-            },
-      )
-    }
-  }, [popover, rpc])
-
-  const onSelectionEnd = React.useCallback(() => {
-    // Retained for the pdfjs chunk API; the reader uses the overlay handler.
-  }, [])
 
   const statusText =
     bridge.status === 'ok'
@@ -1219,121 +1207,105 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 if (range === undefined || range.text.trim().length === 0) return
                 if (translateTimerRef.current !== undefined) clearTimeout(translateTimerRef.current)
                 const text = range.text
-                const anchor = selectionAnchor()
+                const rect = currentSelectionRect()
                 translateTimerRef.current = setTimeout(() => {
-                  void autoTranslate(text, anchor)
+                  void autoTranslate(text, rect)
                 }, 250)
               },
               style: { position: 'absolute', inset: 0 },
             }),
+            popover !== undefined && popover.place?.kind === 'page'
+              ? h(
+                  'div',
+                  {
+                    style: {
+                      position: 'absolute',
+                      left: popover.place.x,
+                      top: popover.place.y,
+                      width: popover.place.width,
+                      maxHeight: popover.place.maxHeight,
+                      overflowY: 'auto',
+                      zIndex: 20,
+                      background: 'rgba(255,255,255,0.94)',
+                      border: `1px solid ${colors.border}`,
+                      borderRadius: 8,
+                      padding: '8px 10px',
+                      boxShadow: '0 4px 14px rgba(0,0,0,0.12)',
+                      fontSize: 13,
+                      lineHeight: 1.5,
+                      color: colors.fg,
+                    },
+                  },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => setPopover(undefined),
+                      style: {
+                        position: 'absolute',
+                        right: 4,
+                        top: 2,
+                        border: 'none',
+                        background: 'transparent',
+                        color: colors.muted,
+                        cursor: 'pointer',
+                        fontSize: 14,
+                        lineHeight: 1,
+                        padding: 2,
+                      },
+                    },
+                    '×',
+                  ),
+                  h('div', { style: { whiteSpace: 'pre-wrap', paddingRight: 12 } }, popover.body),
+                )
+              : null,
           ),
         )
       : null,
-    popover !== undefined
+    popover !== undefined && popover.place?.kind === 'fixed'
       ? h(
           'div',
           {
             style: {
               position: 'fixed',
-              left: popover.x,
-              top: popover.y,
-              width: 380,
+              left: popover.place.x,
+              top: popover.place.y,
+              width: popover.place.width,
               maxWidth: 'calc(100vw - 24px)',
-              maxHeight: '46vh',
+              maxHeight: '40vh',
               overflowY: 'auto',
               zIndex: 60,
-              background: colors.surface,
+              background: 'rgba(255,255,255,0.96)',
               border: `1px solid ${colors.border}`,
-              borderRadius: 10,
-              padding: '10px 12px',
-              boxShadow: '0 10px 30px rgba(0,0,0,0.22)',
+              borderRadius: 8,
+              padding: '8px 10px',
+              boxShadow: '0 6px 20px rgba(0,0,0,0.16)',
               fontSize: 13,
-              lineHeight: 1.55,
+              lineHeight: 1.5,
+              color: colors.fg,
             },
           },
           h(
-            'div',
+            'button',
             {
+              type: 'button',
+              onClick: () => setPopover(undefined),
               style: {
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                marginBottom: 6,
+                position: 'absolute',
+                right: 4,
+                top: 2,
+                border: 'none',
+                background: 'transparent',
+                color: colors.muted,
+                cursor: 'pointer',
+                fontSize: 14,
+                lineHeight: 1,
+                padding: 2,
               },
             },
-            h(
-              'span',
-              {
-                style: {
-                  color: colors.muted,
-                  fontSize: 12,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  maxWidth: 280,
-                },
-              },
-              `原文：${popover.text.slice(0, 70)}`,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => setPopover(undefined),
-                style: {
-                  border: 'none',
-                  background: 'transparent',
-                  color: colors.muted,
-                  cursor: 'pointer',
-                  fontSize: 15,
-                  lineHeight: 1,
-                },
-              },
-              '×',
-            ),
+            '×',
           ),
-          h('div', { style: { whiteSpace: 'pre-wrap', color: colors.fg } }, popover.body),
-          h(
-            'div',
-            { style: { display: 'flex', gap: 8, marginTop: 8 } },
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void retranslatePopover()
-                },
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: colors.accent,
-                  color: '#fff',
-                  cursor: 'pointer',
-                },
-              },
-              popover.mode === 'translate' ? '重译' : '翻译',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void lookupPopoverTerm()
-                },
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: 'pointer',
-                },
-              },
-              '查术语',
-            ),
-          ),
+          h('div', { style: { whiteSpace: 'pre-wrap', paddingRight: 12 } }, popover.body),
         )
       : null,
   )
