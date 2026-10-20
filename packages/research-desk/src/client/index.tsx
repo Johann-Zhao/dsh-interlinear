@@ -1,4 +1,5 @@
 import * as React from 'react'
+import type { ParsedPage } from '../shared/documents.js'
 import {
   type ClientConnection,
   type ClientRpcResult,
@@ -26,6 +27,10 @@ const zh = {
   'field.dataRoot': '数据目录',
   'field.version': '插件版本',
   'field.time': 'Host 时间',
+  'spike.title': 'M1 冒烟：PDF 渲染与划词',
+  'spike.load': '加载示例论文',
+  'spike.selection': '划选结果',
+  'spike.empty': '尚未加载。点击上方按钮，Host 会返回一页真实论文 PDF 及其文本坐标。',
 }
 
 const en = {
@@ -39,6 +44,35 @@ const en = {
   'field.dataRoot': 'Data directory',
   'field.version': 'Plugin version',
   'field.time': 'Host time',
+  'spike.title': 'M1 spike: PDF rendering and selection',
+  'spike.load': 'Load sample paper',
+  'spike.selection': 'Selection',
+  'spike.empty':
+    'Not loaded yet. The button asks the Host for a real paper page and its text geometry.',
+}
+
+interface PdfChunk {
+  renderPage(options: {
+    bytes: Uint8Array
+    pageNumber: number
+    scale: number
+    canvas: HTMLCanvasElement
+    overlay: HTMLElement
+    page?: ParsedPage
+  }): Promise<{ pageCount: number; width: number; height: number }>
+  renderSample(
+    canvas: HTMLCanvasElement,
+    overlay: HTMLElement,
+    scale?: number,
+  ): Promise<{ name: string; pageCount: number; width: number; height: number; pageText: string }>
+  selectionToCharRange(
+    overlay: HTMLElement,
+  ): { start: number; end: number; text: string } | undefined
+}
+
+declare global {
+  // biome-ignore lint/style/useConst: installed by the generated bundle wrapper
+  var __RD_LOAD_CHUNK__: ((chunkPath: string) => Promise<PdfChunk>) | undefined
 }
 
 interface SlotOptions {
@@ -160,15 +194,63 @@ interface WorkbenchProps {
 function Workbench(props: WorkbenchProps): React.ReactElement {
   const t = props.t ?? ((key: string) => key)
   const bridge = useBridge(props.connection, t)
+  const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
+  const overlayRef = React.useRef<HTMLDivElement | null>(null)
+  const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
+  const [pdfStatus, setPdfStatus] = React.useState<string>('')
+  const [pageInfo, setPageInfo] = React.useState<string>('')
+  const [selection, setSelection] = React.useState<string>('')
+
+  const loadSample = React.useCallback(async () => {
+    setPdfStatus('正在加载 PDF chunk 并渲染示例论文…')
+    setSelection('')
+    try {
+      const loadChunk = globalThis.__RD_LOAD_CHUNK__
+      if (typeof loadChunk !== 'function') {
+        setPdfStatus('PDF chunk 加载器不可用')
+        return
+      }
+      const chunk = await loadChunk('./client.pdf.js')
+      chunkRef.current = chunk
+      const canvas = canvasRef.current
+      const overlay = overlayRef.current
+      if (canvas === null || overlay === null) {
+        setPdfStatus('渲染容器未就绪')
+        return
+      }
+      const result = await chunk.renderSample(canvas, overlay, 1.2)
+      setPageInfo(
+        `${result.name} · 共 ${result.pageCount} 页 · 画布 ${Math.round(result.width)}×${Math.round(result.height)} · 页面字符 ${result.pageText.length}`,
+      )
+      setPdfStatus('渲染完成：在页面上拖动选中文字即可看到字符区间')
+    } catch (error) {
+      setPdfStatus(`渲染失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [])
+
+  const onSelectionEnd = React.useCallback(() => {
+    const chunk = chunkRef.current
+    const overlay = overlayRef.current
+    if (chunk === undefined || overlay === null) return
+    const range = chunk.selectionToCharRange(overlay)
+    if (range === undefined) {
+      setSelection('')
+      return
+    }
+    const preview = range.text.length > 80 ? `${range.text.slice(0, 80)}…` : range.text
+    setSelection(`字符 [${range.start}, ${range.end}) · ${preview}`)
+  }, [])
+
   const statusText =
     bridge.status === 'ok'
       ? t('bridge.ok')
       : bridge.status === 'loading'
         ? t('bridge.loading')
         : t('bridge.error')
+
   return h(
     'div',
-    { style: { padding: '32px 40px', maxWidth: 880, color: colors.fg, fontFamily: 'inherit' } },
+    { style: { padding: '32px 40px', maxWidth: 980, color: colors.fg, fontFamily: 'inherit' } },
     h('h1', { style: { fontSize: 24, margin: '0 0 8px' } }, t('page.title')),
     h('p', { style: { margin: '0 0 24px', color: colors.muted } }, t('page.subtitle')),
     h(
@@ -179,6 +261,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           borderRadius: 10,
           padding: '16px 20px',
           background: colors.surface,
+          marginBottom: 24,
         },
       },
       h('h2', { style: { fontSize: 16, margin: '0 0 12px' } }, statusText),
@@ -211,13 +294,69 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             bridge.status === 'error' ? bridge.message : '…',
           ),
     ),
+    h(
+      'section',
+      { style: { border: `1px solid ${colors.border}`, borderRadius: 10, padding: '16px 20px' } },
+      h('h2', { style: { fontSize: 16, margin: '0 0 12px' } }, t('spike.title')),
+      h(
+        'button',
+        {
+          type: 'button',
+          onClick: () => {
+            void loadSample()
+          },
+          style: {
+            padding: '6px 14px',
+            borderRadius: 6,
+            border: `1px solid ${colors.border}`,
+            background: colors.accent,
+            color: '#fff',
+            cursor: 'pointer',
+          },
+        },
+        t('spike.load'),
+      ),
+      h(
+        'p',
+        { style: { margin: '12px 0 0', color: colors.muted, fontSize: 13 } },
+        pdfStatus.length > 0 ? pdfStatus : t('spike.empty'),
+      ),
+      pageInfo.length > 0
+        ? h('p', { style: { margin: '4px 0 0', color: colors.muted, fontSize: 13 } }, pageInfo)
+        : null,
+      h(
+        'div',
+        {
+          style: {
+            position: 'relative',
+            marginTop: 16,
+            display: 'inline-block',
+            border: `1px solid ${colors.border}`,
+            maxWidth: '100%',
+            overflow: 'auto',
+          },
+        },
+        h('canvas', { ref: canvasRef, style: { display: 'block' } }),
+        h('div', {
+          ref: overlayRef,
+          onMouseUp: onSelectionEnd,
+          style: { position: 'absolute', inset: 0 },
+        }),
+      ),
+      selection.length > 0
+        ? h(
+            'p',
+            { style: { margin: '12px 0 0', fontSize: 13, color: colors.fg } },
+            `${t('spike.selection')}：${selection}`,
+          )
+        : null,
+    ),
   )
 }
 
 /**
  * Client half entry point.
- * M1 scope: sidebar icon + main page + Host bridge round-trip. The reader,
- * library and translation panes arrive after the M1 PDF spike passes.
+ * M1 scope: sidebar icon + main page + Host bridge round-trip + PDF renderer spike.
  */
 export function apply(ctx: ClientPluginContext): void {
   const slots = ctx.slots ?? (ctx.get('slots') as SlotsService | undefined)

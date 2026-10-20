@@ -30,4 +30,8 @@ Thumbs.db
 
 # 临时
 tmp/
+.tmp/
 *.tmp
+
+# 构建期生成的 pdf.js worker 源码（由 scripts/build.mjs 生成）
+packages/research-desk/src/client/generated/*.js

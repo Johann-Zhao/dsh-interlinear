@@ -7,6 +7,11 @@
 - 对齐需求：FR-LIB/ARCH/READ/TRANS/LOOK/EVID/NOTE（基线 v1.1）；M1 T1.1–T1.4
 - 明天第一步：T1.5 PDF 渲染 spike（pdfjs-dist 6.4 + client chunk 懒加载）
 
+## 2026-10-20（第 2 段）
+- 做了什么：实现 PDF 解析器（页码/行/段落/outline，真实论文验证）与引用绑定器（三级匹配、丢弃未绑定、页码校验，35 个测试全绿）；客户端 pdf.js chunk（内联 worker + 文本层）；页面上真实渲染 Keshav 论文并成功拖选标题；定位 Host RPC 405 根因（缺静态 inject）并写 ADR-0006
+- 对齐需求：FR-READ-01/02、FR-EVID-02/03、FR-LIB-05；M1 T1.5/T1.7 完成、T1.6 部分、T1.4 待重启复验
+- 明天第一步：重启 DSH 后复验 `/research-desk/ping`（预期 200/401→页面显示正常），随后清理 spike 调试端点、进入 M2 存储与入库
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

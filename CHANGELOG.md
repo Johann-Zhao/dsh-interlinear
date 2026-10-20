@@ -10,7 +10,11 @@
 - 架构决策记录 ADR-0001（DSH 插件形态）、ADR-0002（复用优先）、ADR-0003（数据形态）、ADR-0004（引用绑定器自研）、ADR-0005（PDF 阅读器直接封装 pdfjs-dist）
 - 需求基线 v1.1：新增 FR-TRANS 划词翻译、FR-LOOK 一扫即查、FR-ARCH 归档分类，均列为 P0
 - 插件脚手架：Host 半（`connection.rpc` 通道 + 3 个端点 + 单测）、Client 半（`main` 页面 + `sidebar.panellist` 图标 + locale 字典）、esbuild 构建脚本、Biome/tsc/Vitest 工具链
-- M1 进度：T1.1–T1.3 完成，T1.4 部分完成（Host 行 active、通道已注册，页面 ping 待人工打开确认）
+- M1 进度：T1.1–T1.3、T1.5、T1.7 完成；T1.6 部分完成（选区高亮可视化验证）；T1.4 Host RPC 待重启复验
+- PDF 解析器：页文本/行/段落/outline 抽取，真实论文集成测试（Keshav 3 页、Transformer 15 页双栏）
+- 引用绑定器：逐字→归一化→词窗三级匹配、未绑定丢弃、页码不符标记
+- 客户端 PDF chunk：pdf.js 6.4.299 构建期内联、worker 以 Blob URL 注入、透明文本层按行定位、划选映射字符区间
+- ADR-0006：Host RPC 注册需静态 `inject = ['connection']`；Host 半更新必须重启 DSH；给出 405/401 通道探测法
 
 ### Changed
 - 产品形态由「独立桌面应用（Electron）」改为「DeepSeek Harness 插件（Host + Client）」

@@ -3,6 +3,7 @@
   "files": {
     "includes": [
       "packages/research-desk/src/**",
+      "!packages/research-desk/src/client/generated/**",
       "packages/research-desk/tests/**",
       "packages/research-desk/scripts/**"
     ]

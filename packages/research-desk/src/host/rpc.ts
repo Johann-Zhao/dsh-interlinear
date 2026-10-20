@@ -5,6 +5,7 @@ import {
   type PingResult,
   RPC_METHODS,
   type RpcMethod,
+  type SamplePdf,
   type SettingsSnapshot,
 } from '../shared/rpc.js'
 
@@ -16,6 +17,8 @@ export interface HostDeps {
   now?: () => Date
   /** Library reader; returns an empty list until the store module lands (M2). */
   listPapers?: () => Promise<PaperSummary[]>
+  /** M1 spike only: a locally stored sample PDF plus its parsed first page. */
+  loadSamplePdf?: () => Promise<SamplePdf>
 }
 
 /** Sig of DSH `connection.rpc.handle` handlers. */
@@ -54,6 +57,13 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           }
         case 'library.list':
           return { ok: true, value: await (deps.listPapers?.() ?? []) }
+        case 'debug.samplePdf': {
+          const sample = deps.loadSamplePdf
+          if (sample === undefined) {
+            return toFailure(appError('ERR_NOT_FOUND', '示例 PDF 不可用'))
+          }
+          return { ok: true, value: await sample() }
+        }
         default:
           return toFailure(appError('ERR_INTERNAL', '未实现的端点'))
       }
