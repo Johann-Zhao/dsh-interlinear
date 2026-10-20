@@ -29,6 +29,19 @@ const gateway: LibraryGateway = {
   list: async (): Promise<PaperSummary[]> => [summarize(record)],
   get: async (id) => (id === record.id ? record : undefined),
   importFile: async () => ({ status: 'created', record, pageCount: 3, quality: 'high' }),
+  updateMeta: async (_id, patch) => ({ ...record, ...(patch as Partial<PaperRecord>) }),
+  open: async () => ({ record, pageCount: 3, page: { page: 1 }, base64: '' }),
+  prefillFiveC: async () => ({ category: '方法', context: [], contributions: [], dropped: 0 }),
+  saveNotes: async () => ({ record, body: '' }),
+  getNotes: async () => ({ record, body: '' }),
+  translate: async () => ({
+    translation: '译文',
+    cached: false,
+    termsUsed: [],
+    glossaryViolations: [],
+    chunks: 1,
+  }),
+  lookup: async () => undefined,
 }
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {

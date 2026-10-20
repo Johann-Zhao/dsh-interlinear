@@ -93,6 +93,39 @@ declare global {
   var __RD_LOAD_CHUNK__: ((chunkPath: string) => Promise<PdfChunk>) | undefined
 }
 
+interface CitationRow {
+  id: string
+  text: string
+  quote: string
+  page: number
+  verified: boolean
+  pageMismatch?: boolean
+}
+
+interface FiveCDraft {
+  category: string
+  context: CitationRow[]
+  contributions: CitationRow[]
+  dropped: number
+  promptVersion: string
+  sentChars: number
+  truncated: boolean
+}
+
+interface OpenPaperResult {
+  record: { id: string; title: string }
+  pageCount: number
+  page: ParsedPage
+  base64: string
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+  return bytes
+}
+
 interface SlotOptions {
   name: string
   id?: string
@@ -220,6 +253,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [selection, setSelection] = React.useState<string>('')
   const [library, setLibrary] = React.useState<PaperSummary[]>([])
   const [libraryStatus, setLibraryStatus] = React.useState<string>('')
+  const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
+  const [readerStatus, setReaderStatus] = React.useState<string>('')
+  const [citations, setCitations] = React.useState<CitationRow[]>([])
+  const [humanCorrectness, setHumanCorrectness] = React.useState('')
+  const [humanClarity, setHumanClarity] = React.useState('')
+  const [humanDecision, setHumanDecision] = React.useState('read')
+  const readerCanvasRef = React.useRef<HTMLCanvasElement | null>(null)
+  const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
   const [pdfPath, setPdfPath] = React.useState(
     '<local-path>',
   )
@@ -274,6 +315,84 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       )
     }
   }, [pdfPath, refreshLibrary, rpc, t])
+
+  const openPaper = React.useCallback(
+    async (id: string) => {
+      setReaderStatus('正在打开 PDF…')
+      setCitations([])
+      try {
+        const result = await rpc<OpenPaperResult>('paper.open', { id })
+        if (result === undefined) return
+        setOpened(result)
+        const loadChunk = globalThis.__RD_LOAD_CHUNK__
+        if (typeof loadChunk !== 'function') {
+          setReaderStatus('PDF chunk 加载器不可用')
+          return
+        }
+        const chunk = await loadChunk('./client.pdf.js')
+        chunkRef.current = chunk
+        const canvas = readerCanvasRef.current
+        const overlay = readerOverlayRef.current
+        if (canvas === null || overlay === null) {
+          setReaderStatus('阅读器容器未就绪')
+          return
+        }
+        await chunk.renderPage({
+          bytes: base64ToBytes(result.base64),
+          pageNumber: result.page.page,
+          scale: 1.15,
+          canvas,
+          overlay,
+          page: result.page,
+        })
+        setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
+      } catch (error) {
+        setReaderStatus(`打开失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    [rpc],
+  )
+
+  const prefillFiveC = React.useCallback(async () => {
+    if (opened === undefined) return
+    setReaderStatus('模型正在预填 5C（约 10–30 秒）…')
+    try {
+      const draft = await rpc<FiveCDraft>('fivec.prefill', { id: opened.record.id })
+      if (draft === undefined) return
+      const rows = [...(draft.context ?? []), ...(draft.contributions ?? [])]
+      setCitations(rows)
+      setReaderStatus(
+        `5C 预填完成：分类 ${draft.category} · 已绑定 ${rows.length} 条 · 丢弃 ${draft.dropped ?? 0} 条（提示词 ${draft.promptVersion}）`,
+      )
+    } catch (error) {
+      setReaderStatus(`预填失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [opened, rpc])
+
+  const saveFirstPass = React.useCallback(async () => {
+    if (opened === undefined) return
+    setReaderStatus('正在保存并推进状态…')
+    try {
+      const context = citations.filter((row) => row.id.startsWith('ctx-'))
+      const contributions = citations.filter((row) => row.id.startsWith('ctb-'))
+      const saved = await rpc<{ record?: { readingState?: string } }>('note.save', {
+        id: opened.record.id,
+        fiveC: { category: '速览', context, contributions },
+        human: {
+          correctness: humanCorrectness,
+          clarity: humanClarity,
+          decision: humanDecision,
+        },
+        advanceTo: 'pass1_done',
+      })
+      setReaderStatus(
+        `已保存：paper.md + claims.json 已写入 · 状态 ${saved?.record?.readingState ?? '?'}`,
+      )
+      await refreshLibrary()
+    } catch (error) {
+      setReaderStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [citations, humanClarity, humanCorrectness, humanDecision, opened, refreshLibrary, rpc])
 
   const loadSample = React.useCallback(async () => {
     setPdfStatus('正在加载 PDF chunk 并渲染示例论文…')
@@ -455,12 +574,169 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             ...library.map((row) =>
               h(
                 'li',
-                { key: row.id },
-                `${row.title} · ${row.year ?? 'n.d.'} · [${row.labels.join(' / ') || '未分类'}] · ${row.readingState}`,
+                { key: row.id, style: { marginBottom: 4 } },
+                `${row.title} · ${row.year ?? 'n.d.'} · [${row.labels.join(' / ') || '未分类'}] · ${row.readingState} `,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      void openPaper(row.id)
+                    },
+                    style: {
+                      marginLeft: 6,
+                      padding: '1px 8px',
+                      borderRadius: 5,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.accent,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  '打开',
+                ),
               ),
             ),
           ),
     ),
+    opened !== undefined
+      ? h(
+          'section',
+          {
+            style: {
+              border: `1px solid ${colors.border}`,
+              borderRadius: 10,
+              padding: '16px 20px',
+              marginBottom: 24,
+            },
+          },
+          h('h2', { style: { fontSize: 16, margin: '0 0 8px' } }, `阅读：${opened.record.title}`),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, marginBottom: 8 } },
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void prefillFiveC()
+                },
+                style: {
+                  padding: '5px 14px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: colors.accent,
+                  color: '#fff',
+                  cursor: 'pointer',
+                },
+              },
+              '预填 5C（调模型）',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void saveFirstPass()
+                },
+                style: {
+                  padding: '5px 14px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: 'pointer',
+                },
+              },
+              '保存第一遍（落盘 + 推进状态）',
+            ),
+          ),
+          readerStatus.length > 0
+            ? h(
+                'p',
+                { style: { margin: '0 0 8px', fontSize: 13, color: colors.muted } },
+                readerStatus,
+              )
+            : null,
+          citations.length > 0
+            ? h(
+                'ul',
+                { style: { margin: '0 0 8px', paddingLeft: 18, fontSize: 13, lineHeight: 1.6 } },
+                ...citations.map((row) =>
+                  h(
+                    'li',
+                    { key: row.id },
+                    `[p${row.page}] ${row.text} — "${row.quote.slice(0, 60)}"`,
+                  ),
+                ),
+              )
+            : null,
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, marginBottom: 8 } },
+            h('input', {
+              type: 'text',
+              placeholder: 'Correctness（人写）',
+              value: humanCorrectness,
+              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                setHumanCorrectness(event.target.value),
+              style: {
+                flex: 1,
+                padding: '5px 8px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'transparent',
+                color: colors.fg,
+              },
+            }),
+            h('input', {
+              type: 'text',
+              placeholder: 'Clarity（人写）',
+              value: humanClarity,
+              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                setHumanClarity(event.target.value),
+              style: {
+                flex: 1,
+                padding: '5px 8px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'transparent',
+                color: colors.fg,
+              },
+            }),
+            h('input', {
+              type: 'text',
+              placeholder: 'read / skip / maybe',
+              value: humanDecision,
+              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                setHumanDecision(event.target.value),
+              style: {
+                width: 160,
+                padding: '5px 8px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'transparent',
+                color: colors.fg,
+              },
+            }),
+          ),
+          h(
+            'div',
+            {
+              style: {
+                position: 'relative',
+                display: 'inline-block',
+                border: `1px solid ${colors.border}`,
+                maxWidth: '100%',
+                overflow: 'auto',
+              },
+            },
+            h('canvas', { ref: readerCanvasRef, style: { display: 'block' } }),
+            h('div', { ref: readerOverlayRef, style: { position: 'absolute', inset: 0 } }),
+          ),
+        )
+      : null,
     h(
       'section',
       { style: { border: `1px solid ${colors.border}`, borderRadius: 10, padding: '16px 20px' } },

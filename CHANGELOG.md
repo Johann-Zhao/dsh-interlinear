@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Added（M3 精读闭环首条纵向切片，第 7 轮）
+- Host 服务层 `PaperService`：`paper.open`（缓存解析、PDF base64）、`fivec.prefill`、`note.save/get`、`translate.selection`、`lookup.term`、`library.update`
+- RPC 端点：`paper.open` / `fivec.prefill` / `note.save` / `note.get` / `translate.selection` / `lookup.term` / `library.update`
+- 页面「阅读」区块：打开 PDF → 预填 5C（调模型）→ 显示带页码可回链条目 → 人写 Correctness/Clarity/decision → 保存第一遍落盘并推进状态
+- **真机验证**：真实 DeepSeek 返回 8 条 5C 候选，引用回验 8/8 通过（0 丢弃）；保存后 `paper.md`、`claims.json`（8 verified）、`readingState: pass1_done` 全部正确
+
+## [Unreleased]
+
 ### Added（M2 端到端，第 6 轮）
 - 页面「论文库」区块：本地 PDF 路径输入 + 导入按钮 + 刷新 + 列表（标题·年份·标签·阅读状态），导入后自动刷新
 - Crossref 标题匹配护栏 `titlesMatch`：Jaccard ≥0.85 且短标题 token 必须是长标题子集；否则回退 PDF 元数据

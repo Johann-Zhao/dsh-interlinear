@@ -9,6 +9,13 @@ export const RPC_METHODS = [
   'library.list',
   'library.get',
   'library.import',
+  'library.update',
+  'paper.open',
+  'fivec.prefill',
+  'note.save',
+  'note.get',
+  'translate.selection',
+  'lookup.term',
 ] as const
 
 export type RpcMethod = (typeof RPC_METHODS)[number]

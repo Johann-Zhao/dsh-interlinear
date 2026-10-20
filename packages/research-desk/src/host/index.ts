@@ -4,7 +4,9 @@ import { type HostConfig, resolveHostConfig } from './config.js'
 import { configureDiagnostics, diag } from './diagnostics.js'
 import type { HttpClient } from './ingest/metadata.js'
 import { ingestPdfFile } from './ingest/paper.js'
+import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
+import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
 
 export const name = 'research-desk'
@@ -48,13 +50,31 @@ function createHttpClient(): HttpClient {
   }
 }
 
-/** Markdown-backed library exposed to the RPC layer. */
-function createLibraryGateway(dataRoot: string) {
+/** Markdown-backed library + paper services exposed to the RPC layer. */
+function createGateway(ctx: PluginContext, dataRoot: string) {
   const store = new LibraryStore({ root: dataRoot })
   const http = createHttpClient()
+  let llm: ReturnType<typeof createDshLlmPort> | undefined
+  try {
+    const service = ctx.get('llm') as DshLlmService | undefined
+    if (service !== undefined) {
+      llm = createDshLlmPort({
+        llm: service,
+        provider: 'deepseek-account',
+        model: 'deepseek-flash',
+      })
+      diag('llm-port-ready', { provider: 'deepseek-account' })
+    } else {
+      diag('llm-port-missing', {})
+    }
+  } catch (error) {
+    diag('llm-port-error', { message: error instanceof Error ? error.message : String(error) })
+  }
+  const paper = createPaperService({ store, ...(llm === undefined ? {} : { llm }) })
+
   return {
-    list: () => store.listSummaries(),
-    get: (id: string) => store.get(id),
+    list: () => paper.list(),
+    get: (id: string) => paper.get(id),
     importFile: async (pdfPath: string): Promise<LibraryImportResult> => {
       const result = await ingestPdfFile({ store, http }, { pdfPath })
       if (result.status === 'duplicate') {
@@ -67,6 +87,15 @@ function createLibraryGateway(dataRoot: string) {
         quality: result.quality.level,
       }
     },
+    updateMeta: (id: string, patch: Record<string, unknown>) =>
+      paper.updateMeta(id, patch as Parameters<typeof paper.updateMeta>[1]),
+    open: (id: string) => paper.open(id),
+    prefillFiveC: (id: string) => paper.prefillFiveC(id),
+    saveNotes: (input: Record<string, unknown>) =>
+      paper.saveNotes(input as unknown as Parameters<typeof paper.saveNotes>[0]),
+    getNotes: (id: string) => paper.getNotes(id),
+    translate: (input: { text: string; context?: string }) => paper.translate(input),
+    lookup: (input: { term: string; context?: string }) => paper.lookup(input),
   }
 }
 
@@ -79,7 +108,7 @@ export function apply(ctx: PluginContext, config: HostConfig = {}): void {
   const handler = createRpcHandler({
     version: PLUGIN_VERSION,
     ...resolved,
-    library: createLibraryGateway(resolved.dataRoot),
+    library: createGateway(ctx, resolved.dataRoot),
   })
 
   const register = (

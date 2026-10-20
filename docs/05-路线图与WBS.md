@@ -115,6 +115,9 @@
 
 | 任务 | 状态 | 说明 |
 |---|---|---|
+| T3.3 5C 预填（含 UI） | ✅ 完成（真机验证） | 页面「打开 → 预填 5C（调模型）」实测：DeepSeek 返回 8 条候选，绑定器**全部回验通过（丢弃 0）**，界面显示 `[p1]/[p2]` 页码与原文引用；分类、条数、提示词版本 visible |
+| T3.7 保存/续读（含 UI） | ✅ 完成（真机验证） | 填 Correctness/Clarity/decision → 「保存第一遍」：`paper.md` 写入速览卡+人写判断+下一步、`claims.json` 8 条全 verified、`readingState: pass1_done`、`humanFields` 记录三项；磁盘与页面双重确认 |
+| 已知小问题 | ⚠️ | 客户端保存时 category 传了固定文案而非模型返回的 draft.category，stats/promptVersion 未一并落盘（下一轮修，不阻塞） |
 | T3.3 5C 预填后端 | ✅ 完成 | `prefillFiveC`：页码标记上下文 → 模型 JSON → 绑定器逐条回验 → 未绑定丢弃；提示词 `fivec-v1`；假模型测试覆盖 4 条中 1 条编造被丢弃、页码错误被标记 |
 | LLM 生产适配 | ✅ 完成 | `createDshLlmPort` 包装 DSH `llm.stream`：合并 text-delta、忽略 reasoning-delta、`finish.error/aborted` 映射为超时错误；模型可被单次请求覆盖 |
 | T3.5 绑定器 | ✅ 完成（M1 交付） | 三级匹配 + 真实论文集成测试 |

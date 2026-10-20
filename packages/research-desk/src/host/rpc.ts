@@ -9,11 +9,18 @@ import {
   type SettingsSnapshot,
 } from '../shared/rpc.js'
 
-/** Library operations the RPC layer needs; implemented in host/index.ts. */
+/** Paper operations the RPC layer needs; implemented in host/index.ts. */
 export interface LibraryGateway {
   list(): Promise<PaperSummary[]>
   get(id: string): Promise<PaperRecord | undefined>
   importFile(pdfPath: string): Promise<LibraryImportResult>
+  updateMeta(id: string, patch: Record<string, unknown>): Promise<PaperRecord>
+  open(id: string): Promise<unknown>
+  prefillFiveC(id: string): Promise<unknown>
+  saveNotes(input: Record<string, unknown>): Promise<unknown>
+  getNotes(id: string): Promise<unknown>
+  translate(input: { text: string; context?: string }): Promise<unknown>
+  lookup(input: { term: string; context?: string }): Promise<unknown>
 }
 
 /** Injectable Host dependencies: keeps this module free of DSH imports and unit-testable. */
@@ -47,6 +54,14 @@ function requireLibrary(deps: HostDeps): LibraryGateway {
   return deps.library
 }
 
+function requireString(params: Record<string, unknown>, field: string): string {
+  const value = params[field]
+  if (typeof value !== 'string' || value.length === 0) {
+    throw appError('ERR_VALIDATION', `${field} 参数缺失`)
+  }
+  return value
+}
+
 export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
   const now = deps.now ?? (() => new Date())
   return async (endpoint, payload, _signal) => {
@@ -74,19 +89,55 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         case 'library.list':
           return { ok: true, value: await requireLibrary(deps).list() }
         case 'library.get': {
-          const id = params.id
-          if (typeof id !== 'string' || id.length === 0) {
-            return toFailure(appError('ERR_VALIDATION', 'library.get 需要 id 参数'))
-          }
+          const id = requireString(params, 'id')
           const record = await requireLibrary(deps).get(id)
           return { ok: true, value: record ?? null }
         }
-        case 'library.import': {
-          const pdfPath = params.pdfPath
-          if (typeof pdfPath !== 'string' || pdfPath.length === 0) {
-            return toFailure(appError('ERR_VALIDATION', 'library.import 需要 pdfPath 参数'))
+        case 'library.import':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).importFile(requireString(params, 'pdfPath')),
           }
-          return { ok: true, value: await requireLibrary(deps).importFile(pdfPath) }
+        case 'library.update': {
+          const id = requireString(params, 'id')
+          const patch = asRecord(params.patch)
+          return { ok: true, value: await requireLibrary(deps).updateMeta(id, patch) }
+        }
+        case 'paper.open':
+          return { ok: true, value: await requireLibrary(deps).open(requireString(params, 'id')) }
+        case 'fivec.prefill':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).prefillFiveC(requireString(params, 'id')),
+          }
+        case 'note.save': {
+          requireString(params, 'id')
+          return { ok: true, value: await requireLibrary(deps).saveNotes(params) }
+        }
+        case 'note.get':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).getNotes(requireString(params, 'id')),
+          }
+        case 'translate.selection': {
+          const text = requireString(params, 'text')
+          const context = typeof params.context === 'string' ? params.context : undefined
+          return {
+            ok: true,
+            value: await requireLibrary(deps).translate(
+              context === undefined ? { text } : { text, context },
+            ),
+          }
+        }
+        case 'lookup.term': {
+          const term = requireString(params, 'term')
+          const context = typeof params.context === 'string' ? params.context : undefined
+          return {
+            ok: true,
+            value: await requireLibrary(deps).lookup(
+              context === undefined ? { term } : { term, context },
+            ),
+          }
         }
         default:
           return toFailure(appError('ERR_INTERNAL', '未实现的端点'))

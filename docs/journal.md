@@ -37,6 +37,11 @@
 - 对齐需求：FR-LIB-01/02/03/04/05/06、FR-ARCH-02；M2 T2.3/T2.4 联网验证，T2.5/T2.6 基础版完成
 - 明天第一步：M2 分类覆盖/批量改类 + 文件夹批量导入；随后接 5C/翻译/查词 RPC 与阅读器前端
 
+## 2026-10-20（第 8 段）
+- 做了什么：实现 PaperService（缓存解析、open/prefill/notes/translate/lookup/updateMeta）+ 7 个新 RPC 端点 + 页面阅读区块；**真机跑通精读首遍闭环**：打开 PDF → 真实 DeepSeek 预填 5C（8 条引用全部回验通过）→ 人写三项 → 保存后 paper.md/claims.json/状态机全部正确
+- 对齐需求：FR-READ-01/03、FR-EVID-01/02/03、FR-NOTE-01/02/03/04；M3 T3.3/T3.7 完成
+- 明天第一步：修客户端 category/stats 落盘；接划词翻译与查词 UI；补 M2 分类覆盖
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：
