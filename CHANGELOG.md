@@ -7,12 +7,19 @@
 
 ### Added
 - M0 立项基线文档：总规划、需求规格（SRS）、架构设计、开源复用矩阵、开发流程与规范、路线图与 WBS、测试与质量计划
-- 架构决策记录 ADR-0001（DSH 插件形态）、ADR-0002（复用优先）、ADR-0003（数据形态）、ADR-0004（引用绑定器自研）
+- 架构决策记录 ADR-0001（DSH 插件形态）、ADR-0002（复用优先）、ADR-0003（数据形态）、ADR-0004（引用绑定器自研）、ADR-0005（PDF 阅读器直接封装 pdfjs-dist）
 - 需求基线 v1.1：新增 FR-TRANS 划词翻译、FR-LOOK 一扫即查、FR-ARCH 归档分类，均列为 P0
+- 插件脚手架：Host 半（`connection.rpc` 通道 + 3 个端点 + 单测）、Client 半（`main` 页面 + `sidebar.panellist` 图标 + locale 字典）、esbuild 构建脚本、Biome/tsc/Vitest 工具链
+- M1 进度：T1.1–T1.3 完成，T1.4 部分完成（Host 行 active、通道已注册，页面 ping 待人工打开确认）
 
 ### Changed
 - 产品形态由「独立桌面应用（Electron）」改为「DeepSeek Harness 插件（Host + Client）」
 - 复用策略升级为工程铁律：社区有成熟开源件优先依赖/封装，自研需 ADR 说明
+- 前端框架按实测锁定 **React 18.3.1**；PDF 渲染改用 `pdfjs-dist@6.4.299` 直接封装（ADR-0005）
+- YAML 解析用 `yaml@2.9` 替代 3 年未更新的 `gray-matter`；引文只装 `@citation-js/core`+`plugin-bibtex/ris/doi`，避开 `citeproc` 的 CPAL/AGPL 许可
+
+### Fixed
+- 脚手架首版 `main`/`sidebar.panellist` 注册方式按 DSH 真实契约修正（嵌套 `slots.inject`、同 id、locale 字典注册、`inject()` 传 props）
 
 ### Removed
 - 旧规划中的 Tauri vs Electron 取舍讨论

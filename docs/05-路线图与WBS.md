@@ -47,6 +47,18 @@
 
 **M1 门禁**：三个 spike 全过 → 进入 M2；任一不过 → 先写降级 ADR 再继续。
 
+### M1 进度（2026-10-20）
+
+| 任务 | 状态 | 证据 |
+|---|---|---|
+| T1.1 参考插件结构 | ✅ 完成 | 已产出 `dsh-mnemon` 插件范式 + 官方文档预览实现分析：`main`/`sidebar.panellist` 注册契约、`connection.rpc` 通道、`client.js` 单文件 + `client.<name>.js` chunk、pdf.js 只能构建期内联、React 18.3.1 |
+| T1.2 最小插件包 | ✅ 完成 | `npm run build` 产出 `lib/index.js` 4.8KB + `lib/client.js` 7.8KB；`npm run check` 12 个单测通过 |
+| T1.3 侧栏图标 + main 页面 | ✅ 完成 | `plugin_manager install_bundle` 返回 `application: applied`；槽位检查：`main` 占用者新增 `key:"research-desk"`、`sidebar.panellist` 新增 `id:"research-desk"`；桌面截图可见侧栏「科研工作台」 |
+| T1.4 Host RPC 往返 | 🟡 部分 | Host 行 `include:research-desk` 为 `enabled:true / fiberPhase:"active"`，`/research-desk` 通道已注册；**页面内 ping 结果显示尚待打开页面确认** |
+| T1.5 PDF 渲染 spike | ⏭ 下一步 | 决策已定：直接封装 `pdfjs-dist@6.4.299`（ADR-0005），不用 react-pdf v11（要求 React 19） |
+| T1.6 划选坐标 spike | ⏭ 待做 | 依赖 T1.5 |
+| T1.7 引用绑定 spike | ⏭ 待做 | 独立于 PDF，可与之并行 |
+
 ---
 
 ## 3. 里程碑 M2：入库与归档分类（约 3 周）
