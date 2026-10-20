@@ -303,6 +303,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   >(undefined)
   const readerCanvasRef = React.useRef<HTMLCanvasElement | null>(null)
   const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
+  const readerPaneRef = React.useRef<HTMLDivElement | null>(null)
+  const [readerPaneWidth, setReaderPaneWidth] = React.useState(0)
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [currentPage, setCurrentPage] = React.useState(1)
@@ -360,6 +362,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       )
     }
   }, [pdfPath, refreshLibrary, rpc, t])
+
+  /** Fit the PDF page to the available pane width (fallback: 1.15). */
+  const computeScale = React.useCallback((pageWidth: number) => {
+    const width = readerPaneRef.current?.clientWidth ?? 0
+    if (width < 240) return 1.15
+    return Math.max(0.5, Math.min(2.4, (width - 4) / pageWidth))
+  }, [])
 
   const loadPdfBytes = React.useCallback(
     async (id: string, size: number): Promise<Uint8Array> => {
@@ -439,7 +448,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         await chunk.renderPage({
           bytes,
           pageNumber: result.page.page,
-          scale: 1.15,
+          scale: computeScale(result.page.width),
           canvas,
           overlay,
           page: result.page,
@@ -477,7 +486,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           setReaderStatus(`第 ${pageNumber} 页不存在`)
           return
         }
-        await chunk.renderPage({ bytes, pageNumber, scale: 1.15, canvas, overlay, page })
+        await chunk.renderPage({
+          bytes,
+          pageNumber,
+          scale: computeScale(page.width),
+          canvas,
+          overlay,
+          page,
+        })
         setCurrentPage(pageNumber)
         setSelectedText('')
         if (highlightQuote !== undefined) applyQuoteHighlight(overlay, page.text, highlightQuote)
@@ -499,6 +515,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     },
     [renderPageAt],
   )
+
+  // Track the reader pane width so the page can be refitted after window resizes.
+  React.useEffect(() => {
+    const pane = readerPaneRef.current
+    if (pane === null) return
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? 0
+      setReaderPaneWidth(Math.round(width))
+    })
+    observer.observe(pane)
+    return () => observer.disconnect()
+  }, [opened])
+
+  React.useEffect(() => {
+    if (opened === undefined || readerPaneWidth === 0) return
+    const timer = window.setTimeout(() => {
+      void renderPageAt(currentPage)
+    }, 200)
+    return () => window.clearTimeout(timer)
+  }, [readerPaneWidth, opened, currentPage, renderPageAt])
 
   const prefillFiveC = React.useCallback(async () => {
     if (opened === undefined) return
@@ -682,7 +718,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   return h(
     'div',
-    { style: { padding: '32px 40px', maxWidth: 980, color: colors.fg, fontFamily: 'inherit' } },
+    {
+      style: {
+        padding: '24px 28px 64px',
+        width: '100%',
+        maxWidth: 1600,
+        margin: '0 auto',
+        boxSizing: 'border-box',
+        height: '100%',
+        overflowY: 'auto',
+        overflowX: 'hidden',
+        color: colors.fg,
+        fontFamily: 'inherit',
+      },
+    },
     h('h1', { style: { fontSize: 24, margin: '0 0 8px' } }, t('page.title')),
     h('p', { style: { margin: '0 0 24px', color: colors.muted } }, t('page.subtitle')),
     h(
@@ -1128,12 +1177,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           h(
             'div',
             {
+              ref: readerPaneRef,
               style: {
                 position: 'relative',
-                display: 'inline-block',
+                width: '100%',
                 border: `1px solid ${colors.border}`,
-                maxWidth: '100%',
                 overflow: 'auto',
+                background: '#fff',
               },
             },
             h('canvas', { ref: readerCanvasRef, style: { display: 'block' } }),
