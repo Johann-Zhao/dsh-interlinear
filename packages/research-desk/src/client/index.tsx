@@ -308,6 +308,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [currentPage, setCurrentPage] = React.useState(1)
+  const [focusReading, setFocusReading] = React.useState(false)
   const [pdfPath, setPdfPath] = React.useState(
     '<local-path>',
   )
@@ -716,6 +717,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         ? t('bridge.loading')
         : t('bridge.error')
 
+  const hideLibrary = focusReading && opened !== undefined
+
   return h(
     'div',
     {
@@ -775,137 +778,148 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             bridge.status === 'error' ? bridge.message : '…',
           ),
     ),
-    h(
-      'section',
-      {
-        style: {
-          border: `1px solid ${colors.border}`,
-          borderRadius: 10,
-          padding: '16px 20px',
-          marginBottom: 24,
-        },
-      },
-      h(
-        'div',
-        { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 } },
-        h('h2', { style: { fontSize: 16, margin: 0 } }, t('library.title')),
-        h(
-          'button',
+    hideLibrary
+      ? null
+      : h(
+          'section',
           {
-            type: 'button',
-            onClick: () => {
-              void refreshLibrary()
-            },
             style: {
-              padding: '3px 10px',
-              borderRadius: 6,
               border: `1px solid ${colors.border}`,
-              background: 'transparent',
-              color: colors.muted,
-              cursor: 'pointer',
+              borderRadius: 10,
+              padding: '16px 20px',
+              marginBottom: 24,
             },
           },
-          t('library.refresh'),
-        ),
-        h('span', { style: { color: colors.muted, fontSize: 12 } }, `${library.length} 篇`),
-      ),
-      h(
-        'div',
-        { style: { display: 'flex', gap: 8, marginBottom: 12 } },
-        h(
-          'label',
-          { style: { color: colors.muted, fontSize: 13, lineHeight: '30px' } },
-          t('library.pathLabel'),
-        ),
-        h('input', {
-          type: 'text',
-          value: pdfPath,
-          onChange: (event: React.ChangeEvent<HTMLInputElement>) => setPdfPath(event.target.value),
-          style: {
-            flex: 1,
-            padding: '5px 8px',
-            borderRadius: 6,
-            border: `1px solid ${colors.border}`,
-            background: 'transparent',
-            color: colors.fg,
-            fontFamily: 'inherit',
-            fontSize: 12,
-          },
-        }),
-        h(
-          'button',
-          {
-            type: 'button',
-            onClick: () => {
-              void importPaper()
-            },
-            style: {
-              padding: '5px 14px',
-              borderRadius: 6,
-              border: `1px solid ${colors.border}`,
-              background: colors.accent,
-              color: '#fff',
-              cursor: 'pointer',
-            },
-          },
-          t('library.import'),
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            onClick: () => {
-              void importFolder()
-            },
-            style: {
-              padding: '5px 14px',
-              borderRadius: 6,
-              border: `1px solid ${colors.border}`,
-              background: 'transparent',
-              color: colors.fg,
-              cursor: 'pointer',
-            },
-          },
-          '导入文件夹',
-        ),
-      ),
-      libraryStatus.length > 0
-        ? h('p', { style: { margin: '0 0 8px', fontSize: 13, color: colors.muted } }, libraryStatus)
-        : null,
-      library.length === 0
-        ? h('p', { style: { margin: 0, fontSize: 13, color: colors.muted } }, t('library.empty'))
-        : h(
-            'ul',
-            { style: { margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.7 } },
-            ...library.map((row) =>
-              h(
-                'li',
-                { key: row.id, style: { marginBottom: 4 } },
-                `${row.title} · ${row.year ?? 'n.d.'} · [${row.labels.join(' / ') || '未分类'}] · ${row.readingState} `,
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => {
-                      void openPaper(row.id)
-                    },
-                    style: {
-                      marginLeft: 6,
-                      padding: '1px 8px',
-                      borderRadius: 5,
-                      border: `1px solid ${colors.border}`,
-                      background: 'transparent',
-                      color: colors.accent,
-                      cursor: 'pointer',
-                      fontSize: 12,
-                    },
-                  },
-                  '打开',
-                ),
-              ),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 } },
+            h('h2', { style: { fontSize: 16, margin: 0 } }, t('library.title')),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void refreshLibrary()
+                },
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                },
+              },
+              t('library.refresh'),
+            ),
+            h('span', { style: { color: colors.muted, fontSize: 12 } }, `${library.length} 篇`),
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, marginBottom: 12 } },
+            h(
+              'label',
+              { style: { color: colors.muted, fontSize: 13, lineHeight: '30px' } },
+              t('library.pathLabel'),
+            ),
+            h('input', {
+              type: 'text',
+              value: pdfPath,
+              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                setPdfPath(event.target.value),
+              style: {
+                flex: 1,
+                padding: '5px 8px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'transparent',
+                color: colors.fg,
+                fontFamily: 'inherit',
+                fontSize: 12,
+              },
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void importPaper()
+                },
+                style: {
+                  padding: '5px 14px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: colors.accent,
+                  color: '#fff',
+                  cursor: 'pointer',
+                },
+              },
+              t('library.import'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void importFolder()
+                },
+                style: {
+                  padding: '5px 14px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: 'pointer',
+                },
+              },
+              '导入文件夹',
             ),
           ),
-    ),
+          libraryStatus.length > 0
+            ? h(
+                'p',
+                { style: { margin: '0 0 8px', fontSize: 13, color: colors.muted } },
+                libraryStatus,
+              )
+            : null,
+          library.length === 0
+            ? h(
+                'p',
+                { style: { margin: 0, fontSize: 13, color: colors.muted } },
+                t('library.empty'),
+              )
+            : h(
+                'ul',
+                { style: { margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.7 } },
+                ...library.map((row) =>
+                  h(
+                    'li',
+                    { key: row.id, style: { marginBottom: 4 } },
+                    `${row.title} · ${row.year ?? 'n.d.'} · [${row.labels.join(' / ') || '未分类'}] · ${row.readingState} `,
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        onClick: () => {
+                          void openPaper(row.id)
+                        },
+                        style: {
+                          marginLeft: 6,
+                          padding: '1px 8px',
+                          borderRadius: 5,
+                          border: `1px solid ${colors.border}`,
+                          background: 'transparent',
+                          color: colors.accent,
+                          cursor: 'pointer',
+                          fontSize: 12,
+                        },
+                      },
+                      '打开',
+                    ),
+                  ),
+                ),
+              ),
+        ),
     opened === undefined && readerStatus.length > 0
       ? h(
           'section',
@@ -933,7 +947,28 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               marginBottom: 24,
             },
           },
-          h('h2', { style: { fontSize: 16, margin: '0 0 8px' } }, `阅读：${opened.record.title}`),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 } },
+            h('h2', { style: { fontSize: 16, margin: 0 } }, `阅读：${opened.record.title}`),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => setFocusReading((value) => !value),
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: focusReading ? colors.accent : 'transparent',
+                  color: focusReading ? '#fff' : colors.muted,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                },
+              },
+              focusReading ? '退出专注' : '专注阅读',
+            ),
+          ),
           h(
             'div',
             { style: { display: 'flex', gap: 8, marginBottom: 8 } },
@@ -1206,63 +1241,71 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ),
         )
       : null,
-    h(
-      'section',
-      { style: { border: `1px solid ${colors.border}`, borderRadius: 10, padding: '16px 20px' } },
-      h('h2', { style: { fontSize: 16, margin: '0 0 12px' } }, t('spike.title')),
-      h(
-        'button',
-        {
-          type: 'button',
-          onClick: () => {
-            void loadSample()
+    hideLibrary
+      ? null
+      : h(
+          'section',
+          {
+            style: {
+              border: `1px solid ${colors.border}`,
+              borderRadius: 10,
+              padding: '16px 20px',
+            },
           },
-          style: {
-            padding: '6px 14px',
-            borderRadius: 6,
-            border: `1px solid ${colors.border}`,
-            background: colors.accent,
-            color: '#fff',
-            cursor: 'pointer',
-          },
-        },
-        t('spike.load'),
-      ),
-      h(
-        'p',
-        { style: { margin: '12px 0 0', color: colors.muted, fontSize: 13 } },
-        pdfStatus.length > 0 ? pdfStatus : t('spike.empty'),
-      ),
-      pageInfo.length > 0
-        ? h('p', { style: { margin: '4px 0 0', color: colors.muted, fontSize: 13 } }, pageInfo)
-        : null,
-      h(
-        'div',
-        {
-          style: {
-            position: 'relative',
-            marginTop: 16,
-            display: 'inline-block',
-            border: `1px solid ${colors.border}`,
-            maxWidth: '100%',
-            overflow: 'auto',
-          },
-        },
-        h('canvas', { ref: canvasRef, style: { display: 'block' } }),
-        h('div', {
-          ref: overlayRef,
-          onMouseUp: onSelectionEnd,
-          style: { position: 'absolute', inset: 0 },
-        }),
-      ),
-      selection.length > 0
-        ? h(
+          h('h2', { style: { fontSize: 16, margin: '0 0 12px' } }, t('spike.title')),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => {
+                void loadSample()
+              },
+              style: {
+                padding: '6px 14px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: colors.accent,
+                color: '#fff',
+                cursor: 'pointer',
+              },
+            },
+            t('spike.load'),
+          ),
+          h(
             'p',
-            { style: { margin: '12px 0 0', fontSize: 13, color: colors.fg } },
-            `${t('spike.selection')}：${selection}`,
-          )
-        : null,
-    ),
+            { style: { margin: '12px 0 0', color: colors.muted, fontSize: 13 } },
+            pdfStatus.length > 0 ? pdfStatus : t('spike.empty'),
+          ),
+          pageInfo.length > 0
+            ? h('p', { style: { margin: '4px 0 0', color: colors.muted, fontSize: 13 } }, pageInfo)
+            : null,
+          h(
+            'div',
+            {
+              style: {
+                position: 'relative',
+                marginTop: 16,
+                display: 'inline-block',
+                border: `1px solid ${colors.border}`,
+                maxWidth: '100%',
+                overflow: 'auto',
+              },
+            },
+            h('canvas', { ref: canvasRef, style: { display: 'block' } }),
+            h('div', {
+              ref: overlayRef,
+              onMouseUp: onSelectionEnd,
+              style: { position: 'absolute', inset: 0 },
+            }),
+          ),
+          selection.length > 0
+            ? h(
+                'p',
+                { style: { margin: '12px 0 0', fontSize: 13, color: colors.fg } },
+                `${t('spike.selection')}：${selection}`,
+              )
+            : null,
+        ),
   )
 }
 
