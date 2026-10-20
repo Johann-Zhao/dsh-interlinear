@@ -37,15 +37,21 @@ const page: ParsedPage = {
 }
 
 describe('toScreenRect', () => {
-  it('flips the PDF y axis and applies the scale', () => {
+  it('flips the PDF baseline and applies the scale', () => {
     const screen = toScreenRect({ x: 50, y: 700, width: 120, height: 12 }, 800, 2)
-    expect(screen).toEqual({ x: 100, y: 800 * 2 - 700 * 2 - 12 * 2, width: 240, height: 24 })
-    expect(screen.y).toBe(176)
+    expect(screen).toEqual({
+      x: 100,
+      y: (800 - 700) * 2 - 12 * 0.8 * 2,
+      width: 240,
+      height: 24,
+    })
+    expect(screen.y).toBeCloseTo(180.8)
   })
 
   it('keeps a line near the top of the page at a positive y', () => {
     const screen = toScreenRect({ x: 10, y: 780, width: 100, height: 10 }, 800, 1.5)
-    expect(screen.y).toBe(800 * 1.5 - 780 * 1.5 - 15)
+    expect(screen.y).toBeCloseTo((800 - 780) * 1.5 - 10 * 0.8 * 1.5)
+    expect(screen.y).toBeGreaterThan(0)
   })
 })
 

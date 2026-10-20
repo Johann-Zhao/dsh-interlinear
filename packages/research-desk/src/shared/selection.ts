@@ -2,12 +2,20 @@
 import type { ParsedPage, Rect, TextLine } from './documents.js'
 
 /**
- * Convert a PDF-space rect (origin bottom-left, y = text baseline) into a
- * CSS-space rect (origin top-left) at the given viewport scale.
+ * Fraction of the font size above the baseline used for the text box. The host
+ * parser records the PDF text baseline (`transform[5]`) and the font size, so the
+ * overlay box must be shifted up by roughly the font ascent instead of treating
+ * the baseline as the box bottom (that made selections sit too high).
+ */
+export const BASELINE_ASCENT_RATIO = 0.8
+
+/**
+ * Convert a PDF-space line box (origin bottom-left, y = text **baseline**) into a
+ * CSS-space box (origin top-left) at the given viewport scale.
  */
 export function toScreenRect(rect: Rect, pageHeight: number, scale: number): Rect {
   const height = rect.height * scale
-  const top = pageHeight * scale - rect.y * scale - height
+  const top = (pageHeight - rect.y) * scale - rect.height * BASELINE_ASCENT_RATIO * scale
   return { x: rect.x * scale, y: top, width: rect.width * scale, height }
 }
 
