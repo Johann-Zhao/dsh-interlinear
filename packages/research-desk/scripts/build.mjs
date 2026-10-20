@@ -7,7 +7,7 @@
  * pdf.js web workers cannot be served as static files by the plugin route, so
  * the worker source is inlined as a string and materialised as a Blob URL at runtime.
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { copyFile as cpFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -59,6 +59,13 @@ await build({
   external: ['pdfjs-dist', 'pdfjs-dist/*', 'zod', 'yaml'],
   logLevel: 'warning',
 })
+
+// --- Bundled resources (offline dictionary) ------------------------------
+await mkdir(path.join(pkgRoot, 'lib/resources'), { recursive: true })
+await cpFile(
+  path.join(pkgRoot, 'resources/dict.json'),
+  path.join(pkgRoot, 'lib/resources/dict.json'),
+)
 
 /** Replace Node-only optional modules so the browser chunk never pulls them in. */
 const browserStubPlugin = {

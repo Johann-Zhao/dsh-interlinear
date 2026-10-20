@@ -8,6 +8,8 @@ export interface LookupPorts {
   personal?: ReadonlyMap<string, LexiconEntry>
   paper?: ReadonlyMap<string, LexiconEntry>
   domain?: readonly LexiconEntry[]
+  /** Bundled offline dictionary (single words, no model call). */
+  dictionary?: (term: string) => LexiconEntry | undefined
   /** Last resort: ask the model; receives the surrounding sentence as context. */
   model?: (term: string, context?: string) => Promise<string>
 }
@@ -49,6 +51,9 @@ export async function lookupTerm(
 
   const domain = ports.domain === undefined ? undefined : domainIndex(ports.domain).get(key)
   if (domain !== undefined) return { term, layer: 'domain', entry: domain }
+
+  const dictionary = ports.dictionary?.(key)
+  if (dictionary !== undefined) return { term, layer: 'dictionary', entry: dictionary }
 
   if (ports.model === undefined) return undefined
   try {

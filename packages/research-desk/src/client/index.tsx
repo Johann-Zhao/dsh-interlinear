@@ -8,6 +8,7 @@ import {
   type PingResult,
   RPC_CHANNEL,
 } from '../shared/rpc.js'
+import { isWordLikeSelection } from '../shared/selection.js'
 
 const h = React.createElement
 
@@ -641,6 +642,33 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     async (text: string, anchor: { x: number; y: number }) => {
       const trimmed = text.trim()
       if (trimmed.length < 2) return
+
+      // Single words are answered by the bundled offline dictionary: no model call.
+      if (isWordLikeSelection(trimmed)) {
+        setPopover({ ...anchor, text: trimmed, body: '查词典…', mode: 'term' })
+        try {
+          const hit = await rpc<{
+            layer: string
+            entry: { zh: string; oneLine: string }
+          } | null>('lookup.term', { term: trimmed })
+          if (hit !== null && hit !== undefined && hit.layer !== 'model') {
+            setPopover((current) =>
+              current === undefined
+                ? current
+                : {
+                    ...current,
+                    mode: 'term',
+                    body: `${hit.entry.zh}${hit.entry.oneLine === hit.entry.zh ? '' : `\n${hit.entry.oneLine}`}\n\n（离线词典命中，未调用大模型）`,
+                  },
+            )
+            setReaderStatus(`词典命中（${hit.layer}）· 未调用模型`)
+            return
+          }
+        } catch {
+          // fall through to the model
+        }
+      }
+
       setPopover({ ...anchor, text: trimmed, body: '翻译中…', mode: 'translate' })
       try {
         const result = await rpc<{
@@ -688,6 +716,25 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (popover === undefined) return
     await autoTranslate(popover.text, { x: popover.x, y: popover.y })
   }, [autoTranslate, popover])
+
+  // Watch the document selection so double-click and keyboard selections translate
+  // too (mouseup alone fires before the browser finalises a double-click range).
+  React.useEffect(() => {
+    if (opened === undefined) return
+    const onChange = () => {
+      if (translateTimerRef.current !== undefined) clearTimeout(translateTimerRef.current)
+      translateTimerRef.current = setTimeout(() => {
+        const chunk = chunkRef.current
+        const overlay = readerOverlayRef.current
+        if (chunk === undefined || overlay === null) return
+        const range = chunk.selectionToCharRange(overlay)
+        if (range === undefined || range.text.trim().length < 2) return
+        void autoTranslate(range.text, selectionAnchor())
+      }, 350)
+    }
+    document.addEventListener('selectionchange', onChange)
+    return () => document.removeEventListener('selectionchange', onChange)
+  }, [opened, autoTranslate])
 
   const lookupPopoverTerm = React.useCallback(async () => {
     if (popover === undefined) return

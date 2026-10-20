@@ -12,6 +12,7 @@ import { parsePdf } from '../ingest/parse.js'
 import type { LlmTextPort } from '../llm/port.js'
 import { buildLookupUserPrompt, LOOKUP_SYSTEM } from '../llm/prompts.js'
 import { type LookupPorts, lookupTerm } from '../lookup/dictionary.js'
+import { lookupOfflineDictionary } from '../lookup/offline-dict.js'
 import { type SavedNotes, type SaveNotesInput, saveReadingNotes } from '../notes/service.js'
 import { type FiveCDraft, prefillFiveC } from '../read/fivec.js'
 import type { LibraryStore } from '../store/library.js'
@@ -192,7 +193,10 @@ export function createPaperService(deps: PaperServiceDeps): PaperService {
     },
 
     async lookup(input) {
-      const ports: LookupPorts = { domain: DEFAULT_PHM_GLOSSARY }
+      const ports: LookupPorts = {
+        domain: DEFAULT_PHM_GLOSSARY,
+        dictionary: (term) => lookupOfflineDictionary(term),
+      }
       if (deps.llm !== undefined) {
         const llm = deps.llm
         ports.model = async (term, context) => {

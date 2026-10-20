@@ -52,3 +52,14 @@ export function normalizeCharRange(
   if (hi <= lo) return undefined
   return { page: page.page, start: lo, end: hi, text: page.text.slice(lo, hi) }
 }
+
+/**
+ * True when the selection looks like a word/short phrase rather than a sentence.
+ * Used to answer single words from the offline dictionary instead of the model.
+ */
+export function isWordLikeSelection(text: string): boolean {
+  const trimmed = text.trim().replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '')
+  if (trimmed.length === 0 || trimmed.length > 40) return false
+  if (/[。！？.!?;；:]/.test(trimmed)) return false
+  return trimmed.split(/\s+/).length <= 3
+}

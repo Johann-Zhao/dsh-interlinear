@@ -1,5 +1,5 @@
 /** Layered terminology dictionary shared by lookup, translation and the UI. */
-export type LexiconLayer = 'personal' | 'paper' | 'domain' | 'model'
+export type LexiconLayer = 'personal' | 'paper' | 'domain' | 'dictionary' | 'model'
 
 export interface LexiconEntry {
   /** English term as it appears in papers. */
