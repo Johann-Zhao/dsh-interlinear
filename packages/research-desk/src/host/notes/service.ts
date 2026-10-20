@@ -2,7 +2,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError } from '../../shared/errors.js'
-import type { PaperRecord, ReadingState } from '../../shared/library.js'
+import type { PaperRecord, PassRecord, ReadingState } from '../../shared/library.js'
 import type { BinderStats, VerifiedClaim } from '../evidence/binder.js'
 import type { LibraryStore } from '../store/library.js'
 import { paperClaimsPath } from '../store/paths.js'
@@ -33,6 +33,8 @@ export interface SaveNotesInput {
   fiveC?: FiveCSnapshot
   human?: HumanNotes
   nextStep?: string
+  /** Append one pass record (duration, model, prompt version) for provenance. */
+  pass?: PassRecord
   /** Advance the reading state after saving (enforces the gate). */
   advanceTo?: ReadingState
 }
@@ -139,6 +141,7 @@ export async function saveReadingNotes(
     {
       humanFields,
       ...(input.nextStep === undefined ? {} : { nextStep: input.nextStep }),
+      ...(input.pass === undefined ? {} : { passes: [...record.passes, input.pass] }),
     },
     humanFields,
   )

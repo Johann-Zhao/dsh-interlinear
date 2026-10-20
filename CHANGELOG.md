@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Added（M4 划词翻译与查术语，第 8 轮）
+- 阅读器选区交互：拖选文本 → 画布上方出现「选中 / 划词翻译 / 查术语」操作条
+- **划词翻译真机验证**：选中 "to Read a Paper" → 真实 DeepSeek 返回「如何阅读论文」，状态显示「新调用 · 术语 0 个」；术语一致性重试、按句切块、缓存键由单测覆盖
+- 查术语：选中词 → 四级词典（个人 > 本文 > PHM 内容包 > 模型解释），显示来源层与一句话定义
+- `note.save` 新增 `pass` 记录（起点时间/模型/prompt 版本），并修复 5C 保存时 category/stats/promptVersion 未落盘的问题
+
+## [Unreleased]
+
 ### Added（M3 精读闭环首条纵向切片，第 7 轮）
 - Host 服务层 `PaperService`：`paper.open`（缓存解析、PDF base64）、`fivec.prefill`、`note.save/get`、`translate.selection`、`lookup.term`、`library.update`
 - RPC 端点：`paper.open` / `fivec.prefill` / `note.save` / `note.get` / `translate.selection` / `lookup.term` / `library.update`

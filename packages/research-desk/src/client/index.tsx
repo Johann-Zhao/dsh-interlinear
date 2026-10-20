@@ -259,6 +259,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [humanCorrectness, setHumanCorrectness] = React.useState('')
   const [humanClarity, setHumanClarity] = React.useState('')
   const [humanDecision, setHumanDecision] = React.useState('read')
+  const [selectedText, setSelectedText] = React.useState('')
+  const [translationText, setTranslationText] = React.useState('')
+  const [lookupText, setLookupText] = React.useState('')
+  const [fiveCMeta, setFiveCMeta] = React.useState<
+    | {
+        category: string
+        dropped: number
+        promptVersion: string
+        sentChars: number
+        truncated: boolean
+      }
+    | undefined
+  >(undefined)
   const readerCanvasRef = React.useRef<HTMLCanvasElement | null>(null)
   const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
   const [pdfPath, setPdfPath] = React.useState(
@@ -361,6 +374,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       if (draft === undefined) return
       const rows = [...(draft.context ?? []), ...(draft.contributions ?? [])]
       setCitations(rows)
+      setFiveCMeta({
+        category: draft.category,
+        dropped: draft.dropped ?? 0,
+        promptVersion: draft.promptVersion,
+        sentChars: draft.sentChars,
+        truncated: draft.truncated,
+      })
       setReaderStatus(
         `5C 预填完成：分类 ${draft.category} · 已绑定 ${rows.length} 条 · 丢弃 ${draft.dropped ?? 0} 条（提示词 ${draft.promptVersion}）`,
       )
@@ -377,11 +397,31 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       const contributions = citations.filter((row) => row.id.startsWith('ctb-'))
       const saved = await rpc<{ record?: { readingState?: string } }>('note.save', {
         id: opened.record.id,
-        fiveC: { category: '速览', context, contributions },
+        fiveC: {
+          category: fiveCMeta?.category ?? '未分类',
+          context,
+          contributions,
+          ...(fiveCMeta === undefined
+            ? {}
+            : {
+                promptVersion: fiveCMeta.promptVersion,
+                stats: {
+                  dropped: fiveCMeta.dropped,
+                  sentChars: fiveCMeta.sentChars,
+                  truncated: fiveCMeta.truncated,
+                },
+              }),
+        },
         human: {
           correctness: humanCorrectness,
           clarity: humanClarity,
           decision: humanDecision,
+        },
+        pass: {
+          n: 1,
+          started: new Date().toISOString(),
+          model: 'deepseek-flash',
+          promptVersion: fiveCMeta?.promptVersion,
         },
         advanceTo: 'pass1_done',
       })
@@ -392,7 +432,63 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     } catch (error) {
       setReaderStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [citations, humanClarity, humanCorrectness, humanDecision, opened, refreshLibrary, rpc])
+  }, [
+    citations,
+    humanClarity,
+    humanCorrectness,
+    humanDecision,
+    opened,
+    refreshLibrary,
+    rpc,
+    fiveCMeta,
+  ])
+
+  const translateSelectionText = React.useCallback(async () => {
+    const text = selectedText.trim()
+    if (text.length === 0) return
+    setReaderStatus('翻译中…')
+    try {
+      const result = await rpc<{
+        translation: string
+        termsUsed: string[]
+        glossaryViolations: string[]
+        cached: boolean
+      }>('translate.selection', { text })
+      if (result === undefined) return
+      setTranslationText(result.cached ? `${result.translation}（缓存命中）` : result.translation)
+      setReaderStatus(
+        `翻译完成：${result.cached ? '缓存命中' : '新调用'} · 术语 ${result.termsUsed.length} 个${
+          result.glossaryViolations.length > 0
+            ? ` · 未按规定译法：${result.glossaryViolations.join('、')}`
+            : ''
+        }`,
+      )
+    } catch (error) {
+      setReaderStatus(`翻译失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [rpc, selectedText])
+
+  const lookupSelectedTerm = React.useCallback(async () => {
+    const term = selectedText.trim().slice(0, 60)
+    if (term.length === 0) return
+    setReaderStatus('查词中…')
+    try {
+      const result = await rpc<{
+        layer: string
+        entry: { zh: string; oneLine: string; explanation?: string }
+      } | null>('lookup.term', { term })
+      if (result === undefined || result === null) {
+        setLookupText(`${term}：（词典未命中，模型也未给出解释）`)
+      } else {
+        setLookupText(
+          `${term} → ${result.entry.zh || '（模型解释）'}｜${result.entry.oneLine}（来源层：${result.layer}）`,
+        )
+      }
+      setReaderStatus('查词完成')
+    } catch (error) {
+      setReaderStatus(`查词失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [rpc, selectedText])
 
   const loadSample = React.useCallback(async () => {
     setPdfStatus('正在加载 PDF chunk 并渲染示例论文…')
@@ -721,6 +817,77 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
             }),
           ),
+          selectedText.length > 0
+            ? h(
+                'div',
+                {
+                  style: {
+                    marginBottom: 8,
+                    padding: '8px 10px',
+                    border: `1px dashed ${colors.border}`,
+                    borderRadius: 8,
+                    fontSize: 13,
+                  },
+                },
+                h(
+                  'div',
+                  { style: { color: colors.muted, marginBottom: 6 } },
+                  `选中：${selectedText.slice(0, 80)}`,
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      void translateSelectionText()
+                    },
+                    style: {
+                      padding: '3px 10px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: colors.accent,
+                      color: '#fff',
+                      cursor: 'pointer',
+                      marginRight: 8,
+                    },
+                  },
+                  '划词翻译',
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      void lookupSelectedTerm()
+                    },
+                    style: {
+                      padding: '3px 10px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.fg,
+                      cursor: 'pointer',
+                    },
+                  },
+                  '查术语',
+                ),
+              )
+            : null,
+          translationText.length > 0
+            ? h(
+                'div',
+                { style: { marginBottom: 8, fontSize: 13 } },
+                h('div', { style: { color: colors.muted } }, '译文：'),
+                h('div', null, translationText),
+              )
+            : null,
+          lookupText.length > 0
+            ? h(
+                'div',
+                { style: { marginBottom: 8, fontSize: 13, color: colors.fg } },
+                `术语：${lookupText}`,
+              )
+            : null,
           h(
             'div',
             {
@@ -733,7 +900,17 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
             },
             h('canvas', { ref: readerCanvasRef, style: { display: 'block' } }),
-            h('div', { ref: readerOverlayRef, style: { position: 'absolute', inset: 0 } }),
+            h('div', {
+              ref: readerOverlayRef,
+              onMouseUp: () => {
+                const chunk = chunkRef.current
+                const overlay = readerOverlayRef.current
+                if (chunk === undefined || overlay === null) return
+                const range = chunk.selectionToCharRange(overlay)
+                setSelectedText(range?.text ?? '')
+              },
+              style: { position: 'absolute', inset: 0 },
+            }),
           ),
         )
       : null,
