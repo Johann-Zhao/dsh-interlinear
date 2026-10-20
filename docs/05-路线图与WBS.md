@@ -54,7 +54,7 @@
 | T1.1 参考插件结构 | ✅ 完成 | 已产出 `dsh-mnemon` 插件范式 + 官方文档预览实现分析：`main`/`sidebar.panellist` 注册契约、`connection.rpc` 通道、`client.js` 单文件 + `client.<name>.js` chunk、pdf.js 只能构建期内联、React 18.3.1 |
 | T1.2 最小插件包 | ✅ 完成 | `npm run build` 产出 `lib/index.js` 4.8KB + `lib/client.js` 7.8KB；`npm run check` 12 个单测通过 |
 | T1.3 侧栏图标 + main 页面 | ✅ 完成 | `plugin_manager install_bundle` 返回 `application: applied`；槽位检查：`main` 占用者新增 `key:"research-desk"`、`sidebar.panellist` 新增 `id:"research-desk"`；桌面截图可见侧栏「科研工作台」 |
-| T1.4 Host RPC 往返 | 🔴 未通过（已定位根因） | 页面 ping 返回 `transport failure ... HTTP 405`；外部探测 `/research-desk/ping`=405，对照组 `/dsh-mnemon-read/*`=401 → 通道未注册。根因：未静态 `inject` 服务时 `ctx.get('connection')` 取不到服务；已改为 `export const inject = ['connection']`，但 **Host 模块替换需重启 DSH 才生效**（ADR-0006）。待重启后复验 |
+| T1.4 Host RPC 往返 | ✅ 完成 | 运行时注入 `['connection','webServer']` + `extend({webServer})` 后注册成功；外部探测 405→**401**；页面桥接卡片显示「插件桥接正常」，返回数据目录/版本/Host 时间（ADR-0006 已更新） |
 | T1.5 PDF 渲染 spike | ✅ 完成 | 客户端 chunk 内联 pdf.js 6.4.299 + worker（Blob），实测渲染 Keshav 论文首页：画布 734×950、页数 3、字符 4048（截图核验，ADR-0005） |
 | T1.6 划选坐标 spike | 🟡 部分 | 透明文本层按行定位；鼠标拖选标题「How to Read a Paper」高亮正确（截图核验）；字符区间映射由 `selectionToCharRange` + `toScreenRect` 单测覆盖（7 个用例）。待 Host 通道恢复后接真实解析坐标做端到端 |
 | T1.7 引用绑定 spike | ✅ 完成 | `QuoteBinder` + `bindClaims`：三级匹配（逐字→归一化→词窗）、未绑定即丢弃、页码不符标记；真实论文集成测试通过（Keshav 3 页 / Transformer 15 页双栏，35 个测试全绿） |

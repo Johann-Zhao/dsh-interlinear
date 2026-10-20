@@ -13,24 +13,26 @@ type FakeContext = PluginContext & {
 function createFakeContext(options: { withConnection: boolean }): FakeContext {
   const handlers = new Map<string, ConnectionRpcHandler>()
   let disposedCount = 0
+  const connection = {
+    rpc: {
+      handle(channel: string, handler: ConnectionRpcHandler) {
+        handlers.set(channel, handler)
+        return async () => {
+          disposedCount += 1
+        }
+      },
+    },
+  }
   const context: FakeContext = {
     handlers,
     disposed: () => disposedCount,
-    get(name) {
-      if (name !== 'connection' || !options.withConnection) return undefined
-      return {
-        rpc: {
-          handle(channel: string, handler: ConnectionRpcHandler) {
-            handlers.set(channel, handler)
-            return async () => {
-              disposedCount += 1
-            }
-          },
-        },
-      }
-    },
-    inject() {
+    get() {
       return undefined
+    },
+    inject(_names, callback) {
+      if (!options.withConnection) return undefined
+      // Mirrors the production path: registration happens inside the scoped injection.
+      return callback({ connection })
     },
     effect(create) {
       const disposer = create()

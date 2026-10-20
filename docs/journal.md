@@ -27,6 +27,11 @@
 - 对齐需求：FR-READ-03、FR-NOTE-01/03/04、FR-EVID-04；M3 T3.3/T3.7 后端完成
 - 明天第一步：若已重启则验证 RPC 并接 fivec/note/translate/lookup 端点；否则继续做 M2 批量扫描与分类覆盖后端
 
+## 2026-10-20（第 6 段）
+- 做了什么：通过 `set_plugin` 开关强制重新 import，暴露真实错误 `Dynamic require of "process"`；把 zod/yaml 外置（Host bundle 1MB→40KB）；按 mnemon 姿势改为运行时注入 `['connection','webServer']` + `extend({webServer})` 注册；加诊断日志定位；**最终通道 405→401，页面显示「插件桥接正常」**，M1 全部完成
+- 对齐需求：M1 T1.4；ADR-0006 重写（无需重启、注入姿势、bundle 规则）
+- 明天第一步：做 M2 的导入入口与库列表 UI，用真实 PDF 验证 `library.import` 端到端
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

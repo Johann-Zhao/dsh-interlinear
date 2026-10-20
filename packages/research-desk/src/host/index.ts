@@ -1,6 +1,7 @@
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, resolveHostConfig } from './config.js'
+import { configureDiagnostics, diag } from './diagnostics.js'
 import type { HttpClient } from './ingest/metadata.js'
 import { ingestPdfFile } from './ingest/paper.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
@@ -81,40 +82,72 @@ export function apply(ctx: PluginContext, config: HostConfig = {}): void {
     library: createLibraryGateway(resolved.dataRoot),
   })
 
-  const register = (connection: ConnectionService | undefined): (() => void) | undefined => {
+  const register = (
+    connection: ConnectionService | undefined,
+    source: string,
+  ): (() => void) | undefined => {
     const handle = connection?.rpc?.handle
+    diag('register-attempt', {
+      source,
+      hasConnection: connection !== undefined,
+      hasHandle: typeof handle === 'function',
+    })
     if (typeof handle !== 'function') return undefined
     const dispose = handle(RPC_CHANNEL, handler)
-    ctx.logger?.info?.('[research-desk] Host RPC ready', {
+    diag('register-done', {
       channel: RPC_CHANNEL,
-      dataRoot: resolved.dataRoot,
       endpoints: 'ping, settings.get, library.list/get/import',
     })
+    ctx.logger?.info?.('[research-desk] Host RPC ready', { channel: RPC_CHANNEL })
     return () => {
       void dispose()
     }
   }
 
-  ctx.effect?.(() => {
-    let dispose: (() => void) | undefined
-    try {
-      dispose = register(ctx.get('connection') as ConnectionService | undefined)
-    } catch {
-      dispose = undefined
-    }
-    if (dispose !== undefined) return dispose
+  configureDiagnostics(resolved.dataRoot)
+  diag('apply-start', { dataRoot: resolved.dataRoot, version: PLUGIN_VERSION })
 
-    // Fallback: some compositions only expose the carrier through scoped injection.
+  ctx.effect?.(() => {
+    diag('effect-run', {})
     let cleanup: (() => void) | undefined
+    // Same pattern as dsh-mnemon: runtime injection of the web-bound connection
+    // carrier, then `extend({ webServer })` so the RPC registry can mount routes.
     try {
-      ctx.inject(['connection'], (scoped) => {
-        cleanup = register((scoped.connection as ConnectionService | undefined) ?? undefined)
+      ctx.inject(['connection', 'webServer'], (scoped) => {
+        const anyScoped = scoped as unknown as {
+          connection?: ConnectionService
+          webServer?: unknown
+          extend?: (properties: Record<string, unknown>) => Record<string, unknown>
+        }
+        diag('inject-scope', {
+          hasConnection: anyScoped.connection !== undefined,
+          hasWebServer: anyScoped.webServer !== undefined,
+          hasExtend: typeof anyScoped.extend === 'function',
+        })
+        let carrier: ConnectionService | undefined = anyScoped.connection
+        try {
+          if (typeof anyScoped.extend === 'function' && anyScoped.webServer !== undefined) {
+            const extended = anyScoped.extend({ webServer: anyScoped.webServer })
+            const extendedConnection = extended.connection as ConnectionService | undefined
+            if (extendedConnection !== undefined) carrier = extendedConnection
+            diag('inject-extended', { usedExtended: extendedConnection !== undefined })
+          }
+        } catch (error) {
+          diag('extend-error', { message: error instanceof Error ? error.message : String(error) })
+        }
+        try {
+          cleanup = register(carrier, 'inject:extended')
+        } catch (error) {
+          diag('register-error', {
+            message: error instanceof Error ? error.message : String(error),
+          })
+        }
         return () => {
           cleanup?.()
         }
       })
-    } catch {
-      // service genuinely unavailable; the client shows a clear bridge error
+    } catch (error) {
+      diag('inject-error', { message: error instanceof Error ? error.message : String(error) })
     }
     return () => {
       cleanup?.()

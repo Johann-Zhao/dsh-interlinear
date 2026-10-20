@@ -53,9 +53,10 @@ await build({
   platform: 'node',
   target: 'node22',
   sourcemap: false,
-  // pdf.js is ESM-only and loads its own worker at runtime; keep it resolvable
-  // from the installed package instead of bundling it into the Host entry.
-  external: ['pdfjs-dist', 'pdfjs-dist/*'],
+  // Runtime dependencies stay resolvable from node_modules instead of being
+  // inlined: this avoids esbuild's `__require` shim ("Dynamic require of
+  // 'process' is not supported") inside the ESM plugin module.
+  external: ['pdfjs-dist', 'pdfjs-dist/*', 'zod', 'yaml'],
   logLevel: 'warning',
 })
 

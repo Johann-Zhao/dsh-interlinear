@@ -14,17 +14,31 @@
 
 ## 决策
 
-1. Host 半声明 `export const inject = ['connection']`，在 `apply` 中通过 `ctx.get('connection')` 注册 `connection.rpc.handle(RPC_CHANNEL, handler)`；注册放在 `ctx.effect(...)` 里以便随插件卸载回收。
-2. **不使用** `webServer` 静态注入（实测该服务在此作用域不可注入；需要 Web 路由时改用 `webServer.register` 的运行时注入，另立 ADR）。
-3. 每次 Host 代码改动后，验收流程固定为：`build` → `plugin_manager remove_bundle + install_bundle` → **重启 DSH** → 探测通道（见下）→ 打开页面验证。
-4. 调试通道是否注册，用外部 POST 探测区分（无需登录态）：
-   - `POST /<channel>/<endpoint>` 返回 **401** = 路由已注册、仅缺认证；
-   - 返回 **405** = 路由未注册（落到 Web 服务器的默认处理器）。
+1. **RPC 注册必须用运行时注入 + extend**（已实测通过）：
+
+```ts
+ctx.effect(() => {
+  let cleanup
+  ctx.inject(['connection', 'webServer'], (scoped) => {
+    // 关键：先 extend({ webServer })，否则 connection.rpc.handle 内部访问
+    // ctx.webServer 会抛 "cannot get property \"webServer\" without inject"
+    const extended = scoped.extend({ webServer: scoped.webServer })
+    cleanup = extended.connection.rpc.handle('/research-desk', handler)
+    return () => cleanup?.()
+  })
+  return () => cleanup?.()
+})
+```
+
+   静态 `export const inject = ['connection']` 保留（用于拿到基础服务），但 **`webServer` 不能静态注入**，只能在运行时注入后 extend。
+2. **Host 半更新不需要重启 DSH**：`plugin_manager set_plugin(include:research-desk, false)` 再 `true` 会**重新 import** 模块（实测可反复生效）。此前"替换包必须重启"的判断作废。
+3. **Host bundle 不能内联含 `require('process')` 的 CJS 依赖**：esbuild 打包 `zod`/`yaml` 进 ESM 会生成 `__require`，运行时报 `Dynamic require of "process" is not supported`。正确做法是把运行时依赖列入 `external`，从 node_modules 解析（Host bundle 从 1MB 降到 40KB）。
+4. 调试通道是否注册，用外部 POST 探测：**405 = 未注册；401 = 已注册（仅缺认证）**。Host 侧诊断可写 `<dataRoot>/.cache/host-diag.log`（`diagnostics.ts`，仅开发期启用）。
 
 ## 代价
 
-- Host 迭代比 Client 慢（每次需要一次应用重启）。
-- 为降低重启成本：Client 半优先完成可独立验证的部分；Host 逻辑先用 Vitest 覆盖（本轮解析器/绑定器已在真实论文上通过），再靠一次重启做端到端验收。
+- `webServer`/`connection` 的注入姿势依赖 Cordis 运行时语义，属于**薄适配层**：已封装在 `host/index.ts` 一处，升级只需改这里。
+- Host 每次改动需要一次开关操作（约 2 秒），比 Client HMR 重，但远好于重启应用。
 
 ## 验证记录
 

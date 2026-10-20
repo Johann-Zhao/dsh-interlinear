@@ -47,6 +47,14 @@
 ### Changed
 - 测试：112 → **122 个**，新增 LLM 适配器、笔记落盘/门禁等 10 个用例
 
+## [Unreleased] M1 收尾：Host RPC 打通（第 5 轮）
+
+### Fixed
+- **Host RPC 通道注册成功**：运行时注入 `['connection','webServer']` 后 `extend({ webServer })` 再 `rpc.handle`；外部探测 405 → 401，页面显示「插件桥接正常」（ADR-0006 重写）
+- **Host 更新无需重启 DSH**：`plugin_manager` 关闭/开启插件行即可重新 import（此前判断作废）
+- **Host bundle 运行时依赖外置**：`zod`/`yaml`/`pdfjs-dist` 不再内联，消除 `Dynamic require of "process" is not supported`；Host bundle 1.0MB → 40KB
+- 新增临时诊断日志 `<dataRoot>/.cache/host-diag.log`（`diagnostics.ts`），用于定位注入/注册问题
+
 ### Changed
 - 产品形态由「独立桌面应用（Electron）」改为「DeepSeek Harness 插件（Host + Client）」
 - 复用策略升级为工程铁律：社区有成熟开源件优先依赖/封装，自研需 ADR 说明
