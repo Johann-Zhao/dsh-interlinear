@@ -1,8 +1,10 @@
 import * as React from 'react'
 import type { ParsedPage } from '../shared/documents.js'
+import type { PaperSummary } from '../shared/library.js'
 import {
   type ClientConnection,
   type ClientRpcResult,
+  type LibraryImportResult,
   type PingResult,
   RPC_CHANNEL,
 } from '../shared/rpc.js'
@@ -28,6 +30,14 @@ const zh = {
   'field.version': '插件版本',
   'field.time': 'Host 时间',
   'spike.title': 'M1 冒烟：PDF 渲染与划词',
+  'library.title': '论文库',
+  'library.import': '导入这篇 PDF',
+  'library.refresh': '刷新',
+  'library.empty': '库还是空的。填入本地 PDF 路径后点「导入」。',
+  'library.pathLabel': 'PDF 路径',
+  'library.importing': '正在解析、抓元数据、分类并入库…',
+  'library.listLoadFailed': '读取论文库失败',
+  'library.importFailed': '导入失败',
   'spike.load': '加载示例论文',
   'spike.selection': '划选结果',
   'spike.empty': '尚未加载。点击上方按钮，Host 会返回一页真实论文 PDF 及其文本坐标。',
@@ -45,6 +55,14 @@ const en = {
   'field.version': 'Plugin version',
   'field.time': 'Host time',
   'spike.title': 'M1 spike: PDF rendering and selection',
+  'library.title': 'Library',
+  'library.import': 'Import this PDF',
+  'library.refresh': 'Refresh',
+  'library.empty': 'The library is empty. Paste a local PDF path, then Import.',
+  'library.pathLabel': 'PDF path',
+  'library.importing': 'Parsing, fetching metadata, classifying and filing…',
+  'library.listLoadFailed': 'Failed to load the library',
+  'library.importFailed': 'Import failed',
   'spike.load': 'Load sample paper',
   'spike.selection': 'Selection',
   'spike.empty':
@@ -200,6 +218,62 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [pdfStatus, setPdfStatus] = React.useState<string>('')
   const [pageInfo, setPageInfo] = React.useState<string>('')
   const [selection, setSelection] = React.useState<string>('')
+  const [library, setLibrary] = React.useState<PaperSummary[]>([])
+  const [libraryStatus, setLibraryStatus] = React.useState<string>('')
+  const [pdfPath, setPdfPath] = React.useState(
+    '<local-path>',
+  )
+  const rpc = React.useCallback(
+    async <T,>(endpoint: string, payload: Record<string, unknown> = {}): Promise<T | undefined> => {
+      const connection = props.connection
+      if (connection === undefined || typeof connection.rpc?.call !== 'function') return undefined
+      const response = (await connection.rpc.call(
+        RPC_CHANNEL,
+        endpoint,
+        payload,
+      )) as ClientRpcResult<T>
+      if (!response.ok) throw new Error(response.error.message)
+      return response.value
+    },
+    [props.connection],
+  )
+
+  const refreshLibrary = React.useCallback(async () => {
+    try {
+      const rows = await rpc<PaperSummary[]>('library.list')
+      if (rows !== undefined) setLibrary(rows)
+    } catch (error) {
+      setLibraryStatus(
+        `${t('library.listLoadFailed')}：${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }, [rpc, t])
+
+  React.useEffect(() => {
+    void refreshLibrary()
+  }, [refreshLibrary])
+
+  const importPaper = React.useCallback(async () => {
+    setLibraryStatus(t('library.importing'))
+    try {
+      const result = await rpc<LibraryImportResult>('library.import', { pdfPath })
+      if (result === undefined) {
+        setLibraryStatus(`${t('library.importFailed')}：连接不可用`)
+        return
+      }
+      const labels = result.record.labels.join(' / ') || '未分类'
+      setLibraryStatus(
+        result.status === 'duplicate'
+          ? `已在库中：${result.record.title}（${labels}）`
+          : `已入库：${result.record.title} · ${labels} · ${result.pageCount ?? '?'} 页 · 解析 ${result.quality ?? '?'}`,
+      )
+      await refreshLibrary()
+    } catch (error) {
+      setLibraryStatus(
+        `${t('library.importFailed')}：${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }, [pdfPath, refreshLibrary, rpc, t])
 
   const loadSample = React.useCallback(async () => {
     setPdfStatus('正在加载 PDF chunk 并渲染示例论文…')
@@ -292,6 +366,99 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
             },
             bridge.status === 'error' ? bridge.message : '…',
+          ),
+    ),
+    h(
+      'section',
+      {
+        style: {
+          border: `1px solid ${colors.border}`,
+          borderRadius: 10,
+          padding: '16px 20px',
+          marginBottom: 24,
+        },
+      },
+      h(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 } },
+        h('h2', { style: { fontSize: 16, margin: 0 } }, t('library.title')),
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => {
+              void refreshLibrary()
+            },
+            style: {
+              padding: '3px 10px',
+              borderRadius: 6,
+              border: `1px solid ${colors.border}`,
+              background: 'transparent',
+              color: colors.muted,
+              cursor: 'pointer',
+            },
+          },
+          t('library.refresh'),
+        ),
+        h('span', { style: { color: colors.muted, fontSize: 12 } }, `${library.length} 篇`),
+      ),
+      h(
+        'div',
+        { style: { display: 'flex', gap: 8, marginBottom: 12 } },
+        h(
+          'label',
+          { style: { color: colors.muted, fontSize: 13, lineHeight: '30px' } },
+          t('library.pathLabel'),
+        ),
+        h('input', {
+          type: 'text',
+          value: pdfPath,
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) => setPdfPath(event.target.value),
+          style: {
+            flex: 1,
+            padding: '5px 8px',
+            borderRadius: 6,
+            border: `1px solid ${colors.border}`,
+            background: 'transparent',
+            color: colors.fg,
+            fontFamily: 'inherit',
+            fontSize: 12,
+          },
+        }),
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => {
+              void importPaper()
+            },
+            style: {
+              padding: '5px 14px',
+              borderRadius: 6,
+              border: `1px solid ${colors.border}`,
+              background: colors.accent,
+              color: '#fff',
+              cursor: 'pointer',
+            },
+          },
+          t('library.import'),
+        ),
+      ),
+      libraryStatus.length > 0
+        ? h('p', { style: { margin: '0 0 8px', fontSize: 13, color: colors.muted } }, libraryStatus)
+        : null,
+      library.length === 0
+        ? h('p', { style: { margin: 0, fontSize: 13, color: colors.muted } }, t('library.empty'))
+        : h(
+            'ul',
+            { style: { margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.7 } },
+            ...library.map((row) =>
+              h(
+                'li',
+                { key: row.id },
+                `${row.title} · ${row.year ?? 'n.d.'} · [${row.labels.join(' / ') || '未分类'}] · ${row.readingState}`,
+              ),
+            ),
           ),
     ),
     h(

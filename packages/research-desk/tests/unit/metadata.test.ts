@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   extractDoi,
   fetchCrossrefByDoi,
+  fetchCrossrefByTitle,
   type HttpClient,
   normalizeDoi,
   parseCrossrefSearch,
   parseCrossrefWork,
   resolveMetadata,
+  titleSimilarity,
 } from '../../src/host/ingest/metadata'
 
 const crossrefPayload = {
@@ -68,6 +70,55 @@ describe('parseCrossrefWork', () => {
     const results = parseCrossrefSearch({ message: { items: [crossrefPayload.message, {}] } })
     expect(results).toHaveLength(1)
     expect(results[0]?.year).toBe(2011)
+  })
+})
+
+describe('title similarity guard', () => {
+  it('scores identical titles as 1 and same-topic titles below the threshold', () => {
+    expect(titleSimilarity('How to Read a Paper', 'How to Read a Paper')).toBe(1)
+    expect(titleSimilarity('How to Read a Paper', 'How to read a scientific paper')).toBeCloseTo(
+      0.8,
+    )
+    expect(titleSimilarity('How to Read a Paper', 'How to read a scientific paper')).toBeLessThan(
+      0.85,
+    )
+  })
+
+  it('rejects a same-topic but different paper from a title search', async () => {
+    const wrong = {
+      message: {
+        items: [
+          {
+            title: ['How to read a scientific paper'],
+            author: [{ family: 'Ruben', given: 'Adam' }],
+            'container-title': ['Science'],
+            issued: { 'date-parts': [[2016]] },
+            DOI: '10.1126/science.caredit.a1600012',
+          },
+        ],
+      },
+    }
+    const http: HttpClient = { fetchJson: async () => wrong }
+    expect(await fetchCrossrefByTitle('How to Read a Paper', http)).toBeUndefined()
+
+    const resolved = await resolveMetadata(
+      { title: 'How to Read a Paper', authors: ['Keshav, S.'] },
+      http,
+    )
+    expect(resolved?.source).toBe('pdf')
+    expect(resolved?.title).toBe('How to Read a Paper')
+    expect(resolved?.doi).toBeUndefined()
+  })
+
+  it('accepts an exact title hit', async () => {
+    const http: HttpClient = {
+      fetchJson: async () => ({ message: { items: [{ ...crossrefPayload.message }] } }),
+    }
+    const meta = await fetchCrossrefByTitle(
+      'Rolling element bearing diagnostics — A tutorial',
+      http,
+    )
+    expect(meta?.doi).toBe('10.1016/j.ymssp.2010.07.017')
   })
 })
 

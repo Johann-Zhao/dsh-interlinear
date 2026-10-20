@@ -123,6 +123,45 @@ export function parseCrossrefSearch(payload: unknown): PaperMeta[] {
     .filter((meta): meta is PaperMeta => meta !== undefined)
 }
 
+const TITLE_MATCH_THRESHOLD = 0.85
+
+function titleTokens(value: string): Set<string> {
+  return new Set(
+    value
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .split(/[^a-z0-9]+/)
+      .filter((token) => token.length > 1),
+  )
+}
+
+/** Jaccard similarity of title tokens; guards against same-topic wrong papers. */
+export function titleSimilarity(left: string, right: string): number {
+  const a = titleTokens(left)
+  const b = titleTokens(right)
+  if (a.size === 0 || b.size === 0) return 0
+  let intersection = 0
+  for (const token of a) if (b.has(token)) intersection += 1
+  const union = a.size + b.size - intersection
+  return union === 0 ? 0 : intersection / union
+}
+
+/**
+ * A title-only match is accepted only when every token of the shorter title is
+ * present in the longer one AND the titles are nearly identical. Without this,
+ * Crossref happily returns a same-topic article ("How to read a scientific
+ * paper") for "How to Read a Paper" — and metadata lies are worse than no metadata.
+ */
+export function titlesMatch(left: string, right: string): boolean {
+  const a = titleTokens(left)
+  const b = titleTokens(right)
+  if (a.size === 0 || b.size === 0) return false
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a]
+  for (const token of small) if (!large.has(token)) return false
+  return titleSimilarity(left, right) >= TITLE_MATCH_THRESHOLD || small.size === large.size
+}
+
 export async function fetchCrossrefByTitle(
   title: string,
   http: HttpClient,
@@ -131,14 +170,15 @@ export async function fetchCrossrefByTitle(
   if (title.trim().length < 6) return undefined
   try {
     const payload = await http.fetchJson(
-      `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(title)}&rows=3`,
+      `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(title)}&rows=5`,
       {
         headers: {
           'user-agent': `research-desk/0.1${options.mailto === undefined ? '' : ` (mailto:${options.mailto})`}`,
         },
       },
     )
-    return parseCrossrefSearch(payload)[0]
+    // Never trust a title-only search blindly: a same-topic paper is not this paper.
+    return parseCrossrefSearch(payload).find((candidate) => titlesMatch(candidate.title, title))
   } catch {
     return undefined
   }

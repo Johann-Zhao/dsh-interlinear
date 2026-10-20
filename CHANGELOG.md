@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### Added（M2 端到端，第 6 轮）
+- 页面「论文库」区块：本地 PDF 路径输入 + 导入按钮 + 刷新 + 列表（标题·年份·标签·阅读状态），导入后自动刷新
+- Crossref 标题匹配护栏 `titlesMatch`：Jaccard ≥0.85 且短标题 token 必须是长标题子集；否则回退 PDF 元数据
+- 测试：122 → **125 个**，新增标题误匹配回归（真实场景：同主题不同论文）
+
+### Fixed（M2 端到端）
+- 修复仅按标题检索 Crossref 导致的**元数据误匹配**（"How to Read a Paper" 曾被写成另一篇 2016/2021 文章及其 DOI）；真实导入已产出 `Papers/nd-anon-how-read/{paper.md,paper.pdf}`，年份作者缺失时留空而不是编造
+
+## [Unreleased] 历史
+
 ### Added
 - M0 立项基线文档：总规划、需求规格（SRS）、架构设计、开源复用矩阵、开发流程与规范、路线图与 WBS、测试与质量计划
 - 架构决策记录 ADR-0001（DSH 插件形态）、ADR-0002（复用优先）、ADR-0003（数据形态）、ADR-0004（引用绑定器自研）、ADR-0005（PDF 阅读器直接封装 pdfjs-dist）
