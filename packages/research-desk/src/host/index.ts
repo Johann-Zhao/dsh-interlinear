@@ -1,19 +1,15 @@
-import { Buffer } from 'node:buffer'
-import fs from 'node:fs/promises'
-import { appError } from '../shared/errors.js'
-import { RPC_CHANNEL, type SamplePdf } from '../shared/rpc.js'
+import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, resolveHostConfig } from './config.js'
-import { assertTextLayer, parsePdf } from './ingest/parse.js'
+import type { HttpClient } from './ingest/metadata.js'
+import { ingestPdfFile } from './ingest/paper.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
+import { LibraryStore } from './store/library.js'
 
 export const name = 'research-desk'
 
-/** Local fixture used by the M1 renderer spike; removed once the library store lands in M2. */
-const SAMPLE_PDF_URL = new URL(
-  '../tests/fixtures/keshav-2007-how-to-read-a-paper.pdf',
-  import.meta.url,
-)
+/** Static service dependencies: Cordis refuses service access without injection. */
+export const inject = ['connection']
 
 /** Host-side Cordis surface this plugin relies on (no DSH type packages required). */
 interface RpcHandle {
@@ -39,71 +35,89 @@ export interface PluginContext {
   logger?: PluginLogger
 }
 
-async function loadSamplePdf(): Promise<SamplePdf> {
-  let bytes: Uint8Array
-  try {
-    bytes = new Uint8Array(await fs.readFile(SAMPLE_PDF_URL))
-  } catch {
-    throw appError('ERR_FILE_MISSING', '示例 PDF 不存在：请先准备 tests/fixtures 下的测试论文。')
-  }
-  const parsed = await parsePdf(bytes)
-  assertTextLayer(parsed)
-  const page = parsed.pages[0]
-  if (page === undefined) throw appError('ERR_PARSE_FAILED', '示例 PDF 没有页面。')
+function createHttpClient(): HttpClient {
   return {
-    name: 'keshav-2007-how-to-read-a-paper.pdf',
-    base64: Buffer.from(bytes).toString('base64'),
-    page: {
-      page: page.page,
-      width: page.width,
-      height: page.height,
-      text: page.text,
-      lines: page.lines.map((line) => ({
-        text: line.text,
-        start: line.start,
-        end: line.end,
-        x: line.rect.x,
-        y: line.rect.y,
-        width: line.rect.width,
-        height: line.rect.height,
-        fontSize: line.fontSize,
-      })),
+    fetchJson: async (url, init) => {
+      const response = await fetch(url, {
+        headers: { accept: 'application/json', ...(init?.headers ?? {}) },
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`)
+      return response.json()
     },
   }
 }
 
-// Static service dependency: wait for the connection carrier before activation,
-// mirroring how dsh-mnemon registers its package RPC channels.
-export const inject = ['connection']
+/** Markdown-backed library exposed to the RPC layer. */
+function createLibraryGateway(dataRoot: string) {
+  const store = new LibraryStore({ root: dataRoot })
+  const http = createHttpClient()
+  return {
+    list: () => store.listSummaries(),
+    get: (id: string) => store.get(id),
+    importFile: async (pdfPath: string): Promise<LibraryImportResult> => {
+      const result = await ingestPdfFile({ store, http }, { pdfPath })
+      if (result.status === 'duplicate') {
+        return { status: 'duplicate', record: result.record, duplicateOf: result.duplicateOf }
+      }
+      return {
+        status: 'created',
+        record: result.record,
+        pageCount: result.pageCount,
+        quality: result.quality.level,
+      }
+    },
+  }
+}
 
 /**
- * Host half entry point.
- * M1 scope: expose the package-private RPC channel, prove the Client half can
- * reach the Host half, and serve the renderer spike's sample document.
+ * Host half entry point: registers the package-private RPC channel with the
+ * library backend behind it. Endpoint list lives in shared/rpc.ts.
  */
 export function apply(ctx: PluginContext, config: HostConfig = {}): void {
   const resolved = resolveHostConfig(config)
   const handler = createRpcHandler({
     version: PLUGIN_VERSION,
     ...resolved,
-    loadSamplePdf,
+    library: createLibraryGateway(resolved.dataRoot),
   })
 
-  ctx.effect?.(() => {
-    const connection = ctx.get('connection') as ConnectionService | undefined
+  const register = (connection: ConnectionService | undefined): (() => void) | undefined => {
     const handle = connection?.rpc?.handle
-    if (typeof handle !== 'function') {
-      ctx.logger?.warn?.('[research-desk] connection service unavailable; Host RPC disabled')
-      return
-    }
+    if (typeof handle !== 'function') return undefined
     const dispose = handle(RPC_CHANNEL, handler)
     ctx.logger?.info?.('[research-desk] Host RPC ready', {
       channel: RPC_CHANNEL,
       dataRoot: resolved.dataRoot,
-      model: resolved.model,
+      endpoints: 'ping, settings.get, library.list/get/import',
     })
     return () => {
       void dispose()
+    }
+  }
+
+  ctx.effect?.(() => {
+    let dispose: (() => void) | undefined
+    try {
+      dispose = register(ctx.get('connection') as ConnectionService | undefined)
+    } catch {
+      dispose = undefined
+    }
+    if (dispose !== undefined) return dispose
+
+    // Fallback: some compositions only expose the carrier through scoped injection.
+    let cleanup: (() => void) | undefined
+    try {
+      ctx.inject(['connection'], (scoped) => {
+        cleanup = register((scoped.connection as ConnectionService | undefined) ?? undefined)
+        return () => {
+          cleanup?.()
+        }
+      })
+    } catch {
+      // service genuinely unavailable; the client shows a clear bridge error
+    }
+    return () => {
+      cleanup?.()
     }
   }, 'research-desk:rpc')
 }

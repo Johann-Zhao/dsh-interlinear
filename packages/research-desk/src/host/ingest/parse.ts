@@ -275,7 +275,9 @@ export async function parsePdf(
   let doc: PdfDocumentProxy | undefined
   try {
     const loading = pdfjs.getDocument({
-      data: bytes,
+      // Copy: pdf.js transfers (detaches) the buffer to its worker, and callers
+      // still need the original bytes afterwards (hashing, library storage).
+      data: new Uint8Array(bytes),
       useWorkerFetch: false,
       isEvalSupported: false,
       disableFontFace: true,

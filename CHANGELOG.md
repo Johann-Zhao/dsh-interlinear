@@ -16,6 +16,16 @@
 - 客户端 PDF chunk：pdf.js 6.4.299 构建期内联、worker 以 Blob URL 注入、透明文本层按行定位、划选映射字符区间
 - ADR-0006：Host RPC 注册需静态 `inject = ['connection']`；Host 半更新必须重启 DSH；给出 405/401 通道探测法
 
+## [Unreleased] M2（第 2 轮）
+
+### Added
+- 存储层 `LibraryStore`：frontmatter + zod 校验、原子写入、列表/详情/更新、DOI 与 sha1 去重、命名规则
+- 入库流水线 `ingestPdfFile`：解析 → DOI 提取 → Crossref 元数据（可离线降级）→ 关键词分类 → 落盘 + 复制 PDF
+- 元数据模块：DOI 归一化/提取、Crossref work/search 解析、JATS 清理、PDF 兜底合并
+- 分类模块：9 类 PHM 受控词表 + 关键词分类（含重叠词去重）+ 证据片段 + 低置信回退 `other`
+- Host RPC 端点：`library.list` / `library.get` / `library.import`（替换 M1 的 `debug.samplePdf` 调试端点）
+- 测试：78 个通过，新增 host 插件注册、存储、入库、元数据、分类、路径等 43 个用例
+
 ### Changed
 - 产品形态由「独立桌面应用（Electron）」改为「DeepSeek Harness 插件（Host + Client）」
 - 复用策略升级为工程铁律：社区有成熟开源件优先依赖/封装，自研需 ADR 说明

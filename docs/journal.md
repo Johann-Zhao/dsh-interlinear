@@ -12,6 +12,11 @@
 - 对齐需求：FR-READ-01/02、FR-EVID-02/03、FR-LIB-05；M1 T1.5/T1.7 完成、T1.6 部分、T1.4 待重启复验
 - 明天第一步：重启 DSH 后复验 `/research-desk/ping`（预期 200/401→页面显示正常），随后清理 spike 调试端点、进入 M2 存储与入库
 
+## 2026-10-20（第 3 段）
+- 做了什么：实现 M2 核心：LibraryStore（frontmatter/zod/原子写/去重/命名）、入库流水线（解析→DOI→Crossref→分类→落盘）、Crossref 元数据模块、PHM 受控词表分类、Host RPC 三个库端点；补宿主插件注册测试；测试数 35→78 全绿；发现并修复 pdf.js 转移 ArrayBuffer 导致入库复用失效的问题
+- 对齐需求：FR-LIB-02/03/04/05、FR-ARCH-01/02、FR-NOTE-02/03；M2 T2.1/T2.2/T2.3/T2.4 完成，T2.9 关键词版完成
+- 明天第一步：待用户重启 DSH 后验证 RPC；随后补 M2 的导入入口与库列表 UI（T2.5/T2.6）
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

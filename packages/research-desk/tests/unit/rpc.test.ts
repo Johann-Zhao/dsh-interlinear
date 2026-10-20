@@ -1,8 +1,35 @@
 import { describe, expect, it } from 'vitest'
 import { resolveHostConfig } from '../../src/host/config'
-import { createRpcHandler } from '../../src/host/rpc'
+import { createRpcHandler, type LibraryGateway } from '../../src/host/rpc'
+import type { PaperRecord, PaperSummary } from '../../src/shared/library'
+import { summarize } from '../../src/shared/library'
 
 const fixedNow = new Date('2026-10-20T04:00:00.000Z')
+
+const record: PaperRecord = {
+  schema: 1,
+  id: '2011-randall-rolling-element',
+  title: 'Rolling element bearing diagnostics — A tutorial',
+  authors: ['Randall, S.'],
+  venue: 'MSSP',
+  year: 2011,
+  doi: '10.1016/j.ymssp.2010.07.017',
+  labels: ['fault-diagnosis'],
+  primaryLabel: 'fault-diagnosis',
+  archiveState: 'unread',
+  readingState: 'unread',
+  tier: 'skim',
+  passes: [],
+  humanFields: [],
+  createdAt: fixedNow.toISOString(),
+  updatedAt: fixedNow.toISOString(),
+}
+
+const gateway: LibraryGateway = {
+  list: async (): Promise<PaperSummary[]> => [summarize(record)],
+  get: async (id) => (id === record.id ? record : undefined),
+  importFile: async () => ({ status: 'created', record, pageCount: 3, quality: 'high' }),
+}
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {
   return createRpcHandler({
@@ -10,13 +37,16 @@ function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}
     dataRoot: 'C:/Users/test/Documents/ResearchDesk',
     model: 'deepseek-flash',
     now: () => fixedNow,
+    library: gateway,
     ...overrides,
   })
 }
 
+const signal = new AbortController().signal
+
 describe('host rpc', () => {
   it('answers ping with version, data root and host time', async () => {
-    const result = await handler()('ping', {}, new AbortController().signal)
+    const result = await handler()('ping', {}, signal)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.value).toEqual({
@@ -29,7 +59,7 @@ describe('host rpc', () => {
   })
 
   it('answers settings.get', async () => {
-    const result = await handler()('settings.get', {}, new AbortController().signal)
+    const result = await handler()('settings.get', {}, signal)
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.value).toEqual({
@@ -39,24 +69,61 @@ describe('host rpc', () => {
     }
   })
 
-  it('returns an empty library until the store lands', async () => {
-    const result = await handler()('library.list', {}, new AbortController().signal)
+  it('lists library summaries', async () => {
+    const result = await handler()('library.list', {}, signal)
     expect(result.ok).toBe(true)
-    if (result.ok) expect(result.value).toEqual([])
+    if (result.ok) {
+      expect(result.value).toEqual([summarize(record)])
+    }
+  })
+
+  it('returns null for an unknown paper and validates the id parameter', async () => {
+    const missing = await handler()('library.get', { id: 'nope' }, signal)
+    expect(missing).toEqual({ ok: true, value: null })
+
+    const invalid = await handler()('library.get', {}, signal)
+    expect(invalid.ok).toBe(false)
+    if (!invalid.ok) expect(invalid.error.code).toBe('ERR_VALIDATION')
+  })
+
+  it('imports by path and reports the created record', async () => {
+    const result = await handler()('library.import', { pdfPath: 'C:/papers/a.pdf' }, signal)
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      const value = result.value as { status: string; record: PaperRecord; quality: string }
+      expect(value.status).toBe('created')
+      expect(value.record.id).toBe(record.id)
+      expect(value.quality).toBe('high')
+    }
+  })
+
+  it('rejects library.import without pdfPath', async () => {
+    const result = await handler()('library.import', {}, signal)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.code).toBe('ERR_VALIDATION')
+  })
+
+  it('returns a clear error when the library backend is missing', async () => {
+    const result = await handler({ library: undefined })('library.list', {}, signal)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.code).toBe('ERR_NOT_FOUND')
   })
 
   it('rejects unknown endpoints with ERR_NOT_FOUND', async () => {
-    const result = await handler()('nope', {}, new AbortController().signal)
+    const result = await handler()('nope', {}, signal)
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.error.code).toBe('ERR_NOT_FOUND')
   })
 
   it('turns thrown errors into ERR_INTERNAL failures', async () => {
     const result = await handler({
-      listPapers: async () => {
-        throw new Error('disk on fire')
+      library: {
+        ...gateway,
+        list: async () => {
+          throw new Error('disk on fire')
+        },
       },
-    })('library.list', {}, new AbortController().signal)
+    })('library.list', {}, signal)
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.error.code).toBe('ERR_INTERNAL')
