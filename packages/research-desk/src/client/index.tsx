@@ -116,7 +116,7 @@ interface OpenPaperResult {
   record: { id: string; title: string }
   pageCount: number
   page: ParsedPage
-  base64: string
+  pdfSize: number
 }
 
 function base64ToBytes(base64: string): Uint8Array {
@@ -124,6 +124,35 @@ function base64ToBytes(base64: string): Uint8Array {
   const bytes = new Uint8Array(binary.length)
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
   return bytes
+}
+
+/** Highlight the overlay spans that overlap a quoted claim (evidence jump). */
+function applyQuoteHighlight(overlay: HTMLElement, pageText: string, quote: string): void {
+  const spans = Array.from(overlay.querySelectorAll<HTMLElement>('span[data-start]'))
+  const tokens = quote
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter((token) => token.length > 0)
+    .slice(0, 12)
+    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  if (tokens.length === 0) return
+  let match: RegExpExecArray | null = null
+  try {
+    match = new RegExp(tokens.join('[\\s\\S]{0,3}'), 'i').exec(pageText)
+  } catch {
+    match = null
+  }
+  if (match === null) return
+  const start = match.index
+  const end = start + match[0].length
+  for (const span of spans) {
+    const spanStart = Number(span.dataset.start ?? '-1')
+    const spanEnd = Number(span.dataset.end ?? '-1')
+    if (spanStart >= 0 && spanEnd > spanStart && spanStart < end && spanEnd > start) {
+      span.style.backgroundColor = 'rgba(255, 214, 0, 0.35)'
+    }
+  }
 }
 
 interface SlotOptions {
@@ -274,6 +303,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   >(undefined)
   const readerCanvasRef = React.useRef<HTMLCanvasElement | null>(null)
   const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
+  const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
+  const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const [currentPage, setCurrentPage] = React.useState(1)
   const [pdfPath, setPdfPath] = React.useState(
     '<local-path>',
   )
@@ -329,14 +361,68 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [pdfPath, refreshLibrary, rpc, t])
 
+  const loadPdfBytes = React.useCallback(
+    async (id: string, size: number): Promise<Uint8Array> => {
+      const chunkSize = 512 * 1024
+      const bytes = new Uint8Array(size)
+      let offset = 0
+      while (offset < size) {
+        const part = await rpc<{ base64: string; bytesRead: number }>('paper.pdfChunk', {
+          id,
+          offset,
+          length: chunkSize,
+        })
+        if (part === undefined || part.bytesRead <= 0) throw new Error('读取 PDF 分块失败')
+        bytes.set(base64ToBytes(part.base64), offset)
+        offset += part.bytesRead
+      }
+      return bytes
+    },
+    [rpc],
+  )
+
+  const importFolder = React.useCallback(async () => {
+    setLibraryStatus('正在扫描文件夹并批量导入（每篇会联网查元数据，请稍候）…')
+    try {
+      const results = await rpc<
+        Array<{ file: string; status: string; id?: string; title?: string; error?: string }>
+      >('library.importFolder', { dir: pdfPath })
+      if (results === undefined) {
+        setLibraryStatus('批量导入失败：RPC 无响应')
+        return
+      }
+      const created = results.filter((row) => row.status === 'created').length
+      const duplicate = results.filter((row) => row.status === 'duplicate').length
+      const failed = results.filter((row) => row.status === 'error')
+      setLibraryStatus(
+        `批量导入完成：新增 ${created} 篇，重复 ${duplicate} 篇，失败 ${failed.length} 篇${
+          failed.length > 0
+            ? `（${failed.map((row) => `${row.file.split(/[\\/]/).pop()}: ${row.error ?? '未知错误'}`).join('；')}）`
+            : ''
+        }`,
+      )
+      await refreshLibrary()
+    } catch (error) {
+      setLibraryStatus(`批量导入失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [pdfPath, refreshLibrary, rpc])
+
   const openPaper = React.useCallback(
     async (id: string) => {
       setReaderStatus('正在打开 PDF…')
+      setLibraryStatus(`正在打开：${id}…`)
       setCitations([])
       try {
         const result = await rpc<OpenPaperResult>('paper.open', { id })
-        if (result === undefined) return
+        if (result === undefined) {
+          setLibraryStatus(`打开失败：${id} 的 RPC 无响应`)
+          return
+        }
         setOpened(result)
+        setCurrentPage(result.page.page)
+        setLibraryStatus(`正在读取 PDF 字节（${Math.round(result.pdfSize / 1024)} KB）…`)
+        const bytes = await loadPdfBytes(result.record.id, result.pdfSize)
+        pdfBytesRef.current = bytes
         const loadChunk = globalThis.__RD_LOAD_CHUNK__
         if (typeof loadChunk !== 'function') {
           setReaderStatus('PDF chunk 加载器不可用')
@@ -351,7 +437,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           return
         }
         await chunk.renderPage({
-          bytes: base64ToBytes(result.base64),
+          bytes,
           pageNumber: result.page.page,
           scale: 1.15,
           canvas,
@@ -359,11 +445,59 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           page: result.page,
         })
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
+        setLibraryStatus('')
       } catch (error) {
-        setReaderStatus(`打开失败：${error instanceof Error ? error.message : String(error)}`)
+        const message = `打开失败：${error instanceof Error ? error.message : String(error)}`
+        setReaderStatus(message)
+        setLibraryStatus(message)
       }
     },
-    [rpc],
+    [loadPdfBytes, rpc],
+  )
+
+  const renderPageAt = React.useCallback(
+    async (pageNumber: number, highlightQuote?: string) => {
+      if (opened === undefined) return
+      const bytes = pdfBytesRef.current
+      const chunk = chunkRef.current
+      const canvas = readerCanvasRef.current
+      const overlay = readerOverlayRef.current
+      if (bytes === undefined || chunk === undefined || canvas === null || overlay === null) return
+      try {
+        const page =
+          pageNumber === opened.page.page
+            ? opened.page
+            : (
+                await rpc<{ page: ParsedPage }>('paper.page', {
+                  id: opened.record.id,
+                  page: pageNumber,
+                })
+              )?.page
+        if (page === undefined) {
+          setReaderStatus(`第 ${pageNumber} 页不存在`)
+          return
+        }
+        await chunk.renderPage({ bytes, pageNumber, scale: 1.15, canvas, overlay, page })
+        setCurrentPage(pageNumber)
+        setSelectedText('')
+        if (highlightQuote !== undefined) applyQuoteHighlight(overlay, page.text, highlightQuote)
+        setReaderStatus(
+          highlightQuote === undefined
+            ? `第 ${pageNumber} / ${opened.pageCount} 页`
+            : `已跳到第 ${pageNumber} 页并高亮引用`,
+        )
+      } catch (error) {
+        setReaderStatus(`翻页失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    [opened, rpc],
+  )
+
+  const jumpToCitation = React.useCallback(
+    (row: CitationRow) => {
+      void renderPageAt(row.page, row.quote)
+    },
+    [renderPageAt],
   )
 
   const prefillFiveC = React.useCallback(async () => {
@@ -443,30 +577,39 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     fiveCMeta,
   ])
 
+  const autoTranslate = React.useCallback(
+    async (text: string) => {
+      const trimmed = text.trim()
+      if (trimmed.length < 2) return
+      setSelectedText(trimmed)
+      setTranslationText('翻译中…')
+      setLookupText('')
+      try {
+        const result = await rpc<{
+          translation: string
+          termsUsed: string[]
+          glossaryViolations: string[]
+          cached: boolean
+        }>('translate.selection', { text: trimmed })
+        if (result === undefined) return
+        setTranslationText(result.cached ? `${result.translation}（缓存命中）` : result.translation)
+        setReaderStatus(
+          `已翻译${result.cached ? '（缓存命中）' : ''} · 术语 ${result.termsUsed.length} 个${
+            result.glossaryViolations.length > 0
+              ? ` · 未按规定译法：${result.glossaryViolations.join('、')}`
+              : ''
+          }`,
+        )
+      } catch (error) {
+        setTranslationText(`翻译失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    [rpc],
+  )
+
   const translateSelectionText = React.useCallback(async () => {
-    const text = selectedText.trim()
-    if (text.length === 0) return
-    setReaderStatus('翻译中…')
-    try {
-      const result = await rpc<{
-        translation: string
-        termsUsed: string[]
-        glossaryViolations: string[]
-        cached: boolean
-      }>('translate.selection', { text })
-      if (result === undefined) return
-      setTranslationText(result.cached ? `${result.translation}（缓存命中）` : result.translation)
-      setReaderStatus(
-        `翻译完成：${result.cached ? '缓存命中' : '新调用'} · 术语 ${result.termsUsed.length} 个${
-          result.glossaryViolations.length > 0
-            ? ` · 未按规定译法：${result.glossaryViolations.join('、')}`
-            : ''
-        }`,
-      )
-    } catch (error) {
-      setReaderStatus(`翻译失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }, [rpc, selectedText])
+    await autoTranslate(selectedText)
+  }, [autoTranslate, selectedText])
 
   const lookupSelectedTerm = React.useCallback(async () => {
     const term = selectedText.trim().slice(0, 60)
@@ -658,6 +801,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           },
           t('library.import'),
         ),
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => {
+              void importFolder()
+            },
+            style: {
+              padding: '5px 14px',
+              borderRadius: 6,
+              border: `1px solid ${colors.border}`,
+              background: 'transparent',
+              color: colors.fg,
+              cursor: 'pointer',
+            },
+          },
+          '导入文件夹',
+        ),
       ),
       libraryStatus.length > 0
         ? h('p', { style: { margin: '0 0 8px', fontSize: 13, color: colors.muted } }, libraryStatus)
@@ -696,6 +857,22 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             ),
           ),
     ),
+    opened === undefined && readerStatus.length > 0
+      ? h(
+          'section',
+          {
+            style: {
+              border: `1px solid ${colors.border}`,
+              borderRadius: 10,
+              padding: '12px 20px',
+              marginBottom: 24,
+              fontSize: 13,
+              color: colors.muted,
+            },
+          },
+          readerStatus,
+        )
+      : null,
     opened !== undefined
       ? h(
           'section',
@@ -762,8 +939,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 ...citations.map((row) =>
                   h(
                     'li',
-                    { key: row.id },
-                    `[p${row.page}] ${row.text} — "${row.quote.slice(0, 60)}"`,
+                    {
+                      key: row.id,
+                      onClick: () => jumpToCitation(row),
+                      title: `跳到第 ${row.page} 页并高亮原文`,
+                      style: { cursor: 'pointer', marginBottom: 2 },
+                    },
+                    h(
+                      'span',
+                      { style: { color: colors.accent, marginRight: 6 } },
+                      `[p${row.page}]`,
+                    ),
+                    `${row.text} — "${row.quote.slice(0, 60)}"`,
                   ),
                 ),
               )
@@ -890,6 +1077,56 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             : null,
           h(
             'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 } },
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: currentPage <= 1,
+                onClick: () => {
+                  void renderPageAt(currentPage - 1)
+                },
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: currentPage <= 1 ? 'default' : 'pointer',
+                  opacity: currentPage <= 1 ? 0.4 : 1,
+                },
+              },
+              '◀ 上一页',
+            ),
+            h(
+              'span',
+              { style: { fontSize: 13, color: colors.muted } },
+              `第 ${currentPage} / ${opened.pageCount} 页`,
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: currentPage >= opened.pageCount,
+                onClick: () => {
+                  void renderPageAt(currentPage + 1)
+                },
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: currentPage >= opened.pageCount ? 'default' : 'pointer',
+                  opacity: currentPage >= opened.pageCount ? 0.4 : 1,
+                },
+              },
+              '下一页 ▶',
+            ),
+            h('span', { style: { fontSize: 12, color: colors.muted } }, '选中文字会自动翻译'),
+          ),
+          h(
+            'div',
             {
               style: {
                 position: 'relative',
@@ -907,7 +1144,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 const overlay = readerOverlayRef.current
                 if (chunk === undefined || overlay === null) return
                 const range = chunk.selectionToCharRange(overlay)
-                setSelectedText(range?.text ?? '')
+                if (range === undefined || range.text.trim().length === 0) return
+                if (translateTimerRef.current !== undefined) clearTimeout(translateTimerRef.current)
+                const text = range.text
+                translateTimerRef.current = setTimeout(() => {
+                  void autoTranslate(text)
+                }, 250)
               },
               style: { position: 'absolute', inset: 0 },
             }),

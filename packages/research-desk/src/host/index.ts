@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, resolveHostConfig } from './config.js'
@@ -87,9 +89,43 @@ function createGateway(ctx: PluginContext, dataRoot: string) {
         quality: result.quality.level,
       }
     },
+    importFolder: async (dir: string) => {
+      const entries = await fs.readdir(dir, { withFileTypes: true })
+      const pdfs = entries
+        .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.pdf'))
+        .map((entry) => path.join(dir, entry.name))
+        .sort()
+      const results: Array<{
+        file: string
+        status: 'created' | 'duplicate' | 'error'
+        id?: string
+        title?: string
+        error?: string
+      }> = []
+      for (const pdf of pdfs) {
+        try {
+          const result = await ingestPdfFile({ store, http }, { pdfPath: pdf })
+          results.push({
+            file: pdf,
+            status: result.status,
+            id: result.record.id,
+            title: result.record.title,
+          })
+        } catch (error) {
+          results.push({
+            file: pdf,
+            status: 'error',
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
+      return results
+    },
     updateMeta: (id: string, patch: Record<string, unknown>) =>
       paper.updateMeta(id, patch as Parameters<typeof paper.updateMeta>[1]),
     open: (id: string) => paper.open(id),
+    openPage: (id: string, pageNumber: number) => paper.page(id, pageNumber),
+    pdfChunk: (id: string, offset: number, length: number) => paper.pdfChunk(id, offset, length),
     prefillFiveC: (id: string) => paper.prefillFiveC(id),
     saveNotes: (input: Record<string, unknown>) =>
       paper.saveNotes(input as unknown as Parameters<typeof paper.saveNotes>[0]),

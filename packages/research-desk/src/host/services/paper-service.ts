@@ -27,8 +27,8 @@ export interface OpenPaperResult {
   record: PaperRecord
   pageCount: number
   page: ParsedPage
-  /** PDF bytes for the client renderer (base64). */
-  base64: string
+  /** Total PDF bytes; the client pulls them via paper.pdfChunk. */
+  pdfSize: number
 }
 
 export interface SaveNotesResult extends SavedNotes {
@@ -48,6 +48,15 @@ export interface PaperService {
   list(): Promise<PaperSummary[]>
   get(id: string): Promise<PaperRecord | undefined>
   open(id: string): Promise<OpenPaperResult>
+  page(
+    id: string,
+    pageNumber: number,
+  ): Promise<{ record: PaperRecord; pageCount: number; page: ParsedPage }>
+  pdfChunk(
+    id: string,
+    offset: number,
+    length: number,
+  ): Promise<{ offset: number; size: number; base64: string; bytesRead: number }>
   prefillFiveC(id: string): Promise<FiveCDraft>
   saveNotes(input: SaveNotesInput): Promise<SaveNotesResult>
   getNotes(id: string): Promise<{ record: PaperRecord; body: string; claims?: unknown }>
@@ -112,9 +121,36 @@ export function createPaperService(deps: PaperServiceDeps): PaperService {
       const page = parsed.pages[0]
       if (page === undefined) throw appError('ERR_PARSE_FAILED', '这篇 PDF 没有可读页面')
       const absolute = record.pdfPath === undefined ? undefined : store.absolute(record.pdfPath)
-      const base64 =
-        absolute === undefined ? '' : Buffer.from(await fs.readFile(absolute)).toString('base64')
-      return { record, pageCount: parsed.pageCount, page, base64 }
+      // Large PDFs are streamed through paper.pdfChunk instead of one huge RPC payload.
+      const pdfSize = absolute === undefined ? 0 : (await fs.stat(absolute)).size
+      return { record, pageCount: parsed.pageCount, page, pdfSize }
+    },
+
+    async pdfChunk(id, offset, length) {
+      const record = await store.get(id)
+      if (record === undefined) throw appError('ERR_NOT_FOUND', `论文不存在：${id}`)
+      if (record.pdfPath === undefined) throw appError('ERR_FILE_MISSING', '这条记录没有关联 PDF')
+      const absolute = store.absolute(record.pdfPath)
+      const size = (await fs.stat(absolute)).size
+      if (offset < 0 || offset >= size) throw appError('ERR_VALIDATION', 'offset 超出文件范围')
+      const safeLength = Math.max(1, Math.min(length, 1024 * 1024, size - offset))
+      const handle = await fs.open(absolute, 'r')
+      try {
+        const buffer = Buffer.alloc(safeLength)
+        const { bytesRead } = await handle.read(buffer, 0, safeLength, offset)
+        return { offset, size, base64: buffer.subarray(0, bytesRead).toString('base64'), bytesRead }
+      } finally {
+        await handle.close()
+      }
+    },
+
+    async page(id, pageNumber) {
+      const record = await store.get(id)
+      if (record === undefined) throw appError('ERR_NOT_FOUND', `论文不存在：${id}`)
+      const parsed = await loadParsed(record)
+      const page = parsed.pages.find((candidate) => candidate.page === pageNumber)
+      if (page === undefined) throw appError('ERR_NOT_FOUND', `第 ${pageNumber} 页不存在`)
+      return { record, pageCount: parsed.pageCount, page }
     },
 
     async prefillFiveC(id) {

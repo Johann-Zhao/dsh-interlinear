@@ -8,14 +8,20 @@ import {
   type RpcMethod,
   type SettingsSnapshot,
 } from '../shared/rpc.js'
+import { diag } from './diagnostics.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
 export interface LibraryGateway {
   list(): Promise<PaperSummary[]>
   get(id: string): Promise<PaperRecord | undefined>
   importFile(pdfPath: string): Promise<LibraryImportResult>
+  importFolder(
+    dir: string,
+  ): Promise<Array<{ file: string; status: string; id?: string; title?: string; error?: string }>>
   updateMeta(id: string, patch: Record<string, unknown>): Promise<PaperRecord>
   open(id: string): Promise<unknown>
+  openPage(id: string, page: number): Promise<unknown>
+  pdfChunk(id: string, offset: number, length: number): Promise<unknown>
   prefillFiveC(id: string): Promise<unknown>
   saveNotes(input: Record<string, unknown>): Promise<unknown>
   getNotes(id: string): Promise<unknown>
@@ -98,6 +104,10 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             ok: true,
             value: await requireLibrary(deps).importFile(requireString(params, 'pdfPath')),
           }
+        case 'library.importFolder': {
+          const dir = requireString(params, 'dir')
+          return { ok: true, value: await requireLibrary(deps).importFolder(dir) }
+        }
         case 'library.update': {
           const id = requireString(params, 'id')
           const patch = asRecord(params.patch)
@@ -105,6 +115,27 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         }
         case 'paper.open':
           return { ok: true, value: await requireLibrary(deps).open(requireString(params, 'id')) }
+        case 'paper.page': {
+          const page = params.page
+          if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
+            throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
+          }
+          return {
+            ok: true,
+            value: await requireLibrary(deps).openPage(requireString(params, 'id'), page),
+          }
+        }
+        case 'paper.pdfChunk': {
+          const offset = typeof params.offset === 'number' ? params.offset : Number.NaN
+          const length = typeof params.length === 'number' ? params.length : Number.NaN
+          if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(length) || length <= 0) {
+            throw appError('ERR_VALIDATION', 'offset/length 参数不合法')
+          }
+          return {
+            ok: true,
+            value: await requireLibrary(deps).pdfChunk(requireString(params, 'id'), offset, length),
+          }
+        }
         case 'fivec.prefill':
           return {
             ok: true,
@@ -143,6 +174,10 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return toFailure(appError('ERR_INTERNAL', '未实现的端点'))
       }
     } catch (error) {
+      diag('rpc-error', {
+        endpoint,
+        message: error instanceof Error ? error.message : String(error),
+      })
       return toFailure(error)
     }
   }

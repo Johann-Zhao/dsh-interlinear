@@ -29,8 +29,13 @@ const gateway: LibraryGateway = {
   list: async (): Promise<PaperSummary[]> => [summarize(record)],
   get: async (id) => (id === record.id ? record : undefined),
   importFile: async () => ({ status: 'created', record, pageCount: 3, quality: 'high' }),
+  importFolder: async () => [
+    { file: 'a.pdf', status: 'created', id: record.id, title: record.title },
+  ],
   updateMeta: async (_id, patch) => ({ ...record, ...(patch as Partial<PaperRecord>) }),
   open: async () => ({ record, pageCount: 3, page: { page: 1 }, base64: '' }),
+  openPage: async () => ({ record, pageCount: 3, page: { page: 2 } }),
+  pdfChunk: async (offset, length) => ({ offset, size: length, base64: '', bytesRead: 0 }),
   prefillFiveC: async () => ({ category: '方法', context: [], contributions: [], dropped: 0 }),
   saveNotes: async () => ({ record, body: '' }),
   getNotes: async () => ({ record, body: '' }),

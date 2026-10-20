@@ -70,7 +70,9 @@ function renderOverlay(overlay: HTMLElement, page: ParsedPage | undefined, scale
 /** Render one page into `canvas` and mount the selectable overlay. */
 export async function renderPage(options: RenderOptions): Promise<RenderResult> {
   ensureWorker()
-  const doc = await getDocument({ data: options.bytes }).promise
+  // pdf.js transfers (detaches) the buffer to its worker; always hand over a copy
+  // so the caller can reuse the same bytes for the next page.
+  const doc = await getDocument({ data: new Uint8Array(options.bytes) }).promise
   try {
     const page = await doc.getPage(options.pageNumber)
     const viewport = page.getViewport({ scale: options.scale })
