@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Changed（计划 v2.1：交互与 vault 位置细化，2026-10-20）
+- **vault 决策**：不再新建 `Documents/ResearchVault`；自动探测 Obsidian 当前打开的库（`%APPDATA%/obsidian/obsidian.json` 的 `open` 项）。本机探测到 `<vault-path>`（已有 22 篇笔记），插件只写 `<vault>/Research/` 命名空间；探测失败回退 `Documents\Obsidian Vault`，可手动改
+- **选区交互定稿**：普通阅读选中文本浮条只有「高亮 / 翻译」两个动作；「问 AI」为独立常驻按钮；对话面板打开时选中文本自动作为「引用 p.X：原文」chip 进入输入框（不自动发送）；先选中再点「问 AI」自动带入引用
+- 高亮批注降为 P1（在右侧高亮 Tab 编辑），选区浮条不弹输入框
+- 文档同步：`00`/`01`/`02`/`05`/`09`/`README`（FR-OBS-01/02、FR-HL-01/02、FR-CHAT-02/03、新增 FR-TRANS-01）
+
 ### Changed（计划 v2：范围重写，2026-10-20）
 - **只保留核心主线**：导入归档 → 阅读高亮 → 随时问「已读全文」的 AI → 摘要 → Obsidian 沉淀
 - 删除：三遍精读/5C 卡/人写门禁/段落中英对照/图表卡/计时刹车/自建知识库与图谱/悬停查词/术语表收入
