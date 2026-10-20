@@ -1,0 +1,6 @@
+# Research Desk bundle.
+# One Host row; the Client half is declared in package.json (dsh.client) and
+# picked up by the web client module loader. Nothing else is overridden.
+- insert:
+    - id: research-desk
+      name: '@local/research-desk'

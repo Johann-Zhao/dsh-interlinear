@@ -1,0 +1,19 @@
+{
+  "name": "research-desk-workspace",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "check": "npm run -w @local/research-desk check",
+    "build": "npm run -w @local/research-desk build",
+    "test": "npm run -w @local/research-desk test",
+    "lint": "npm run -w @local/research-desk lint",
+    "typecheck": "npm run -w @local/research-desk typecheck",
+    "licenses": "npm run -w @local/research-desk licenses"
+  }
+}
