@@ -303,12 +303,7 @@ function selectionAnchor(): { x: number; y: number } {
 function Workbench(props: WorkbenchProps): React.ReactElement {
   const t = props.t ?? ((key: string) => key)
   const bridge = useBridge(props.connection, t)
-  const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
-  const overlayRef = React.useRef<HTMLDivElement | null>(null)
   const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
-  const [pdfStatus, setPdfStatus] = React.useState<string>('')
-  const [pageInfo, setPageInfo] = React.useState<string>('')
-  const [selection, setSelection] = React.useState<string>('')
   const [library, setLibrary] = React.useState<PaperSummary[]>([])
   const [libraryStatus, setLibraryStatus] = React.useState<string>('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
@@ -722,44 +717,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [popover, rpc])
 
-  const loadSample = React.useCallback(async () => {
-    setPdfStatus('正在加载 PDF chunk 并渲染示例论文…')
-    setSelection('')
-    try {
-      const loadChunk = globalThis.__RD_LOAD_CHUNK__
-      if (typeof loadChunk !== 'function') {
-        setPdfStatus('PDF chunk 加载器不可用')
-        return
-      }
-      const chunk = await loadChunk('./client.pdf.js')
-      chunkRef.current = chunk
-      const canvas = canvasRef.current
-      const overlay = overlayRef.current
-      if (canvas === null || overlay === null) {
-        setPdfStatus('渲染容器未就绪')
-        return
-      }
-      const result = await chunk.renderSample(canvas, overlay, 1.2)
-      setPageInfo(
-        `${result.name} · 共 ${result.pageCount} 页 · 画布 ${Math.round(result.width)}×${Math.round(result.height)} · 页面字符 ${result.pageText.length}`,
-      )
-      setPdfStatus('渲染完成：在页面上拖动选中文字即可看到字符区间')
-    } catch (error) {
-      setPdfStatus(`渲染失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }, [])
-
   const onSelectionEnd = React.useCallback(() => {
-    const chunk = chunkRef.current
-    const overlay = overlayRef.current
-    if (chunk === undefined || overlay === null) return
-    const range = chunk.selectionToCharRange(overlay)
-    if (range === undefined) {
-      setSelection('')
-      return
-    }
-    const preview = range.text.length > 80 ? `${range.text.slice(0, 80)}…` : range.text
-    setSelection(`字符 [${range.start}, ${range.end}) · ${preview}`)
+    // Retained for the pdfjs chunk API; the reader uses the overlay handler.
   }, [])
 
   const statusText =
@@ -1223,71 +1182,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ),
         )
       : null,
-    hideLibrary
-      ? null
-      : h(
-          'section',
-          {
-            style: {
-              border: `1px solid ${colors.border}`,
-              borderRadius: 10,
-              padding: '16px 20px',
-            },
-          },
-          h('h2', { style: { fontSize: 16, margin: '0 0 12px' } }, t('spike.title')),
-          h(
-            'button',
-            {
-              type: 'button',
-              onClick: () => {
-                void loadSample()
-              },
-              style: {
-                padding: '6px 14px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: colors.accent,
-                color: '#fff',
-                cursor: 'pointer',
-              },
-            },
-            t('spike.load'),
-          ),
-          h(
-            'p',
-            { style: { margin: '12px 0 0', color: colors.muted, fontSize: 13 } },
-            pdfStatus.length > 0 ? pdfStatus : t('spike.empty'),
-          ),
-          pageInfo.length > 0
-            ? h('p', { style: { margin: '4px 0 0', color: colors.muted, fontSize: 13 } }, pageInfo)
-            : null,
-          h(
-            'div',
-            {
-              style: {
-                position: 'relative',
-                marginTop: 16,
-                display: 'inline-block',
-                border: `1px solid ${colors.border}`,
-                maxWidth: '100%',
-                overflow: 'auto',
-              },
-            },
-            h('canvas', { ref: canvasRef, style: { display: 'block' } }),
-            h('div', {
-              ref: overlayRef,
-              onMouseUp: onSelectionEnd,
-              style: { position: 'absolute', inset: 0 },
-            }),
-          ),
-          selection.length > 0
-            ? h(
-                'p',
-                { style: { margin: '12px 0 0', fontSize: 13, color: colors.fg } },
-                `${t('spike.selection')}：${selection}`,
-              )
-            : null,
-        ),
     popover !== undefined
       ? h(
           'div',
