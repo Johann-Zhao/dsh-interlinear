@@ -26,6 +26,17 @@
 - Host RPC 端点：`library.list` / `library.get` / `library.import`（替换 M1 的 `debug.samplePdf` 调试端点）
 - 测试：78 个通过，新增 host 插件注册、存储、入库、元数据、分类、路径等 43 个用例
 
+## [Unreleased] M3/M4 后端（第 3 轮）
+
+### Added
+- LLM 端口 `LlmTextPort`：JSON 围栏/前后杂文本提取、括号平衡解析、格式错误自动重试一次
+- 提示词模板与版本号（`fivec-v1` / `translate-v1` / `lookup-v1`），页码标记上下文、术语表注入
+- 5C 预填 `prefillFiveC`：模型产候选 → 引用绑定器逐条回验 → 未绑定项丢弃并计数
+- PHM 术语内容包：27 条中英术语（含前置知识建议）+ 版本号 + 文本命中提取
+- 分层查词 `lookupTerm`：个人词典 > 本文术语表 > 领域内容包 > 模型解释（含失败降级）
+- 划词翻译服务：术语一致性校验（不一致自动重试一次）、按句切块、缓存键（文本/上下文/术语表/提示词版本）
+- 测试：78 → **112 个**，新增 LLM 端口、5C、查词、翻译、术语包等 34 个用例
+
 ### Changed
 - 产品形态由「独立桌面应用（Electron）」改为「DeepSeek Harness 插件（Host + Client）」
 - 复用策略升级为工程铁律：社区有成熟开源件优先依赖/封装，自研需 ADR 说明
