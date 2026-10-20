@@ -737,6 +737,25 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [placeForSelection, rpc],
   )
 
+  // Dismiss the translation panel when clicking any blank area (or pressing Esc).
+  React.useEffect(() => {
+    if (popover === undefined) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (target instanceof HTMLElement && target.closest('[data-rd-popover="1"]') !== null) return
+      setPopover(undefined)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPopover(undefined)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [popover])
+
   // Watch the document selection so double-click and keyboard selections translate
   // too (mouseup alone fires before the browser finalises a double-click range).
   React.useEffect(() => {
@@ -1218,6 +1237,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               ? h(
                   'div',
                   {
+                    'data-rd-popover': '1',
                     style: {
                       position: 'absolute',
                       left: popover.place.x,
@@ -1266,6 +1286,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       ? h(
           'div',
           {
+            'data-rd-popover': '1',
             style: {
               position: 'fixed',
               left: popover.place.x,
