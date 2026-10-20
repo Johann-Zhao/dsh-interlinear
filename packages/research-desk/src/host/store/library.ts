@@ -12,7 +12,7 @@ import {
   summarize,
   type Tier,
 } from '../../shared/library.js'
-import { parsePaperMarkdown, serializePaperMarkdown } from './frontmatter.js'
+import { parsePaperMarkdown, serializePaperMarkdown, splitFrontmatter } from './frontmatter.js'
 import { paperId as buildPaperId, paperMarkdownPath, paperPdfPath, uniqueId } from './paths.js'
 
 export interface CreatePaperInput {
@@ -81,7 +81,37 @@ export class LibraryStore {
   async save(record: PaperRecord): Promise<void> {
     const file = this.absolute(paperMarkdownPath(record.id))
     await fs.mkdir(path.dirname(file), { recursive: true })
-    await this.writeAtomic(file, serializePaperMarkdown(record))
+    // Never clobber the human-written notes body when the frontmatter changes.
+    const body = await this.readBodyIfAny(file)
+    await this.writeAtomic(file, serializePaperMarkdown(record, body))
+  }
+
+  private async readBodyIfAny(file: string): Promise<string> {
+    try {
+      return splitFrontmatter(await fs.readFile(file, 'utf8')).body
+    } catch {
+      return ''
+    }
+  }
+
+  /** Paper record plus the human-readable Markdown body (notes area). */
+  async getMarkdown(id: string): Promise<{ record: PaperRecord; body: string } | undefined> {
+    const file = this.absolute(paperMarkdownPath(id))
+    try {
+      const content = await fs.readFile(file, 'utf8')
+      return parsePaperMarkdown(content)
+    } catch (error) {
+      if (isNotFound(error)) return undefined
+      throw error
+    }
+  }
+
+  /** Rewrite only the notes body, keeping the existing frontmatter. */
+  async saveBody(id: string, body: string): Promise<void> {
+    const current = await this.getMarkdown(id)
+    if (current === undefined) throw appError('ERR_NOT_FOUND', `论文不存在：${id}`)
+    const file = this.absolute(paperMarkdownPath(id))
+    await this.writeAtomic(file, serializePaperMarkdown(current.record, body))
   }
 
   async create(input: CreatePaperInput): Promise<PaperRecord> {

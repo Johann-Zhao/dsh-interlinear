@@ -22,6 +22,11 @@
 - 对齐需求：FR-READ-03、FR-EVID-02/03、FR-LOOK-02/03/05、FR-TRANS-02/03/04、FR-DOM-01；M3 T3.3 与 M4 T4.1/T4.4 后端完成
 - 明天第一步：把 fivec/translate/lookup 接到 Host RPC（需 llm 服务注入验证）——前提仍是重启 DSH 后先验 RPC 主线
 
+## 2026-10-20（第 5 段）
+- 做了什么：实现 DSH LLM 生产适配器（按 `llm.stream` 真实契约：GenerateOptions/StreamChunk）、精读笔记落盘服务（5C 正文 + claims.json + 人写门禁 + 状态推进），修复 frontmatter 更新覆盖笔记正文的真实缺陷；测试 112→122
+- 对齐需求：FR-READ-03、FR-NOTE-01/03/04、FR-EVID-04；M3 T3.3/T3.7 后端完成
+- 明天第一步：若已重启则验证 RPC 并接 fivec/note/translate/lookup 端点；否则继续做 M2 批量扫描与分类覆盖后端
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

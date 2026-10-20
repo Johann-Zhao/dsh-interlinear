@@ -37,6 +37,16 @@
 - 划词翻译服务：术语一致性校验（不一致自动重试一次）、按句切块、缓存键（文本/上下文/术语表/提示词版本）
 - 测试：78 → **112 个**，新增 LLM 端口、5C、查词、翻译、术语包等 34 个用例
 
+## [Unreleased] M3 落盘与生产适配（第 4 轮）
+
+### Added
+- DSH LLM 生产适配器 `createDshLlmPort`：包装 `llm.stream`，合并 text-delta、忽略 reasoning、错误 finish 映射为 `ERR_MODEL_TIMEOUT`、空响应判失败
+- 精读笔记服务 `saveReadingNotes`：生成 5C 卡正文（Category/Context/Contributions 带页码引用）、人写判断区、下一步；写 `claims.json`（含统计与 prompt 版本）；人写字段门禁与状态推进联动
+- `LibraryStore` 新增 `getMarkdown` / `saveBody`，并修复**更新 frontmatter 时覆盖笔记正文**的缺陷（保存前回读正文）
+
+### Changed
+- 测试：112 → **122 个**，新增 LLM 适配器、笔记落盘/门禁等 10 个用例
+
 ### Changed
 - 产品形态由「独立桌面应用（Electron）」改为「DeepSeek Harness 插件（Host + Client）」
 - 复用策略升级为工程铁律：社区有成熟开源件优先依赖/封装，自研需 ADR 说明

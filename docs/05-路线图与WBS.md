@@ -115,9 +115,11 @@
 | 任务 | 状态 | 说明 |
 |---|---|---|
 | T3.3 5C 预填后端 | ✅ 完成 | `prefillFiveC`：页码标记上下文 → 模型 JSON → 绑定器逐条回验 → 未绑定丢弃；提示词 `fivec-v1`；假模型测试覆盖 4 条中 1 条编造被丢弃、页码错误被标记 |
+| LLM 生产适配 | ✅ 完成 | `createDshLlmPort` 包装 DSH `llm.stream`：合并 text-delta、忽略 reasoning-delta、`finish.error/aborted` 映射为超时错误；模型可被单次请求覆盖 |
 | T3.5 绑定器 | ✅ 完成（M1 交付） | 三级匹配 + 真实论文集成测试 |
 | T3.6 状态机/门禁 | ✅ 后端完成 | `canAdvance` + `missingGateFields` + `LibraryStore.advance` 单测覆盖（不可跳级、缺字段阻断） |
-| T3.1/T3.2/T3.4/T3.7/T3.8 | ⏭ 待做 | 阅读器组件、选区端到端、证据面板、续读与计时（需 Host 运行 + 前端工作） |
+| T3.7 保存/续读后端 | ✅ 大部分 | `saveReadingNotes`：重写 `paper.md` 正文（5C 卡 + 人写判断 + 下一步）+ 写 `claims.json` + 人写门禁；修复「frontmatter 更新覆盖笔记正文」缺陷；续读 UI 待做 |
+| T3.1/T3.2/T3.4/T3.8 | ⏭ 待做 | 阅读器组件、选区端到端、证据面板、计时刹车（需 Host 运行 + 前端工作） |
 
 ---
 
