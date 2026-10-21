@@ -116,6 +116,14 @@
 - 新增 `docs/10-开源方案对照.md`：盘点现有功能可用的开源方案（pdf.js PDFViewer/FindController、remark、react-markdown、tesseract.js、pdf-lib、citation-js 等）与 P0/P1/P2 采纳顺序
 - 教训：PowerShell 的 Get-Content/Set-Content 往返又毁了一次含中文的 client/index.tsx（MEMORY 里早有记录）——**必须用 edit 工具改源码**，已用 git 恢复并重做
 
+## 2026-10-21（多任务推进：导入入 vault + AI 摘要 + 续读页码）
+- **导入即入 vault**（`4844689`）：`vault/publish.ts` 把入库论文的 PDF 拷进 `Research/Papers/<id>/` 并写笔记契约；`library.import/importFolder` 接上，幂等不覆盖；前端导入后刷新 vault 列表。单测 4 条
+- **AI 摘要**（`4844689` host + 客户端 UI）：`vault/summary.ts` 预读全文生成五段摘要（一句话/问题/方法/实验/贡献/局限），`[p.N]` 页码按真实页数清洗，写回 `## 摘要` + `summary: ai`；RPC `summary.get/generate/save`；阅读区摘要卡片支持编辑保存（`edited`）与重新生成。单测 6 条
+- **续读页码**：`last_page` frontmatter + 打开自动跳回 + 翻页静默更新
+- **真机验证**：Cloud-Edge 点「生成摘要」→ 30s 内出 1305 字符五段摘要，笔记 `summary: ai`、正文五段带 `[p.1][p.4][p.8]` 等引用；摘要卡片状态显示「ai（AI 草稿）」
+- 测试 173 → **182 通过**；本轮共 4 个提交
+- 下一步候选：流式回答（当前一次性等待）、摘要「重新生成」确认弹窗、标签/状态写回（T4.3）、阅读器换 pdf.js PDFViewer（搜索/缩放）
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

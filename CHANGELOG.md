@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Added（导入即入 vault + AI 摘要 + 续读页码，2026-10-21）
+- **导入即写入 Obsidian**：`library.import` / `importFolder` 在入库后自动把 PDF 拷进 `<vault>/Research/Papers/<id>/` 并写笔记契约（幂等，已存在不覆盖）；前端导入后自动刷新 vault 列表
+- **AI 摘要（M4）**：预读全文 → 生成「一句话/问题/方法/实验/贡献/局限」五段中文摘要，带 `[p.N]` 页码引用（超出真实页数的引用自动清洗）→ 写入笔记 `## 摘要`，frontmatter `summary: ai`
+- **摘要卡片**：阅读区显示摘要与状态，支持「编辑 → 保存到笔记」（`summary: edited`）、「重新生成」
+- **续读页码**：翻页时静默写入 frontmatter `last_page`，重开论文自动跳回上次页码
+- 真机验证：Cloud-Edge 生成 1305 字符摘要并落盘；笔记 `summary: ai`
+- 测试 177 → **182 通过**（vault publish 4 条、summary 6 条、RPC 2 条）
+
 ### Fixed（高亮锚定重复词，2026-10-21）
 - 同一页出现重复词/短语时，高亮会命中「第一次出现」的位置（例如左右栏都有 `two-dimensional`）
 - 修复：高亮时把**选区在文字层中的字符区间**写入笔记（`> 原文（p.1） ^hl-02` + `<!-- span: 1234-1256 -->`），渲染优先按区间画矩形，quote 仅在旧数据/引用时兜底
