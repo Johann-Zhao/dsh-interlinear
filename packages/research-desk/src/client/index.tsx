@@ -14,7 +14,7 @@ import {
   pageMarginRegions,
   placePanelInMargin,
 } from '../shared/selection.js'
-import type { VaultInfo } from '../shared/vault.js'
+import type { HighlightEntry, VaultInfo } from '../shared/vault.js'
 
 const h = React.createElement
 
@@ -134,7 +134,12 @@ function base64ToBytes(base64: string): Uint8Array {
 }
 
 /** Highlight the overlay spans that overlap a quoted claim (evidence jump). */
-function applyQuoteHighlight(overlay: HTMLElement, pageText: string, quote: string): void {
+function applyQuoteHighlight(
+  overlay: HTMLElement,
+  pageText: string,
+  quote: string,
+  color = 'rgba(255, 214, 0, 0.35)',
+): void {
   const spans = Array.from(overlay.querySelectorAll<HTMLElement>('span[data-start]'))
   const tokens = quote
     .replace(/\s+/g, ' ')
@@ -157,7 +162,7 @@ function applyQuoteHighlight(overlay: HTMLElement, pageText: string, quote: stri
     const spanStart = Number(span.dataset.start ?? '-1')
     const spanEnd = Number(span.dataset.end ?? '-1')
     if (spanStart >= 0 && spanEnd > spanStart && spanStart < end && spanEnd > start) {
-      span.style.backgroundColor = 'rgba(255, 214, 0, 0.35)'
+      span.style.backgroundColor = color
     }
   }
 }
@@ -305,6 +310,24 @@ function fixedFallbackAnchor(rect: DOMRect): { x: number; y: number } {
   return { x, y }
 }
 
+/** Small selection toolbar (高亮 / 翻译) next to the selected text. */
+function selectionMenuPlacement(rect: DOMRect): { left: number; top: number } {
+  const width = 190
+  const height = 44
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+  let top = rect.bottom + 8
+  if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 8)
+  return { left, top }
+}
+
+interface SelectionMenuState {
+  text: string
+  page: number
+  rect: DOMRect
+  left: number
+  top: number
+}
+
 function Workbench(props: WorkbenchProps): React.ReactElement {
   const t = props.t ?? ((key: string) => key)
   const bridge = useBridge(props.connection, t)
@@ -321,6 +344,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [humanClarity, setHumanClarity] = React.useState('')
   const [humanDecision, setHumanDecision] = React.useState('read')
   const [popover, setPopover] = React.useState<SelectionPopover | undefined>(undefined)
+  const [selectionMenu, setSelectionMenu] = React.useState<SelectionMenuState | undefined>(
+    undefined,
+  )
+  const [highlights, setHighlights] = React.useState<HighlightEntry[]>([])
+  const [highlightStatus, setHighlightStatus] = React.useState('')
+  const [showHighlights, setShowHighlights] = React.useState(true)
+  const highlightsRef = React.useRef<HighlightEntry[]>([])
   const [globalError, setGlobalError] = React.useState('')
   const [debugLog, setDebugLog] = React.useState<string[]>([])
 
@@ -481,6 +511,31 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     return Math.max(0.5, Math.min(2.4, (width - 4) / pageWidth))
   }, [])
 
+  /** Repaint saved highlights on a rendered page (yellow background). */
+  const paintPageHighlights = React.useCallback((overlay: HTMLElement, page: ParsedPage) => {
+    for (const highlight of highlightsRef.current) {
+      if (highlight.page !== page.page) continue
+      applyQuoteHighlight(overlay, page.text, highlight.quote, 'rgba(255, 214, 0, 0.45)')
+    }
+  }, [])
+
+  const refreshHighlights = React.useCallback(
+    async (paperId: string): Promise<HighlightEntry[]> => {
+      try {
+        const list = (await rpc<HighlightEntry[]>('highlight.list', { id: paperId })) ?? []
+        highlightsRef.current = list
+        setHighlights(list)
+        return list
+      } catch (error) {
+        setHighlightStatus(
+          `读取高亮失败：${error instanceof Error ? error.message : String(error)}`,
+        )
+        return []
+      }
+    },
+    [rpc],
+  )
+
   const loadPdfBytes = React.useCallback(
     async (id: string, size: number): Promise<Uint8Array> => {
       const chunkSize = 512 * 1024
@@ -569,6 +624,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           page: result.page,
         })
         pageLayoutRef.current = { regions: pageMarginRegions(result.page, scale) }
+        const saved = await refreshHighlights(result.record.id)
+        paintPageHighlights(overlay, result.page)
+        setHighlightStatus(saved.length > 0 ? `已恢复 ${saved.length} 条高亮` : '')
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
         pushDebug('打开完成')
@@ -583,7 +641,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pushDebug(message)
       }
     },
-    [loadPdfBytes, pushDebug, rpc],
+    [loadPdfBytes, paintPageHighlights, pushDebug, refreshHighlights, rpc],
   )
 
   const renderPageAt = React.useCallback(
@@ -620,6 +678,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pageLayoutRef.current = { regions: pageMarginRegions(page, scale) }
         setCurrentPage(pageNumber)
         setPopover(undefined)
+        paintPageHighlights(overlay, page)
         if (highlightQuote !== undefined) applyQuoteHighlight(overlay, page.text, highlightQuote)
         setReaderStatus(
           highlightQuote === undefined
@@ -630,7 +689,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setReaderStatus(`翻页失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [opened, rpc],
+    [opened, paintPageHighlights, rpc],
   )
 
   const jumpToCitation = React.useCallback(
@@ -847,8 +906,92 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [popover])
 
-  // Watch the document selection so double-click and keyboard selections translate
-  // too (mouseup alone fires before the browser finalises a double-click range).
+  const showSelectionMenu = React.useCallback(
+    (text: string, rect: DOMRect) => {
+      const place = selectionMenuPlacement(rect)
+      setSelectionMenu({ text, page: currentPage, rect, left: place.left, top: place.top })
+    },
+    [currentPage],
+  )
+
+  const selectionTranslate = React.useCallback(() => {
+    if (selectionMenu === undefined) return
+    const { text, rect } = selectionMenu
+    setSelectionMenu(undefined)
+    void autoTranslate(text, rect)
+  }, [autoTranslate, selectionMenu])
+
+  const addHighlightFromSelection = React.useCallback(async () => {
+    if (selectionMenu === undefined || opened === undefined) return
+    const quote = selectionMenu.text.trim()
+    if (quote.length === 0) return
+    setHighlightStatus('正在写入高亮…')
+    try {
+      const list = await rpc<HighlightEntry[]>('highlight.add', {
+        id: opened.record.id,
+        quote,
+        page: selectionMenu.page,
+      })
+      if (list !== undefined) {
+        highlightsRef.current = list
+        setHighlights(list)
+        setShowHighlights(true)
+        await renderPageAt(currentPage)
+        setHighlightStatus(`已高亮（共 ${list.length} 条，已写入笔记）`)
+        pushDebug(`highlight.add ok：${list.length} 条`)
+      }
+    } catch (error) {
+      const message = `高亮失败：${error instanceof Error ? error.message : String(error)}`
+      setHighlightStatus(message)
+      pushDebug(message)
+    } finally {
+      setSelectionMenu(undefined)
+    }
+  }, [currentPage, opened, pushDebug, renderPageAt, rpc, selectionMenu])
+
+  const removeHighlightEntry = React.useCallback(
+    async (highlightId: string) => {
+      if (opened === undefined) return
+      try {
+        const list = await rpc<HighlightEntry[]>('highlight.remove', {
+          id: opened.record.id,
+          highlightId,
+        })
+        if (list !== undefined) {
+          highlightsRef.current = list
+          setHighlights(list)
+          await renderPageAt(currentPage)
+          setHighlightStatus(`已删除 1 条高亮（剩 ${list.length} 条）`)
+        }
+      } catch (error) {
+        setHighlightStatus(`删除失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    [currentPage, opened, renderPageAt, rpc],
+  )
+
+  // Dismiss the selection toolbar on outside click / Esc.
+  React.useEffect(() => {
+    if (selectionMenu === undefined) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (target instanceof HTMLElement && target.closest('[data-rd-selection-menu="1"]') !== null)
+        return
+      setSelectionMenu(undefined)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelectionMenu(undefined)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [selectionMenu])
+
+  // Selection → small toolbar (高亮 / 翻译). Also covers double-click and keyboard
+  // selections: mouseup alone fires before the browser finalises a dblclick range.
   React.useEffect(() => {
     if (opened === undefined) return
     const onChange = () => {
@@ -858,13 +1001,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         const overlay = readerOverlayRef.current
         if (chunk === undefined || overlay === null) return
         const range = chunk.selectionToCharRange(overlay)
-        if (range === undefined || range.text.trim().length < 2) return
-        void autoTranslate(range.text, currentSelectionRect())
-      }, 350)
+        if (range === undefined || range.text.trim().length < 2) {
+          setSelectionMenu(undefined)
+          return
+        }
+        const rect = currentSelectionRect()
+        if (rect === undefined) return
+        showSelectionMenu(range.text, rect)
+      }, 250)
     }
     document.addEventListener('selectionchange', onChange)
     return () => document.removeEventListener('selectionchange', onChange)
-  }, [opened, autoTranslate])
+  }, [opened, showSelectionMenu])
 
   const statusText =
     bridge.status === 'ok'
@@ -1045,8 +1193,36 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       ...vault.papers.map((paper) =>
                         h(
                           'li',
-                          { key: paper.id },
-                          `${paper.title} · ${paper.year ?? 'n.d.'} · [${paper.tags.join(' / ') || '未分类'}] · ${paper.status} · 摘要 ${paper.summary}`,
+                          {
+                            key: paper.id,
+                            onClick: () => {
+                              void openPaper(paper.id)
+                            },
+                            title: '点击打开这篇论文',
+                            style: { cursor: 'pointer' },
+                          },
+                          `${paper.title} · ${paper.year ?? 'n.d.'} · [${paper.tags.join(' / ') || '未分类'}] · ${paper.status} · 摘要 ${paper.summary} `,
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              onClick: (event: React.MouseEvent) => {
+                                event.stopPropagation()
+                                void openPaper(paper.id)
+                              },
+                              style: {
+                                marginLeft: 6,
+                                padding: '1px 8px',
+                                borderRadius: 5,
+                                border: `1px solid ${colors.border}`,
+                                background: 'transparent',
+                                color: colors.accent,
+                                cursor: 'pointer',
+                                fontSize: 12,
+                              },
+                            },
+                            '打开',
+                          ),
                         ),
                       ),
                     ),
@@ -1475,8 +1651,88 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               '下一页 ▶',
             ),
-            h('span', { style: { fontSize: 12, color: colors.muted } }, '选中文字会自动翻译'),
+            h('span', { style: { fontSize: 12, color: colors.muted } }, '选中文字 → 高亮 / 翻译'),
           ),
+          highlights.length > 0 || highlightStatus.length > 0
+            ? h(
+                'div',
+                { style: { marginBottom: 8, fontSize: 12 } },
+                h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => setShowHighlights((value) => !value),
+                      style: {
+                        padding: '2px 10px',
+                        borderRadius: 6,
+                        border: `1px solid ${colors.border}`,
+                        background: 'transparent',
+                        color: colors.fg,
+                        cursor: 'pointer',
+                        fontSize: 12,
+                      },
+                    },
+                    `${showHighlights ? '收起' : '展开'}高亮`,
+                  ),
+                  h('span', { style: { color: colors.muted } }, `共 ${highlights.length} 条`),
+                  highlightStatus.length > 0
+                    ? h('span', { style: { color: colors.muted } }, highlightStatus)
+                    : null,
+                ),
+                showHighlights && highlights.length > 0
+                  ? h(
+                      'ul',
+                      { style: { margin: 0, paddingLeft: 4, listStyle: 'none', lineHeight: 1.7 } },
+                      ...highlights.map((highlight) =>
+                        h(
+                          'li',
+                          { key: highlight.id, style: { marginBottom: 2 } },
+                          h(
+                            'span',
+                            { style: { color: colors.accent, marginRight: 6 } },
+                            `[p${highlight.page}]`,
+                          ),
+                          h(
+                            'span',
+                            {
+                              onClick: () => {
+                                void renderPageAt(highlight.page)
+                              },
+                              title: '跳到该页',
+                              style: { cursor: 'pointer' },
+                            },
+                            highlight.quote.slice(0, 60),
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              onClick: () => {
+                                void removeHighlightEntry(highlight.id)
+                              },
+                              style: {
+                                marginLeft: 8,
+                                padding: '2px 10px',
+                                minWidth: 40,
+                                borderRadius: 4,
+                                border: `1px solid ${colors.border}`,
+                                background: 'transparent',
+                                color: colors.muted,
+                                cursor: 'pointer',
+                                fontSize: 11,
+                              },
+                            },
+                            '删除',
+                          ),
+                        ),
+                      ),
+                    )
+                  : null,
+              )
+            : null,
           h(
             'div',
             {
@@ -1501,9 +1757,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 if (translateTimerRef.current !== undefined) clearTimeout(translateTimerRef.current)
                 const text = range.text
                 const rect = currentSelectionRect()
+                if (rect === undefined) return
                 translateTimerRef.current = setTimeout(() => {
-                  void autoTranslate(text, rect)
-                }, 250)
+                  showSelectionMenu(text, rect)
+                }, 200)
               },
               style: { position: 'absolute', inset: 0 },
             }),
@@ -1553,6 +1810,79 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   h('div', { style: { whiteSpace: 'pre-wrap', paddingRight: 12 } }, popover.body),
                 )
               : null,
+          ),
+        )
+      : null,
+    selectionMenu !== undefined
+      ? h(
+          'div',
+          {
+            'data-rd-selection-menu': '1',
+            style: {
+              position: 'fixed',
+              left: selectionMenu.left,
+              top: selectionMenu.top,
+              zIndex: 70,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              background: '#fff',
+              border: `1px solid ${colors.border}`,
+              borderRadius: 8,
+              padding: '5px 8px',
+              boxShadow: '0 6px 18px rgba(0,0,0,0.16)',
+              fontSize: 12,
+            },
+          },
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => {
+                void addHighlightFromSelection()
+              },
+              style: {
+                padding: '3px 12px',
+                borderRadius: 6,
+                border: 'none',
+                background: colors.accent,
+                color: '#fff',
+                cursor: 'pointer',
+              },
+            },
+            '高亮',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: selectionTranslate,
+              style: {
+                padding: '3px 12px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'transparent',
+                color: colors.fg,
+                cursor: 'pointer',
+              },
+            },
+            '翻译',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => setSelectionMenu(undefined),
+              style: {
+                border: 'none',
+                background: 'transparent',
+                color: colors.muted,
+                cursor: 'pointer',
+                fontSize: 13,
+                padding: '0 2px',
+              },
+            },
+            '×',
           ),
         )
       : null,
