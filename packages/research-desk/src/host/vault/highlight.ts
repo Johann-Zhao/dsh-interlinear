@@ -5,7 +5,11 @@
  *
  * Canonical format (one entry):
  *   > 原文句子（p.3） ^hl-01
- *   💡 我的想法：……        ← optional
+ *   <!-- span: 1234-1256 -->          ← optional, exact text-layer offsets
+ *   💡 我的想法：……                  ← optional
+ *
+ * The span comment keeps the exact occurrence when the same sentence/phrase
+ * appears several times on one page (quote alone would anchor the first match).
  */
 import { readFileSync } from 'node:fs'
 import type { HighlightEntry } from '../../shared/vault.js'
@@ -24,6 +28,7 @@ export interface AddHighlightInput {
 
 const QUOTE_LINE = /^>\s*(.*?)\s*[（(]p\.?(\d+)[）)]\s*\^([A-Za-z0-9_-]+)\s*$/
 const NOTE_LINE = /^💡\s*我的想法[:：]\s*(.*)$/
+const SPAN_COMMENT = /^<!--\s*span:\s*(\d+)\s*-\s*(\d+)\s*-->$/
 
 /** Extract the raw `## 高亮` section text (without the heading). */
 export function highlightSection(content: string): string {
@@ -52,14 +57,25 @@ export function parseHighlights(content: string): HighlightEntry[] {
     const page = Number(match[2])
     const id = match[3] ?? ''
     if (quote.length === 0 || !Number.isFinite(page) || id.length === 0) continue
-    const next = (lines[index + 1] ?? '').trim()
-    const noteMatch = NOTE_LINE.exec(next)
     const entry: HighlightEntry = { id, quote, page }
+    let cursor = index + 1
+    const spanMatch = SPAN_COMMENT.exec((lines[cursor] ?? '').trim())
+    if (spanMatch !== null) {
+      const start = Number(spanMatch[1])
+      const end = Number(spanMatch[2])
+      if (Number.isInteger(start) && Number.isInteger(end) && end > start) {
+        entry.start = start
+        entry.end = end
+      }
+      cursor += 1
+    }
+    const noteMatch = NOTE_LINE.exec((lines[cursor] ?? '').trim())
     if (noteMatch !== null) {
       const note = (noteMatch[1] ?? '').trim()
       if (note.length > 0) entry.note = note
-      index += 1
+      cursor += 1
     }
+    index = cursor - 1
     entries.push(entry)
   }
   return entries
@@ -69,6 +85,13 @@ export function renderHighlights(entries: readonly HighlightEntry[]): string {
   if (entries.length === 0) return ''
   const blocks = entries.map((entry) => {
     const lines = [`> ${entry.quote}（p.${entry.page}） ^${entry.id}`]
+    if (
+      typeof entry.start === 'number' &&
+      typeof entry.end === 'number' &&
+      entry.end > entry.start
+    ) {
+      lines.push(`<!-- span: ${entry.start}-${entry.end} -->`)
+    }
     if (entry.note !== undefined && entry.note.length > 0) lines.push(`💡 我的想法：${entry.note}`)
     return lines.join('\n')
   })
@@ -84,7 +107,16 @@ function nextHighlightId(entries: readonly HighlightEntry[]): string {
   return `hl-${String(max + 1).padStart(2, '0')}`
 }
 
-/** Add one highlight to note content; idempotent for an identical quote+page. */
+function sameEntry(entry: HighlightEntry, input: AddHighlightInput): boolean {
+  if (entry.quote !== input.quote.replace(/\s+/g, ' ').trim() || entry.page !== input.page) {
+    return false
+  }
+  // With offsets we can distinguish repeated phrases on the same page.
+  if (input.start === undefined || input.end === undefined) return true
+  return entry.start === input.start && entry.end === input.end
+}
+
+/** Add one highlight to note content; idempotent for the identical selection. */
 export function addHighlightToContent(
   content: string,
   input: AddHighlightInput,
@@ -92,12 +124,15 @@ export function addHighlightToContent(
   const quote = input.quote.replace(/\s+/g, ' ').trim()
   if (quote.length === 0) throw new Error('高亮原文为空')
   const entries = parseHighlights(content)
-  const existing = entries.find((entry) => entry.quote === quote && entry.page === input.page)
+  const existing = entries.find((entry) => sameEntry(entry, input))
   if (existing !== undefined) return { content, entry: existing, created: false }
   const entry: HighlightEntry = {
     id: nextHighlightId(entries),
     quote,
     page: input.page,
+    ...(input.start === undefined || input.end === undefined
+      ? {}
+      : { start: input.start, end: input.end }),
     ...(input.note === undefined ? {} : { note: input.note }),
   }
   const next = [...entries, entry]
@@ -137,12 +172,15 @@ export function addHighlight(
   const current = parseHighlights(readFileSync(file, 'utf8'))
   const quote = input.quote.replace(/\s+/g, ' ').trim()
   if (quote.length === 0) throw new Error('高亮原文为空')
-  const existing = current.find((entry) => entry.quote === quote && entry.page === input.page)
+  const existing = current.find((entry) => sameEntry(entry, input))
   if (existing !== undefined) return current
   const entry: HighlightEntry = {
     id: nextHighlightId(current),
     quote,
     page: input.page,
+    ...(input.start === undefined || input.end === undefined
+      ? {}
+      : { start: input.start, end: input.end }),
     ...(input.note === undefined ? {} : { note: input.note }),
   }
   const next = [...current, entry]

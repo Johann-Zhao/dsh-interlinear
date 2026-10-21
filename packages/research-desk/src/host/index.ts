@@ -210,7 +210,10 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (!vaultReader().has(id)) return []
       return listHighlights(vaultState.vaultRoot, id)
     },
-    addHighlight: async (id: string, input: { quote: string; page: number }) => {
+    addHighlight: async (
+      id: string,
+      input: { quote: string; page: number; start?: number; end?: number },
+    ) => {
       if (!vaultReader().has(id)) {
         throw appError('ERR_NOT_FOUND', `只有 vault 中的论文支持高亮：${id}`)
       }

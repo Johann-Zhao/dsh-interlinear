@@ -58,6 +58,52 @@ describe('highlight markdown', () => {
     expect(() => addHighlightToContent(content, { quote: '   ', page: 1 })).toThrow()
   })
 
+  it('persists text-layer offsets and keeps repeated phrases distinct', () => {
+    const content = renderNote(seed)
+    // Same words twice on page 3 (e.g. left/right column) -> two highlights.
+    const left = addHighlightToContent(content, {
+      quote: 'two-dimensional',
+      page: 3,
+      start: 120,
+      end: 135,
+    })
+    expect(left.entry).toMatchObject({ start: 120, end: 135 })
+    expect(highlightSection(left.content)).toContain('<!-- span: 120-135 -->')
+
+    const right = addHighlightToContent(left.content, {
+      quote: 'two-dimensional',
+      page: 3,
+      start: 900,
+      end: 915,
+    })
+    expect(right.created).toBe(true)
+    expect(parseHighlights(right.content)).toHaveLength(2)
+    expect(highlightSection(right.content)).toContain('<!-- span: 900-915 -->')
+
+    // Adding the exact same span again is idempotent.
+    const again = addHighlightToContent(right.content, {
+      quote: 'two-dimensional',
+      page: 3,
+      start: 900,
+      end: 915,
+    })
+    expect(again.created).toBe(false)
+    expect(parseHighlights(again.content)).toHaveLength(2)
+  })
+
+  it('round-trips an entry with both offsets and a note', () => {
+    const content = addHighlightToContent(renderNote(seed), {
+      quote: 'fault diagnosis',
+      page: 2,
+      start: 40,
+      end: 55,
+      note: '关键定义',
+    }).content
+    const [entry] = parseHighlights(content)
+    expect(entry).toMatchObject({ quote: 'fault diagnosis', page: 2, start: 40, end: 55 })
+    expect(entry?.note).toBe('关键定义')
+  })
+
   it('removes an entry by block id', () => {
     const content = addHighlightToContent(renderNote(seed), { quote: 'a', page: 1 }).content
     const missing = removeHighlightFromContent(renderNote(seed), 'hl-01')

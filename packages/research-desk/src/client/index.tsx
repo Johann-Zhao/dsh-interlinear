@@ -90,12 +90,17 @@ interface PdfChunk {
     overlay: HTMLElement,
     scale?: number,
   ): Promise<{ name: string; pageCount: number; width: number; height: number; pageText: string }>
-  selectionInfo(overlay: HTMLElement): { text: string; rect: DOMRect } | undefined
+  selectionInfo(
+    overlay: HTMLElement,
+  ): { text: string; rect: DOMRect; start: number; end: number } | undefined
   findQuoteRects(
     overlay: HTMLElement,
     quote: string,
   ): Array<{ x: number; y: number; width: number; height: number }>
-  paintHighlights(overlay: HTMLElement, quotes: readonly string[]): number
+  paintHighlights(
+    overlay: HTMLElement,
+    targets: ReadonlyArray<{ quote: string; start?: number; end?: number }>,
+  ): number
 }
 
 declare global {
@@ -294,6 +299,9 @@ interface SelectionMenuState {
   text: string
   page: number
   rect: DOMRect
+  /** Text-layer offsets: the exact occurrence anchor for the saved highlight. */
+  start: number
+  end: number
   left: number
   top: number
 }
@@ -507,10 +515,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     (overlay: HTMLElement, page: ParsedPage, extraQuotes: readonly string[] = []) => {
       const chunk = chunkRef.current
       if (chunk?.paintHighlights === undefined) return
-      const quotes = highlightsRef.current
+      const targets = highlightsRef.current
         .filter((highlight) => highlight.page === page.page)
-        .map((highlight) => highlight.quote)
-      chunk.paintHighlights(overlay, [...quotes, ...extraQuotes])
+        .map((highlight) => ({
+          quote: highlight.quote,
+          ...(highlight.start === undefined || highlight.end === undefined
+            ? {}
+            : { start: highlight.start, end: highlight.end }),
+        }))
+      chunk.paintHighlights(overlay, [...targets, ...extraQuotes.map((quote) => ({ quote }))])
     },
     [],
   )
@@ -928,7 +941,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [popover])
 
   const showSelectionMenu = React.useCallback(
-    (text: string, rect: DOMRect) => {
+    (text: string, rect: DOMRect, start: number, end: number) => {
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
       if (chatOpen) {
         setQuoteChip({ text: text.trim().slice(0, 400), page: currentPage })
@@ -936,7 +949,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         return
       }
       const place = selectionMenuPlacement(rect)
-      setSelectionMenu({ text, page: currentPage, rect, left: place.left, top: place.top })
+      setSelectionMenu({
+        text,
+        page: currentPage,
+        rect,
+        start,
+        end,
+        left: place.left,
+        top: place.top,
+      })
     },
     [chatOpen, currentPage],
   )
@@ -1009,6 +1030,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         id: opened.record.id,
         quote,
         page: selectionMenu.page,
+        start: selectionMenu.start,
+        end: selectionMenu.end,
       })
       if (list !== undefined) {
         highlightsRef.current = list
@@ -1083,7 +1106,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           setSelectionMenu(undefined)
           return
         }
-        showSelectionMenu(info.text, info.rect)
+        showSelectionMenu(info.text, info.rect, info.start, info.end)
       }, 250)
     }
     document.addEventListener('selectionchange', onChange)
@@ -1855,7 +1878,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   if (latestChunk === undefined || latestOverlay === null) return
                   const latest = latestChunk.selectionInfo(latestOverlay)
                   if (latest === undefined) return
-                  showSelectionMenu(latest.text, latest.rect)
+                  showSelectionMenu(latest.text, latest.rect, latest.start, latest.end)
                 }, 200)
               },
               style: { position: 'absolute', inset: 0 },

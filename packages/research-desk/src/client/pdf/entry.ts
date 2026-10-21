@@ -97,6 +97,15 @@ export interface SelectionInfo {
   text: string
   /** Selection rect in viewport coordinates. */
   rect: DOMRect
+  /** Character offsets in the page text layer (stable anchor for highlights). */
+  start: number
+  end: number
+}
+
+export interface HighlightTarget {
+  quote: string
+  start?: number
+  end?: number
 }
 
 export interface LocalRect {
@@ -262,6 +271,42 @@ export function findQuoteRects(container: HTMLElement, quote: string): LocalRect
     }))
 }
 
+/** Rectangles (element-local) for an explicit text-layer offset range. */
+export function rectsForRange(container: HTMLElement, start: number, end: number): LocalRect[] {
+  const textLayer = container.querySelector<HTMLElement>('.textLayer')
+  if (textLayer === null) return []
+  const { nodes } = collectTextNodes(textLayer)
+  const range = rangeFromOffsets(nodes, start, end)
+  if (range === undefined) return []
+  const base = container.getBoundingClientRect()
+  return Array.from(range.getClientRects())
+    .filter((rect) => rect.width > 0.5 && rect.height > 0.5)
+    .map((rect) => ({
+      x: rect.left - base.left,
+      y: rect.top - base.top,
+      width: rect.width,
+      height: rect.height,
+    }))
+}
+
+/** Global text-layer offsets of the current DOM selection. */
+function selectionOffsets(container: HTMLElement, range: Range): { start: number; end: number } {
+  const textLayer = container.querySelector<HTMLElement>('.textLayer')
+  if (textLayer === null) return { start: 0, end: 0 }
+  const { nodes } = collectTextNodes(textLayer)
+  const offsetOf = (node: Node, offset: number): number => {
+    let accumulated = 0
+    for (const entry of nodes) {
+      if (entry.node === node) return entry.start + offset
+      accumulated = entry.start + entry.node.data.length
+    }
+    return accumulated
+  }
+  const start = offsetOf(range.startContainer, range.startOffset)
+  const end = offsetOf(range.endContainer, range.endOffset)
+  return { start: Math.min(start, end), end: Math.max(start, end) }
+}
+
 /** Current DOM selection inside the text layer (native, character-precise). */
 export function selectionInfo(container: HTMLElement): SelectionInfo | undefined {
   const selection = window.getSelection()
@@ -274,20 +319,28 @@ export function selectionInfo(container: HTMLElement): SelectionInfo | undefined
   if (text.trim().length === 0) return undefined
   const rect = range.getBoundingClientRect()
   if (rect.width === 0 && rect.height === 0) return undefined
-  return { text, rect }
+  const { start, end } = selectionOffsets(container, range)
+  return { text, rect, start, end }
 }
 
 /**
- * Repaint the yellow layer from quote strings (saved highlights + citations).
- * Each quote becomes one or more rects, so partial-line highlights stay partial.
+ * Repaint the yellow layer from highlight targets. Offsets are preferred (they
+ * disambiguate repeated phrases); the quote search is only a fallback.
  */
-export function paintHighlights(container: HTMLElement, quotes: readonly string[]): number {
+export function paintHighlights(
+  container: HTMLElement,
+  targets: readonly HighlightTarget[],
+): number {
   const layer = container.querySelector<HTMLElement>('[data-rd-highlights="1"]')
   if (layer === null) return 0
   layer.replaceChildren()
   let painted = 0
-  for (const quote of quotes) {
-    for (const rect of findQuoteRects(container, quote)) {
+  for (const target of targets) {
+    const rects =
+      target.start !== undefined && target.end !== undefined && target.end > target.start
+        ? rectsForRange(container, target.start, target.end)
+        : findQuoteRects(container, target.quote)
+    for (const rect of rects) {
       const div = document.createElement('div')
       div.style.cssText = [
         'position:absolute',

@@ -36,7 +36,10 @@ export interface LibraryGateway {
   translate(input: { text: string; context?: string }): Promise<unknown>
   lookup(input: { term: string; context?: string }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
-  addHighlight(id: string, input: { quote: string; page: number }): Promise<HighlightEntry[]>
+  addHighlight(
+    id: string,
+    input: { quote: string; page: number; start?: number; end?: number },
+  ): Promise<HighlightEntry[]>
   removeHighlight(id: string, highlightId: string): Promise<HighlightEntry[]>
   prepareContext(id: string): Promise<ContextSummary>
   askPaper(id: string, question: ChatQuestion): Promise<ChatAnswer>
@@ -232,7 +235,23 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
             throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
           }
-          return { ok: true, value: await requireLibrary(deps).addHighlight(id, { quote, page }) }
+          const start = params.start
+          const end = params.end
+          const validSpan =
+            typeof start === 'number' &&
+            typeof end === 'number' &&
+            Number.isInteger(start) &&
+            Number.isInteger(end) &&
+            start >= 0 &&
+            end > start
+          return {
+            ok: true,
+            value: await requireLibrary(deps).addHighlight(id, {
+              quote,
+              page,
+              ...(validSpan ? { start: start as number, end: end as number } : {}),
+            }),
+          }
         }
         case 'highlight.remove': {
           const id = requireString(params, 'id')

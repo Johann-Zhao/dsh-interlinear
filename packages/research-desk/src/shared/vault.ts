@@ -10,6 +10,9 @@ export interface HighlightEntry {
   id: string
   quote: string
   page: number
+  /** Exact offsets in the page's text layer (disambiguates repeated phrases). */
+  start?: number
+  end?: number
   note?: string
 }
 
