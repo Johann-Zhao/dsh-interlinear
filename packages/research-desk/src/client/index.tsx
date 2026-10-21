@@ -321,6 +321,31 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [humanClarity, setHumanClarity] = React.useState('')
   const [humanDecision, setHumanDecision] = React.useState('read')
   const [popover, setPopover] = React.useState<SelectionPopover | undefined>(undefined)
+  const [globalError, setGlobalError] = React.useState('')
+  const [debugLog, setDebugLog] = React.useState<string[]>([])
+
+  const pushDebug = React.useCallback((message: string) => {
+    setDebugLog((current) => [
+      ...current.slice(-7),
+      `${new Date().toLocaleTimeString()} ${message}`,
+    ])
+  }, [])
+
+  // Surface silent failures: React swallows exceptions thrown inside event handlers.
+  React.useEffect(() => {
+    const onError = (event: ErrorEvent) => {
+      setGlobalError(`JS 异常：${event.message}`)
+    }
+    const onRejection = (event: PromiseRejectionEvent) => {
+      setGlobalError(`未处理的 Promise 异常：${String(event.reason)}`)
+    }
+    window.addEventListener('error', onError)
+    window.addEventListener('unhandledrejection', onRejection)
+    return () => {
+      window.removeEventListener('error', onError)
+      window.removeEventListener('unhandledrejection', onRejection)
+    }
+  }, [])
 
   const [fiveCMeta, setFiveCMeta] = React.useState<
     | {
@@ -335,6 +360,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const readerCanvasRef = React.useRef<HTMLCanvasElement | null>(null)
   const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
   const readerPaneRef = React.useRef<HTMLDivElement | null>(null)
+  const readerSectionRef = React.useRef<HTMLElement | null>(null)
   const [readerPaneWidth, setReaderPaneWidth] = React.useState(0)
   const pageLayoutRef = React.useRef<{ regions: MarginRegion[] } | undefined>(undefined)
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
@@ -503,11 +529,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const openPaper = React.useCallback(
     async (id: string) => {
+      pushDebug(`openPaper(${id}) 开始`)
       setReaderStatus('正在打开 PDF…')
       setLibraryStatus(`正在打开：${id}…`)
       setCitations([])
       try {
         const result = await rpc<OpenPaperResult>('paper.open', { id })
+        pushDebug(`paper.open 返回：${result === undefined ? 'undefined' : 'ok'}`)
         if (result === undefined) {
           setLibraryStatus(`打开失败：${id} 的 RPC 无响应`)
           return
@@ -516,6 +544,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setCurrentPage(result.page.page)
         setLibraryStatus(`正在读取 PDF 字节（${Math.round(result.pdfSize / 1024)} KB）…`)
         const bytes = await loadPdfBytes(result.record.id, result.pdfSize)
+        pushDebug(`PDF 字节读取完成：${bytes.length}`)
         pdfBytesRef.current = bytes
         const loadChunk = globalThis.__RD_LOAD_CHUNK__
         if (typeof loadChunk !== 'function') {
@@ -542,13 +571,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pageLayoutRef.current = { regions: pageMarginRegions(result.page, scale) }
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
+        pushDebug('打开完成')
+        // The reader renders below the library; bring it into view.
+        window.setTimeout(() => {
+          readerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        }, 150)
       } catch (error) {
         const message = `打开失败：${error instanceof Error ? error.message : String(error)}`
         setReaderStatus(message)
         setLibraryStatus(message)
+        pushDebug(message)
       }
     },
-    [loadPdfBytes, rpc],
+    [loadPdfBytes, pushDebug, rpc],
   )
 
   const renderPageAt = React.useCallback(
@@ -856,6 +891,54 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         fontFamily: 'inherit',
       },
     },
+    globalError.length > 0
+      ? h(
+          'div',
+          {
+            style: {
+              marginBottom: 12,
+              padding: '8px 12px',
+              borderRadius: 8,
+              border: `1px solid ${colors.accent}`,
+              color: colors.accent,
+              fontSize: 13,
+              display: 'flex',
+              gap: 12,
+              alignItems: 'flex-start',
+            },
+          },
+          h('span', { style: { flex: 1, whiteSpace: 'pre-wrap' } }, globalError),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => setGlobalError(''),
+              style: {
+                border: 'none',
+                background: 'transparent',
+                color: colors.muted,
+                cursor: 'pointer',
+              },
+            },
+            '×',
+          ),
+        )
+      : null,
+    debugLog.length > 0
+      ? h(
+          'details',
+          {
+            style: {
+              marginBottom: 12,
+              fontSize: 11,
+              color: colors.muted,
+              fontFamily: 'Consolas, monospace',
+            },
+          },
+          h('summary', null, `调试日志（${debugLog.length}）`),
+          ...debugLog.map((line, index) => h('div', { key: `${index}-${line}` }, line)),
+        )
+      : null,
     h('h1', { style: { fontSize: 24, margin: '0 0 8px' } }, t('page.title')),
     h('p', { style: { margin: '0 0 24px', color: colors.muted } }, t('page.subtitle')),
     h(
@@ -1194,11 +1277,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       ? h(
           'section',
           {
+            ref: readerSectionRef,
             style: {
               border: `1px solid ${colors.border}`,
               borderRadius: 10,
               padding: '16px 20px',
               marginBottom: 24,
+              scrollMarginTop: 12,
             },
           },
           h(
