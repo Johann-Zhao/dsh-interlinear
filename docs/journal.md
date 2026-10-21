@@ -124,6 +124,15 @@
 - 测试 173 → **182 通过**；本轮共 4 个提交
 - 下一步候选：流式回答（当前一次性等待）、摘要「重新生成」确认弹窗、标签/状态写回（T4.3）、阅读器换 pdf.js PDFViewer（搜索/缩放）
 
+## 2026-10-21（流式回答 + 摘要确认 + 标签状态写回）
+- **计划先行**：每个功能先定「最简路径」再动手——流式采用 RPC 任务化轮询（不新增 SSE 通道），摘要确认用 `window.confirm`，元数据用 `note.meta.get/set` 直改 frontmatter
+- 流式（`chat.start`/`chat.poll`）：Host 消费 `llm.stream` 累积文本，客户端 400ms 轮询逐字刷新；完成后 `finalizeChatAnswer` 做引用解析。真机问答通过（引用 2 处）
+- 摘要重生成：`state==='edited'` 时弹确认
+- 标签/状态写回：阅读区「标签 + 状态 + 保存元数据」→ frontmatter `tags`/`status`，真机确认写入（tags 行已看到，status 同一机制）
+- 测试 182 通过；3 个功能 1 个提交 + 文档
+- 观察到：对话回答含 Markdown 表格/加粗，但面板按纯文本渲染 → 下一个体验优化点（react-markdown）
+- 下一步候选：react-markdown 渲染回答、阅读器换 pdf.js PDFViewer（搜索/缩放）、M5 dogfood
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

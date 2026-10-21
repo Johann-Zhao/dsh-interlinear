@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Added（流式回答 + 标签状态写回，2026-10-21）
+- **流式回答**：`chat.start` 建后台任务（Host 直接消费 `llm.stream`，逐块累积），客户端每 400ms `chat.poll` 拿当前文本并逐字刷新气泡；完成后统一做页码引用解析与校验。真机验证问答正常（引用 2 处、上下文 66890 字符）
+- **摘要重生成确认**：`summary: edited` 时点「重新生成」先弹确认，避免覆盖手改内容
+- **标签/阅读状态写回**（T4.3）：阅读区新增「标签 + 状态 + 保存元数据」；`note.meta.get/set` 直接改笔记 frontmatter `tags`/`status`，保存后刷新 vault 列表
+- 测试 182 通过（新增流式/元数据 RPC 桩与 chat 流式辅助函数）
+
 ### Added（导入即入 vault + AI 摘要 + 续读页码，2026-10-21）
 - **导入即写入 Obsidian**：`library.import` / `importFolder` 在入库后自动把 PDF 拷进 `<vault>/Research/Papers/<id>/` 并写笔记契约（幂等，已存在不覆盖）；前端导入后自动刷新 vault 列表
 - **AI 摘要（M4）**：预读全文 → 生成「一句话/问题/方法/实验/贡献/局限」五段中文摘要，带 `[p.N]` 页码引用（超出真实页数的引用自动清洗）→ 写入笔记 `## 摘要`，frontmatter `summary: ai`
