@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Fixed（字符级高亮与选区对齐，2026-10-21）
+- **阅读器改用 pdf.js 官方 TextLayer**（Apache-2.0）：透明文字层由 pdf.js 精确排版，选区是浏览器原生 Range，不再依赖自算坐标 → 选中文字与原文严格重合
+- **高亮改为字符级**：保存的高亮/引用通过 TextLayer 文本定位后用 `Range.getClientRects()` 画矩形，选区跨半行只染半行（真机验证：「Test-Time Adaptation for」只高亮这几个词，不再整行）
+- 高亮存储格式不变（`> 原文（p.N） ^hl-NN`），旧高亮自动按新方式渲染
+- 删除高亮真机验证通过（笔记中条目同步移除）
+
 ### Added（M2 高亮服务 + vault 阅读器，2026-10-21）
 - **高亮服务**（`vault/highlight.ts`）：在笔记 `## 高亮` 区块读写 Obsidian blockquote + `^hl-NN` 块 ID；支持添加（幂等）、删除、列表；带批注行 `💡 我的想法：`
 - **vault 论文阅读器**（`vault/reader.ts`）：直接读取 `<vault>/Research/Papers/<id>/<id>.pdf`，解析结果缓存到 `.research-desk/parse/<id>.json`；RPC `paper.open/page/pdfChunk` 优先走 vault（旧库论文仍可用）
