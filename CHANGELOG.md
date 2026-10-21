@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+### Added（M2 高亮服务 + vault 阅读器，2026-10-21）
+- **高亮服务**（`vault/highlight.ts`）：在笔记 `## 高亮` 区块读写 Obsidian blockquote + `^hl-NN` 块 ID；支持添加（幂等）、删除、列表；带批注行 `💡 我的想法：`
+- **vault 论文阅读器**（`vault/reader.ts`）：直接读取 `<vault>/Research/Papers/<id>/<id>.pdf`，解析结果缓存到 `.research-desk/parse/<id>.json`；RPC `paper.open/page/pdfChunk` 优先走 vault（旧库论文仍可用）
+- **RPC**：`highlight.list/add/remove`
+- **vault 初始化降级**：vault 不可写时回落到 `<dataRoot>/VaultFallback`，插件仍能注册 RPC（修复偶发测试失败，测试改为隔离 vault 路径）
+- 测试 156 → **163 通过**（高亮 5 条、vault 阅读器 2 条、RPC 4 条）
+
+### Known issue
+- 页面「打开」按钮在真机上无响应（Host 无 rpc-error，疑似前端异常静默）；下一轮先加全局错误栏定位，再完成高亮前端（选区浮条、恢复渲染、侧栏）
+
 ### Added（M1 vault 数据层首版，2026-10-21）
 - **vault 自动探测**：读 `%APPDATA%/obsidian/obsidian.json` 找当前打开的库；真机定位到 `<vault-path>`；支持手动改路径并持久化到 `<dataRoot>/settings.json`
 - **Research/ 命名空间**：插件只写 `<vault>/Research/`（Papers + `.research-desk` 缓存），不碰用户其他笔记
