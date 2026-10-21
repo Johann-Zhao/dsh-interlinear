@@ -35,6 +35,18 @@ export interface VaultGateway {
   get(): Promise<VaultInfo>
   set(path: string): Promise<VaultInfo>
   scan(): Promise<VaultPaperSummary[]>
+  migrate(): Promise<{
+    items: Array<{
+      id: string
+      title?: string
+      status: 'created' | 'skipped' | 'error'
+      noteFile?: string
+      message?: string
+    }>
+    created: number
+    skipped: number
+    failed: number
+  }>
 }
 
 /** Injectable Host dependencies: keeps this module free of DSH imports and unit-testable. */
@@ -194,6 +206,8 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         }
         case 'vault.scan':
           return { ok: true, value: await requireVault(deps).scan() }
+        case 'vault.migrate':
+          return { ok: true, value: await requireVault(deps).migrate() }
         default:
           return toFailure(appError('ERR_INTERNAL', '未实现的端点'))
       }

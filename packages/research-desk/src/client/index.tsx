@@ -405,6 +405,27 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [rpc, vaultPathInput])
 
+  const migrateLegacy = React.useCallback(async () => {
+    setVaultStatus('正在迁移旧库（Documents\\ResearchDesk → Research/）…')
+    try {
+      const result = await rpc<{
+        created: number
+        skipped: number
+        failed: number
+      }>('vault.migrate')
+      if (result === undefined) {
+        setVaultStatus('迁移失败：RPC 无响应')
+        return
+      }
+      setVaultStatus(
+        `迁移完成：新增 ${result.created} 篇，跳过 ${result.skipped} 篇，失败 ${result.failed} 篇`,
+      )
+      await refreshVault()
+    } catch (error) {
+      setVaultStatus(`迁移失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [refreshVault, rpc])
+
   const importPaper = React.useCallback(async () => {
     setLibraryStatus(t('library.importing'))
     try {
@@ -983,6 +1004,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 },
               },
               '保存 vault 路径',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void migrateLegacy()
+                },
+                style: {
+                  padding: '5px 14px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: 'pointer',
+                },
+              },
+              '迁移旧库',
             ),
           ),
           vaultStatus.length > 0

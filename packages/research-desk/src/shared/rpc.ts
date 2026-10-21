@@ -23,6 +23,7 @@ export const RPC_METHODS = [
   'vault.get',
   'vault.set',
   'vault.scan',
+  'vault.migrate',
 ] as const
 
 export type RpcMethod = (typeof RPC_METHODS)[number]
@@ -56,6 +57,18 @@ export interface RpcResults {
   'vault.get': VaultInfo
   'vault.set': VaultInfo
   'vault.scan': VaultPaperSummary[]
+  'vault.migrate': {
+    items: Array<{
+      id: string
+      title?: string
+      status: 'created' | 'skipped' | 'error'
+      noteFile?: string
+      message?: string
+    }>
+    created: number
+    skipped: number
+    failed: number
+  }
 }
 
 export type RpcSuccess<T> = { ok: true; value: T }

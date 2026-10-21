@@ -13,6 +13,7 @@ import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
 import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
+import { migrateLegacyLibrary } from './vault/migrate.js'
 
 export const name = 'research-desk'
 
@@ -109,6 +110,19 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         return vaultInfo()
       },
       scan: async () => scanVault(vaultState.vaultRoot),
+      migrate: async () => {
+        const result = migrateLegacyLibrary({
+          dataRoot,
+          vaultRoot: vaultState.vaultRoot,
+        })
+        diag('vault-migrate', {
+          vaultRoot: vaultState.vaultRoot,
+          created: result.created,
+          skipped: result.skipped,
+          failed: result.failed,
+        })
+        return result
+      },
     },
     list: () => paper.list(),
     get: (id: string) => paper.get(id),

@@ -180,6 +180,7 @@ describe('vault endpoints', () => {
       source: 'config' as const,
     }),
     scan: async () => [],
+    migrate: async () => ({ items: [], created: 0, skipped: 0, failed: 0 }),
   }
 
   it('returns the resolved vault info', async () => {
