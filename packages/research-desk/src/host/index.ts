@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { appError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
-import { type HostConfig, resolveHostConfig } from './config.js'
+import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from './config.js'
 import { configureDiagnostics, diag } from './diagnostics.js'
 import type { HttpClient } from './ingest/metadata.js'
 import { ingestPdfFile } from './ingest/paper.js'
@@ -10,6 +11,8 @@ import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
+import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
+import { buildVaultInfo, scanVault } from './vault/index-store.js'
 
 export const name = 'research-desk'
 
@@ -52,8 +55,9 @@ function createHttpClient(): HttpClient {
   }
 }
 
-/** Markdown-backed library + paper services exposed to the RPC layer. */
-function createGateway(ctx: PluginContext, dataRoot: string) {
+/** Markdown-backed library + paper services + Obsidian vault exposed to the RPC layer. */
+function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
+  const dataRoot = config.dataRoot
   const store = new LibraryStore({ root: dataRoot })
   const http = createHttpClient()
   let llm: ReturnType<typeof createDshLlmPort> | undefined
@@ -74,7 +78,38 @@ function createGateway(ctx: PluginContext, dataRoot: string) {
   }
   const paper = createPaperService({ store, ...(llm === undefined ? {} : { llm }) })
 
+  // --- Obsidian vault (ADR-0007) -----------------------------------------
+  let vaultState = resolveVault({
+    dataRoot,
+    ...(config.vaultPath === undefined ? {} : { vaultPath: config.vaultPath }),
+  })
+  ensureVaultLayout(vaultState.vaultRoot)
+  diag('vault-resolved', { vaultRoot: vaultState.vaultRoot, source: vaultState.source })
+
+  const vaultInfo = () =>
+    buildVaultInfo({
+      vaultRoot: vaultState.vaultRoot,
+      source: vaultState.source,
+      candidates: vaultState.candidates,
+    })
+
   return {
+    vault: {
+      get: async () => vaultInfo(),
+      set: async (targetPath: string) => {
+        const target = path.resolve(targetPath)
+        const stat = await fs.stat(target).catch(() => undefined)
+        if (stat === undefined || !stat.isDirectory()) {
+          throw appError('ERR_VALIDATION', `vault 路径不是目录：${target}`)
+        }
+        writeSettings(dataRoot, { vaultPath: target })
+        vaultState = resolveVault({ dataRoot, vaultPath: target })
+        ensureVaultLayout(vaultState.vaultRoot)
+        diag('vault-set', { vaultRoot: vaultState.vaultRoot })
+        return vaultInfo()
+      },
+      scan: async () => scanVault(vaultState.vaultRoot),
+    },
     list: () => paper.list(),
     get: (id: string) => paper.get(id),
     importFile: async (pdfPath: string): Promise<LibraryImportResult> => {
@@ -141,10 +176,15 @@ function createGateway(ctx: PluginContext, dataRoot: string) {
  */
 export function apply(ctx: PluginContext, config: HostConfig = {}): void {
   const resolved = resolveHostConfig(config)
+  const gateway = createGateway(ctx, {
+    ...resolved,
+    ...(config.vaultPath === undefined ? {} : { vaultPath: config.vaultPath }),
+  })
   const handler = createRpcHandler({
     version: PLUGIN_VERSION,
     ...resolved,
-    library: createGateway(ctx, resolved.dataRoot),
+    library: gateway,
+    vault: gateway.vault,
   })
 
   const register = (

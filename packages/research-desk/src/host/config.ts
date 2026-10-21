@@ -6,11 +6,14 @@ import { DEFAULT_MODEL } from '../shared/version.js'
 export interface HostConfig {
   dataRoot?: string
   model?: string
+  /** Optional explicit Obsidian vault path; otherwise auto-detected (FR-OBS-01). */
+  vaultPath?: string
 }
 
 export interface ResolvedHostConfig {
   dataRoot: string
   model: string
+  vaultPath?: string
 }
 
 /** Default data root: <home>/Documents/ResearchDesk (configurable via row config). */
@@ -22,5 +25,8 @@ export function resolveHostConfig(config: HostConfig | undefined): ResolvedHostC
   return {
     dataRoot: config?.dataRoot?.trim() || defaultDataRoot(),
     model: config?.model?.trim() || DEFAULT_MODEL,
+    ...(config?.vaultPath?.trim() === undefined || config.vaultPath.trim() === ''
+      ? {}
+      : { vaultPath: config.vaultPath.trim() }),
   }
 }

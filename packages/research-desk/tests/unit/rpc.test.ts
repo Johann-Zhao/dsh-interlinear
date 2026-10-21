@@ -163,3 +163,50 @@ describe('host config', () => {
     expect(resolved.model).toBe('deepseek-flash')
   })
 })
+
+describe('vault endpoints', () => {
+  const vaultInfo = {
+    vaultRoot: 'D:/vault',
+    researchRoot: 'D:/vault/Research',
+    source: 'obsidian-open' as const,
+    candidates: [{ path: 'D:/vault', open: true }],
+    papers: [],
+  }
+  const vault = {
+    get: async () => vaultInfo,
+    set: async (value: string) => ({
+      ...vaultInfo,
+      vaultRoot: value,
+      source: 'config' as const,
+    }),
+    scan: async () => [],
+  }
+
+  it('returns the resolved vault info', async () => {
+    const result = await handler({ vault })('vault.get', {}, signal)
+    expect(result.ok).toBe(true)
+    if (result.ok) expect((result.value as typeof vaultInfo).vaultRoot).toBe('D:/vault')
+  })
+
+  it('switches the vault path and reports the new source', async () => {
+    const result = await handler({ vault })('vault.set', { path: 'E:/new-vault' }, signal)
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      const value = result.value as { vaultRoot: string; source: string }
+      expect(value.vaultRoot).toBe('E:/new-vault')
+      expect(value.source).toBe('config')
+    }
+  })
+
+  it('requires the path parameter', async () => {
+    const result = await handler({ vault })('vault.set', {}, signal)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.code).toBe('ERR_VALIDATION')
+  })
+
+  it('fails cleanly when the vault gateway is missing', async () => {
+    const result = await handler()('vault.get', {}, signal)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.code).toBe('ERR_NOT_FOUND')
+  })
+})

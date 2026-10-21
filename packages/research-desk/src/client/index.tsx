@@ -14,6 +14,7 @@ import {
   pageMarginRegions,
   placePanelInMargin,
 } from '../shared/selection.js'
+import type { VaultInfo } from '../shared/vault.js'
 
 const h = React.createElement
 
@@ -310,6 +311,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
   const [library, setLibrary] = React.useState<PaperSummary[]>([])
   const [libraryStatus, setLibraryStatus] = React.useState<string>('')
+  const [vault, setVault] = React.useState<VaultInfo | undefined>(undefined)
+  const [vaultPathInput, setVaultPathInput] = React.useState('')
+  const [vaultStatus, setVaultStatus] = React.useState('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
   const [readerStatus, setReaderStatus] = React.useState<string>('')
   const [citations, setCitations] = React.useState<CitationRow[]>([])
@@ -369,6 +373,37 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   React.useEffect(() => {
     void refreshLibrary()
   }, [refreshLibrary])
+
+  const refreshVault = React.useCallback(async () => {
+    try {
+      const info = await rpc<VaultInfo>('vault.get')
+      if (info !== undefined) setVault(info)
+    } catch (error) {
+      setVaultStatus(`读取 vault 失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [rpc])
+
+  React.useEffect(() => {
+    void refreshVault()
+  }, [refreshVault])
+
+  const saveVaultPath = React.useCallback(async () => {
+    const target = vaultPathInput.trim()
+    if (target.length === 0) return
+    setVaultStatus('正在切换 vault…')
+    try {
+      const info = await rpc<VaultInfo>('vault.set', { path: target })
+      if (info === undefined) {
+        setVaultStatus('切换失败：RPC 无响应')
+        return
+      }
+      setVault(info)
+      setVaultPathInput('')
+      setVaultStatus(`已切换到 ${info.vaultRoot}`)
+    } catch (error) {
+      setVaultStatus(`切换失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [rpc, vaultPathInput])
 
   const importPaper = React.useCallback(async () => {
     setLibraryStatus(t('library.importing'))
@@ -843,6 +878,121 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             bridge.status === 'error' ? bridge.message : '…',
           ),
     ),
+    hideLibrary
+      ? null
+      : h(
+          'section',
+          {
+            style: {
+              border: `1px solid ${colors.border}`,
+              borderRadius: 10,
+              padding: '16px 20px',
+              marginBottom: 24,
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 } },
+            h('h2', { style: { fontSize: 16, margin: 0 } }, 'Obsidian vault'),
+            h(
+              'span',
+              { style: { fontSize: 12, color: colors.muted } },
+              vault === undefined
+                ? '正在探测…'
+                : `来源：${vault.source} · 笔记 ${vault.papers.length} 篇`,
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void refreshVault()
+                },
+                style: {
+                  marginLeft: 'auto',
+                  padding: '2px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                },
+              },
+              '重新扫描',
+            ),
+          ),
+          vault === undefined
+            ? null
+            : h(
+                'div',
+                { style: { fontSize: 13, lineHeight: 1.8 } },
+                h('div', null, `库路径：${vault.vaultRoot}`),
+                h('div', { style: { color: colors.muted } }, `Research：${vault.researchRoot}`),
+                vault.papers.length === 0
+                  ? h(
+                      'div',
+                      { style: { color: colors.muted, marginTop: 4 } },
+                      '还没有笔记：导入论文或迁移旧库后会出现在这里。',
+                    )
+                  : h(
+                      'ul',
+                      { style: { margin: '6px 0 0', paddingLeft: 18 } },
+                      ...vault.papers.map((paper) =>
+                        h(
+                          'li',
+                          { key: paper.id },
+                          `${paper.title} · ${paper.year ?? 'n.d.'} · [${paper.tags.join(' / ') || '未分类'}] · ${paper.status} · 摘要 ${paper.summary}`,
+                        ),
+                      ),
+                    ),
+              ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, marginTop: 10 } },
+            h('input', {
+              type: 'text',
+              placeholder: '手动指定 vault 绝对路径（可留空用自动探测）',
+              value: vaultPathInput,
+              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                setVaultPathInput(event.target.value),
+              style: {
+                flex: 1,
+                padding: '5px 8px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'transparent',
+                color: colors.fg,
+                fontSize: 12,
+              },
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void saveVaultPath()
+                },
+                style: {
+                  padding: '5px 14px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: 'pointer',
+                },
+              },
+              '保存 vault 路径',
+            ),
+          ),
+          vaultStatus.length > 0
+            ? h(
+                'p',
+                { style: { margin: '8px 0 0', fontSize: 12, color: colors.muted } },
+                vaultStatus,
+              )
+            : null,
+        ),
     hideLibrary
       ? null
       : h(

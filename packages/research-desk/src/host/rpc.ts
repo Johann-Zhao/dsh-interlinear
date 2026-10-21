@@ -8,6 +8,7 @@ import {
   type RpcMethod,
   type SettingsSnapshot,
 } from '../shared/rpc.js'
+import type { VaultInfo, VaultPaperSummary } from '../shared/vault.js'
 import { diag } from './diagnostics.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
@@ -29,6 +30,13 @@ export interface LibraryGateway {
   lookup(input: { term: string; context?: string }): Promise<unknown>
 }
 
+/** Vault operations (Obsidian data layer) implemented in host/index.ts. */
+export interface VaultGateway {
+  get(): Promise<VaultInfo>
+  set(path: string): Promise<VaultInfo>
+  scan(): Promise<VaultPaperSummary[]>
+}
+
 /** Injectable Host dependencies: keeps this module free of DSH imports and unit-testable. */
 export interface HostDeps {
   version: string
@@ -36,6 +44,7 @@ export interface HostDeps {
   model: string
   now?: () => Date
   library?: LibraryGateway
+  vault?: VaultGateway
 }
 
 /** Sig of DSH `connection.rpc.handle` handlers. */
@@ -58,6 +67,13 @@ function requireLibrary(deps: HostDeps): LibraryGateway {
     throw appError('ERR_NOT_FOUND', '文献库尚未就绪')
   }
   return deps.library
+}
+
+function requireVault(deps: HostDeps): VaultGateway {
+  if (deps.vault === undefined) {
+    throw appError('ERR_NOT_FOUND', 'Obsidian vault 尚未就绪')
+  }
+  return deps.vault
 }
 
 function requireString(params: Record<string, unknown>, field: string): string {
@@ -170,6 +186,14 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             ),
           }
         }
+        case 'vault.get':
+          return { ok: true, value: await requireVault(deps).get() }
+        case 'vault.set': {
+          const path = requireString(params, 'path')
+          return { ok: true, value: await requireVault(deps).set(path) }
+        }
+        case 'vault.scan':
+          return { ok: true, value: await requireVault(deps).scan() }
         default:
           return toFailure(appError('ERR_INTERNAL', '未实现的端点'))
       }

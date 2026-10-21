@@ -1,5 +1,6 @@
 /** Channel + endpoint names and payload types shared by Host and Client. */
 import type { PaperRecord, PaperSummary } from './library.js'
+import type { VaultInfo, VaultPaperSummary } from './vault.js'
 
 export const RPC_CHANNEL = '/research-desk'
 
@@ -19,6 +20,9 @@ export const RPC_METHODS = [
   'note.get',
   'translate.selection',
   'lookup.term',
+  'vault.get',
+  'vault.set',
+  'vault.scan',
 ] as const
 
 export type RpcMethod = (typeof RPC_METHODS)[number]
@@ -49,6 +53,9 @@ export interface RpcResults {
   'library.list': PaperSummary[]
   'library.get': PaperRecord | null
   'library.import': LibraryImportResult
+  'vault.get': VaultInfo
+  'vault.set': VaultInfo
+  'vault.scan': VaultPaperSummary[]
 }
 
 export type RpcSuccess<T> = { ok: true; value: T }

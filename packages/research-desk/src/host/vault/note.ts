@@ -9,9 +9,9 @@
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
+import type { ReadingStatus, SummaryState } from '../../shared/vault.js'
 
-export type ReadingStatus = '待读' | '在读' | '已读'
-export type SummaryState = 'none' | 'ai' | 'edited'
+export type { ReadingStatus, SummaryState }
 
 export interface VaultNoteFrontmatter {
   schema: 2
