@@ -4,6 +4,7 @@ import type {
   ChatAnswer,
   ContextSummary,
   HighlightEntry,
+  StoredSummary,
   VaultInfo,
   VaultPaperSummary,
 } from './vault.js'
@@ -35,6 +36,9 @@ export const RPC_METHODS = [
   'highlight.remove',
   'context.prepare',
   'chat.ask',
+  'summary.get',
+  'summary.generate',
+  'summary.save',
 ] as const
 
 export type RpcMethod = (typeof RPC_METHODS)[number]
@@ -85,6 +89,9 @@ export interface RpcResults {
   'highlight.remove': HighlightEntry[]
   'context.prepare': ContextSummary
   'chat.ask': ChatAnswer
+  'summary.get': StoredSummary
+  'summary.generate': StoredSummary
+  'summary.save': StoredSummary
 }
 
 export type RpcSuccess<T> = { ok: true; value: T }

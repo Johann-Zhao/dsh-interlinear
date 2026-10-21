@@ -18,7 +18,9 @@ import { prepareContext, summarizeContext } from './vault/context.js'
 import { addHighlight, listHighlights, removeHighlight } from './vault/highlight.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
+import { publishImportedPaper } from './vault/publish.js'
 import { createVaultReader } from './vault/reader.js'
+import { generateSummary, readStoredSummary, writeStoredSummary } from './vault/summary.js'
 
 export const name = 'research-desk'
 
@@ -151,6 +153,20 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (result.status === 'duplicate') {
         return { status: 'duplicate', record: result.record, duplicateOf: result.duplicateOf }
       }
+      // Vault is the data layer: publish the note + PDF copy right after import.
+      try {
+        const published = publishImportedPaper(vaultState.vaultRoot, result.record, pdfPath)
+        diag('vault-publish', {
+          id: result.record.id,
+          created: published.created,
+          noteFile: published.noteFile,
+        })
+      } catch (error) {
+        diag('vault-publish-failed', {
+          id: result.record.id,
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
       return {
         status: 'created',
         record: result.record,
@@ -174,6 +190,16 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       for (const pdf of pdfs) {
         try {
           const result = await ingestPdfFile({ store, http }, { pdfPath: pdf })
+          if (result.status === 'created') {
+            try {
+              publishImportedPaper(vaultState.vaultRoot, result.record, pdf)
+            } catch (error) {
+              diag('vault-publish-failed', {
+                id: result.record.id,
+                message: error instanceof Error ? error.message : String(error),
+              })
+            }
+          }
           results.push({
             file: pdf,
             status: result.status,
@@ -245,6 +271,20 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         citations: answer.citations.length,
       })
       return answer
+    },
+    getSummary: async (id: string) => readStoredSummary(vaultState.vaultRoot, id),
+    generateSummary: async (id: string) => {
+      if (llm === undefined) {
+        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+      }
+      const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      const generated = await generateSummary(prepared.context, llm)
+      const stored = writeStoredSummary(vaultState.vaultRoot, id, generated.markdown, 'ai')
+      diag('summary-generated', { id, chars: generated.markdown.length })
+      return stored
+    },
+    saveSummary: async (id: string, markdown: string) => {
+      return writeStoredSummary(vaultState.vaultRoot, id, markdown, 'edited')
     },
     prefillFiveC: (id: string) => paper.prefillFiveC(id),
     saveNotes: (input: Record<string, unknown>) =>

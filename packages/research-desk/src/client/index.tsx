@@ -492,12 +492,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           : `已入库：${result.record.title} · ${labels} · ${result.pageCount ?? '?'} 页 · 解析 ${result.quality ?? '?'}`,
       )
       await refreshLibrary()
+      await refreshVault()
     } catch (error) {
       setLibraryStatus(
         `${t('library.importFailed')}：${error instanceof Error ? error.message : String(error)}`,
       )
     }
-  }, [pdfPath, refreshLibrary, rpc, t])
+  }, [pdfPath, refreshLibrary, refreshVault, rpc, t])
 
   /** Fit the PDF page to the available pane width (fallback: 1.15). */
   const computeScale = React.useCallback((pageWidth: number) => {
@@ -608,10 +609,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }`,
       )
       await refreshLibrary()
+      await refreshVault()
     } catch (error) {
       setLibraryStatus(`批量导入失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [pdfPath, refreshLibrary, rpc])
+  }, [pdfPath, refreshLibrary, refreshVault, rpc])
 
   const openPaper = React.useCallback(
     async (id: string) => {

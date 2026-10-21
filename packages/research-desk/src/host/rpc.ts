@@ -13,6 +13,7 @@ import type {
   ChatQuestion,
   ContextSummary,
   HighlightEntry,
+  StoredSummary,
   VaultInfo,
   VaultPaperSummary,
 } from '../shared/vault.js'
@@ -43,6 +44,9 @@ export interface LibraryGateway {
   removeHighlight(id: string, highlightId: string): Promise<HighlightEntry[]>
   prepareContext(id: string): Promise<ContextSummary>
   askPaper(id: string, question: ChatQuestion): Promise<ChatAnswer>
+  getSummary(id: string): Promise<StoredSummary>
+  generateSummary(id: string): Promise<StoredSummary>
+  saveSummary(id: string, markdown: string): Promise<StoredSummary>
 }
 
 /** Vault operations (Obsidian data layer) implemented in host/index.ts. */
@@ -297,6 +301,24 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               ...(quotePage === undefined ? {} : { quotePage }),
               ...(history === undefined || history.length === 0 ? {} : { history }),
             }),
+          }
+        }
+        case 'summary.get':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).getSummary(requireString(params, 'id')),
+          }
+        case 'summary.generate':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).generateSummary(requireString(params, 'id')),
+          }
+        case 'summary.save': {
+          const id = requireString(params, 'id')
+          const markdown = requireString(params, 'markdown')
+          return {
+            ok: true,
+            value: await requireLibrary(deps).saveSummary(id, markdown),
           }
         }
         default:

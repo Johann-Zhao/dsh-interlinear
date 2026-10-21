@@ -64,6 +64,9 @@ const gateway: LibraryGateway = {
     contextChars: 1000,
     keywords: [],
   }),
+  getSummary: async () => ({ markdown: '', state: 'none' }),
+  generateSummary: async () => ({ markdown: '**一句话**：x [p.1]', state: 'ai' }),
+  saveSummary: async (_id, markdown) => ({ markdown, state: 'edited' }),
 }
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {

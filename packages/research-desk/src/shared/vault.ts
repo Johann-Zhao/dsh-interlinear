@@ -84,3 +84,9 @@ export interface ChatAnswer {
   contextChars: number
   keywords: string[]
 }
+
+/** Summary stored in the note's `## 摘要` section. */
+export interface StoredSummary {
+  markdown: string
+  state: SummaryState
+}
