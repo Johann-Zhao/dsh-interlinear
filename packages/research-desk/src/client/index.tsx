@@ -1,4 +1,6 @@
 import * as React from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import type { ParsedPage } from '../shared/documents.js'
 import type { PaperSummary } from '../shared/library.js'
 import {
@@ -188,6 +190,35 @@ const colors = {
   accent: 'var(--dsw-alias-brand-primary, #1f6feb)',
 }
 
+/** Minimal Markdown styles for rendered AI answers (tables/code/lists). */
+const CHAT_MD_CSS = `
+.rd-chat-md > :first-child { margin-top: 0; }
+.rd-chat-md > :last-child { margin-bottom: 0; }
+.rd-chat-md p { margin: 0 0 8px; }
+.rd-chat-md ul, .rd-chat-md ol { margin: 0 0 8px; padding-left: 20px; }
+.rd-chat-md li { margin: 2px 0; }
+.rd-chat-md table { border-collapse: collapse; margin: 8px 0; font-size: 12px; }
+.rd-chat-md th, .rd-chat-md td { border: 1px solid rgba(127,127,127,0.35); padding: 4px 8px; text-align: left; }
+.rd-chat-md th { background: rgba(127,127,127,0.12); }
+.rd-chat-md code { background: rgba(127,127,127,0.14); padding: 1px 4px; border-radius: 3px; font-size: 12px; }
+.rd-chat-md pre { background: rgba(127,127,127,0.12); padding: 8px; border-radius: 6px; overflow-x: auto; }
+.rd-chat-md pre code { background: transparent; padding: 0; }
+.rd-chat-md blockquote { margin: 8px 0; padding-left: 10px; border-left: 3px solid rgba(127,127,127,0.4); color: inherit; opacity: 0.85; }
+.rd-chat-md h1, .rd-chat-md h2, .rd-chat-md h3 { font-size: 14px; margin: 10px 0 6px; }
+.rd-chat-md a { color: #1f6feb; }
+`
+
+let chatMdStyleInjected = false
+
+function ensureChatMarkdownStyle(): void {
+  if (chatMdStyleInjected || typeof document === 'undefined') return
+  chatMdStyleInjected = true
+  const style = document.createElement('style')
+  style.dataset.rdChatMd = '1'
+  style.textContent = CHAT_MD_CSS
+  document.head.appendChild(style)
+}
+
 /** Sidebar entry icon. The shell owns the button, tooltip and active state. */
 function DeskIcon(props: { size?: number; active?: boolean }): React.ReactElement {
   const size = props.size ?? 18
@@ -316,6 +347,9 @@ interface SelectionMenuState {
 
 function Workbench(props: WorkbenchProps): React.ReactElement {
   const t = props.t ?? ((key: string) => key)
+  React.useEffect(() => {
+    ensureChatMarkdownStyle()
+  }, [])
   const bridge = useBridge(props.connection, t)
   const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
   const [library, setLibrary] = React.useState<PaperSummary[]>([])
@@ -2424,22 +2458,29 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     : '问任何关于这篇论文的问题。回答会标注页码 [p.N]，点页码可跳回原文。',
                 )
               : null,
-            ...chatMessages.map((message, index) =>
-              h(
+            ...chatMessages.map((message, index) => {
+              const isAssistant = message.role === 'assistant'
+              return h(
                 'div',
                 {
                   key: `${index}-${message.role}`,
                   style: {
-                    alignSelf: message.role === 'user' ? 'flex-end' : 'flex-start',
+                    alignSelf: isAssistant ? 'flex-start' : 'flex-end',
                     maxWidth: '92%',
-                    whiteSpace: 'pre-wrap',
+                    whiteSpace: isAssistant ? 'normal' : 'pre-wrap',
                     lineHeight: 1.7,
                     padding: '8px 10px',
                     borderRadius: 10,
-                    background: message.role === 'user' ? 'rgba(0,90,255,0.10)' : '#f5f5f5',
+                    background: isAssistant ? '#f5f5f5' : 'rgba(0,90,255,0.10)',
                   },
                 },
-                message.content,
+                isAssistant
+                  ? h(
+                      'div',
+                      { className: 'rd-chat-md' },
+                      h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, message.content),
+                    )
+                  : message.content,
                 message.citations !== undefined && message.citations.length > 0
                   ? h(
                       'div',
@@ -2469,8 +2510,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       ),
                     )
                   : null,
-              ),
-            ),
+              )
+            }),
           ),
           quoteChip !== undefined
             ? h(
