@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError } from '../shared/errors.js'
@@ -13,11 +14,12 @@ import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
 import { askPaper } from './vault/chat.js'
-import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
+import { ensureVaultLayout, noteFilePath, resolveVault, writeSettings } from './vault/config.js'
 import { prepareContext, summarizeContext } from './vault/context.js'
 import { addHighlight, listHighlights, removeHighlight } from './vault/highlight.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
+import { parseNote, updateNoteFile } from './vault/note.js'
 import { publishImportedPaper } from './vault/publish.js'
 import { createVaultReader } from './vault/reader.js'
 import { generateSummary, readStoredSummary, writeStoredSummary } from './vault/summary.js'
@@ -285,6 +287,19 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     },
     saveSummary: async (id: string, markdown: string) => {
       return writeStoredSummary(vaultState.vaultRoot, id, markdown, 'edited')
+    },
+    getLastPage: async (id: string) => {
+      if (!vaultReader().has(id)) return null
+      const note = parseNote(readFileSync(noteFilePath(vaultState.vaultRoot, id), 'utf8'))
+      const value = note.frontmatter['last_page']
+      return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null
+    },
+    setLastPage: async (id: string, page: number) => {
+      if (!vaultReader().has(id)) return page
+      updateNoteFile(noteFilePath(vaultState.vaultRoot, id), {
+        frontmatter: { last_page: page },
+      })
+      return page
     },
     prefillFiveC: (id: string) => paper.prefillFiveC(id),
     saveNotes: (input: Record<string, unknown>) =>

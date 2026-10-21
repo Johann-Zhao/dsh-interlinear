@@ -22,6 +22,8 @@ export const RPC_METHODS = [
   'paper.open',
   'paper.page',
   'paper.pdfChunk',
+  'paper.lastPage.get',
+  'paper.lastPage.set',
   'fivec.prefill',
   'note.save',
   'note.get',
@@ -92,6 +94,8 @@ export interface RpcResults {
   'summary.get': StoredSummary
   'summary.generate': StoredSummary
   'summary.save': StoredSummary
+  'paper.lastPage.get': number | null
+  'paper.lastPage.set': number
 }
 
 export type RpcSuccess<T> = { ok: true; value: T }

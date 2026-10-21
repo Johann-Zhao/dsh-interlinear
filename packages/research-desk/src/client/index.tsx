@@ -399,6 +399,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
   const readerPaneRef = React.useRef<HTMLDivElement | null>(null)
   const readerSectionRef = React.useRef<HTMLElement | null>(null)
+  /** Page to resume at when the note remembers `last_page`. */
+  const resumePageRef = React.useRef<number | null>(null)
   const [readerPaneWidth, setReaderPaneWidth] = React.useState(0)
   const pageLayoutRef = React.useRef<{ regions: MarginRegion[] } | undefined>(undefined)
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
@@ -694,6 +696,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         setOpened(result)
         setCurrentPage(result.page.page)
+        try {
+          const last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
+          resumePageRef.current = last ?? null
+        } catch {
+          resumePageRef.current = null
+        }
         setLibraryStatus(`正在读取 PDF 字节（${Math.round(result.pdfSize / 1024)} KB）…`)
         const bytes = await loadPdfBytes(result.record.id, result.pdfSize)
         pushDebug(`PDF 字节读取完成：${bytes.length}`)
@@ -779,6 +787,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         })
         pageLayoutRef.current = { regions: pageMarginRegions(page, scale) }
         setCurrentPage(pageNumber)
+        void rpc('paper.lastPage.set', { id: opened.record.id, page: pageNumber }).catch(
+          () => undefined,
+        )
         setPopover(undefined)
         paintPageHighlights(overlay, page, highlightQuote === undefined ? [] : [highlightQuote])
         setReaderStatus(
@@ -792,6 +803,17 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     },
     [opened, paintPageHighlights, rpc],
   )
+
+  // Resume the last read page once the paper is opened (note `last_page`).
+  React.useEffect(() => {
+    if (opened === undefined) return
+    const target = resumePageRef.current
+    if (target === null || target === undefined) return
+    resumePageRef.current = null
+    if (target > 1 && target <= opened.pageCount && target !== opened.page.page) {
+      void renderPageAt(target)
+    }
+  }, [opened, renderPageAt])
 
   const jumpToCitation = React.useCallback(
     (row: CitationRow) => {

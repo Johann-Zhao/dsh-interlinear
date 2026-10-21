@@ -47,6 +47,8 @@ export interface LibraryGateway {
   getSummary(id: string): Promise<StoredSummary>
   generateSummary(id: string): Promise<StoredSummary>
   saveSummary(id: string, markdown: string): Promise<StoredSummary>
+  getLastPage(id: string): Promise<number | null>
+  setLastPage(id: string, page: number): Promise<number>
 }
 
 /** Vault operations (Obsidian data layer) implemented in host/index.ts. */
@@ -302,6 +304,19 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               ...(history === undefined || history.length === 0 ? {} : { history }),
             }),
           }
+        }
+        case 'paper.lastPage.get':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).getLastPage(requireString(params, 'id')),
+          }
+        case 'paper.lastPage.set': {
+          const id = requireString(params, 'id')
+          const page = params.page
+          if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
+            throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
+          }
+          return { ok: true, value: await requireLibrary(deps).setLastPage(id, page) }
         }
         case 'summary.get':
           return {
