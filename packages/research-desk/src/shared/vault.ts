@@ -90,3 +90,27 @@ export interface StoredSummary {
   markdown: string
   state: SummaryState
 }
+
+/** Streaming chat: `chat.start` returns a job after warming the context. */
+export interface ChatJob {
+  jobId: string
+}
+
+export interface ChatJobStatus {
+  /** Answer text collected so far (grows while streaming). */
+  text: string
+  done: boolean
+  answer?: ChatAnswer
+  error?: string
+}
+
+/** Note metadata the user can edit (T4.3). */
+export interface NoteMeta {
+  id: string
+  tags: string[]
+  status: ReadingStatus
+  title: string
+  authors: string[]
+  year?: number
+  venue?: string
+}

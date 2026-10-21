@@ -1,9 +1,16 @@
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
-import type { ChatQuestion } from '../shared/vault.js'
+import type {
+  ChatAnswer,
+  ChatJobStatus,
+  ChatQuestion,
+  NoteMeta,
+  ReadingStatus,
+} from '../shared/vault.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from './config.js'
 import { configureDiagnostics, diag } from './diagnostics.js'
@@ -13,7 +20,7 @@ import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
-import { askPaper } from './vault/chat.js'
+import { askPaper, buildChatPrompt, finalizeChatAnswer } from './vault/chat.js'
 import { ensureVaultLayout, noteFilePath, resolveVault, writeSettings } from './vault/config.js'
 import { prepareContext, summarizeContext } from './vault/context.js'
 import { addHighlight, listHighlights, removeHighlight } from './vault/highlight.js'
@@ -71,9 +78,11 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const store = new LibraryStore({ root: dataRoot })
   const http = createHttpClient()
   let llm: ReturnType<typeof createDshLlmPort> | undefined
+  let llmService: DshLlmService | undefined
   try {
     const service = ctx.get('llm') as DshLlmService | undefined
     if (service !== undefined) {
+      llmService = service
       llm = createDshLlmPort({
         llm: service,
         provider: 'deepseek-account',
@@ -116,6 +125,33 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       candidates: vaultState.candidates,
     })
   const vaultReader = () => createVaultReader(vaultState.vaultRoot)
+
+  // Streaming chat jobs (polled by the client; removed once finished).
+  const chatJobs = new Map<
+    string,
+    { text: string; done: boolean; answer?: ChatAnswer; error?: string }
+  >()
+
+  const readNoteMeta = (id: string): NoteMeta => {
+    const file = noteFilePath(vaultState.vaultRoot, id)
+    const parsed = parseNote(readFileSync(file, 'utf8'))
+    const fm = parsed.frontmatter
+    const status = fm['status']
+    const tags = Array.isArray(fm['tags'])
+      ? fm['tags'].filter((tag): tag is string => typeof tag === 'string')
+      : []
+    return {
+      id,
+      title: typeof fm['title'] === 'string' ? fm['title'] : id,
+      authors: Array.isArray(fm['authors'])
+        ? fm['authors'].filter((item): item is string => typeof item === 'string')
+        : [],
+      tags,
+      status: status === '在读' || status === '已读' ? status : '待读',
+      ...(typeof fm['year'] === 'number' ? { year: fm['year'] } : {}),
+      ...(typeof fm['venue'] === 'string' ? { venue: fm['venue'] } : {}),
+    }
+  }
 
   return {
     vault: {
@@ -273,6 +309,84 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         citations: answer.citations.length,
       })
       return answer
+    },
+    startChat: async (id: string, question: ChatQuestion) => {
+      if (llmService === undefined) {
+        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+      }
+      const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      const prompt = buildChatPrompt(prepared.context, question)
+      const jobId = randomUUID()
+      const job: { text: string; done: boolean; answer?: ChatAnswer; error?: string } = {
+        text: '',
+        done: false,
+      }
+      chatJobs.set(jobId, job)
+      void (async () => {
+        try {
+          const stream = llmService?.stream({
+            provider: 'deepseek-account',
+            model: 'deepseek-flash',
+            messages: [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }],
+            system: prompt.system,
+            temperature: 0.3,
+          })
+          if (stream === undefined) throw new Error('llm.stream 不可用')
+          let text = ''
+          for await (const chunk of stream) {
+            if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+              text += chunk.text
+              job.text = text
+              continue
+            }
+            if (chunk.type === 'finish') {
+              const reason = chunk.reason as
+                | { kind?: string; failure?: { message?: string } }
+                | undefined
+              if (reason?.kind === 'error' || reason?.kind === 'aborted') {
+                throw new Error(`模型调用失败：${reason.failure?.message ?? reason.kind}`)
+              }
+            }
+          }
+          job.answer = finalizeChatAnswer(prepared.context, text)
+          diag('chat-stream-done', {
+            id,
+            chars: text.length,
+            citations: job.answer.citations.length,
+          })
+        } catch (error) {
+          job.error = error instanceof Error ? error.message : String(error)
+          diag('chat-stream-error', { id, message: job.error })
+        } finally {
+          job.done = true
+        }
+      })()
+      return { jobId }
+    },
+    pollChat: async (jobId: string) => {
+      const job = chatJobs.get(jobId)
+      if (job === undefined) throw appError('ERR_NOT_FOUND', '问答任务不存在或已结束')
+      const status: ChatJobStatus = {
+        text: job.text,
+        done: job.done,
+        ...(job.answer === undefined ? {} : { answer: job.answer }),
+        ...(job.error === undefined ? {} : { error: job.error }),
+      }
+      if (job.done) chatJobs.delete(jobId)
+      return status
+    },
+    getNoteMeta: async (id: string) => readNoteMeta(id),
+    setNoteMeta: async (id: string, patch: { tags?: string[]; status?: ReadingStatus }) => {
+      const file = noteFilePath(vaultState.vaultRoot, id)
+      if (!vaultReader().has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
+      const tags = patch.tags === undefined ? undefined : patch.tags.slice(0, 5)
+      updateNoteFile(file, {
+        frontmatter: {
+          ...(tags === undefined ? {} : { tags }),
+          ...(patch.status === undefined ? {} : { status: patch.status }),
+        },
+      })
+      return readNoteMeta(id)
     },
     getSummary: async (id: string) => readStoredSummary(vaultState.vaultRoot, id),
     generateSummary: async (id: string) => {

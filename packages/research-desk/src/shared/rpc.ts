@@ -2,8 +2,11 @@
 import type { PaperRecord, PaperSummary } from './library.js'
 import type {
   ChatAnswer,
+  ChatJob,
+  ChatJobStatus,
   ContextSummary,
   HighlightEntry,
+  NoteMeta,
   StoredSummary,
   VaultInfo,
   VaultPaperSummary,
@@ -38,9 +41,13 @@ export const RPC_METHODS = [
   'highlight.remove',
   'context.prepare',
   'chat.ask',
+  'chat.start',
+  'chat.poll',
   'summary.get',
   'summary.generate',
   'summary.save',
+  'note.meta.get',
+  'note.meta.set',
 ] as const
 
 export type RpcMethod = (typeof RPC_METHODS)[number]
@@ -91,9 +98,13 @@ export interface RpcResults {
   'highlight.remove': HighlightEntry[]
   'context.prepare': ContextSummary
   'chat.ask': ChatAnswer
+  'chat.start': ChatJob
+  'chat.poll': ChatJobStatus
   'summary.get': StoredSummary
   'summary.generate': StoredSummary
   'summary.save': StoredSummary
+  'note.meta.get': NoteMeta
+  'note.meta.set': NoteMeta
   'paper.lastPage.get': number | null
   'paper.lastPage.set': number
 }

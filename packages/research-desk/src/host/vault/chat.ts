@@ -81,6 +81,46 @@ export interface AskPaperDeps {
   llm: LlmTextPort
 }
 
+/** Validate + decorate a model answer with real page citations. */
+export function finalizeChatAnswer(context: PaperContext, answer: string): ChatAnswer {
+  const citations = parsePageCitations(answer, context.pageCount).map((page) => ({
+    page,
+    label: `第 ${page} 页`,
+  }))
+  return {
+    answer: answer.trim(),
+    citations,
+    contextChars: buildContextText(context).length,
+    keywords: context.keywords,
+  }
+}
+
+/** Stream text deltas into a single answer (used by the polling chat job). */
+export async function collectStreamAnswer(
+  stream: AsyncIterable<Record<string, unknown>>,
+  context: PaperContext,
+): Promise<ChatAnswer> {
+  let text = ''
+  for await (const chunk of stream) {
+    const type = chunk.type
+    if (type === 'text-delta' && typeof chunk.text === 'string') {
+      text += chunk.text
+      continue
+    }
+    if (type === 'finish') {
+      const reason = chunk.reason as { kind?: string; failure?: { message?: string } } | undefined
+      if (reason?.kind === 'error' || reason?.kind === 'aborted') {
+        throw appError(
+          'ERR_MODEL_TIMEOUT',
+          `模型调用失败：${reason.failure?.message ?? reason.kind}`,
+        )
+      }
+    }
+  }
+  if (text.trim().length === 0) throw appError('ERR_MODEL_RESPONSE_INVALID', '模型返回为空')
+  return finalizeChatAnswer(context, text)
+}
+
 export async function askPaper(
   context: PaperContext,
   question: ChatQuestion,
@@ -94,14 +134,5 @@ export async function askPaper(
     { system: prompt.system, user: prompt.user, temperature: 0.3 },
     undefined,
   )
-  const citations = parsePageCitations(answer, context.pageCount).map((page) => ({
-    page,
-    label: `第 ${page} 页`,
-  }))
-  return {
-    answer: answer.trim(),
-    citations,
-    contextChars: buildContextText(context).length,
-    keywords: context.keywords,
-  }
+  return finalizeChatAnswer(context, answer)
 }

@@ -67,6 +67,22 @@ const gateway: LibraryGateway = {
   getSummary: async () => ({ markdown: '', state: 'none' }),
   generateSummary: async () => ({ markdown: '**一句话**：x [p.1]', state: 'ai' }),
   saveSummary: async (_id, markdown) => ({ markdown, state: 'edited' }),
+  startChat: async () => ({ jobId: 'job-1' }),
+  pollChat: async () => ({ text: '答案 [p.1]', done: true }),
+  getNoteMeta: async (id) => ({
+    id,
+    title: 'X',
+    authors: [],
+    tags: ['t'],
+    status: '待读',
+  }),
+  setNoteMeta: async (id, patch) => ({
+    id,
+    title: 'X',
+    authors: [],
+    tags: patch.tags ?? [],
+    status: patch.status ?? '待读',
+  }),
   getLastPage: async () => null,
   setLastPage: async (_id, page) => page,
 }

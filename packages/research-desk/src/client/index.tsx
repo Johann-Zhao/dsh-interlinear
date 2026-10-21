@@ -16,8 +16,10 @@ import {
 } from '../shared/selection.js'
 import type {
   ChatAnswer,
+  ChatJobStatus,
   ContextSummary,
   HighlightEntry,
+  NoteMeta,
   StoredSummary,
   VaultInfo,
 } from '../shared/vault.js'
@@ -385,6 +387,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [summaryDraft, setSummaryDraft] = React.useState('')
   const [summaryStatus, setSummaryStatus] = React.useState('')
 
+  // --- Note metadata (T4.3: tags + reading status) -----------------------
+  const [noteMeta, setNoteMeta] = React.useState<NoteMeta | undefined>(undefined)
+  const [tagsInput, setTagsInput] = React.useState('')
+  const [metaStatus, setMetaStatus] = React.useState('')
+
   const [fiveCMeta, setFiveCMeta] = React.useState<
     | {
         category: string
@@ -576,6 +583,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const generateSummaryForPaper = React.useCallback(async () => {
     if (opened === undefined) return
+    if (
+      summary?.state === 'edited' &&
+      !window.confirm('当前摘要是你手动编辑过的（summary: edited），重新生成会覆盖，继续？')
+    ) {
+      return
+    }
     setSummaryPending(true)
     setSummaryStatus('正在生成摘要（约 10–20 秒）…')
     try {
@@ -593,7 +606,48 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     } finally {
       setSummaryPending(false)
     }
-  }, [opened, pushDebug, rpc])
+  }, [opened, pushDebug, rpc, summary?.state])
+
+  /** Load editable note metadata (tags / reading status). */
+  const refreshNoteMeta = React.useCallback(
+    async (paperId: string): Promise<void> => {
+      try {
+        const meta = await rpc<NoteMeta>('note.meta.get', { id: paperId })
+        if (meta !== undefined) {
+          setNoteMeta(meta)
+          setTagsInput(meta.tags.join(', '))
+        }
+      } catch (error) {
+        setMetaStatus(`读取元数据失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    [rpc],
+  )
+
+  const saveNoteMeta = React.useCallback(async () => {
+    if (opened === undefined || noteMeta === undefined) return
+    const tags = tagsInput
+      .split(/[,，]/)
+      .map((tag) => tag.trim())
+      .filter((tag) => tag.length > 0)
+      .slice(0, 5)
+    setMetaStatus('正在保存…')
+    try {
+      const meta = await rpc<NoteMeta>('note.meta.set', {
+        id: opened.record.id,
+        tags,
+        status: noteMeta.status,
+      })
+      if (meta !== undefined) {
+        setNoteMeta(meta)
+        setTagsInput(meta.tags.join(', '))
+        setMetaStatus('已写入笔记（frontmatter tags/status）')
+        await refreshVault()
+      }
+    } catch (error) {
+      setMetaStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [noteMeta, opened, refreshVault, rpc, tagsInput])
 
   const saveSummaryEdit = React.useCallback(async () => {
     if (opened === undefined) return
@@ -737,6 +791,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setContextSummary(undefined)
         void prepareChatContext(result.record.id)
         void refreshSummary(result.record.id)
+        void refreshNoteMeta(result.record.id)
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
         pushDebug('打开完成')
@@ -1066,35 +1121,61 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     const quote = quoteChip
     const displayContent =
       quote === undefined ? question : `引用 p.${quote.page}：${quote.text}\n\n${question}`
-    setChatMessages((current) => [...current, { role: 'user', content: displayContent }])
+    const assistantIndex = chatMessages.length + 1
+    setChatMessages((current) => [
+      ...current,
+      { role: 'user', content: displayContent },
+      { role: 'assistant', content: '' },
+    ])
     setChatInput('')
     setQuoteChip(undefined)
     setChatPending(true)
     setChatStatus('助教思考中…')
+    const updateAssistant = (patch: { content: string; citations?: ChatAnswer['citations'] }) => {
+      setChatMessages((current) =>
+        current.map((message, index) =>
+          index === assistantIndex ? { role: 'assistant', ...patch } : message,
+        ),
+      )
+    }
     try {
       const history = chatMessages.slice(-6).map((message) => ({
         role: message.role,
         content: message.content,
       }))
-      const answer = await rpc<ChatAnswer>('chat.ask', {
+      const job = await rpc<{ jobId: string }>('chat.start', {
         id: opened.record.id,
         question,
         ...(quote === undefined ? {} : { quoteText: quote.text, quotePage: quote.page }),
         ...(history.length === 0 ? {} : { history }),
       })
-      if (answer !== undefined) {
-        setChatMessages((current) => [
-          ...current,
-          { role: 'assistant', content: answer.answer, citations: answer.citations },
-        ])
-        setChatStatus(
-          `回答完成 · 引用 ${answer.citations.length} 处 · 上下文 ${answer.contextChars} 字符`,
-        )
-        pushDebug(`chat.ask ok：${answer.citations.length} cites`)
+      if (job === undefined) throw new Error('无法创建问答任务')
+      let streamed = ''
+      for (let attempt = 0; attempt < 900; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        const status = await rpc<ChatJobStatus>('chat.poll', { jobId: job.jobId })
+        if (status === undefined) break
+        if (status.text !== streamed) {
+          streamed = status.text
+          updateAssistant({ content: streamed })
+          setChatStatus(`正在生成…（${streamed.length} 字符）`)
+        }
+        if (!status.done) continue
+        if (status.error !== undefined) {
+          updateAssistant({ content: `出错了：${status.error}` })
+          setChatStatus(status.error)
+        } else if (status.answer !== undefined) {
+          updateAssistant({ content: status.answer.answer, citations: status.answer.citations })
+          setChatStatus(
+            `回答完成 · 引用 ${status.answer.citations.length} 处 · 上下文 ${status.answer.contextChars} 字符`,
+          )
+          pushDebug(`chat.stream ok：${status.answer.citations.length} cites`)
+        }
+        break
       }
     } catch (error) {
       const message = `提问失败：${error instanceof Error ? error.message : String(error)}`
-      setChatMessages((current) => [...current, { role: 'assistant', content: message }])
+      updateAssistant({ content: message })
       setChatStatus(message)
       pushDebug(message)
     } finally {
@@ -2012,6 +2093,80 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     ),
                 summaryStatus.length > 0
                   ? h('div', { style: { marginTop: 4, color: colors.muted } }, summaryStatus)
+                  : null,
+              )
+            : null,
+          noteMeta !== undefined
+            ? h(
+                'div',
+                {
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    marginBottom: 8,
+                    fontSize: 12,
+                    flexWrap: 'wrap',
+                  },
+                },
+                h('span', { style: { color: colors.muted } }, '标签'),
+                h('input', {
+                  value: tagsInput,
+                  onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                    setTagsInput(event.target.value),
+                  placeholder: '逗号分隔，最多 5 个',
+                  style: {
+                    flex: '0 1 320px',
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    border: `1px solid ${colors.border}`,
+                    fontSize: 12,
+                  },
+                }),
+                h('span', { style: { color: colors.muted } }, '状态'),
+                h(
+                  'select',
+                  {
+                    value: noteMeta.status,
+                    onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
+                      setNoteMeta({
+                        ...noteMeta,
+                        status: event.target.value as NoteMeta['status'],
+                      }),
+                    style: {
+                      padding: '3px 6px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      fontSize: 12,
+                      background: 'transparent',
+                      color: colors.fg,
+                    },
+                  },
+                  ...(['待读', '在读', '已读'] as const).map((status) =>
+                    h('option', { key: status, value: status }, status),
+                  ),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      void saveNoteMeta()
+                    },
+                    style: {
+                      padding: '3px 10px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.fg,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  '保存元数据',
+                ),
+                metaStatus.length > 0
+                  ? h('span', { style: { color: colors.muted } }, metaStatus)
                   : null,
               )
             : null,

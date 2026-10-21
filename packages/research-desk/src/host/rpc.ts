@@ -10,9 +10,12 @@ import {
 } from '../shared/rpc.js'
 import type {
   ChatAnswer,
+  ChatJob,
+  ChatJobStatus,
   ChatQuestion,
   ContextSummary,
   HighlightEntry,
+  NoteMeta,
   StoredSummary,
   VaultInfo,
   VaultPaperSummary,
@@ -44,9 +47,16 @@ export interface LibraryGateway {
   removeHighlight(id: string, highlightId: string): Promise<HighlightEntry[]>
   prepareContext(id: string): Promise<ContextSummary>
   askPaper(id: string, question: ChatQuestion): Promise<ChatAnswer>
+  startChat(id: string, question: ChatQuestion): Promise<ChatJob>
+  pollChat(jobId: string): Promise<ChatJobStatus>
   getSummary(id: string): Promise<StoredSummary>
   generateSummary(id: string): Promise<StoredSummary>
   saveSummary(id: string, markdown: string): Promise<StoredSummary>
+  getNoteMeta(id: string): Promise<NoteMeta>
+  setNoteMeta(
+    id: string,
+    patch: { tags?: string[]; status?: NoteMeta['status'] },
+  ): Promise<NoteMeta>
   getLastPage(id: string): Promise<number | null>
   setLastPage(id: string, page: number): Promise<number>
 }
@@ -317,6 +327,41 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
           }
           return { ok: true, value: await requireLibrary(deps).setLastPage(id, page) }
+        }
+        case 'chat.start': {
+          const id = requireString(params, 'id')
+          const question = requireString(params, 'question')
+          return {
+            ok: true,
+            value: await requireLibrary(deps).startChat(id, { question }),
+          }
+        }
+        case 'chat.poll':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).pollChat(requireString(params, 'jobId')),
+          }
+        case 'note.meta.get':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).getNoteMeta(requireString(params, 'id')),
+          }
+        case 'note.meta.set': {
+          const id = requireString(params, 'id')
+          const tags = Array.isArray(params.tags)
+            ? (params.tags as unknown[]).filter((tag): tag is string => typeof tag === 'string')
+            : undefined
+          const status = params.status
+          if (status !== undefined && status !== '待读' && status !== '在读' && status !== '已读') {
+            throw appError('ERR_VALIDATION', 'status 只能是 待读/在读/已读')
+          }
+          return {
+            ok: true,
+            value: await requireLibrary(deps).setNoteMeta(id, {
+              ...(tags === undefined ? {} : { tags }),
+              ...(status === undefined ? {} : { status }),
+            }),
+          }
         }
         case 'summary.get':
           return {
