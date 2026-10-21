@@ -36,16 +36,16 @@
 
 ## 2. M1 vault 数据层（FR-OBS-01/02/03/04/05）
 
-| 任务 | 内容 | 工时 | 验收 |
-|---|---|---|---|
-| T1.1 | vault 配置：默认路径、设置持久化、目录校验与初始化 | 3h | 重启后仍指向该目录 |
-| T1.2 | 笔记模板渲染：frontmatter + 摘要/高亮/AI 摘录空区块 | 3h | 新建笔记在 Obsidian 正常渲染 |
-| T1.3 | 写回器：只改约定区块、mtime 比对、幂等 | 4h | 手工加段落不被覆盖；写 3 次一致 |
-| T1.4 | 索引与库列表重建（扫 `Papers/*/`，读 frontmatter，缓存 `.research-desk/index.json`） | 3h | 删缓存重启列表完整 |
-| T1.5 | 旧库迁移（`Documents/ResearchDesk` → vault，保留旧区块） | 2h | 6 篇旧笔记迁移成功清单 |
-| T1.6 | PDF 外置与丢失重定位 | 2h | 移动 PDF 后可重新指定 |
+| 任务 | 内容 | 工时 | 验收 | 状态 |
+|---|---|---|---|---|
+| T1.1 | vault 配置：默认路径、设置持久化、目录校验与初始化 | 3h | 重启后仍指向该目录 | ✅ 完成（真机探测到 `<vault-path>`） |
+| T1.2 | 笔记模板渲染：frontmatter + 摘要/高亮/AI 摘录空区块 | 3h | 新建笔记在 Obsidian 正常渲染 | ✅ 完成（单测 + 迁移真机） |
+| T1.3 | 写回器：只改约定区块、mtime 比对、幂等 | 4h | 手工加段落不被覆盖；写 3 次一致 | ✅ 完成（单测覆盖幂等/保留用户内容） |
+| T1.4 | 索引与库列表重建（扫 `Papers/*/`，读 frontmatter，缓存 `.research-desk/index.json`） | 3h | 删缓存重启列表完整 | ✅ 完成（vault.scan + 页面 vault 卡片） |
+| T1.5 | 旧库迁移（`Documents/ResearchDesk` → vault，保留旧区块） | 2h | 6 篇旧笔记迁移成功清单 | ✅ 完成（真机：新增 6、跳过 0、失败 0） |
+| T1.6 | PDF 外置与丢失重定位 | 2h | 移动 PDF 后可重新指定 | ⏭ 待做 |
 
-**门禁**：Obsidian 打开 vault，6 篇笔记可读、frontmatter 正确、工具写回不破坏人工内容。
+**门禁**：Obsidian 打开 vault，6 篇笔记可读、frontmatter 正确、工具写回不破坏人工内容。（已达成：6 篇笔记 + 6 个 PDF 落在 `Research/Papers/`）
 
 ## 3. M2 阅读与高亮（FR-READ-*、FR-HL-*）
 

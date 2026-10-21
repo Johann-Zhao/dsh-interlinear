@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+### Added（M1 vault 数据层首版，2026-10-21）
+- **vault 自动探测**：读 `%APPDATA%/obsidian/obsidian.json` 找当前打开的库；真机定位到 `<vault-path>`；支持手动改路径并持久化到 `<dataRoot>/settings.json`
+- **Research/ 命名空间**：插件只写 `<vault>/Research/`（Papers + `.research-desk` 缓存），不碰用户其他笔记
+- **笔记契约 v2**：frontmatter（schema 2 / tags / status / summary / pdf_path…）+ `## 摘要`、`## 高亮`、`## AI 摘录` 三个工具区块
+- **幂等写回器**：只替换约定区块、保留用户自由内容、原子写、mtime 冲突自动重读
+- **vault 扫描与库列表重建**：扫 `Research/Papers/*` 读 frontmatter；RPC `vault.get/set/scan/migrate`；页面新增 Obsidian vault 卡片（路径/来源/笔记数/更换路径/迁移按钮）
+- **旧库迁移**：`Documents/ResearchDesk` → vault，保留旧笔记正文到 `## 旧笔记（迁移）`，状态映射（unread→待读、pass1_done→在读、internalized→已读），幂等跳过已迁移；真机迁移 **6 篇（新增 6、跳过 0、失败 0）**，6 个 PDF 一并复制
+- 测试 135 → **156 通过**（vault 配置/模板/写回/扫描/迁移）
+
+## [Unreleased]
+
 ### Changed（计划 v2.1：交互与 vault 位置细化，2026-10-20）
 - **vault 决策**：不再新建 `Documents/ResearchVault`；自动探测 Obsidian 当前打开的库（`%APPDATA%/obsidian/obsidian.json` 的 `open` 项）。本机探测到 `<vault-path>`（已有 22 篇笔记），插件只写 `<vault>/Research/` 命名空间；探测失败回退 `Documents\Obsidian Vault`，可手动改
 - **选区交互定稿**：普通阅读选中文本浮条只有「高亮 / 翻译」两个动作；「问 AI」为独立常驻按钮；对话面板打开时选中文本自动作为「引用 p.X：原文」chip 进入输入框（不自动发送）；先选中再点「问 AI」自动带入引用
