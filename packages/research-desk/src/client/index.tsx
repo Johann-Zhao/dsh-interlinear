@@ -14,7 +14,13 @@ import {
   pageMarginRegions,
   placePanelInMargin,
 } from '../shared/selection.js'
-import type { ChatAnswer, ContextSummary, HighlightEntry, VaultInfo } from '../shared/vault.js'
+import type {
+  ChatAnswer,
+  ContextSummary,
+  HighlightEntry,
+  StoredSummary,
+  VaultInfo,
+} from '../shared/vault.js'
 
 const h = React.createElement
 
@@ -372,6 +378,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [])
 
+  // --- AI summary (M4) ---------------------------------------------------
+  const [summary, setSummary] = React.useState<StoredSummary | undefined>(undefined)
+  const [summaryPending, setSummaryPending] = React.useState(false)
+  const [summaryEditing, setSummaryEditing] = React.useState(false)
+  const [summaryDraft, setSummaryDraft] = React.useState('')
+  const [summaryStatus, setSummaryStatus] = React.useState('')
+
   const [fiveCMeta, setFiveCMeta] = React.useState<
     | {
         category: string
@@ -546,6 +559,57 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [rpc],
   )
 
+  /** Load the stored summary (note `## 摘要`) into state. */
+  const refreshSummary = React.useCallback(
+    async (paperId: string): Promise<void> => {
+      try {
+        const stored = await rpc<StoredSummary>('summary.get', { id: paperId })
+        if (stored !== undefined) setSummary(stored)
+      } catch (error) {
+        setSummaryStatus(`读取摘要失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    [rpc],
+  )
+
+  const generateSummaryForPaper = React.useCallback(async () => {
+    if (opened === undefined) return
+    setSummaryPending(true)
+    setSummaryStatus('正在生成摘要（约 10–20 秒）…')
+    try {
+      const stored = await rpc<StoredSummary>('summary.generate', { id: opened.record.id })
+      if (stored !== undefined) {
+        setSummary(stored)
+        setSummaryEditing(false)
+        setSummaryStatus(`摘要已生成并写入笔记（${stored.markdown.length} 字符）`)
+        pushDebug('summary.generate ok')
+      }
+    } catch (error) {
+      const message = `生成摘要失败：${error instanceof Error ? error.message : String(error)}`
+      setSummaryStatus(message)
+      pushDebug(message)
+    } finally {
+      setSummaryPending(false)
+    }
+  }, [opened, pushDebug, rpc])
+
+  const saveSummaryEdit = React.useCallback(async () => {
+    if (opened === undefined) return
+    try {
+      const stored = await rpc<StoredSummary>('summary.save', {
+        id: opened.record.id,
+        markdown: summaryDraft,
+      })
+      if (stored !== undefined) {
+        setSummary(stored)
+        setSummaryEditing(false)
+        setSummaryStatus('已保存你的修改（summary: edited）')
+      }
+    } catch (error) {
+      setSummaryStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [opened, rpc, summaryDraft])
+
   /** Preheat the whole-paper context so the first question is instant. */
   const prepareChatContext = React.useCallback(
     async (paperId: string): Promise<void> => {
@@ -664,6 +728,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setQuoteChip(undefined)
         setContextSummary(undefined)
         void prepareChatContext(result.record.id)
+        void refreshSummary(result.record.id)
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
         pushDebug('打开完成')
@@ -1602,6 +1667,27 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               '问 AI',
             ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void generateSummaryForPaper()
+                },
+                disabled: summaryPending,
+                style: {
+                  padding: '3px 12px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: summaryPending ? 'default' : 'pointer',
+                  fontSize: 12,
+                  opacity: summaryPending ? 0.6 : 1,
+                },
+              },
+              summaryPending ? '摘要生成中…' : '生成摘要',
+            ),
           ),
           h(
             'div',
@@ -1772,6 +1858,141 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             ),
             h('span', { style: { fontSize: 12, color: colors.muted } }, '选中文字 → 高亮 / 翻译'),
           ),
+          summary !== undefined && (summary.markdown.length > 0 || summaryStatus.length > 0)
+            ? h(
+                'div',
+                {
+                  style: {
+                    marginBottom: 10,
+                    padding: '8px 12px',
+                    border: `1px solid ${colors.border}`,
+                    borderRadius: 8,
+                    background: 'rgba(255,214,0,0.06)',
+                    fontSize: 12,
+                  },
+                },
+                h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 } },
+                  h('span', { style: { fontWeight: 600 } }, '摘要'),
+                  h(
+                    'span',
+                    { style: { color: colors.muted } },
+                    `状态：${summary.state}${summary.state === 'ai' ? '（AI 草稿）' : ''}`,
+                  ),
+                  h('span', { style: { flex: 1 } }),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => {
+                        setSummaryDraft(summary.markdown)
+                        setSummaryEditing((value) => !value)
+                      },
+                      style: {
+                        padding: '2px 10px',
+                        borderRadius: 6,
+                        border: `1px solid ${colors.border}`,
+                        background: 'transparent',
+                        color: colors.fg,
+                        cursor: 'pointer',
+                        fontSize: 12,
+                      },
+                    },
+                    summaryEditing ? '取消编辑' : '编辑',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => {
+                        void generateSummaryForPaper()
+                      },
+                      disabled: summaryPending,
+                      style: {
+                        padding: '2px 10px',
+                        borderRadius: 6,
+                        border: `1px solid ${colors.border}`,
+                        background: 'transparent',
+                        color: colors.fg,
+                        cursor: summaryPending ? 'default' : 'pointer',
+                        fontSize: 12,
+                        opacity: summaryPending ? 0.6 : 1,
+                      },
+                    },
+                    summaryPending ? '生成中…' : '重新生成',
+                  ),
+                ),
+                summaryEditing
+                  ? h(
+                      'div',
+                      null,
+                      h('textarea', {
+                        value: summaryDraft,
+                        onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) =>
+                          setSummaryDraft(event.target.value),
+                        rows: 10,
+                        style: {
+                          width: '100%',
+                          boxSizing: 'border-box',
+                          fontFamily: 'inherit',
+                          fontSize: 12,
+                          padding: 8,
+                          borderRadius: 6,
+                          border: `1px solid ${colors.border}`,
+                        },
+                      }),
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: 8, marginTop: 6 } },
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            onClick: () => {
+                              void saveSummaryEdit()
+                            },
+                            style: {
+                              padding: '2px 12px',
+                              borderRadius: 6,
+                              border: 'none',
+                              background: colors.accent,
+                              color: '#fff',
+                              cursor: 'pointer',
+                              fontSize: 12,
+                            },
+                          },
+                          '保存到笔记',
+                        ),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            onClick: () => setSummaryEditing(false),
+                            style: {
+                              padding: '2px 10px',
+                              borderRadius: 6,
+                              border: `1px solid ${colors.border}`,
+                              background: 'transparent',
+                              color: colors.muted,
+                              cursor: 'pointer',
+                              fontSize: 12,
+                            },
+                          },
+                          '取消',
+                        ),
+                      ),
+                    )
+                  : h(
+                      'div',
+                      { style: { whiteSpace: 'pre-wrap', lineHeight: 1.8 } },
+                      summary.markdown,
+                    ),
+                summaryStatus.length > 0
+                  ? h('div', { style: { marginTop: 4, color: colors.muted } }, summaryStatus)
+                  : null,
+              )
+            : null,
           highlights.length > 0 || highlightStatus.length > 0
             ? h(
                 'div',
