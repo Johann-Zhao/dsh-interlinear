@@ -14,7 +14,7 @@ import {
   pageMarginRegions,
   placePanelInMargin,
 } from '../shared/selection.js'
-import type { HighlightEntry, VaultInfo } from '../shared/vault.js'
+import type { ChatAnswer, ContextSummary, HighlightEntry, VaultInfo } from '../shared/vault.js'
 
 const h = React.createElement
 
@@ -351,6 +351,23 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [highlightStatus, setHighlightStatus] = React.useState('')
   const [showHighlights, setShowHighlights] = React.useState(true)
   const highlightsRef = React.useRef<HighlightEntry[]>([])
+
+  // --- AI chat panel (FR-CHAT-02..05) -----------------------------------
+  const [chatOpen, setChatOpen] = React.useState(false)
+  const [chatPending, setChatPending] = React.useState(false)
+  const [chatInput, setChatInput] = React.useState('')
+  const [chatStatus, setChatStatus] = React.useState('')
+  const [contextSummary, setContextSummary] = React.useState<ContextSummary | undefined>(undefined)
+  const [quoteChip, setQuoteChip] = React.useState<{ text: string; page: number } | undefined>(
+    undefined,
+  )
+  const [chatMessages, setChatMessages] = React.useState<
+    Array<{
+      role: 'user' | 'assistant'
+      content: string
+      citations?: Array<{ page: number; label: string }>
+    }>
+  >([])
   const [globalError, setGlobalError] = React.useState('')
   const [debugLog, setDebugLog] = React.useState<string[]>([])
 
@@ -536,6 +553,28 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [rpc],
   )
 
+  /** Preheat the whole-paper context so the first question is instant. */
+  const prepareChatContext = React.useCallback(
+    async (paperId: string): Promise<void> => {
+      setChatStatus('正在预读全文…')
+      try {
+        const summary = await rpc<ContextSummary>('context.prepare', { id: paperId })
+        if (summary !== undefined) {
+          setContextSummary(summary)
+          setChatStatus(
+            `已读入全文 ${summary.pageCount} 页 · ${Math.round(summary.chars / 1000)}k 字符 · 缓存${summary.cached ? '命中' : '新建'}`,
+          )
+          pushDebug(`context.prepare ok：${summary.pageCount} 页`)
+        }
+      } catch (error) {
+        const message = `预读失败：${error instanceof Error ? error.message : String(error)}`
+        setChatStatus(message)
+        pushDebug(message)
+      }
+    },
+    [pushDebug, rpc],
+  )
+
   const loadPdfBytes = React.useCallback(
     async (id: string, size: number): Promise<Uint8Array> => {
       const chunkSize = 512 * 1024
@@ -627,6 +666,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         const saved = await refreshHighlights(result.record.id)
         paintPageHighlights(overlay, result.page)
         setHighlightStatus(saved.length > 0 ? `已恢复 ${saved.length} 条高亮` : '')
+        setChatMessages([])
+        setQuoteChip(undefined)
+        setContextSummary(undefined)
+        void prepareChatContext(result.record.id)
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
         pushDebug('打开完成')
@@ -641,7 +684,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pushDebug(message)
       }
     },
-    [loadPdfBytes, paintPageHighlights, pushDebug, refreshHighlights, rpc],
+    [loadPdfBytes, paintPageHighlights, prepareChatContext, pushDebug, refreshHighlights, rpc],
   )
 
   const renderPageAt = React.useCallback(
@@ -908,11 +951,68 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const showSelectionMenu = React.useCallback(
     (text: string, rect: DOMRect) => {
+      // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
+      if (chatOpen) {
+        setQuoteChip({ text: text.trim().slice(0, 400), page: currentPage })
+        setSelectionMenu(undefined)
+        return
+      }
       const place = selectionMenuPlacement(rect)
       setSelectionMenu({ text, page: currentPage, rect, left: place.left, top: place.top })
     },
-    [currentPage],
+    [chatOpen, currentPage],
   )
+
+  const openChatPanel = React.useCallback(() => {
+    setChatOpen(true)
+    if (opened === undefined) return
+    if (contextSummary === undefined || contextSummary.id !== opened.record.id) {
+      void prepareChatContext(opened.record.id)
+    }
+  }, [contextSummary, opened, prepareChatContext])
+
+  const sendChatQuestion = React.useCallback(async () => {
+    if (opened === undefined) return
+    const question = chatInput.trim()
+    if (question.length === 0 || chatPending) return
+    const quote = quoteChip
+    const displayContent =
+      quote === undefined ? question : `引用 p.${quote.page}：${quote.text}\n\n${question}`
+    setChatMessages((current) => [...current, { role: 'user', content: displayContent }])
+    setChatInput('')
+    setQuoteChip(undefined)
+    setChatPending(true)
+    setChatStatus('助教思考中…')
+    try {
+      const history = chatMessages.slice(-6).map((message) => ({
+        role: message.role,
+        content: message.content,
+      }))
+      const answer = await rpc<ChatAnswer>('chat.ask', {
+        id: opened.record.id,
+        question,
+        ...(quote === undefined ? {} : { quoteText: quote.text, quotePage: quote.page }),
+        ...(history.length === 0 ? {} : { history }),
+      })
+      if (answer !== undefined) {
+        setChatMessages((current) => [
+          ...current,
+          { role: 'assistant', content: answer.answer, citations: answer.citations },
+        ])
+        setChatStatus(
+          `回答完成 · 引用 ${answer.citations.length} 处 · 上下文 ${answer.contextChars} 字符`,
+        )
+        pushDebug(`chat.ask ok：${answer.citations.length} cites`)
+      }
+    } catch (error) {
+      const message = `提问失败：${error instanceof Error ? error.message : String(error)}`
+      setChatMessages((current) => [...current, { role: 'assistant', content: message }])
+      setChatStatus(message)
+      pushDebug(message)
+    } finally {
+      setChatPending(false)
+    }
+  }, [chatInput, chatMessages, chatPending, opened, pushDebug, quoteChip, rpc])
 
   const selectionTranslate = React.useCallback(() => {
     if (selectionMenu === undefined) return
@@ -1483,6 +1583,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               focusReading ? '退出专注' : '专注阅读',
             ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: openChatPanel,
+                style: {
+                  padding: '3px 12px',
+                  borderRadius: 6,
+                  border: 'none',
+                  background: chatOpen ? colors.accent : colors.fg,
+                  color: '#fff',
+                  cursor: 'pointer',
+                  fontSize: 12,
+                  fontWeight: 600,
+                },
+              },
+              '问 AI',
+            ),
           ),
           h(
             'div',
@@ -1810,6 +1928,243 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   h('div', { style: { whiteSpace: 'pre-wrap', paddingRight: 12 } }, popover.body),
                 )
               : null,
+          ),
+        )
+      : null,
+    chatOpen && opened !== undefined
+      ? h(
+          'div',
+          {
+            'data-rd-chat': '1',
+            style: {
+              position: 'fixed',
+              right: 16,
+              top: 72,
+              bottom: 16,
+              width: 400,
+              zIndex: 65,
+              display: 'flex',
+              flexDirection: 'column',
+              background: '#fff',
+              border: `1px solid ${colors.border}`,
+              borderRadius: 12,
+              boxShadow: '0 10px 30px rgba(0,0,0,0.18)',
+              overflow: 'hidden',
+              fontSize: 13,
+            },
+          },
+          h(
+            'div',
+            {
+              style: {
+                padding: '10px 12px',
+                borderBottom: `1px solid ${colors.border}`,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+              },
+            },
+            h(
+              'div',
+              { style: { flex: 1, minWidth: 0 } },
+              h(
+                'div',
+                {
+                  style: {
+                    fontWeight: 600,
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                  },
+                },
+                opened.record.title,
+              ),
+              h(
+                'div',
+                { style: { fontSize: 11, color: colors.muted, marginTop: 2 } },
+                chatStatus.length > 0 ? chatStatus : '打开论文后自动预读全文',
+              ),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => setChatOpen(false),
+                style: {
+                  border: 'none',
+                  background: 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                  fontSize: 15,
+                  padding: 2,
+                },
+              },
+              '×',
+            ),
+          ),
+          h(
+            'div',
+            {
+              style: {
+                flex: 1,
+                overflowY: 'auto',
+                padding: '10px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              },
+            },
+            chatMessages.length === 0
+              ? h(
+                  'div',
+                  { style: { color: colors.muted, lineHeight: 1.8 } },
+                  contextSummary === undefined
+                    ? '正在预读全文…'
+                    : '问任何关于这篇论文的问题。回答会标注页码 [p.N]，点页码可跳回原文。',
+                )
+              : null,
+            ...chatMessages.map((message, index) =>
+              h(
+                'div',
+                {
+                  key: `${index}-${message.role}`,
+                  style: {
+                    alignSelf: message.role === 'user' ? 'flex-end' : 'flex-start',
+                    maxWidth: '92%',
+                    whiteSpace: 'pre-wrap',
+                    lineHeight: 1.7,
+                    padding: '8px 10px',
+                    borderRadius: 10,
+                    background: message.role === 'user' ? 'rgba(0,90,255,0.10)' : '#f5f5f5',
+                  },
+                },
+                message.content,
+                message.citations !== undefined && message.citations.length > 0
+                  ? h(
+                      'div',
+                      { style: { marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                      ...message.citations.map((citation) =>
+                        h(
+                          'button',
+                          {
+                            key: citation.page,
+                            type: 'button',
+                            onClick: () => {
+                              void renderPageAt(citation.page)
+                            },
+                            title: '跳到该页',
+                            style: {
+                              padding: '1px 8px',
+                              borderRadius: 5,
+                              border: `1px solid ${colors.border}`,
+                              background: 'transparent',
+                              color: colors.accent,
+                              cursor: 'pointer',
+                              fontSize: 11,
+                            },
+                          },
+                          citation.label,
+                        ),
+                      ),
+                    )
+                  : null,
+              ),
+            ),
+          ),
+          quoteChip !== undefined
+            ? h(
+                'div',
+                {
+                  style: {
+                    padding: '6px 12px',
+                    borderTop: `1px solid ${colors.border}`,
+                    display: 'flex',
+                    gap: 8,
+                    alignItems: 'flex-start',
+                  },
+                },
+                h(
+                  'div',
+                  {
+                    style: {
+                      flex: 1,
+                      fontSize: 11,
+                      color: colors.muted,
+                      whiteSpace: 'pre-wrap',
+                    },
+                  },
+                  `引用 p.${quoteChip.page}：${quoteChip.text.slice(0, 160)}`,
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => setQuoteChip(undefined),
+                    style: {
+                      border: 'none',
+                      background: 'transparent',
+                      color: colors.muted,
+                      cursor: 'pointer',
+                      fontSize: 13,
+                    },
+                  },
+                  '×',
+                ),
+              )
+            : null,
+          h(
+            'div',
+            {
+              style: {
+                padding: '8px 12px',
+                borderTop: `1px solid ${colors.border}`,
+                display: 'flex',
+                gap: 8,
+                alignItems: 'flex-end',
+              },
+            },
+            h('textarea', {
+              value: chatInput,
+              onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) =>
+                setChatInput(event.target.value),
+              onKeyDown: (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  void sendChatQuestion()
+                }
+              },
+              placeholder: chatPending ? '等待回答…' : '问点什么，例如：这篇论文解决什么问题？',
+              rows: 2,
+              style: {
+                flex: 1,
+                resize: 'none',
+                fontFamily: 'inherit',
+                fontSize: 13,
+                padding: 6,
+                borderRadius: 8,
+                border: `1px solid ${colors.border}`,
+              },
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void sendChatQuestion()
+                },
+                disabled: chatPending,
+                style: {
+                  padding: '6px 14px',
+                  borderRadius: 8,
+                  border: 'none',
+                  background: colors.accent,
+                  color: '#fff',
+                  cursor: chatPending ? 'default' : 'pointer',
+                  opacity: chatPending ? 0.6 : 1,
+                },
+              },
+              chatPending ? '…' : '发送',
+            ),
           ),
         )
       : null,
