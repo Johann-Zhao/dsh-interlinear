@@ -447,6 +447,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [currentPage, setCurrentPage] = React.useState(1)
+  /** Reader zoom multiplier on top of the fit-to-width scale. */
+  const zoomRef = React.useRef(1)
+  const [zoomLabel, setZoomLabel] = React.useState(100)
   const [focusReading, setFocusReading] = React.useState(false)
   const [pdfPath, setPdfPath] = React.useState(
     '<local-path>',
@@ -556,11 +559,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [pdfPath, refreshLibrary, refreshVault, rpc, t])
 
-  /** Fit the PDF page to the available pane width (fallback: 1.15). */
+  /** Fit the PDF page to the available pane width, then apply the zoom factor. */
   const computeScale = React.useCallback((pageWidth: number) => {
     const width = readerPaneRef.current?.clientWidth ?? 0
-    if (width < 240) return 1.15
-    return Math.max(0.5, Math.min(2.4, (width - 4) / pageWidth))
+    const base = width < 240 ? 1.15 : Math.max(0.5, Math.min(2.4, (width - 4) / pageWidth))
+    return Math.max(0.25, Math.min(5, base * zoomRef.current))
   }, [])
 
   /**
@@ -903,6 +906,17 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       void renderPageAt(target)
     }
   }, [opened, renderPageAt])
+
+  /** Zoom in/out on top of fit-to-width and re-render the current page. */
+  const applyZoom = React.useCallback(
+    (next: number) => {
+      const zoom = Math.max(0.5, Math.min(3, Math.round(next * 4) / 4))
+      zoomRef.current = zoom
+      setZoomLabel(Math.round(zoom * 100))
+      if (opened !== undefined) void renderPageAt(currentPage)
+    },
+    [currentPage, opened, renderPageAt],
+  )
 
   const jumpToCitation = React.useCallback(
     (row: CitationRow) => {
@@ -1992,6 +2006,63 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 },
               },
               '下一页 ▶',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => applyZoom(zoomRef.current - 0.25),
+                title: '缩小',
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: 'pointer',
+                },
+              },
+              '−',
+            ),
+            h(
+              'span',
+              { style: { fontSize: 12, color: colors.muted, minWidth: 40 } },
+              `${zoomLabel}%`,
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => applyZoom(zoomRef.current + 0.25),
+                title: '放大',
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: 'pointer',
+                },
+              },
+              '+',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => applyZoom(1),
+                title: '适配宽度',
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                },
+              },
+              '适配',
             ),
             h('span', { style: { fontSize: 12, color: colors.muted } }, '选中文字 → 高亮 / 翻译'),
           ),
