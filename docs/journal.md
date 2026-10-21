@@ -109,6 +109,13 @@
 - 备注：中文论文 /Rotate 180 页面的矩形仍需按页面旋转处理（TextLayer 已处理文字旋转，高亮矩形来自 Range，应也已正确；后续验证）
 - 清理：测试在 `2024-zhu-cloud-edge.md` 留下的 4 条示例高亮已清空
 
+## 2026-10-21（高亮锚定修复 + 开源方案盘点）
+- 用户反馈：选中的是右栏 `two-dimensional`，高亮却画到左栏同名词。根因：恢复时只按文本做**首次出现**搜索，同页重复短语必然错位
+- 修复（`0dc8326`）：高亮写入笔记时附带字符区间 `<!-- span: a-b -->`（TextLayer 偏移，选区时直接取得）；渲染优先按区间定位，quote 仅作旧数据/模型引用兜底；同一 quote+page 但不同区间视为两条不同高亮
+- 兼容处理：旧高亮无区间仍按 quote 兜底；已从 `2020-hu-data-driven.md` 删除用户误标的 `two-dimensiona` 条目（保留另一条），提示用户重新划一次即可精确
+- 新增 `docs/10-开源方案对照.md`：盘点现有功能可用的开源方案（pdf.js PDFViewer/FindController、remark、react-markdown、tesseract.js、pdf-lib、citation-js 等）与 P0/P1/P2 采纳顺序
+- 教训：PowerShell 的 Get-Content/Set-Content 往返又毁了一次含中文的 client/index.tsx（MEMORY 里早有记录）——**必须用 edit 工具改源码**，已用 git 恢复并重做
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：
