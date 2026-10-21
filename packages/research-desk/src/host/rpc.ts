@@ -8,7 +8,7 @@ import {
   type RpcMethod,
   type SettingsSnapshot,
 } from '../shared/rpc.js'
-import type { VaultInfo, VaultPaperSummary } from '../shared/vault.js'
+import type { HighlightEntry, VaultInfo, VaultPaperSummary } from '../shared/vault.js'
 import { diag } from './diagnostics.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
@@ -28,6 +28,9 @@ export interface LibraryGateway {
   getNotes(id: string): Promise<unknown>
   translate(input: { text: string; context?: string }): Promise<unknown>
   lookup(input: { term: string; context?: string }): Promise<unknown>
+  highlights(id: string): Promise<HighlightEntry[]>
+  addHighlight(id: string, input: { quote: string; page: number }): Promise<HighlightEntry[]>
+  removeHighlight(id: string, highlightId: string): Promise<HighlightEntry[]>
 }
 
 /** Vault operations (Obsidian data layer) implemented in host/index.ts. */
@@ -208,6 +211,28 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return { ok: true, value: await requireVault(deps).scan() }
         case 'vault.migrate':
           return { ok: true, value: await requireVault(deps).migrate() }
+        case 'highlight.list':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).highlights(requireString(params, 'id')),
+          }
+        case 'highlight.add': {
+          const id = requireString(params, 'id')
+          const quote = requireString(params, 'quote')
+          const page = params.page
+          if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
+            throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
+          }
+          return { ok: true, value: await requireLibrary(deps).addHighlight(id, { quote, page }) }
+        }
+        case 'highlight.remove': {
+          const id = requireString(params, 'id')
+          const highlightId = requireString(params, 'highlightId')
+          return {
+            ok: true,
+            value: await requireLibrary(deps).removeHighlight(id, highlightId),
+          }
+        }
         default:
           return toFailure(appError('ERR_INTERNAL', '未实现的端点'))
       }

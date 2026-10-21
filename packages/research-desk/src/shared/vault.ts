@@ -4,6 +4,15 @@ export type VaultSource = 'config' | 'setting' | 'obsidian-open' | 'obsidian-fir
 export type ReadingStatus = '待读' | '在读' | '已读'
 export type SummaryState = 'none' | 'ai' | 'edited'
 
+/** One highlight entry stored in the note's `## 高亮` section. */
+export interface HighlightEntry {
+  /** Block id, e.g. `hl-01`. */
+  id: string
+  quote: string
+  page: number
+  note?: string
+}
+
 export interface ObsidianVaultEntry {
   path: string
   open: boolean

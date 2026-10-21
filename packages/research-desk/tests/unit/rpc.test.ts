@@ -47,6 +47,9 @@ const gateway: LibraryGateway = {
     chunks: 1,
   }),
   lookup: async () => undefined,
+  highlights: async () => [],
+  addHighlight: async (id, input) => [{ id: 'hl-01', quote: input.quote, page: input.page }],
+  removeHighlight: async () => [],
 }
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {

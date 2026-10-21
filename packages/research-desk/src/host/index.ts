@@ -12,8 +12,10 @@ import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
 import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
+import { addHighlight, listHighlights, removeHighlight } from './vault/highlight.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
+import { createVaultReader } from './vault/reader.js'
 
 export const name = 'research-desk'
 
@@ -80,12 +82,25 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const paper = createPaperService({ store, ...(llm === undefined ? {} : { llm }) })
 
   // --- Obsidian vault (ADR-0007) -----------------------------------------
-  let vaultState = resolveVault({
-    dataRoot,
-    ...(config.vaultPath === undefined ? {} : { vaultPath: config.vaultPath }),
-  })
-  ensureVaultLayout(vaultState.vaultRoot)
-  diag('vault-resolved', { vaultRoot: vaultState.vaultRoot, source: vaultState.source })
+  // Initialisation must never stop the plugin from registering RPC: a broken
+  // vault path degrades to a fallback directory inside dataRoot.
+  let vaultState: ReturnType<typeof resolveVault>
+  try {
+    vaultState = resolveVault({
+      dataRoot,
+      ...(config.vaultPath === undefined ? {} : { vaultPath: config.vaultPath }),
+    })
+    ensureVaultLayout(vaultState.vaultRoot)
+    diag('vault-resolved', { vaultRoot: vaultState.vaultRoot, source: vaultState.source })
+  } catch (error) {
+    const fallback = path.join(dataRoot, 'VaultFallback')
+    ensureVaultLayout(fallback)
+    vaultState = { vaultRoot: fallback, source: 'fallback', candidates: [] }
+    diag('vault-init-failed', {
+      message: error instanceof Error ? error.message : String(error),
+      fallback,
+    })
+  }
 
   const vaultInfo = () =>
     buildVaultInfo({
@@ -93,6 +108,7 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       source: vaultState.source,
       candidates: vaultState.candidates,
     })
+  const vaultReader = () => createVaultReader(vaultState.vaultRoot)
 
   return {
     vault: {
@@ -103,10 +119,11 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         if (stat === undefined || !stat.isDirectory()) {
           throw appError('ERR_VALIDATION', `vault 路径不是目录：${target}`)
         }
+        // Validate the layout first: never persist a path we cannot write to.
+        ensureVaultLayout(target)
         writeSettings(dataRoot, { vaultPath: target })
-        vaultState = resolveVault({ dataRoot, vaultPath: target })
-        ensureVaultLayout(vaultState.vaultRoot)
-        diag('vault-set', { vaultRoot: vaultState.vaultRoot })
+        vaultState = { vaultRoot: target, source: 'setting', candidates: vaultState.candidates }
+        diag('vault-set', { vaultRoot: target })
         return vaultInfo()
       },
       scan: async () => scanVault(vaultState.vaultRoot),
@@ -172,9 +189,34 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     },
     updateMeta: (id: string, patch: Record<string, unknown>) =>
       paper.updateMeta(id, patch as Parameters<typeof paper.updateMeta>[1]),
-    open: (id: string) => paper.open(id),
-    openPage: (id: string, pageNumber: number) => paper.page(id, pageNumber),
-    pdfChunk: (id: string, offset: number, length: number) => paper.pdfChunk(id, offset, length),
+    open: async (id: string) => {
+      const reader = vaultReader()
+      return reader.has(id) ? reader.open(id) : paper.open(id)
+    },
+    openPage: async (id: string, pageNumber: number) => {
+      const reader = vaultReader()
+      return reader.has(id) ? reader.page(id, pageNumber) : paper.page(id, pageNumber)
+    },
+    pdfChunk: async (id: string, offset: number, length: number) => {
+      const reader = vaultReader()
+      return reader.has(id)
+        ? reader.pdfChunk(id, offset, length)
+        : paper.pdfChunk(id, offset, length)
+    },
+    highlights: async (id: string) => {
+      if (!vaultReader().has(id)) return []
+      return listHighlights(vaultState.vaultRoot, id)
+    },
+    addHighlight: async (id: string, input: { quote: string; page: number }) => {
+      if (!vaultReader().has(id)) {
+        throw appError('ERR_NOT_FOUND', `只有 vault 中的论文支持高亮：${id}`)
+      }
+      return addHighlight(vaultState.vaultRoot, id, input)
+    },
+    removeHighlight: async (id: string, highlightId: string) => {
+      if (!vaultReader().has(id)) return []
+      return removeHighlight(vaultState.vaultRoot, id, highlightId)
+    },
     prefillFiveC: (id: string) => paper.prefillFiveC(id),
     saveNotes: (input: Record<string, unknown>) =>
       paper.saveNotes(input as unknown as Parameters<typeof paper.saveNotes>[0]),

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+﻿import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -62,7 +62,7 @@ describe('host plugin registration', () => {
 
   it('registers the RPC channel and answers ping', async () => {
     const ctx = createFakeContext({ withConnection: true })
-    apply(ctx, { dataRoot: root })
+    apply(ctx, { dataRoot: root, vaultPath: path.join(root, 'vault') })
     expect(ctx.handlers.has('/research-desk')).toBe(true)
 
     const handler = ctx.handlers.get('/research-desk')
@@ -78,7 +78,7 @@ describe('host plugin registration', () => {
 
   it('serves an empty library list for a fresh data root', async () => {
     const ctx = createFakeContext({ withConnection: true })
-    apply(ctx, { dataRoot: root })
+    apply(ctx, { dataRoot: root, vaultPath: path.join(root, 'vault') })
     const result = await ctx.handlers.get('/research-desk')?.(
       'library.list',
       {},
@@ -90,13 +90,13 @@ describe('host plugin registration', () => {
 
   it('does not throw when the connection service is unavailable', () => {
     const ctx = createFakeContext({ withConnection: false })
-    expect(() => apply(ctx, { dataRoot: root })).not.toThrow()
+    expect(() => apply(ctx, { dataRoot: root, vaultPath: path.join(root, 'vault') })).not.toThrow()
     expect(ctx.handlers.size).toBe(0)
   })
 
   it('disposes the RPC channel when the effect is torn down', async () => {
     const ctx = createFakeContext({ withConnection: true })
-    apply(ctx, { dataRoot: root })
+    apply(ctx, { dataRoot: root, vaultPath: path.join(root, 'vault') })
     // The fake context returns no disposer to us; plugin teardown is exercised by Cordis in production.
     expect(ctx.handlers.size).toBe(1)
     expect(ctx.disposed()).toBe(0)
