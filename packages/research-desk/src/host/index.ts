@@ -2,6 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
+import type { ChatQuestion } from '../shared/vault.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from './config.js'
 import { configureDiagnostics, diag } from './diagnostics.js'
@@ -11,7 +12,9 @@ import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
+import { askPaper } from './vault/chat.js'
 import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
+import { prepareContext, summarizeContext } from './vault/context.js'
 import { addHighlight, listHighlights, removeHighlight } from './vault/highlight.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
@@ -216,6 +219,29 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     removeHighlight: async (id: string, highlightId: string) => {
       if (!vaultReader().has(id)) return []
       return removeHighlight(vaultState.vaultRoot, id, highlightId)
+    },
+    prepareContext: async (id: string) => {
+      const result = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      diag('context-prepared', {
+        id,
+        pageCount: result.context.pageCount,
+        chars: result.context.chars,
+        cached: result.cached,
+      })
+      return summarizeContext(result.context, result.cached)
+    },
+    askPaper: async (id: string, question: ChatQuestion) => {
+      if (llm === undefined) {
+        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+      }
+      const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      const answer = await askPaper(prepared.context, question, { llm })
+      diag('chat-answered', {
+        id,
+        chars: answer.contextChars,
+        citations: answer.citations.length,
+      })
+      return answer
     },
     prefillFiveC: (id: string) => paper.prefillFiveC(id),
     saveNotes: (input: Record<string, unknown>) =>

@@ -8,7 +8,14 @@ import {
   type RpcMethod,
   type SettingsSnapshot,
 } from '../shared/rpc.js'
-import type { HighlightEntry, VaultInfo, VaultPaperSummary } from '../shared/vault.js'
+import type {
+  ChatAnswer,
+  ChatQuestion,
+  ContextSummary,
+  HighlightEntry,
+  VaultInfo,
+  VaultPaperSummary,
+} from '../shared/vault.js'
 import { diag } from './diagnostics.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
@@ -31,6 +38,8 @@ export interface LibraryGateway {
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(id: string, input: { quote: string; page: number }): Promise<HighlightEntry[]>
   removeHighlight(id: string, highlightId: string): Promise<HighlightEntry[]>
+  prepareContext(id: string): Promise<ContextSummary>
+  askPaper(id: string, question: ChatQuestion): Promise<ChatAnswer>
 }
 
 /** Vault operations (Obsidian data layer) implemented in host/index.ts. */
@@ -231,6 +240,44 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return {
             ok: true,
             value: await requireLibrary(deps).removeHighlight(id, highlightId),
+          }
+        }
+        case 'context.prepare':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).prepareContext(requireString(params, 'id')),
+          }
+        case 'chat.ask': {
+          const id = requireString(params, 'id')
+          const question = requireString(params, 'question')
+          const quoteText =
+            typeof params.quoteText === 'string' && params.quoteText.trim().length > 0
+              ? params.quoteText
+              : undefined
+          const quotePage =
+            typeof params.quotePage === 'number' && Number.isInteger(params.quotePage)
+              ? params.quotePage
+              : undefined
+          const history = Array.isArray(params.history)
+            ? (params.history as unknown[])
+                .filter(
+                  (turn): turn is { role: 'user' | 'assistant'; content: string } =>
+                    typeof turn === 'object' &&
+                    turn !== null &&
+                    ((turn as { role?: unknown }).role === 'user' ||
+                      (turn as { role?: unknown }).role === 'assistant') &&
+                    typeof (turn as { content?: unknown }).content === 'string',
+                )
+                .slice(-6)
+            : undefined
+          return {
+            ok: true,
+            value: await requireLibrary(deps).askPaper(id, {
+              question,
+              ...(quoteText === undefined ? {} : { quoteText }),
+              ...(quotePage === undefined ? {} : { quotePage }),
+              ...(history === undefined || history.length === 0 ? {} : { history }),
+            }),
           }
         }
         default:

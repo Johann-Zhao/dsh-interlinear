@@ -50,6 +50,20 @@ const gateway: LibraryGateway = {
   highlights: async () => [],
   addHighlight: async (id, input) => [{ id: 'hl-01', quote: input.quote, page: input.page }],
   removeHighlight: async () => [],
+  prepareContext: async (id) => ({
+    id,
+    title: 'X',
+    pageCount: 3,
+    chars: 1000,
+    keywords: ['k'],
+    cached: false,
+  }),
+  askPaper: async () => ({
+    answer: '答案 [p.1]',
+    citations: [{ page: 1, label: '第 1 页' }],
+    contextChars: 1000,
+    keywords: [],
+  }),
 }
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {

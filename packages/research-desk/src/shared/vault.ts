@@ -37,3 +37,47 @@ export interface VaultInfo {
   candidates: ObsidianVaultEntry[]
   papers: VaultPaperSummary[]
 }
+
+// --- AI chat (ADR-0008: whole-paper context, no RAG yet) --------------------
+
+export interface PaperContextPage {
+  page: number
+  text: string
+}
+
+/** Cached whole-paper reading context (`Research/.research-desk/context/<id>.json`). */
+export interface PaperContext {
+  id: string
+  title: string
+  authors: string[]
+  pageCount: number
+  chars: number
+  pages: PaperContextPage[]
+  keywords: string[]
+  preparedAt: string
+  pdfMtimeMs: number
+}
+
+export interface ContextSummary {
+  id: string
+  title: string
+  pageCount: number
+  chars: number
+  keywords: string[]
+  cached: boolean
+}
+
+export interface ChatQuestion {
+  question: string
+  /** Selected text attached as a quote chip. */
+  quoteText?: string
+  quotePage?: number
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>
+}
+
+export interface ChatAnswer {
+  answer: string
+  citations: Array<{ page: number; label: string }>
+  contextChars: number
+  keywords: string[]
+}
