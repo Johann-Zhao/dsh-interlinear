@@ -133,6 +133,13 @@
 - 观察到：对话回答含 Markdown 表格/加粗，但面板按纯文本渲染 → 下一个体验优化点（react-markdown）
 - 下一步候选：react-markdown 渲染回答、阅读器换 pdf.js PDFViewer（搜索/缩放）、M5 dogfood
 
+## 2026-10-21（回答 Markdown 渲染 + 阅读器缩放）
+- 规划：两个体验功能都选「成熟库/最小改动」路径——Markdown 用 `react-markdown + remark-gfm`（不自写解析器）；缩放不换 PDFViewer，只在 `computeScale` 上叠加 `zoomRef` 并复用 `renderPageAt`
+- Markdown：assistant 气泡改为渲染 Markdown（用户气泡仍纯文本）；注入最小 `.rd-chat-md` 样式；真机验证「用表格列出三个数据集准确率」→ 渲染出 10 行表格 + 加粗 + 页码引用按钮
+- 缩放：翻页栏 `− / 125% / + / 适配`，真机点击 + 后页面放大到 125% 并出现横向滚动
+- 代价：client bundle 85KB→470KB（Markdown 依赖），桌面本地插件可接受；如需优化可后续拆 chunk
+- 提交：`feat(FR-CHAT-06)` Markdown、`feat(FR-READ-03)` 缩放（各一个 commit）
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：
