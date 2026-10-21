@@ -90,9 +90,12 @@ interface PdfChunk {
     overlay: HTMLElement,
     scale?: number,
   ): Promise<{ name: string; pageCount: number; width: number; height: number; pageText: string }>
-  selectionToCharRange(
+  selectionInfo(overlay: HTMLElement): { text: string; rect: DOMRect } | undefined
+  findQuoteRects(
     overlay: HTMLElement,
-  ): { start: number; end: number; text: string } | undefined
+    quote: string,
+  ): Array<{ x: number; y: number; width: number; height: number }>
+  paintHighlights(overlay: HTMLElement, quotes: readonly string[]): number
 }
 
 declare global {
@@ -134,39 +137,6 @@ function base64ToBytes(base64: string): Uint8Array {
 }
 
 /** Highlight the overlay spans that overlap a quoted claim (evidence jump). */
-function applyQuoteHighlight(
-  overlay: HTMLElement,
-  pageText: string,
-  quote: string,
-  color = 'rgba(255, 214, 0, 0.35)',
-): void {
-  const spans = Array.from(overlay.querySelectorAll<HTMLElement>('span[data-start]'))
-  const tokens = quote
-    .replace(/\s+/g, ' ')
-    .trim()
-    .split(' ')
-    .filter((token) => token.length > 0)
-    .slice(0, 12)
-    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  if (tokens.length === 0) return
-  let match: RegExpExecArray | null = null
-  try {
-    match = new RegExp(tokens.join('[\\s\\S]{0,3}'), 'i').exec(pageText)
-  } catch {
-    match = null
-  }
-  if (match === null) return
-  const start = match.index
-  const end = start + match[0].length
-  for (const span of spans) {
-    const spanStart = Number(span.dataset.start ?? '-1')
-    const spanEnd = Number(span.dataset.end ?? '-1')
-    if (spanStart >= 0 && spanEnd > spanStart && spanStart < end && spanEnd > start) {
-      span.style.backgroundColor = color
-    }
-  }
-}
-
 interface SlotOptions {
   name: string
   id?: string
@@ -528,13 +498,22 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     return Math.max(0.5, Math.min(2.4, (width - 4) / pageWidth))
   }, [])
 
-  /** Repaint saved highlights on a rendered page (yellow background). */
-  const paintPageHighlights = React.useCallback((overlay: HTMLElement, page: ParsedPage) => {
-    for (const highlight of highlightsRef.current) {
-      if (highlight.page !== page.page) continue
-      applyQuoteHighlight(overlay, page.text, highlight.quote, 'rgba(255, 214, 0, 0.45)')
-    }
-  }, [])
+  /**
+   * Repaint character-precise highlights for a rendered page. Quotes are
+   * anchored inside the pdf.js text layer, so partial-line selections stay
+   * partial instead of colouring the whole line.
+   */
+  const paintPageHighlights = React.useCallback(
+    (overlay: HTMLElement, page: ParsedPage, extraQuotes: readonly string[] = []) => {
+      const chunk = chunkRef.current
+      if (chunk?.paintHighlights === undefined) return
+      const quotes = highlightsRef.current
+        .filter((highlight) => highlight.page === page.page)
+        .map((highlight) => highlight.quote)
+      chunk.paintHighlights(overlay, [...quotes, ...extraQuotes])
+    },
+    [],
+  )
 
   const refreshHighlights = React.useCallback(
     async (paperId: string): Promise<HighlightEntry[]> => {
@@ -721,8 +700,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pageLayoutRef.current = { regions: pageMarginRegions(page, scale) }
         setCurrentPage(pageNumber)
         setPopover(undefined)
-        paintPageHighlights(overlay, page)
-        if (highlightQuote !== undefined) applyQuoteHighlight(overlay, page.text, highlightQuote)
+        paintPageHighlights(overlay, page, highlightQuote === undefined ? [] : [highlightQuote])
         setReaderStatus(
           highlightQuote === undefined
             ? `第 ${pageNumber} / ${opened.pageCount} 页`
@@ -1100,14 +1078,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         const chunk = chunkRef.current
         const overlay = readerOverlayRef.current
         if (chunk === undefined || overlay === null) return
-        const range = chunk.selectionToCharRange(overlay)
-        if (range === undefined || range.text.trim().length < 2) {
+        const info = chunk.selectionInfo(overlay)
+        if (info === undefined || info.text.trim().length < 2) {
           setSelectionMenu(undefined)
           return
         }
-        const rect = currentSelectionRect()
-        if (rect === undefined) return
-        showSelectionMenu(range.text, rect)
+        showSelectionMenu(info.text, info.rect)
       }, 250)
     }
     document.addEventListener('selectionchange', onChange)
@@ -1870,14 +1846,16 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 const chunk = chunkRef.current
                 const overlay = readerOverlayRef.current
                 if (chunk === undefined || overlay === null) return
-                const range = chunk.selectionToCharRange(overlay)
-                if (range === undefined || range.text.trim().length === 0) return
+                const info = chunk.selectionInfo(overlay)
+                if (info === undefined || info.text.trim().length === 0) return
                 if (translateTimerRef.current !== undefined) clearTimeout(translateTimerRef.current)
-                const text = range.text
-                const rect = currentSelectionRect()
-                if (rect === undefined) return
                 translateTimerRef.current = setTimeout(() => {
-                  showSelectionMenu(text, rect)
+                  const latestChunk = chunkRef.current
+                  const latestOverlay = readerOverlayRef.current
+                  if (latestChunk === undefined || latestOverlay === null) return
+                  const latest = latestChunk.selectionInfo(latestOverlay)
+                  if (latest === undefined) return
+                  showSelectionMenu(latest.text, latest.rect)
                 }, 200)
               },
               style: { position: 'absolute', inset: 0 },

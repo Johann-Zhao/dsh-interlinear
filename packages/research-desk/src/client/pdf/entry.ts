@@ -1,10 +1,13 @@
 /**
  * Lazy-loaded PDF chunk (`lib/client.pdf.js`).
- * Renders a page with pdf.js and mounts an invisible text overlay whose spans
- * carry the page character offsets produced by the Host parser, so a DOM
- * selection maps exactly to `(page, charRange)` without a second text extractor.
+ *
+ * Rendering uses pdf.js for both the canvas and the official TextLayer
+ * (transparent, precisely positioned glyph runs). The TextLayer replaces the
+ * old line-level overlay: DOM selections are native browser ranges and saved
+ * highlights are painted from `Range.getClientRects()`, so a highlight covers
+ * exactly the selected characters instead of a whole line.
  */
-import { GlobalWorkerOptions, getDocument } from 'pdfjs-dist'
+import { GlobalWorkerOptions, getDocument, TextLayer } from 'pdfjs-dist'
 import type { ParsedPage } from '../../shared/documents.js'
 import { toScreenRect } from '../../shared/selection.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
@@ -18,13 +21,69 @@ function ensureWorker(): void {
   GlobalWorkerOptions.workerSrc = workerUrl
 }
 
+/** Minimal subset of pdf.js `web/pdf_viewer.css` needed by the TextLayer. */
+const TEXT_LAYER_CSS = `
+.rd-pdf-overlay { position: absolute; inset: 0; overflow: hidden; }
+.rd-pdf-overlay .textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  text-align: initial;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 2;
+}
+.rd-pdf-overlay .textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+.rd-pdf-overlay .textLayer > :not(.markedContent),
+.rd-pdf-overlay .textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.rd-pdf-overlay .textLayer {
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.rd-pdf-overlay .textLayer .markedContent { display: contents; }
+.rd-pdf-overlay .textLayer ::selection { background: rgba(0, 100, 255, 0.28); }
+.rd-pdf-overlay .textLayer br::selection { background: transparent; }
+`
+
+let styleInjected = false
+
+function ensureTextLayerStyle(): void {
+  if (styleInjected) return
+  styleInjected = true
+  const style = document.createElement('style')
+  style.dataset.rdPdf = '1'
+  style.textContent = TEXT_LAYER_CSS
+  document.head.appendChild(style)
+}
+
 export interface RenderOptions {
   bytes: Uint8Array
   pageNumber: number
   scale: number
   canvas: HTMLCanvasElement
   overlay: HTMLElement
-  /** Parsed page from the Host; provides line geometry and char offsets. */
+  /** Parsed page from the Host (kept for translate context and fallbacks). */
   page?: ParsedPage
 }
 
@@ -34,42 +93,42 @@ export interface RenderResult {
   height: number
 }
 
-export interface SelectionRange {
-  start: number
-  end: number
+export interface SelectionInfo {
   text: string
+  /** Selection rect in viewport coordinates. */
+  rect: DOMRect
 }
 
-function renderOverlay(overlay: HTMLElement, page: ParsedPage | undefined, scale: number): void {
+export interface LocalRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+function prepareOverlay(overlay: HTMLElement): {
+  textLayer: HTMLElement
+  highlightLayer: HTMLElement
+} {
   overlay.replaceChildren()
+  overlay.classList.add('rd-pdf-overlay')
   overlay.style.position = 'absolute'
   overlay.style.inset = '0'
   overlay.style.overflow = 'hidden'
-  if (page === undefined) return
-  for (const line of page.lines) {
-    const rect = toScreenRect(line.rect, page.height, scale)
-    const span = document.createElement('span')
-    span.dataset.start = String(line.start)
-    span.dataset.end = String(line.end)
-    span.textContent = page.text.slice(line.start, line.end)
-    span.style.position = 'absolute'
-    span.style.left = `${rect.x}px`
-    span.style.top = `${rect.y}px`
-    span.style.width = `${Math.max(rect.width, 4)}px`
-    span.style.height = `${rect.height}px`
-    span.style.fontSize = `${line.fontSize * scale}px`
-    span.style.lineHeight = '1'
-    span.style.whiteSpace = 'pre'
-    span.style.color = 'transparent'
-    span.style.userSelect = 'text'
-    span.style.cursor = 'text'
-    overlay.appendChild(span)
-  }
+  const highlightLayer = document.createElement('div')
+  highlightLayer.dataset.rdHighlights = '1'
+  highlightLayer.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:1'
+  overlay.appendChild(highlightLayer)
+  const textLayer = document.createElement('div')
+  textLayer.className = 'textLayer'
+  overlay.appendChild(textLayer)
+  return { textLayer, highlightLayer }
 }
 
-/** Render one page into `canvas` and mount the selectable overlay. */
+/** Render one page into `canvas` and mount the pdf.js text layer. */
 export async function renderPage(options: RenderOptions): Promise<RenderResult> {
   ensureWorker()
+  ensureTextLayerStyle()
   // pdf.js transfers (detaches) the buffer to its worker; always hand over a copy
   // so the caller can reuse the same bytes for the next page.
   const doc = await getDocument({ data: new Uint8Array(options.bytes) }).promise
@@ -90,7 +149,17 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
       viewport,
       transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
     }).promise
-    renderOverlay(options.overlay, options.page, options.scale)
+
+    const { textLayer } = prepareOverlay(options.overlay)
+    textLayer.style.setProperty('--total-scale-factor', String(options.scale))
+    textLayer.style.setProperty('--min-font-size', '1')
+    const textContent = await page.getTextContent()
+    const layer = new TextLayer({
+      textContentSource: textContent,
+      container: textLayer,
+      viewport,
+    })
+    await layer.render()
     return { pageCount: doc.numPages, width: viewport.width, height: viewport.height }
   } finally {
     const disposable = doc as unknown as { destroy?: () => Promise<void> }
@@ -98,42 +167,142 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
   }
 }
 
-function spanOf(node: Node): HTMLElement | undefined {
-  const element = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement
-  return element?.closest('span[data-start]') ?? undefined
+// --- Text layer helpers: selection, quote anchoring, highlight painting -----
+
+interface TextNodeEntry {
+  node: Text
+  start: number
 }
 
-function offsetWithin(span: HTMLElement, container: Node, offset: number): number {
-  const prefix = document.createRange()
-  prefix.selectNodeContents(span)
-  try {
-    prefix.setEnd(container, offset)
-  } catch {
-    return 0
+function collectTextNodes(textLayer: HTMLElement): { text: string; nodes: TextNodeEntry[] } {
+  const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT)
+  const nodes: TextNodeEntry[] = []
+  let text = ''
+  let current = walker.nextNode()
+  while (current !== null) {
+    const node = current as Text
+    nodes.push({ node, start: text.length })
+    text += node.data
+    current = walker.nextNode()
   }
-  return prefix.toString().length
+  return { text, nodes }
 }
 
-/** Map the current DOM selection inside the overlay to a page character range. */
-export function selectionToCharRange(overlay: HTMLElement): SelectionRange | undefined {
+function locate(
+  nodes: TextNodeEntry[],
+  offset: number,
+): { node: Text; offset: number } | undefined {
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
+    const entry = nodes[index]
+    if (entry === undefined) continue
+    if (offset >= entry.start) {
+      return { node: entry.node, offset: Math.min(offset - entry.start, entry.node.data.length) }
+    }
+  }
+  return undefined
+}
+
+function rangeFromOffsets(nodes: TextNodeEntry[], start: number, end: number): Range | undefined {
+  const from = locate(nodes, start)
+  const to = locate(nodes, end)
+  if (from === undefined || to === undefined) return undefined
+  const range = document.createRange()
+  try {
+    range.setStart(from.node, from.offset)
+    range.setEnd(to.node, to.offset)
+  } catch {
+    return undefined
+  }
+  return range
+}
+
+/** Whitespace-tolerant search of a quote inside the page text. */
+function findQuoteOffsets(
+  pageText: string,
+  quote: string,
+): { start: number; end: number } | undefined {
+  const tokens = quote
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter((token) => token.length > 0)
+    .slice(0, 24)
+    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  if (tokens.length === 0) return undefined
+  let match: RegExpExecArray | null = null
+  try {
+    match = new RegExp(tokens.join('[\\s\\S]{0,4}'), 'i').exec(pageText)
+  } catch {
+    return undefined
+  }
+  if (match === null) return undefined
+  return { start: match.index, end: match.index + match[0].length }
+}
+
+/**
+ * Rectangles (in element-local coordinates) covering a quote on this page.
+ * Returns [] when the quote cannot be found in the current text layer.
+ */
+export function findQuoteRects(container: HTMLElement, quote: string): LocalRect[] {
+  const textLayer = container.querySelector<HTMLElement>('.textLayer')
+  if (textLayer === null) return []
+  const { text, nodes } = collectTextNodes(textLayer)
+  const offsets = findQuoteOffsets(text, quote)
+  if (offsets === undefined) return []
+  const range = rangeFromOffsets(nodes, offsets.start, offsets.end)
+  if (range === undefined) return []
+  const base = container.getBoundingClientRect()
+  return Array.from(range.getClientRects())
+    .filter((rect) => rect.width > 0.5 && rect.height > 0.5)
+    .map((rect) => ({
+      x: rect.left - base.left,
+      y: rect.top - base.top,
+      width: rect.width,
+      height: rect.height,
+    }))
+}
+
+/** Current DOM selection inside the text layer (native, character-precise). */
+export function selectionInfo(container: HTMLElement): SelectionInfo | undefined {
   const selection = window.getSelection()
   if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return undefined
   const range = selection.getRangeAt(0)
-  if (!overlay.contains(range.startContainer) || !overlay.contains(range.endContainer))
+  if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
     return undefined
-  const startSpan = spanOf(range.startContainer)
-  const endSpan = spanOf(range.endContainer)
-  if (startSpan === undefined || endSpan === undefined) return undefined
-  const start =
-    Number(startSpan.dataset.start ?? '0') +
-    offsetWithin(startSpan, range.startContainer, range.startOffset)
-  const end =
-    Number(endSpan.dataset.start ?? '0') +
-    offsetWithin(endSpan, range.endContainer, range.endOffset)
-  const lo = Math.min(start, end)
-  const hi = Math.max(start, end)
-  if (hi <= lo) return undefined
-  return { start: lo, end: hi, text: selection.toString() }
+  }
+  const text = selection.toString()
+  if (text.trim().length === 0) return undefined
+  const rect = range.getBoundingClientRect()
+  if (rect.width === 0 && rect.height === 0) return undefined
+  return { text, rect }
+}
+
+/**
+ * Repaint the yellow layer from quote strings (saved highlights + citations).
+ * Each quote becomes one or more rects, so partial-line highlights stay partial.
+ */
+export function paintHighlights(container: HTMLElement, quotes: readonly string[]): number {
+  const layer = container.querySelector<HTMLElement>('[data-rd-highlights="1"]')
+  if (layer === null) return 0
+  layer.replaceChildren()
+  let painted = 0
+  for (const quote of quotes) {
+    for (const rect of findQuoteRects(container, quote)) {
+      const div = document.createElement('div')
+      div.style.cssText = [
+        'position:absolute',
+        `left:${rect.x}px`,
+        `top:${rect.y}px`,
+        `width:${rect.width}px`,
+        `height:${rect.height}px`,
+        'background:rgba(255,214,0,0.45)',
+        'border-radius:2px',
+      ].join(';')
+      layer.appendChild(div)
+      painted += 1
+    }
+  }
+  return painted
 }
 
 // --- Client-side sample renderer (M1 spike only) -------------------------
@@ -200,7 +369,7 @@ function groupLines(items: PdfTextItem[]): LineDraft[] {
   return lines
 }
 
-function mountOverlay(
+function mountSampleOverlay(
   overlay: HTMLElement,
   lines: LineDraft[],
   pageHeight: number,
@@ -276,7 +445,7 @@ export async function renderSample(
   }).promise
   const content = await page.getTextContent()
   const items = content.items.filter(isPdfTextItem) as PdfTextItem[]
-  const pageText = mountOverlay(overlay, groupLines(items), pageHeight, scale)
+  const pageText = mountSampleOverlay(overlay, groupLines(items), pageHeight, scale)
   return {
     name: SAMPLE_PDF_NAME,
     pageCount: doc.numPages,
