@@ -7,6 +7,7 @@ import type {
   ContextSummary,
   HighlightEntry,
   NoteMeta,
+  SearchHit,
   StoredSummary,
   VaultInfo,
   VaultPaperSummary,
@@ -27,6 +28,7 @@ export const RPC_METHODS = [
   'paper.pdfChunk',
   'paper.lastPage.get',
   'paper.lastPage.set',
+  'paper.search',
   'fivec.prefill',
   'note.save',
   'note.get',
@@ -107,6 +109,7 @@ export interface RpcResults {
   'note.meta.set': NoteMeta
   'paper.lastPage.get': number | null
   'paper.lastPage.set': number
+  'paper.search': SearchHit[]
 }
 
 export type RpcSuccess<T> = { ok: true; value: T }

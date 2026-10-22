@@ -29,6 +29,7 @@ import { migrateLegacyLibrary } from './vault/migrate.js'
 import { parseNote, updateNoteFile } from './vault/note.js'
 import { publishImportedPaper } from './vault/publish.js'
 import { createVaultReader } from './vault/reader.js'
+import { searchContext } from './vault/search.js'
 import { generateSummary, readStoredSummary, writeStoredSummary } from './vault/summary.js'
 
 export const name = 'research-desk'
@@ -414,6 +415,10 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         frontmatter: { last_page: page },
       })
       return page
+    },
+    searchPaper: async (id: string, query: string) => {
+      const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      return searchContext(prepared.context, query)
     },
     prefillFiveC: (id: string) => paper.prefillFiveC(id),
     saveNotes: (input: Record<string, unknown>) =>

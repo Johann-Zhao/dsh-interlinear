@@ -22,6 +22,7 @@ import type {
   ContextSummary,
   HighlightEntry,
   NoteMeta,
+  SearchHit,
   StoredSummary,
   VaultInfo,
 } from '../shared/vault.js'
@@ -425,6 +426,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [noteMeta, setNoteMeta] = React.useState<NoteMeta | undefined>(undefined)
   const [tagsInput, setTagsInput] = React.useState('')
   const [metaStatus, setMetaStatus] = React.useState('')
+
+  // --- Full-text search (FR-READ-04) -------------------------------------
+  const [searchQuery, setSearchQuery] = React.useState('')
+  const [searchHits, setSearchHits] = React.useState<SearchHit[]>([])
+  const [searchIndex, setSearchIndex] = React.useState(0)
+  const [searchStatus, setSearchStatus] = React.useState('')
 
   const [fiveCMeta, setFiveCMeta] = React.useState<
     | {
@@ -916,6 +923,47 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       if (opened !== undefined) void renderPageAt(currentPage)
     },
     [currentPage, opened, renderPageAt],
+  )
+
+  const jumpToSearchHit = React.useCallback(
+    (hits: SearchHit[], index: number) => {
+      const hit = hits[index]
+      if (hit === undefined) return
+      setSearchIndex(index)
+      setSearchStatus(
+        `第 ${index + 1}/${hits.length} 处 · 第 ${hit.page} 页（本页 ${hit.count} 次）：${hit.snippet.slice(0, 60)}`,
+      )
+      void renderPageAt(hit.page, searchQuery.trim())
+    },
+    [renderPageAt, searchQuery],
+  )
+
+  const runSearch = React.useCallback(async () => {
+    if (opened === undefined) return
+    const query = searchQuery.trim()
+    if (query.length === 0) return
+    setSearchStatus('搜索中…')
+    try {
+      const hits = await rpc<SearchHit[]>('paper.search', { id: opened.record.id, query })
+      if (hits === undefined) return
+      setSearchHits(hits)
+      if (hits.length === 0) {
+        setSearchStatus(`没有找到「${query}」`)
+        return
+      }
+      jumpToSearchHit(hits, 0)
+    } catch (error) {
+      setSearchStatus(`搜索失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }, [jumpToSearchHit, opened, rpc, searchQuery])
+
+  const stepSearch = React.useCallback(
+    (delta: number) => {
+      if (searchHits.length === 0) return
+      const next = (searchIndex + delta + searchHits.length) % searchHits.length
+      jumpToSearchHit(searchHits, next)
+    },
+    [jumpToSearchHit, searchHits, searchIndex],
   )
 
   const jumpToCitation = React.useCallback(
@@ -2065,6 +2113,108 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               '适配',
             ),
             h('span', { style: { fontSize: 12, color: colors.muted } }, '选中文字 → 高亮 / 翻译'),
+            h('span', { style: { flex: 1 } }),
+            h('input', {
+              value: searchQuery,
+              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                setSearchQuery(event.target.value),
+              onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  void runSearch()
+                }
+              },
+              placeholder: '全文搜索…',
+              style: {
+                width: 150,
+                padding: '3px 8px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'transparent',
+                color: colors.fg,
+                fontSize: 12,
+              },
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  void runSearch()
+                },
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                },
+              },
+              '搜索',
+            ),
+            searchHits.length > 0
+              ? h(
+                  'span',
+                  { style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => stepSearch(-1),
+                      style: {
+                        padding: '2px 8px',
+                        borderRadius: 6,
+                        border: `1px solid ${colors.border}`,
+                        background: 'transparent',
+                        color: colors.fg,
+                        cursor: 'pointer',
+                        fontSize: 12,
+                      },
+                    },
+                    '◀',
+                  ),
+                  h(
+                    'span',
+                    { style: { color: colors.muted } },
+                    `${searchIndex + 1}/${searchHits.length}`,
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => stepSearch(1),
+                      style: {
+                        padding: '2px 8px',
+                        borderRadius: 6,
+                        border: `1px solid ${colors.border}`,
+                        background: 'transparent',
+                        color: colors.fg,
+                        cursor: 'pointer',
+                        fontSize: 12,
+                      },
+                    },
+                    '▶',
+                  ),
+                )
+              : null,
+            searchStatus.length > 0
+              ? h(
+                  'span',
+                  {
+                    style: {
+                      fontSize: 12,
+                      color: colors.muted,
+                      maxWidth: 360,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    },
+                  },
+                  searchStatus,
+                )
+              : null,
           ),
           summary !== undefined && (summary.markdown.length > 0 || summaryStatus.length > 0)
             ? h(
@@ -2193,8 +2343,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     )
                   : h(
                       'div',
-                      { style: { whiteSpace: 'pre-wrap', lineHeight: 1.8 } },
-                      summary.markdown,
+                      { className: 'rd-chat-md', style: { lineHeight: 1.8 } },
+                      h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, summary.markdown),
                     ),
                 summaryStatus.length > 0
                   ? h('div', { style: { marginTop: 4, color: colors.muted } }, summaryStatus)

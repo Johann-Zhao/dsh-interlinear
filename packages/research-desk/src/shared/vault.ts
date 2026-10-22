@@ -104,6 +104,14 @@ export interface ChatJobStatus {
   error?: string
 }
 
+/** One page-level full-text search hit. */
+export interface SearchHit {
+  page: number
+  /** Occurrences of the query on this page. */
+  count: number
+  snippet: string
+}
+
 /** Note metadata the user can edit (T4.3). */
 export interface NoteMeta {
   id: string

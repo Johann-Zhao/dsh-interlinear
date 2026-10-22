@@ -16,6 +16,7 @@ import type {
   ContextSummary,
   HighlightEntry,
   NoteMeta,
+  SearchHit,
   StoredSummary,
   VaultInfo,
   VaultPaperSummary,
@@ -59,6 +60,7 @@ export interface LibraryGateway {
   ): Promise<NoteMeta>
   getLastPage(id: string): Promise<number | null>
   setLastPage(id: string, page: number): Promise<number>
+  searchPaper(id: string, query: string): Promise<SearchHit[]>
 }
 
 /** Vault operations (Obsidian data layer) implemented in host/index.ts. */
@@ -362,6 +364,14 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               ...(status === undefined ? {} : { status }),
             }),
           }
+        }
+        case 'paper.search': {
+          const id = requireString(params, 'id')
+          const query = requireString(params, 'query').trim()
+          if (query.length === 0 || query.length > 120) {
+            throw appError('ERR_VALIDATION', '搜索词长度需在 1–120 之间')
+          }
+          return { ok: true, value: await requireLibrary(deps).searchPaper(id, query) }
         }
         case 'summary.get':
           return {
