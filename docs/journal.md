@@ -140,6 +140,18 @@
 - 代价：client bundle 85KB→470KB（Markdown 依赖），桌面本地插件可接受；如需优化可后续拆 chunk
 - 提交：`feat(FR-CHAT-06)` Markdown、`feat(FR-READ-03)` 缩放（各一个 commit）
 
+## 2026-10-22（全文搜索 + 摘要 Markdown + dogfood 第一轮）
+- **全文搜索**（`feat(FR-READ-04/FR-SUM-05)`）：不换 pdf.js viewer，直接搜已缓存的 `context.json`（Host `vault/search.ts`，纯函数 + 4 条单测）；客户端工具栏搜索框 + `◀ n/N ▶`，跳页复用 `renderPageAt(page, query)` 描黄。真机：`contrastive` → 5 处/第 1 页 3 次，跳页生效
+- **摘要 Markdown**：摘要卡片改用 `react-markdown`，字段加粗/引用块正常
+- **dogfood 第一轮（Cloud-Edge 全流程）**：打开（含续读页码）、摘要（AI 草稿渲染成 Markdown）、高亮恢复（2 条）、全文搜索、问 AI（表格答案）——均通过
+- **摩擦点清单（待修）**：
+  1. 阅读工具栏在窗口较窄时按钮文字换行（上一页/下一页/适配/搜索 变成两行），需 `whiteSpace:'nowrap'` + 紧凑布局
+  2. 搜索命中按「页」计数，同一页多处时统一描黄、无法逐处定位（MVP 可接受，改进为逐处 offset 跳转）
+  3. 中文论文 `/Rotate 180` 页面仍未实测（下轮用 2026-tong 那篇验证）
+  4. 旧高亮（无 `<!-- span -->`）仍按首次出现兜底，重复词场景需重新划一次
+- 测试 186 通过；提交：`feat(FR-READ-04/FR-SUM-05)`
+- 下一步：修摩擦点 1/2 + 中文论文验证 + 跑完 5 篇语料 dogfood
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：
