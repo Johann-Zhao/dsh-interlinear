@@ -14,6 +14,7 @@
     "test": "npm run -w @local/research-desk test",
     "lint": "npm run -w @local/research-desk lint",
     "typecheck": "npm run -w @local/research-desk typecheck",
-    "licenses": "npm run -w @local/research-desk licenses"
+    "licenses": "npm run -w @local/research-desk licenses",
+    "backup:vault": "node scripts/backup-vault.mjs"
   }
 }

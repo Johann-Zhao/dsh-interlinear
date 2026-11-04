@@ -2,7 +2,7 @@
 
 DeepSeek Harness 插件：**读论文 → 划高亮 → 随时问一个「已读过全文」的 AI → 读完整理摘要 → 归档进 Obsidian**。
 
-> 当前状态：v0.1 开发版，代码可运行（导入/阅读/翻译/离线词典已验证）；**计划已按 v2 范围重写（2026-10-20）**，正在实施 M1 vault 数据层。
+> 当前状态：**v0.1 功能闭环已跑通**（导入 → 阅读/高亮 → 问 AI → 摘要 → Obsidian 归档），vault 6 篇论文真机验证；M1–M4 完成，M5 dogfood 进行中，M6 发布待确认。
 >
 > **Obsidian vault 位置（已决策）**：自动探测 Obsidian 当前打开的库 —— 本机为 `<vault-path>`；插件只写 `<vault>/Research/` 命名空间，不碰你其他笔记。可在设置中改。
 
@@ -35,9 +35,10 @@ DeepSeek Harness 插件：**读论文 → 划高亮 → 随时问一个「已读
 | [`docs/04-开发流程与规范.md`](docs/04-开发流程与规范.md) | 分支/提交（含小步提交）/测试/发布 |
 | [`docs/05-路线图与WBS.md`](docs/05-路线图与WBS.md) | WBS v2：M1–M6、任务、工时、门禁 |
 | [`docs/06-测试与质量计划.md`](docs/06-测试与质量计划.md) | 测试层级、黄金集、v2 测试重点 |
-| [`docs/07-使用手册.md`](docs/07-使用手册.md) | 当前可操作流程（**待 M1–M4 落地后按 v2 重写**） |
+| [`docs/07-使用手册.md`](docs/07-使用手册.md) | 可操作流程 + 阅读区操作速查 + 备份命令 |
 | [`docs/08-v0.1发布说明.md`](docs/08-v0.1发布说明.md) | 发布口径与检查单（v2 发布前更新） |
 | [`docs/09-范围变更-v2.md`](docs/09-范围变更-v2.md) | 本次范围重写的变更记录（保留/新增/删除/原因） |
+| [`docs/10-开源方案对照.md`](docs/10-开源方案对照.md) | 现有功能 ↔ 开源方案（pdf.js/remark/react-markdown…）与采纳顺序 |
 | [`docs/adr/`](docs/adr/) | 架构决策（新增 0007 Obsidian 数据层、0008 全文预读） |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更 |
 
@@ -45,9 +46,10 @@ DeepSeek Harness 插件：**读论文 → 划高亮 → 随时问一个「已读
 
 ```bash
 npm install
-npm run check      # 类型检查 + lint + 单测（当前 135 通过）
+npm run check      # 类型检查 + lint + 单测（当前 187 通过）
 npm run build      # 构建 Host / Client / PDF chunk；复制离线词典
 npm run test       # 只跑单测
+npm run backup:vault  # 备份 Obsidian 库 Research/ 到 Documents/ResearchDesk/backups/
 ```
 
 ## 安装 / 更新到 Harness

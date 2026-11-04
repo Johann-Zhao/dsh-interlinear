@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Added（M4 收尾 + M6 备份，2026-11-04）
+- **摘要前置提示**（T4.4）：没有高亮时点「生成摘要」，状态栏提示「未划高亮，基于全文生成」，不阻断
+- **笔记预览**（T4.5）：阅读区新增「笔记预览」，弹层只读显示当前 `<id>.md` 原文（frontmatter + 区块），确认写回内容无需切 Obsidian
+- **一键备份**（T6.2）：`npm run backup:vault` 把 `<vault>/Research` 复制到 `<dataRoot>/backups/research-<时间戳>/`（无依赖、不删除任何东西）；真机备份 24 个文件 / 23.9 MB
+- **回归证据**：187 测试通过、build 通过、外部探测 `POST /research-desk/ping` 返回 **401（通道已注册）**
+
 ### Changed（布局与死代码清理，2026-11-04）
 - 对话面板打开时阅读区自动让出宽度（`margin-right: 428`），PDF 按新宽度重排，不再被面板盖住；面板宽度限制 `maxWidth: 40vw / minWidth: 320`
 - 清除 v1 遗留 RPC 入口：`fivec.prefill` / `note.save` / `note.get`（UI 已无调用），Host gateway/接口同步收窄
