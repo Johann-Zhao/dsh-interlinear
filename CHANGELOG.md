@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### Changed（布局与死代码清理，2026-11-04）
+- 对话面板打开时阅读区自动让出宽度（`margin-right: 428`），PDF 按新宽度重排，不再被面板盖住；面板宽度限制 `maxWidth: 40vw / minWidth: 320`
+- 清除 v1 遗留 RPC 入口：`fivec.prefill` / `note.save` / `note.get`（UI 已无调用），Host gateway/接口同步收窄
+
+### Verified（6 篇 vault 论文 dogfood，2026-11-04）
+- Cloud-Edge（14 页）、Review 2022（24 页）、Cognitive 2025（22 页）、Data-Driven 2020（10 页）、How to Read（3 页，打开自动回到 `last_page: 2`）、2026-tong 中文（17 页）——全部可打开、预读、翻页正常；高亮恢复与搜索在多篇上复测通过
+
 ### Added（搜索逐处跳转，2026-11-04）
 - **搜索命中改为逐处导航**：Host 返回每页全部 occurrences（序号 + 片段），客户端 `◀ n/N ▶` 按出现顺序跳转，并用橙色只标当前一处（其余高亮保持黄色）；真机 Cloud-Edge 搜 `contrastive` → 11 处，第 2 处精确标在 Keywords 的「Customized contrastive learning」
 - 测试 186 → **187 通过**（occurrences 顺序/上限）

@@ -166,6 +166,13 @@
 - 测试 186 → **187 通过**
 - 下一步：跑完剩余语料；清理 Host 已无 UI 入口的 v1 RPC（fivec.prefill/note.save）；评估桌面窗口较小时阅读区宽度与 chat 面板遮挡
 
+## 2026-11-04（布局让位 + v1 RPC 清理 + 全量 dogfood）
+- 布局：chat 面板打开时阅读区 `margin-right` 让出 428px，PDF 随 ResizeObserver 重排（真机：24 页论文与 chat 并排，PDF 不再被盖）；面板 `maxWidth 40vw / minWidth 320`
+- 清理：删除 `fivec.prefill` / `note.save` / `note.get` RPC 入口与 gateway 接口（client 早已无调用）
+- **dogfood 完成**：vault 6 篇全部真机打开验证——Cloud-Edge 14 页、Review 2022 24 页、Cognitive 2025 22 页、Data-Driven 2020 10 页（高亮恢复 1 条）、How to Read 3 页（自动续读到第 2 页，验证 `last_page`）、2026-tong 中文 17 页；预读字符数分别为 60k–162k
+- 测试 187 通过；两处提交：`chore(布局/RPC 清理)` + 本文档
+- 剩余待办：M4 的 T4.4（无高亮时提示）/T4.5（笔记预览）、M5 摩擦点复测（阅读时长、摘要编辑流程）、M6 发布清单（回归/备份/手册）
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：
