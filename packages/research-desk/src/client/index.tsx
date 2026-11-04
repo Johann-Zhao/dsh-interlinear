@@ -2,7 +2,6 @@ import * as React from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { ParsedPage } from '../shared/documents.js'
-import type { PaperSummary } from '../shared/library.js'
 import {
   type ClientConnection,
   type ClientRpcResult,
@@ -21,11 +20,16 @@ import type {
   ChatJobStatus,
   ContextSummary,
   HighlightEntry,
+  LibraryCollection,
+  LibraryCounts,
+  LibraryItem,
+  LibrarySort,
   NoteMeta,
   SearchHit,
   StoredSummary,
   VaultInfo,
 } from '../shared/vault.js'
+import { LibraryView } from './library-view.js'
 
 const h = React.createElement
 
@@ -335,10 +339,28 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [])
   const bridge = useBridge(props.connection, t)
   const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
-  const [library, setLibrary] = React.useState<PaperSummary[]>([])
   const [libraryStatus, setLibraryStatus] = React.useState<string>('')
+  // --- Library view (M7: Zotero-style three-pane) ------------------------
+  const [libraryItems, setLibraryItems] = React.useState<LibraryItem[]>([])
+  const [libraryCounts, setLibraryCounts] = React.useState<LibraryCounts>({
+    all: 0,
+    pending: 0,
+    reading: 0,
+    read: 0,
+    withSummary: 0,
+    withHighlights: 0,
+  })
+  const [libraryCollection, setLibraryCollection] = React.useState<LibraryCollection>('all')
+  const [librarySearch, setLibrarySearch] = React.useState('')
+  const [libraryQueryText, setLibraryQueryText] = React.useState('')
+  const [librarySort, setLibrarySort] = React.useState<LibrarySort>('added')
+  const [libraryOrder, setLibraryOrder] = React.useState<'asc' | 'desc'>('desc')
+  const [activeTag, setActiveTag] = React.useState<string | undefined>(undefined)
+  const [selectedPaperId, setSelectedPaperId] = React.useState<string | undefined>(undefined)
+  const [importProgress, setImportProgress] = React.useState('')
+  const [dragging, setDragging] = React.useState(false)
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null)
   const [vault, setVault] = React.useState<VaultInfo | undefined>(undefined)
-  const [vaultPathInput, setVaultPathInput] = React.useState('')
   const [vaultStatus, setVaultStatus] = React.useState('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
   const [readerStatus, setReaderStatus] = React.useState<string>('')
@@ -447,20 +469,34 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [props.connection],
   )
 
-  const refreshLibrary = React.useCallback(async () => {
+  const loadLibrary = React.useCallback(async () => {
     try {
-      const rows = await rpc<PaperSummary[]>('library.list')
-      if (rows !== undefined) setLibrary(rows)
+      const page = await rpc<{
+        items: LibraryItem[]
+        total: number
+        counts: LibraryCounts
+      }>('library.page', {
+        collection: libraryCollection,
+        sort: librarySort,
+        order: libraryOrder,
+        ...(libraryQueryText.trim().length === 0 ? {} : { q: libraryQueryText.trim() }),
+        ...(activeTag === undefined ? {} : { tag: activeTag }),
+        limit: 200,
+      })
+      if (page !== undefined) {
+        setLibraryItems(page.items)
+        setLibraryCounts(page.counts)
+      }
     } catch (error) {
       setLibraryStatus(
         `${t('library.listLoadFailed')}：${error instanceof Error ? error.message : String(error)}`,
       )
     }
-  }, [rpc, t])
+  }, [activeTag, libraryCollection, libraryOrder, libraryQueryText, librarySort, rpc, t])
 
   React.useEffect(() => {
-    void refreshLibrary()
-  }, [refreshLibrary])
+    void loadLibrary()
+  }, [loadLibrary])
 
   const refreshVault = React.useCallback(async () => {
     try {
@@ -475,44 +511,68 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     void refreshVault()
   }, [refreshVault])
 
-  const saveVaultPath = React.useCallback(async () => {
-    const target = vaultPathInput.trim()
-    if (target.length === 0) return
-    setVaultStatus('正在切换 vault…')
-    try {
-      const info = await rpc<VaultInfo>('vault.set', { path: target })
-      if (info === undefined) {
-        setVaultStatus('切换失败：RPC 无响应')
-        return
+  /** Upload one PDF in 4MB chunks (renderer cannot read local paths on Electron 44). */
+  const uploadPdfFile = React.useCallback(
+    async (file: File): Promise<LibraryImportResult | undefined> => {
+      setImportProgress(`正在上传 ${file.name}…`)
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const started = await rpc<{ uploadId: string; chunkSize: number }>('import.uploadStart', {
+        name: file.name,
+        size: bytes.length,
+      })
+      if (started === undefined) throw new Error('上传通道不可用')
+      for (let offset = 0; offset < bytes.length; offset += started.chunkSize) {
+        const slice = bytes.subarray(offset, Math.min(bytes.length, offset + started.chunkSize))
+        let binary = ''
+        const windowSize = 0x8000
+        for (let index = 0; index < slice.length; index += windowSize) {
+          binary += String.fromCharCode(...slice.subarray(index, index + windowSize))
+        }
+        await rpc('import.uploadChunk', {
+          uploadId: started.uploadId,
+          offset,
+          base64: btoa(binary),
+        })
+        setImportProgress(
+          `上传 ${file.name}：${Math.round(((offset + slice.length) / bytes.length) * 100)}%`,
+        )
       }
-      setVault(info)
-      setVaultPathInput('')
-      setVaultStatus(`已切换到 ${info.vaultRoot}`)
-    } catch (error) {
-      setVaultStatus(`切换失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }, [rpc, vaultPathInput])
-
-  const migrateLegacy = React.useCallback(async () => {
-    setVaultStatus('正在迁移旧库（Documents\\ResearchDesk → Research/）…')
-    try {
-      const result = await rpc<{
-        created: number
-        skipped: number
-        failed: number
-      }>('vault.migrate')
-      if (result === undefined) {
-        setVaultStatus('迁移失败：RPC 无响应')
-        return
-      }
-      setVaultStatus(
-        `迁移完成：新增 ${result.created} 篇，跳过 ${result.skipped} 篇，失败 ${result.failed} 篇`,
+      const result = await rpc<LibraryImportResult>('import.uploadFinish', {
+        uploadId: started.uploadId,
+      })
+      setImportProgress(
+        result === undefined
+          ? `导入失败：${file.name} 无响应`
+          : result.status === 'duplicate'
+            ? `已在库中：${result.record.title}`
+            : `已导入：${result.record.title}（${result.pageCount ?? '?'} 页）`,
       )
+      await loadLibrary()
       await refreshVault()
-    } catch (error) {
-      setVaultStatus(`迁移失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }, [refreshVault, rpc])
+      return result
+    },
+    [loadLibrary, refreshVault, rpc],
+  )
+
+  const importFiles = React.useCallback(
+    async (files: FileList | File[]) => {
+      const pdfs = Array.from(files).filter((file) => file.name.toLowerCase().endsWith('.pdf'))
+      if (pdfs.length === 0) {
+        setImportProgress('没有找到 PDF 文件')
+        return
+      }
+      for (const file of pdfs) {
+        try {
+          await uploadPdfFile(file)
+        } catch (error) {
+          setImportProgress(
+            `导入失败（${file.name}）：${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+    },
+    [uploadPdfFile],
+  )
 
   const importPaper = React.useCallback(async () => {
     setLibraryStatus(t('library.importing'))
@@ -528,14 +588,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ? `已在库中：${result.record.title}（${labels}）`
           : `已入库：${result.record.title} · ${labels} · ${result.pageCount ?? '?'} 页 · 解析 ${result.quality ?? '?'}`,
       )
-      await refreshLibrary()
+      await loadLibrary()
       await refreshVault()
     } catch (error) {
       setLibraryStatus(
         `${t('library.importFailed')}：${error instanceof Error ? error.message : String(error)}`,
       )
     }
-  }, [pdfPath, refreshLibrary, refreshVault, rpc, t])
+  }, [loadLibrary, pdfPath, refreshVault, rpc, t])
 
   /** Fit the PDF page to the available pane width, then apply the zoom factor. */
   const computeScale = React.useCallback((pageWidth: number) => {
@@ -745,12 +805,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             : ''
         }`,
       )
-      await refreshLibrary()
+      await loadLibrary()
       await refreshVault()
     } catch (error) {
       setLibraryStatus(`批量导入失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [pdfPath, refreshLibrary, refreshVault, rpc])
+  }, [loadLibrary, pdfPath, refreshVault, rpc])
 
   const openPaper = React.useCallback(
     async (id: string) => {
@@ -1395,309 +1455,63 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             bridge.status === 'error' ? bridge.message : '…',
           ),
     ),
-    hideLibrary
-      ? null
-      : h(
-          'section',
-          {
-            style: {
-              border: `1px solid ${colors.border}`,
-              borderRadius: 10,
-              padding: '16px 20px',
-              marginBottom: 24,
-            },
+    opened === undefined
+      ? h(LibraryView, {
+          items: libraryItems,
+          counts: libraryCounts,
+          collection: libraryCollection,
+          onCollection: setLibraryCollection,
+          search: librarySearch,
+          onSearchChange: setLibrarySearch,
+          onSearchSubmit: () => {
+            setLibraryQueryText(librarySearch)
           },
-          h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 } },
-            h('h2', { style: { fontSize: 16, margin: 0 } }, 'Obsidian vault'),
-            h(
-              'span',
-              { style: { fontSize: 12, color: colors.muted } },
-              vault === undefined
-                ? '正在探测…'
-                : `来源：${vault.source} · 笔记 ${vault.papers.length} 篇`,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void refreshVault()
-                },
-                style: {
-                  marginLeft: 'auto',
-                  padding: '2px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.muted,
-                  cursor: 'pointer',
-                  fontSize: 12,
-                },
-              },
-              '重新扫描',
-            ),
-          ),
-          vault === undefined
-            ? null
-            : h(
-                'div',
-                { style: { fontSize: 13, lineHeight: 1.8 } },
-                h('div', null, `库路径：${vault.vaultRoot}`),
-                h('div', { style: { color: colors.muted } }, `Research：${vault.researchRoot}`),
-                vault.papers.length === 0
-                  ? h(
-                      'div',
-                      { style: { color: colors.muted, marginTop: 4 } },
-                      '还没有笔记：导入论文或迁移旧库后会出现在这里。',
-                    )
-                  : h(
-                      'ul',
-                      { style: { margin: '6px 0 0', paddingLeft: 18 } },
-                      ...vault.papers.map((paper) =>
-                        h(
-                          'li',
-                          {
-                            key: paper.id,
-                            onClick: () => {
-                              void openPaper(paper.id)
-                            },
-                            title: '点击打开这篇论文',
-                            style: { cursor: 'pointer' },
-                          },
-                          `${paper.title} · ${paper.year ?? 'n.d.'} · [${paper.tags.join(' / ') || '未分类'}] · ${paper.status} · 摘要 ${paper.summary} `,
-                          h(
-                            'button',
-                            {
-                              type: 'button',
-                              onClick: (event: React.MouseEvent) => {
-                                event.stopPropagation()
-                                void openPaper(paper.id)
-                              },
-                              style: {
-                                marginLeft: 6,
-                                padding: '1px 8px',
-                                borderRadius: 5,
-                                border: `1px solid ${colors.border}`,
-                                background: 'transparent',
-                                color: colors.accent,
-                                cursor: 'pointer',
-                                fontSize: 12,
-                              },
-                            },
-                            '打开',
-                          ),
-                        ),
-                      ),
-                    ),
-              ),
-          h(
-            'div',
-            { style: { display: 'flex', gap: 8, marginTop: 10 } },
-            h('input', {
-              type: 'text',
-              placeholder: '手动指定 vault 绝对路径（可留空用自动探测）',
-              value: vaultPathInput,
-              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-                setVaultPathInput(event.target.value),
-              style: {
-                flex: 1,
-                padding: '5px 8px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: 'transparent',
-                color: colors.fg,
-                fontSize: 12,
-              },
-            }),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void saveVaultPath()
-                },
-                style: {
-                  padding: '5px 14px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: 'pointer',
-                },
-              },
-              '保存 vault 路径',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void migrateLegacy()
-                },
-                style: {
-                  padding: '5px 14px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: 'pointer',
-                },
-              },
-              '迁移旧库',
-            ),
-          ),
-          vaultStatus.length > 0
-            ? h(
-                'p',
-                { style: { margin: '8px 0 0', fontSize: 12, color: colors.muted } },
-                vaultStatus,
-              )
-            : null,
-        ),
-    hideLibrary
-      ? null
-      : h(
-          'section',
-          {
-            style: {
-              border: `1px solid ${colors.border}`,
-              borderRadius: 10,
-              padding: '16px 20px',
-              marginBottom: 24,
-            },
+          sort: librarySort,
+          onSort: setLibrarySort,
+          order: libraryOrder,
+          onToggleOrder: () => {
+            setLibraryOrder((value) => (value === 'desc' ? 'asc' : 'desc'))
           },
-          h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 } },
-            h('h2', { style: { fontSize: 16, margin: 0 } }, t('library.title')),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void refreshLibrary()
-                },
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.muted,
-                  cursor: 'pointer',
-                },
-              },
-              t('library.refresh'),
-            ),
-            h('span', { style: { color: colors.muted, fontSize: 12 } }, `${library.length} 篇`),
-          ),
-          h(
-            'div',
-            { style: { display: 'flex', gap: 8, marginBottom: 12 } },
-            h(
-              'label',
-              { style: { color: colors.muted, fontSize: 13, lineHeight: '30px' } },
-              t('library.pathLabel'),
-            ),
-            h('input', {
-              type: 'text',
-              value: pdfPath,
-              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-                setPdfPath(event.target.value),
-              style: {
-                flex: 1,
-                padding: '5px 8px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: 'transparent',
-                color: colors.fg,
-                fontFamily: 'inherit',
-                fontSize: 12,
-              },
-            }),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void importPaper()
-                },
-                style: {
-                  padding: '5px 14px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: colors.accent,
-                  color: '#fff',
-                  cursor: 'pointer',
-                },
-              },
-              t('library.import'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void importFolder()
-                },
-                style: {
-                  padding: '5px 14px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: 'pointer',
-                },
-              },
-              '导入文件夹',
-            ),
-          ),
-          libraryStatus.length > 0
-            ? h(
-                'p',
-                { style: { margin: '0 0 8px', fontSize: 13, color: colors.muted } },
-                libraryStatus,
-              )
-            : null,
-          library.length === 0
-            ? h(
-                'p',
-                { style: { margin: 0, fontSize: 13, color: colors.muted } },
-                t('library.empty'),
-              )
-            : h(
-                'ul',
-                { style: { margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.7 } },
-                ...library.map((row) =>
-                  h(
-                    'li',
-                    { key: row.id, style: { marginBottom: 4 } },
-                    `${row.title} · ${row.year ?? 'n.d.'} · [${row.labels.join(' / ') || '未分类'}] · ${row.readingState} `,
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        onClick: () => {
-                          void openPaper(row.id)
-                        },
-                        style: {
-                          marginLeft: 6,
-                          padding: '1px 8px',
-                          borderRadius: 5,
-                          border: `1px solid ${colors.border}`,
-                          background: 'transparent',
-                          color: colors.accent,
-                          cursor: 'pointer',
-                          fontSize: 12,
-                        },
-                      },
-                      '打开',
-                    ),
-                  ),
-                ),
-              ),
-        ),
+          activeTag,
+          onTag: setActiveTag,
+          selectedId: selectedPaperId,
+          onSelect: setSelectedPaperId,
+          onOpen: (id: string) => {
+            void openPaper(id)
+          },
+          dragging,
+          onDragOver: () => setDragging(true),
+          onDragLeave: () => setDragging(false),
+          onDropFiles: (files: FileList) => {
+            void importFiles(files)
+          },
+          onPickFile: () => fileInputRef.current?.click(),
+          fileInputRef,
+          onFilesPicked: (files: FileList) => {
+            void importFiles(files)
+          },
+          importProgress,
+          libraryStatus,
+          onRefresh: () => {
+            void loadLibrary()
+          },
+          pdfPath,
+          onPdfPathChange: setPdfPath,
+          onImportPath: () => {
+            void importPaper()
+          },
+          onImportFolder: () => {
+            void importFolder()
+          },
+          vault,
+          vaultStatus,
+          onOpenObsidian: (file: string) => {
+            const anchor = document.createElement('a')
+            anchor.href = `obsidian://open?path=${encodeURIComponent(file)}`
+            anchor.click()
+          },
+        })
+      : null,
     opened === undefined && readerStatus.length > 0
       ? h(
           'section',
@@ -1733,6 +1547,28 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           h(
             'div',
             { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 } },
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  setOpened(undefined)
+                  setReaderStatus('')
+                  setSelectionMenu(undefined)
+                  setPopover(undefined)
+                },
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                },
+              },
+              '← 论文库',
+            ),
             h('h2', { style: { fontSize: 16, margin: 0 } }, `阅读：${opened.record.title}`),
             h(
               'button',
