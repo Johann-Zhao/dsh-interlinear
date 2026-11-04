@@ -119,25 +119,6 @@ declare global {
   var __RD_LOAD_CHUNK__: ((chunkPath: string) => Promise<PdfChunk>) | undefined
 }
 
-interface CitationRow {
-  id: string
-  text: string
-  quote: string
-  page: number
-  verified: boolean
-  pageMismatch?: boolean
-}
-
-interface FiveCDraft {
-  category: string
-  context: CitationRow[]
-  contributions: CitationRow[]
-  dropped: number
-  promptVersion: string
-  sentChars: number
-  truncated: boolean
-}
-
 interface OpenPaperResult {
   record: { id: string; title: string }
   pageCount: number
@@ -360,10 +341,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [vaultStatus, setVaultStatus] = React.useState('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
   const [readerStatus, setReaderStatus] = React.useState<string>('')
-  const [citations, setCitations] = React.useState<CitationRow[]>([])
-  const [humanCorrectness, setHumanCorrectness] = React.useState('')
-  const [humanClarity, setHumanClarity] = React.useState('')
-  const [humanDecision, setHumanDecision] = React.useState('read')
   const [popover, setPopover] = React.useState<SelectionPopover | undefined>(undefined)
   const [selectionMenu, setSelectionMenu] = React.useState<SelectionMenuState | undefined>(
     undefined,
@@ -433,16 +410,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [searchIndex, setSearchIndex] = React.useState(0)
   const [searchStatus, setSearchStatus] = React.useState('')
 
-  const [fiveCMeta, setFiveCMeta] = React.useState<
-    | {
-        category: string
-        dropped: number
-        promptVersion: string
-        sentChars: number
-        truncated: boolean
-      }
-    | undefined
-  >(undefined)
   const readerCanvasRef = React.useRef<HTMLCanvasElement | null>(null)
   const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
   const readerPaneRef = React.useRef<HTMLDivElement | null>(null)
@@ -784,7 +751,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       pushDebug(`openPaper(${id}) 开始`)
       setReaderStatus('正在打开 PDF…')
       setLibraryStatus(`正在打开：${id}…`)
-      setCitations([])
       try {
         const result = await rpc<OpenPaperResult>('paper.open', { id })
         pushDebug(`paper.open 返回：${result === undefined ? 'undefined' : 'ok'}`)
@@ -966,13 +932,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [jumpToSearchHit, searchHits, searchIndex],
   )
 
-  const jumpToCitation = React.useCallback(
-    (row: CitationRow) => {
-      void renderPageAt(row.page, row.quote)
-    },
-    [renderPageAt],
-  )
-
   // Track the reader pane width so the page can be refitted after window resizes.
   React.useEffect(() => {
     const pane = readerPaneRef.current
@@ -992,83 +951,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }, 200)
     return () => window.clearTimeout(timer)
   }, [readerPaneWidth, opened, currentPage, renderPageAt])
-
-  const prefillFiveC = React.useCallback(async () => {
-    if (opened === undefined) return
-    setReaderStatus('模型正在预填 5C（约 10–30 秒）…')
-    try {
-      const draft = await rpc<FiveCDraft>('fivec.prefill', { id: opened.record.id })
-      if (draft === undefined) return
-      const rows = [...(draft.context ?? []), ...(draft.contributions ?? [])]
-      setCitations(rows)
-      setFiveCMeta({
-        category: draft.category,
-        dropped: draft.dropped ?? 0,
-        promptVersion: draft.promptVersion,
-        sentChars: draft.sentChars,
-        truncated: draft.truncated,
-      })
-      setReaderStatus(
-        `5C 预填完成：分类 ${draft.category} · 已绑定 ${rows.length} 条 · 丢弃 ${draft.dropped ?? 0} 条（提示词 ${draft.promptVersion}）`,
-      )
-    } catch (error) {
-      setReaderStatus(`预填失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }, [opened, rpc])
-
-  const saveFirstPass = React.useCallback(async () => {
-    if (opened === undefined) return
-    setReaderStatus('正在保存并推进状态…')
-    try {
-      const context = citations.filter((row) => row.id.startsWith('ctx-'))
-      const contributions = citations.filter((row) => row.id.startsWith('ctb-'))
-      const saved = await rpc<{ record?: { readingState?: string } }>('note.save', {
-        id: opened.record.id,
-        fiveC: {
-          category: fiveCMeta?.category ?? '未分类',
-          context,
-          contributions,
-          ...(fiveCMeta === undefined
-            ? {}
-            : {
-                promptVersion: fiveCMeta.promptVersion,
-                stats: {
-                  dropped: fiveCMeta.dropped,
-                  sentChars: fiveCMeta.sentChars,
-                  truncated: fiveCMeta.truncated,
-                },
-              }),
-        },
-        human: {
-          correctness: humanCorrectness,
-          clarity: humanClarity,
-          decision: humanDecision,
-        },
-        pass: {
-          n: 1,
-          started: new Date().toISOString(),
-          model: 'deepseek-flash',
-          promptVersion: fiveCMeta?.promptVersion,
-        },
-        advanceTo: 'pass1_done',
-      })
-      setReaderStatus(
-        `已保存：paper.md + claims.json 已写入 · 状态 ${saved?.record?.readingState ?? '?'}`,
-      )
-      await refreshLibrary()
-    } catch (error) {
-      setReaderStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }, [
-    citations,
-    humanClarity,
-    humanCorrectness,
-    humanDecision,
-    opened,
-    refreshLibrary,
-    rpc,
-    fiveCMeta,
-  ])
 
   const placeForSelection = React.useCallback(
     (rect: DOMRect | undefined): SelectionPopover['place'] => {
@@ -1888,46 +1770,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               summaryPending ? '摘要生成中…' : '生成摘要',
             ),
           ),
-          h(
-            'div',
-            { style: { display: 'flex', gap: 8, marginBottom: 8 } },
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void prefillFiveC()
-                },
-                style: {
-                  padding: '5px 14px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: colors.accent,
-                  color: '#fff',
-                  cursor: 'pointer',
-                },
-              },
-              '预填 5C（调模型）',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void saveFirstPass()
-                },
-                style: {
-                  padding: '5px 14px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: 'pointer',
-                },
-              },
-              '保存第一遍（落盘 + 推进状态）',
-            ),
-          ),
           readerStatus.length > 0
             ? h(
                 'p',
@@ -1935,81 +1777,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 readerStatus,
               )
             : null,
-          citations.length > 0
-            ? h(
-                'ul',
-                { style: { margin: '0 0 8px', paddingLeft: 18, fontSize: 13, lineHeight: 1.6 } },
-                ...citations.map((row) =>
-                  h(
-                    'li',
-                    {
-                      key: row.id,
-                      onClick: () => jumpToCitation(row),
-                      title: `跳到第 ${row.page} 页并高亮原文`,
-                      style: { cursor: 'pointer', marginBottom: 2 },
-                    },
-                    h(
-                      'span',
-                      { style: { color: colors.accent, marginRight: 6 } },
-                      `[p${row.page}]`,
-                    ),
-                    `${row.text} — "${row.quote.slice(0, 60)}"`,
-                  ),
-                ),
-              )
-            : null,
           h(
             'div',
-            { style: { display: 'flex', gap: 8, marginBottom: 8 } },
-            h('input', {
-              type: 'text',
-              placeholder: 'Correctness（人写）',
-              value: humanCorrectness,
-              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-                setHumanCorrectness(event.target.value),
+            {
               style: {
-                flex: 1,
-                padding: '5px 8px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: 'transparent',
-                color: colors.fg,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                marginBottom: 8,
+                flexWrap: 'wrap',
+                rowGap: 6,
               },
-            }),
-            h('input', {
-              type: 'text',
-              placeholder: 'Clarity（人写）',
-              value: humanClarity,
-              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-                setHumanClarity(event.target.value),
-              style: {
-                flex: 1,
-                padding: '5px 8px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: 'transparent',
-                color: colors.fg,
-              },
-            }),
-            h('input', {
-              type: 'text',
-              placeholder: 'read / skip / maybe',
-              value: humanDecision,
-              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-                setHumanDecision(event.target.value),
-              style: {
-                width: 160,
-                padding: '5px 8px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: 'transparent',
-                color: colors.fg,
-              },
-            }),
-          ),
-          h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 } },
+            },
             h(
               'button',
               {
