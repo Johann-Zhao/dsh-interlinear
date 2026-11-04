@@ -8,6 +8,7 @@ import type {
   ChatAnswer,
   ChatJobStatus,
   ChatQuestion,
+  LibraryQuery,
   NoteMeta,
   ReadingStatus,
 } from '../shared/vault.js'
@@ -25,12 +26,14 @@ import { ensureVaultLayout, noteFilePath, resolveVault, writeSettings } from './
 import { prepareContext, summarizeContext } from './vault/context.js'
 import { addHighlight, listHighlights, removeHighlight } from './vault/highlight.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
+import { collectLibraryItems, queryLibrary } from './vault/library.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
 import { parseNote, updateNoteFile } from './vault/note.js'
 import { publishImportedPaper } from './vault/publish.js'
 import { createVaultReader } from './vault/reader.js'
 import { searchContext } from './vault/search.js'
 import { generateSummary, readStoredSummary, writeStoredSummary } from './vault/summary.js'
+import { UploadStore } from './vault/upload.js'
 
 export const name = 'research-desk'
 
@@ -126,6 +129,7 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       candidates: vaultState.candidates,
     })
   const vaultReader = () => createVaultReader(vaultState.vaultRoot)
+  const uploads = new UploadStore(path.join(dataRoot, '.cache', 'uploads'))
 
   // Streaming chat jobs (polled by the client; removed once finished).
   const chatJobs = new Map<
@@ -151,6 +155,33 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       status: status === '在读' || status === '已读' ? status : '待读',
       ...(typeof fm['year'] === 'number' ? { year: fm['year'] } : {}),
       ...(typeof fm['venue'] === 'string' ? { venue: fm['venue'] } : {}),
+    }
+  }
+
+  /** Ingest one PDF file and publish the note + PDF copy into the vault. */
+  const ingestAndPublish = async (pdfPath: string): Promise<LibraryImportResult> => {
+    const result = await ingestPdfFile({ store, http }, { pdfPath })
+    if (result.status === 'duplicate') {
+      return { status: 'duplicate', record: result.record, duplicateOf: result.duplicateOf }
+    }
+    try {
+      const published = publishImportedPaper(vaultState.vaultRoot, result.record, pdfPath)
+      diag('vault-publish', {
+        id: result.record.id,
+        created: published.created,
+        noteFile: published.noteFile,
+      })
+    } catch (error) {
+      diag('vault-publish-failed', {
+        id: result.record.id,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+    return {
+      status: 'created',
+      record: result.record,
+      pageCount: result.pageCount,
+      quality: result.quality.level,
     }
   }
 
@@ -187,32 +218,7 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     },
     list: () => paper.list(),
     get: (id: string) => paper.get(id),
-    importFile: async (pdfPath: string): Promise<LibraryImportResult> => {
-      const result = await ingestPdfFile({ store, http }, { pdfPath })
-      if (result.status === 'duplicate') {
-        return { status: 'duplicate', record: result.record, duplicateOf: result.duplicateOf }
-      }
-      // Vault is the data layer: publish the note + PDF copy right after import.
-      try {
-        const published = publishImportedPaper(vaultState.vaultRoot, result.record, pdfPath)
-        diag('vault-publish', {
-          id: result.record.id,
-          created: published.created,
-          noteFile: published.noteFile,
-        })
-      } catch (error) {
-        diag('vault-publish-failed', {
-          id: result.record.id,
-          message: error instanceof Error ? error.message : String(error),
-        })
-      }
-      return {
-        status: 'created',
-        record: result.record,
-        pageCount: result.pageCount,
-        quality: result.quality.level,
-      }
-    },
+    importFile: (pdfPath: string) => ingestAndPublish(pdfPath),
     importFolder: async (dir: string) => {
       const entries = await fs.readdir(dir, { withFileTypes: true })
       const pdfs = entries
@@ -228,17 +234,7 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }> = []
       for (const pdf of pdfs) {
         try {
-          const result = await ingestPdfFile({ store, http }, { pdfPath: pdf })
-          if (result.status === 'created') {
-            try {
-              publishImportedPaper(vaultState.vaultRoot, result.record, pdf)
-            } catch (error) {
-              diag('vault-publish-failed', {
-                id: result.record.id,
-                message: error instanceof Error ? error.message : String(error),
-              })
-            }
-          }
+          const result = await ingestAndPublish(pdf)
           results.push({
             file: pdf,
             status: result.status,
@@ -254,6 +250,19 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         }
       }
       return results
+    },
+    libraryPage: async (query: LibraryQuery) =>
+      queryLibrary(collectLibraryItems(vaultState.vaultRoot), query),
+    uploadStart: async (name: string, size: number) => uploads.start(name, size),
+    uploadChunk: async (uploadId: string, offset: number, base64: string) =>
+      uploads.append(uploadId, offset, base64),
+    uploadFinish: async (uploadId: string) => {
+      const finished = uploads.finish(uploadId)
+      try {
+        return await ingestAndPublish(finished.path)
+      } finally {
+        await fs.rm(finished.path, { force: true }).catch(() => undefined)
+      }
     },
     updateMeta: (id: string, patch: Record<string, unknown>) =>
       paper.updateMeta(id, patch as Parameters<typeof paper.updateMeta>[1]),

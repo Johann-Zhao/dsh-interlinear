@@ -6,6 +6,7 @@ import type {
   ChatJobStatus,
   ContextSummary,
   HighlightEntry,
+  LibraryPageResult,
   NoteMeta,
   SearchHit,
   StoredSummary,
@@ -23,6 +24,10 @@ export const RPC_METHODS = [
   'library.import',
   'library.importFolder',
   'library.update',
+  'library.page',
+  'import.uploadStart',
+  'import.uploadChunk',
+  'import.uploadFinish',
   'paper.open',
   'paper.page',
   'paper.pdfChunk',
@@ -78,6 +83,10 @@ export interface RpcResults {
   'library.list': PaperSummary[]
   'library.get': PaperRecord | null
   'library.import': LibraryImportResult
+  'library.page': LibraryPageResult
+  'import.uploadStart': { uploadId: string; chunkSize: number }
+  'import.uploadChunk': { received: number; size: number }
+  'import.uploadFinish': LibraryImportResult
   'vault.get': VaultInfo
   'vault.set': VaultInfo
   'vault.scan': VaultPaperSummary[]

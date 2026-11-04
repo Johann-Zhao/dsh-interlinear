@@ -41,6 +41,59 @@ export interface VaultInfo {
   papers: VaultPaperSummary[]
 }
 
+// --- Library view (M7: Zotero-style three-pane list) ------------------------
+
+/** Smart collections (tags + status replace Zotero's nested folders). */
+export const LIBRARY_COLLECTIONS = [
+  'all',
+  'pending',
+  'reading',
+  'read',
+  'with-summary',
+  'with-highlights',
+  'recent',
+] as const
+export type LibraryCollection = (typeof LIBRARY_COLLECTIONS)[number]
+
+export const LIBRARY_SORTS = ['added', 'title', 'year', 'status', 'highlights'] as const
+export type LibrarySort = (typeof LIBRARY_SORTS)[number]
+
+/** One row in the library table (derived from the note; nothing extra stored). */
+export interface LibraryItem extends VaultPaperSummary {
+  added?: string
+  lastPage?: number
+  pageCount?: number
+  fileSize?: number
+  highlightCount: number
+  hasSummary: boolean
+}
+
+export interface LibraryCounts {
+  all: number
+  pending: number
+  reading: number
+  read: number
+  withSummary: number
+  withHighlights: number
+}
+
+export interface LibraryQuery {
+  collection?: LibraryCollection
+  /** Title / author / tag substring search. */
+  q?: string
+  tag?: string
+  sort?: LibrarySort
+  order?: 'asc' | 'desc'
+  offset?: number
+  limit?: number
+}
+
+export interface LibraryPageResult {
+  items: LibraryItem[]
+  total: number
+  counts: LibraryCounts
+}
+
 // --- AI chat (ADR-0008: whole-paper context, no RAG yet) --------------------
 
 export interface PaperContextPage {

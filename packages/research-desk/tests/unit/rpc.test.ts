@@ -86,6 +86,24 @@ const gateway: LibraryGateway = {
     { page: 2, count: 1, snippet: 'x', occurrences: [{ ordinal: 0, snippet: 'x' }] },
   ],
   previewNote: async () => '---\nid: x\n---\n\n## 摘要\n',
+  libraryPage: async () => ({
+    items: [],
+    total: 0,
+    counts: {
+      all: 0,
+      pending: 0,
+      reading: 0,
+      read: 0,
+      withSummary: 0,
+      withHighlights: 0,
+    },
+  }),
+  uploadStart: async () => ({ uploadId: 'up-1', chunkSize: 1024 }),
+  uploadChunk: async (_uploadId, _offset, base64) => ({
+    received: base64.length,
+    size: base64.length,
+  }),
+  uploadFinish: async () => ({ status: 'created', record }),
 }
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {
