@@ -105,11 +105,19 @@ export interface ChatJobStatus {
 }
 
 /** One page-level full-text search hit. */
+export interface SearchOccurrence {
+  /** Zero-based ordinal within the page (paint order). */
+  ordinal: number
+  snippet: string
+}
+
 export interface SearchHit {
   page: number
   /** Occurrences of the query on this page. */
   count: number
   snippet: string
+  /** Every occurrence on the page, in reading order. */
+  occurrences: SearchOccurrence[]
 }
 
 /** Note metadata the user can edit (T4.3). */

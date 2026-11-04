@@ -112,6 +112,7 @@ interface PdfChunk {
     overlay: HTMLElement,
     targets: ReadonlyArray<{ quote: string; start?: number; end?: number }>,
   ): number
+  paintSearchMatch(overlay: HTMLElement, quote: string, ordinal: number): number
 }
 
 declare global {
@@ -406,7 +407,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   // --- Full-text search (FR-READ-04) -------------------------------------
   const [searchQuery, setSearchQuery] = React.useState('')
-  const [searchHits, setSearchHits] = React.useState<SearchHit[]>([])
+  const [searchMatches, setSearchMatches] = React.useState<
+    Array<{ page: number; ordinal: number; snippet: string }>
+  >([])
   const [searchIndex, setSearchIndex] = React.useState(0)
   const [searchStatus, setSearchStatus] = React.useState('')
 
@@ -891,15 +894,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [currentPage, opened, renderPageAt],
   )
 
-  const jumpToSearchHit = React.useCallback(
-    (hits: SearchHit[], index: number) => {
-      const hit = hits[index]
-      if (hit === undefined) return
+  const jumpToSearchMatch = React.useCallback(
+    async (matches: Array<{ page: number; ordinal: number; snippet: string }>, index: number) => {
+      const match = matches[index]
+      if (match === undefined) return
       setSearchIndex(index)
       setSearchStatus(
-        `第 ${index + 1}/${hits.length} 处 · 第 ${hit.page} 页（本页 ${hit.count} 次）：${hit.snippet.slice(0, 60)}`,
+        `第 ${index + 1}/${matches.length} 处 · 第 ${match.page} 页：${match.snippet.slice(0, 60)}`,
       )
-      void renderPageAt(hit.page, searchQuery.trim())
+      await renderPageAt(match.page)
+      const overlay = readerOverlayRef.current
+      const chunk = chunkRef.current
+      if (overlay !== null && chunk?.paintSearchMatch !== undefined) {
+        chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
+      }
     },
     [renderPageAt, searchQuery],
   )
@@ -912,24 +920,31 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     try {
       const hits = await rpc<SearchHit[]>('paper.search', { id: opened.record.id, query })
       if (hits === undefined) return
-      setSearchHits(hits)
-      if (hits.length === 0) {
+      const flat = hits.flatMap((hit) =>
+        hit.occurrences.map((occurrence) => ({
+          page: hit.page,
+          ordinal: occurrence.ordinal,
+          snippet: occurrence.snippet,
+        })),
+      )
+      setSearchMatches(flat)
+      if (flat.length === 0) {
         setSearchStatus(`没有找到「${query}」`)
         return
       }
-      jumpToSearchHit(hits, 0)
+      await jumpToSearchMatch(flat, 0)
     } catch (error) {
       setSearchStatus(`搜索失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [jumpToSearchHit, opened, rpc, searchQuery])
+  }, [jumpToSearchMatch, opened, rpc, searchQuery])
 
   const stepSearch = React.useCallback(
     (delta: number) => {
-      if (searchHits.length === 0) return
-      const next = (searchIndex + delta + searchHits.length) % searchHits.length
-      jumpToSearchHit(searchHits, next)
+      if (searchMatches.length === 0) return
+      const next = (searchIndex + delta + searchMatches.length) % searchMatches.length
+      void jumpToSearchMatch(searchMatches, next)
     },
-    [jumpToSearchHit, searchHits, searchIndex],
+    [jumpToSearchMatch, searchMatches, searchIndex],
   )
 
   // Track the reader pane width so the page can be refitted after window resizes.
@@ -1933,7 +1948,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               '搜索',
             ),
-            searchHits.length > 0
+            searchMatches.length > 0
               ? h(
                   'span',
                   { style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 } },
@@ -1957,7 +1972,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   h(
                     'span',
                     { style: { color: colors.muted } },
-                    `${searchIndex + 1}/${searchHits.length}`,
+                    `${searchIndex + 1}/${searchMatches.length}`,
                   ),
                   h(
                     'button',

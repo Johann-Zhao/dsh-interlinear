@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { MAX_SEARCH_HITS, searchContext } from '../../src/host/vault/search'
+import {
+  MAX_OCCURRENCES_PER_PAGE,
+  MAX_SEARCH_HITS,
+  searchContext,
+} from '../../src/host/vault/search'
 import type { PaperContext } from '../../src/shared/vault'
 
 const pageOf = (page: number, text: string) => ({ page, text })
@@ -27,6 +31,19 @@ describe('searchContext', () => {
     expect(hits[0]?.count).toBe(2)
     expect(hits[1]?.count).toBe(1)
     expect(hits[0]?.snippet).toContain('Fault diagnosis')
+    expect(hits[0]?.occurrences.map((item) => item.ordinal)).toEqual([0, 1])
+    expect(hits[0]?.occurrences[1]?.snippet).toContain('Fault diagnosis is important')
+  })
+
+  it('caps occurrences per page', () => {
+    const dense: PaperContext = {
+      ...context,
+      pages: [pageOf(1, 'x '.repeat(MAX_OCCURRENCES_PER_PAGE + 20))],
+      pageCount: 1,
+    }
+    const [hit] = searchContext(dense, 'x')
+    expect(hit?.occurrences).toHaveLength(MAX_OCCURRENCES_PER_PAGE)
+    expect(hit?.count).toBe(MAX_OCCURRENCES_PER_PAGE)
   })
 
   it('returns no hits for empty or missing queries', () => {

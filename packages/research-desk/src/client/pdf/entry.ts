@@ -225,11 +225,8 @@ function rangeFromOffsets(nodes: TextNodeEntry[], start: number, end: number): R
   return range
 }
 
-/** Whitespace-tolerant search of a quote inside the page text. */
-function findQuoteOffsets(
-  pageText: string,
-  quote: string,
-): { start: number; end: number } | undefined {
+/** All whitespace-tolerant matches of a quote inside the page text. */
+function findQuoteMatches(pageText: string, quote: string): Array<{ start: number; end: number }> {
   const tokens = quote
     .replace(/\s+/g, ' ')
     .trim()
@@ -237,15 +234,31 @@ function findQuoteOffsets(
     .filter((token) => token.length > 0)
     .slice(0, 24)
     .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  if (tokens.length === 0) return undefined
+  if (tokens.length === 0) return []
+  const pattern = tokens.join('[\\s\\S]{0,4}')
+  const matches: Array<{ start: number; end: number }> = []
   let match: RegExpExecArray | null = null
   try {
-    match = new RegExp(tokens.join('[\\s\\S]{0,4}'), 'i').exec(pageText)
+    const regex = new RegExp(pattern, 'gi')
+    match = regex.exec(pageText)
+    while (match !== null && matches.length < 200) {
+      matches.push({ start: match.index, end: match.index + match[0].length })
+      // Avoid infinite loops on zero-length matches.
+      regex.lastIndex = match.index + Math.max(1, match[0].length)
+      match = regex.exec(pageText)
+    }
   } catch {
-    return undefined
+    return []
   }
-  if (match === null) return undefined
-  return { start: match.index, end: match.index + match[0].length }
+  return matches
+}
+
+/** Whitespace-tolerant search of a quote inside the page text. */
+function findQuoteOffsets(
+  pageText: string,
+  quote: string,
+): { start: number; end: number } | undefined {
+  return findQuoteMatches(pageText, quote)[0]
 }
 
 /**
@@ -354,6 +367,42 @@ export function paintHighlights(
       layer.appendChild(div)
       painted += 1
     }
+  }
+  return painted
+}
+
+/**
+ * Paint one specific search occurrence (orange) on top of saved highlights.
+ * `ordinal` follows the text-layer reading order like `occurrences` from search.
+ */
+export function paintSearchMatch(container: HTMLElement, quote: string, ordinal: number): number {
+  const layer = container.querySelector<HTMLElement>('[data-rd-highlights="1"]')
+  const textLayer = container.querySelector<HTMLElement>('.textLayer')
+  if (layer === null || textLayer === null) return 0
+  const { text, nodes } = collectTextNodes(textLayer)
+  const matches = findQuoteMatches(text, quote)
+  const target = matches[Math.max(0, Math.min(matches.length - 1, ordinal))]
+  if (target === undefined) return 0
+  const range = rangeFromOffsets(nodes, target.start, target.end)
+  if (range === undefined) return 0
+  const base = container.getBoundingClientRect()
+  let painted = 0
+  for (const rect of Array.from(range.getClientRects())) {
+    if (rect.width <= 0.5 || rect.height <= 0.5) continue
+    const div = document.createElement('div')
+    div.style.cssText = [
+      'position:absolute',
+      `left:${rect.left - base.left}px`,
+      `top:${rect.top - base.top}px`,
+      `width:${rect.width}px`,
+      `height:${rect.height}px`,
+      'background:rgba(255,140,0,0.50)',
+      'border:1px solid rgba(230,110,0,0.9)',
+      'border-radius:2px',
+      'box-sizing:border-box',
+    ].join(';')
+    layer.appendChild(div)
+    painted += 1
   }
   return painted
 }

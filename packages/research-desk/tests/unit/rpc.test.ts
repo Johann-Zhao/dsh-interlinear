@@ -85,7 +85,9 @@ const gateway: LibraryGateway = {
   }),
   getLastPage: async () => null,
   setLastPage: async (_id, page) => page,
-  searchPaper: async () => [{ page: 2, count: 1, snippet: 'x' }],
+  searchPaper: async () => [
+    { page: 2, count: 1, snippet: 'x', occurrences: [{ ordinal: 0, snippet: 'x' }] },
+  ],
 }
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {
