@@ -36,9 +36,6 @@ const gateway: LibraryGateway = {
   open: async () => ({ record, pageCount: 3, page: { page: 1 }, base64: '' }),
   openPage: async () => ({ record, pageCount: 3, page: { page: 2 } }),
   pdfChunk: async (offset, length) => ({ offset, size: length, base64: '', bytesRead: 0 }),
-  prefillFiveC: async () => ({ category: '方法', context: [], contributions: [], dropped: 0 }),
-  saveNotes: async () => ({ record, body: '' }),
-  getNotes: async () => ({ record, body: '' }),
   translate: async () => ({
     translation: '译文',
     cached: false,

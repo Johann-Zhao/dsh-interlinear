@@ -420,10 +420,6 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       return searchContext(prepared.context, query)
     },
-    prefillFiveC: (id: string) => paper.prefillFiveC(id),
-    saveNotes: (input: Record<string, unknown>) =>
-      paper.saveNotes(input as unknown as Parameters<typeof paper.saveNotes>[0]),
-    getNotes: (id: string) => paper.getNotes(id),
     translate: (input: { text: string; context?: string }) => paper.translate(input),
     lookup: (input: { term: string; context?: string }) => paper.lookup(input),
   }

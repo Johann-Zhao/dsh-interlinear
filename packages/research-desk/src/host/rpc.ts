@@ -35,9 +35,6 @@ export interface LibraryGateway {
   open(id: string): Promise<unknown>
   openPage(id: string, page: number): Promise<unknown>
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
-  prefillFiveC(id: string): Promise<unknown>
-  saveNotes(input: Record<string, unknown>): Promise<unknown>
-  getNotes(id: string): Promise<unknown>
   translate(input: { text: string; context?: string }): Promise<unknown>
   lookup(input: { term: string; context?: string }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
@@ -197,20 +194,6 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             value: await requireLibrary(deps).pdfChunk(requireString(params, 'id'), offset, length),
           }
         }
-        case 'fivec.prefill':
-          return {
-            ok: true,
-            value: await requireLibrary(deps).prefillFiveC(requireString(params, 'id')),
-          }
-        case 'note.save': {
-          requireString(params, 'id')
-          return { ok: true, value: await requireLibrary(deps).saveNotes(params) }
-        }
-        case 'note.get':
-          return {
-            ok: true,
-            value: await requireLibrary(deps).getNotes(requireString(params, 'id')),
-          }
         case 'translate.selection': {
           const text = requireString(params, 'text')
           const context = typeof params.context === 'string' ? params.context : undefined

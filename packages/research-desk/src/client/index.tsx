@@ -1722,6 +1722,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               padding: '16px 20px',
               marginBottom: 24,
               scrollMarginTop: 12,
+              // Reserve room for the chat panel so the PDF refits instead of being covered.
+              marginRight: chatOpen ? 428 : 0,
+              transition: 'margin-right 0.2s ease',
             },
           },
           h(
@@ -2392,6 +2395,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               top: 72,
               bottom: 16,
               width: 400,
+              maxWidth: '40vw',
+              minWidth: 320,
               zIndex: 65,
               display: 'flex',
               flexDirection: 'column',
