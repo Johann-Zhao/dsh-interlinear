@@ -399,6 +399,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [summaryEditing, setSummaryEditing] = React.useState(false)
   const [summaryDraft, setSummaryDraft] = React.useState('')
   const [summaryStatus, setSummaryStatus] = React.useState('')
+  const [notePreview, setNotePreview] = React.useState<string | undefined>(undefined)
 
   // --- Note metadata (T4.3: tags + reading status) -----------------------
   const [noteMeta, setNoteMeta] = React.useState<NoteMeta | undefined>(undefined)
@@ -603,8 +604,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     ) {
       return
     }
+    const highlightHint =
+      highlights.length === 0 ? '（未划高亮，基于全文生成；先划几句关键句会更贴合你的关注点）' : ''
     setSummaryPending(true)
-    setSummaryStatus('正在生成摘要（约 10–20 秒）…')
+    setSummaryStatus(`正在生成摘要${highlightHint}…`)
     try {
       const stored = await rpc<StoredSummary>('summary.generate', { id: opened.record.id })
       if (stored !== undefined) {
@@ -620,7 +623,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     } finally {
       setSummaryPending(false)
     }
-  }, [opened, pushDebug, rpc, summary?.state])
+  }, [highlights.length, opened, pushDebug, rpc, summary?.state])
 
   /** Load editable note metadata (tags / reading status). */
   const refreshNoteMeta = React.useCallback(
@@ -1787,6 +1790,34 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               summaryPending ? '摘要生成中…' : '生成摘要',
             ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  if (opened === undefined) return
+                  void rpc<string>('note.preview', { id: opened.record.id })
+                    .then((markdown) => {
+                      if (markdown !== undefined) setNotePreview(markdown)
+                    })
+                    .catch((error: unknown) => {
+                      setMetaStatus(
+                        `预览笔记失败：${error instanceof Error ? error.message : String(error)}`,
+                      )
+                    })
+                },
+                style: {
+                  padding: '3px 12px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                },
+              },
+              '笔记预览',
+            ),
           ),
           readerStatus.length > 0
             ? h(
@@ -2381,6 +2412,83 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   h('div', { style: { whiteSpace: 'pre-wrap', paddingRight: 12 } }, popover.body),
                 )
               : null,
+          ),
+        )
+      : null,
+    notePreview !== undefined
+      ? h(
+          'div',
+          {
+            style: {
+              position: 'fixed',
+              inset: 0,
+              zIndex: 80,
+              background: 'rgba(0,0,0,0.35)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            },
+            onClick: () => setNotePreview(undefined),
+          },
+          h(
+            'div',
+            {
+              onClick: (event: React.MouseEvent) => event.stopPropagation(),
+              style: {
+                width: 'min(900px, 88vw)',
+                maxHeight: '82vh',
+                background: '#fff',
+                borderRadius: 12,
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+                boxShadow: '0 20px 60px rgba(0,0,0,0.3)',
+              },
+            },
+            h(
+              'div',
+              {
+                style: {
+                  padding: '10px 14px',
+                  borderBottom: `1px solid ${colors.border}`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                },
+              },
+              h('span', { style: { fontWeight: 600, fontSize: 14 } }, '笔记预览（只读 markdown）'),
+              h('span', { style: { flex: 1 } }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => setNotePreview(undefined),
+                  style: {
+                    border: 'none',
+                    background: 'transparent',
+                    color: colors.muted,
+                    cursor: 'pointer',
+                    fontSize: 16,
+                  },
+                },
+                '×',
+              ),
+            ),
+            h(
+              'pre',
+              {
+                style: {
+                  margin: 0,
+                  padding: '12px 14px',
+                  overflow: 'auto',
+                  whiteSpace: 'pre-wrap',
+                  fontSize: 12,
+                  lineHeight: 1.7,
+                  fontFamily: 'Consolas, monospace',
+                },
+              },
+              notePreview,
+            ),
           ),
         )
       : null,

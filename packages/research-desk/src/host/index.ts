@@ -389,6 +389,10 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       })
       return readNoteMeta(id)
     },
+    previewNote: async (id: string) => {
+      if (!vaultReader().has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
+      return readFileSync(noteFilePath(vaultState.vaultRoot, id), 'utf8')
+    },
     getSummary: async (id: string) => readStoredSummary(vaultState.vaultRoot, id),
     generateSummary: async (id: string) => {
       if (llm === undefined) {

@@ -85,6 +85,7 @@ const gateway: LibraryGateway = {
   searchPaper: async () => [
     { page: 2, count: 1, snippet: 'x', occurrences: [{ ordinal: 0, snippet: 'x' }] },
   ],
+  previewNote: async () => '---\nid: x\n---\n\n## 摘要\n',
 }
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {

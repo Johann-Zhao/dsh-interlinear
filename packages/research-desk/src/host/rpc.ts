@@ -55,6 +55,7 @@ export interface LibraryGateway {
     id: string,
     patch: { tags?: string[]; status?: NoteMeta['status'] },
   ): Promise<NoteMeta>
+  previewNote(id: string): Promise<string>
   getLastPage(id: string): Promise<number | null>
   setLastPage(id: string, page: number): Promise<number>
   searchPaper(id: string, query: string): Promise<SearchHit[]>
@@ -325,6 +326,11 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return {
             ok: true,
             value: await requireLibrary(deps).pollChat(requireString(params, 'jobId')),
+          }
+        case 'note.preview':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).previewNote(requireString(params, 'id')),
           }
         case 'note.meta.get':
           return {

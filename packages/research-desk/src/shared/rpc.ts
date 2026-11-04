@@ -47,6 +47,7 @@ export const RPC_METHODS = [
   'summary.save',
   'note.meta.get',
   'note.meta.set',
+  'note.preview',
 ] as const
 
 export type RpcMethod = (typeof RPC_METHODS)[number]
@@ -104,6 +105,7 @@ export interface RpcResults {
   'summary.save': StoredSummary
   'note.meta.get': NoteMeta
   'note.meta.set': NoteMeta
+  'note.preview': string
   'paper.lastPage.get': number | null
   'paper.lastPage.set': number
   'paper.search': SearchHit[]
