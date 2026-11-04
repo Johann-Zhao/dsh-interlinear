@@ -39,6 +39,7 @@ DeepSeek Harness 插件：**读论文 → 划高亮 → 随时问一个「已读
 | [`docs/08-v0.1发布说明.md`](docs/08-v0.1发布说明.md) | 发布口径与检查单（v2 发布前更新） |
 | [`docs/09-范围变更-v2.md`](docs/09-范围变更-v2.md) | 本次范围重写的变更记录（保留/新增/删除/原因） |
 | [`docs/10-开源方案对照.md`](docs/10-开源方案对照.md) | 现有功能 ↔ 开源方案（pdf.js/remark/react-markdown…）与采纳顺序 |
+| [`docs/11-论文库与导入重设计.md`](docs/11-论文库与导入重设计.md) | 参考 Zotero 的三栏论文库 + 导入方式重设计（待拍板实施） |
 | [`docs/adr/`](docs/adr/) | 架构决策（新增 0007 Obsidian 数据层、0008 全文预读） |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更 |
 

@@ -470,6 +470,11 @@ export function apply(ctx: PluginContext, config: HostConfig = {}): void {
 
   configureDiagnostics(resolved.dataRoot)
   diag('apply-start', { dataRoot: resolved.dataRoot, version: PLUGIN_VERSION })
+  diag('runtime-versions', {
+    electron: process.versions.electron ?? null,
+    node: process.versions.node,
+    chrome: process.versions.chrome ?? null,
+  })
 
   ctx.effect?.(() => {
     diag('effect-run', {})
