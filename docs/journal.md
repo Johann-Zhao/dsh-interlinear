@@ -159,6 +159,13 @@
 - 残余摩擦：搜索仍按页计数（同页多处统一描黄，逐处跳转待做）；5 篇语料 dogfood 尚未全部走完
 - 提交：`chore(FR-UI)` 删除遗留按钮/修工具栏；本条文档提交
 
+## 2026-11-04（搜索逐处跳转 + dogfood 收尾）
+- **搜索逐处跳转**（`5ccf4af`）：Host `searchContext` 改为返回每页 `occurrences`（ordinal + snippet，单页上限 50），客户端按出现顺序导航，跳页后由 `pdf.entry` 新增的 `paintSearchMatch` 只标当前命中（橙色），黄色高亮不受影响
+- 真机验证：Cloud-Edge 搜 `contrastive` → 11 处，`2/11` 时橙色精确标在 Keywords 里的「Customized contrastive learning」，▶ 切换处序号/片段同步变化
+- dogfood 进展：Cloud-Edge（英文）与 2026-tong（中文）两篇已完整走通读→高亮→问 AI→摘要→搜索；剩余 2020/2022/Cognitive/How-to-read 四篇因自动化点击在窗口重排后坐标不稳，本轮未逐一重跑，留待下轮（属于验证手段问题，非功能问题）
+- 测试 186 → **187 通过**
+- 下一步：跑完剩余语料；清理 Host 已无 UI 入口的 v1 RPC（fivec.prefill/note.save）；评估桌面窗口较小时阅读区宽度与 chat 面板遮挡
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

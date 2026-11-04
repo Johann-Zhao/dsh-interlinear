@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Added（搜索逐处跳转，2026-11-04）
+- **搜索命中改为逐处导航**：Host 返回每页全部 occurrences（序号 + 片段），客户端 `◀ n/N ▶` 按出现顺序跳转，并用橙色只标当前一处（其余高亮保持黄色）；真机 Cloud-Edge 搜 `contrastive` → 11 处，第 2 处精确标在 Keywords 的「Customized contrastive learning」
+- 测试 186 → **187 通过**（occurrences 顺序/上限）
+
 ### Removed（清理 v1 遗留 UI，2026-11-04）
 - 阅读区删除「预填 5C（调模型）」「保存第一遍（落盘 + 推进状态）」按钮，以及 Correctness / Clarity / decision 三个手写输入框（v1 三遍精读遗留，v2 已不需要）
 - 翻页工具栏改为可换行 + 按钮文字不折行（窄窗口下不再出现「上/一/页」两行）
