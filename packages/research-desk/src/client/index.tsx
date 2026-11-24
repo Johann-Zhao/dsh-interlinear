@@ -378,6 +378,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [vault, setVault] = React.useState<VaultInfo | undefined>(undefined)
   const [vaultStatus, setVaultStatus] = React.useState('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
+  /** True once the opening page finished rendering; gates the resume-page jump. */
+  const [renderReady, setRenderReady] = React.useState(false)
   const [readerStatus, setReaderStatus] = React.useState<string>('')
   const [popover, setPopover] = React.useState<SelectionPopover | undefined>(undefined)
   const [selectionMenu, setSelectionMenu] = React.useState<SelectionMenuState | undefined>(
@@ -851,6 +853,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         setOpened(result)
         setCurrentPage(result.page.page)
+        setRenderReady(false)
         setPageLinks([])
         setThumbs({})
         thumbsLoadedRef.current.clear()
@@ -888,6 +891,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         })
         setPageLinks(initialRender.links ?? [])
         pageLayoutRef.current = { regions: pageMarginRegions(result.page, scale) }
+        setRenderReady(true)
         const saved = await refreshHighlights(result.record.id)
         paintPageHighlights(overlay, result.page)
         setHighlightStatus(saved.length > 0 ? `已恢复 ${saved.length} 条高亮` : '')
@@ -970,16 +974,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [focusReading, opened, paintPageHighlights, rpc],
   )
 
-  // Resume the last read page once the paper is opened (note `last_page`).
+  // Resume the last read page only after the opening page has finished
+  // rendering; otherwise the two renders race and the stale page-1 link boxes /
+  // canvas can win (that showed wrong link overlays on the resumed page).
   React.useEffect(() => {
-    if (opened === undefined) return
+    if (opened === undefined || !renderReady) return
     const target = resumePageRef.current
     if (target === null || target === undefined) return
     resumePageRef.current = null
     if (target > 1 && target <= opened.pageCount && target !== opened.page.page) {
       void renderPageAt(target)
     }
-  }, [opened, renderPageAt])
+  }, [opened, renderPageAt, renderReady])
 
   /** Zoom in/out on top of fit-to-width and re-render the current page. */
   const applyZoom = React.useCallback(
@@ -1668,13 +1674,27 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           h(
             'div',
             {
-              style: {
-                display: 'flex',
-                alignItems: 'center',
-                gap: 12,
-                marginBottom: 8,
-                flexWrap: 'nowrap',
-              },
+              style: inFocus
+                ? {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                    marginBottom: 8,
+                    flexWrap: 'nowrap',
+                    // Keep title / exit / ask-AI reachable while scrolling a long page.
+                    position: 'sticky',
+                    top: 0,
+                    zIndex: 5,
+                    padding: '6px 0 8px',
+                    background: 'var(--dsw-alias-bg-base, #fff)',
+                  }
+                : {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                    marginBottom: 8,
+                    flexWrap: 'nowrap',
+                  },
             },
             inFocus
               ? null
@@ -1684,6 +1704,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     type: 'button',
                     onClick: () => {
                       setOpened(undefined)
+                      setRenderReady(false)
+                      resumePageRef.current = null
+                      setPageLinks([])
+                      setThumbsOpen(false)
+                      setThumbs({})
+                      thumbsLoadedRef.current.clear()
                       setReaderStatus('')
                       setSelectionMenu(undefined)
                       setPopover(undefined)
