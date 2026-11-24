@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Fixed（导入后打不开：PDF 未复制进 vault，2026-11-24）
+- 根因：ingest 记录的 `record.pdfPath` 是**相对旧库**的路径（如 `Papers/<id>/paper.pdf`），`publishImportedPaper` 直接 `existsSync(它)` 失败，结果只写了笔记、PDF 没进 vault，打开时报「vault 中找不到论文 PDF」
+- 修复：发布时优先使用 ingest 传入的**绝对源路径**（拖拽/文件选择器/路径导入共用），仅在源不存在时才退到 `record.pdfPath`（且要求是绝对路径）
+- 自愈：新增 `ensureVaultPdf`，打开/翻页/预读/问 AI/生成摘要前若 vault 缺 PDF，会从旧库记录自动复制补齐；已损坏的 `nd-qin-towards-agentic` 真机验证自动补回 6.99MB PDF 并正常打开 79 页
+- 测试 197 → **199 通过**（新增「源路径优先于相对 pdfPath」回归 + `ensureVaultPdf` 幂等）
+
 ### Added（M7 论文库与导入，2026-11-04）
 - **三栏论文库**（替代原 vault 卡片 + 文本列表）：左侧智能集合（全部/待读/在读/已读/有摘要/有高亮）+ 标签云计数；中间可排序列表（标题/作者/年份/状态，按添加时间/标题/年份/状态/高亮数 + 升降序）；右侧详情（作者/年份/标签/摘要状态/高亮数/进度/笔记路径 + 打开阅读 / 在 Obsidian 打开）
 - 数据来自 vault 派生：`library.page` RPC 读取所有笔记，统计 `## 高亮` 条数、摘要状态、`last_page` 进度、PDF 页数与文件大小；集合/搜索/排序在前端完成（500 篇内毫秒级）

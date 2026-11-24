@@ -192,6 +192,15 @@
 - 未完成/待验：文件对话框实际弹开（自动化点击未触发，需真机手点）；元数据编辑（M7.5）；DOI/arXiv 导入（P2）
 - 提交：`feat(M7.1/M7.3-host)`、`feat(M7.2/M7.3-client)`、docs
 
+## 2026-11-24（修：导入成功但打开报「vault 中找不到论文 PDF」）
+- 用户报：点「导入 PDF」后库里有条目，打开报错；磁盘 `/Papers/nd-qin-towards-agentic/` 只有 `.md` 没有 PDF
+- 根因：ingest 写回的 `record.pdfPath` 是**旧库相对路径** `Papers/<id>/paper.pdf`；`publishImportedPaper` 用它做 `existsSync`，从插件 cwd 解析必然不存在 → 只写笔记不复制 PDF。之前 6 篇都是 migrate 流程（自带复制），所以没暴露
+- 修复 `publish.ts`：优先 ingest 传入的绝对 `sourcePdfPath`，只有源不存在才回退 `record.pdfPath`（且要求 absolute）；新增 `ensureVaultPdf` 自愈
+- 自愈接线：`open/openPage/pdfChunk/prepareContext/askPaper/startChat/generateSummary` 前检查并补齐 vault PDF（`diag vault-pdf-healed`）
+- 真机：双击 `nd-qin-towards-agentic` → 日志 `vault-pdf-healed copied:true`，vault 内出现 6,985,582B PDF，阅读器正常显示 79 页首页
+- 测试 197 → **199 通过**（回归：绝对源优先；ensureVaultPdf 幂等）
+- 提交：`fix(vault): 导入 PDF 落盘`
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

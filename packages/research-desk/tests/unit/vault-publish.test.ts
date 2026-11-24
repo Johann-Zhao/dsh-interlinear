@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import { parseNote } from '../../src/host/vault/note'
-import { publishImportedPaper } from '../../src/host/vault/publish'
+import { ensureVaultPdf, publishImportedPaper } from '../../src/host/vault/publish'
 import type { PaperRecord } from '../../src/shared/library'
 
 let root: string
@@ -89,6 +89,37 @@ describe('publishImportedPaper', () => {
     expect(result.created).toBe(true)
     expect(existsSync(noteFilePath(vault, '2024-demo'))).toBe(true)
     expect(existsSync(pdfFilePath(vault, '2024-demo'))).toBe(false)
+  })
+
+  it('copies from the ingest source even when pdfPath is store-relative (regression)', async () => {
+    // Ingest records `Papers/<id>/paper.pdf` relative to the legacy store; that
+    // relative string is not a filesystem path from the plugin's cwd.
+    const result = publishImportedPaper(
+      vault,
+      record({ pdfPath: 'Papers/2024-demo/paper.pdf' }),
+      sourcePdf,
+    )
+    expect(result.created).toBe(true)
+    expect(existsSync(pdfFilePath(vault, '2024-demo'))).toBe(true)
+  })
+
+  it('ensureVaultPdf heals a vault note whose PDF was never copied', async () => {
+    const legacy = path.join(root, 'legacy-paper.pdf')
+    await writeFile(legacy, '%PDF-1.4 legacy', 'utf8')
+    // Note exists but PDF is missing.
+    const published = publishImportedPaper(
+      vault,
+      record({ pdfPath: undefined }),
+      path.join(root, 'nope.pdf'),
+    )
+    expect(published.created).toBe(true)
+    expect(existsSync(pdfFilePath(vault, '2024-demo'))).toBe(false)
+
+    const healed = ensureVaultPdf(vault, '2024-demo', [undefined, legacy])
+    expect(healed).toBe(pdfFilePath(vault, '2024-demo'))
+    expect(existsSync(healed as string)).toBe(true)
+    // Idempotent: a second call keeps the existing file.
+    expect(ensureVaultPdf(vault, '2024-demo', [legacy])).toBe(healed)
   })
 
   it('creates the vault layout on a fresh directory', async () => {

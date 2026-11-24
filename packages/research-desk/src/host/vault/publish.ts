@@ -26,10 +26,18 @@ export function publishImportedPaper(
   if (existsSync(noteFile)) {
     return { created: false, noteFile, message: '笔记已存在，跳过' }
   }
-  const source = record.pdfPath ?? sourcePdfPath
+  // `record.pdfPath` is relative to the legacy store, so it is NOT usable as a
+  // filesystem path here; prefer the absolute source path handed in by ingest.
+  const source = [sourcePdfPath, record.pdfPath].find(
+    (candidate): candidate is string =>
+      typeof candidate === 'string' &&
+      candidate.length > 0 &&
+      (path.isAbsolute(candidate) || candidate === sourcePdfPath) &&
+      existsSync(candidate),
+  )
   const target = pdfFilePath(vaultRoot, record.id)
   let pdfFile: string | undefined
-  if (existsSync(source)) {
+  if (source !== undefined) {
     mkdirSync(path.dirname(target), { recursive: true })
     if (!existsSync(target) || statSync(source).size !== statSync(target).size) {
       copyFileSync(source, target)
@@ -55,4 +63,26 @@ export function publishImportedPaper(
     noteFile,
     ...(pdfFile === undefined ? {} : { pdfFile }),
   }
+}
+
+/**
+ * Self-heal a vault paper whose frontmatter points at a PDF that was never
+ * copied (older imports used the store-relative `pdfPath`). Copies the first
+ * existing candidate into `<vault>/Research/Papers/<id>/<id>.pdf`.
+ */
+export function ensureVaultPdf(
+  vaultRoot: string,
+  id: string,
+  candidates: ReadonlyArray<string | undefined>,
+): string | undefined {
+  const target = pdfFilePath(vaultRoot, id)
+  if (existsSync(target)) return target
+  const source = candidates.find(
+    (candidate): candidate is string =>
+      typeof candidate === 'string' && candidate.length > 0 && existsSync(candidate),
+  )
+  if (source === undefined) return undefined
+  mkdirSync(path.dirname(target), { recursive: true })
+  copyFileSync(source, target)
+  return target
 }

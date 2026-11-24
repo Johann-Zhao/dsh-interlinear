@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError } from '../shared/errors.js'
@@ -22,14 +22,20 @@ import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
 import { askPaper, buildChatPrompt, finalizeChatAnswer } from './vault/chat.js'
-import { ensureVaultLayout, noteFilePath, resolveVault, writeSettings } from './vault/config.js'
+import {
+  ensureVaultLayout,
+  noteFilePath,
+  pdfFilePath,
+  resolveVault,
+  writeSettings,
+} from './vault/config.js'
 import { prepareContext, summarizeContext } from './vault/context.js'
 import { addHighlight, listHighlights, removeHighlight } from './vault/highlight.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { collectLibraryItems, queryLibrary } from './vault/library.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
 import { parseNote, updateNoteFile } from './vault/note.js'
-import { publishImportedPaper } from './vault/publish.js'
+import { ensureVaultPdf, publishImportedPaper } from './vault/publish.js'
 import { createVaultReader } from './vault/reader.js'
 import { searchContext } from './vault/search.js'
 import { generateSummary, readStoredSummary, writeStoredSummary } from './vault/summary.js'
@@ -130,6 +136,21 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     })
   const vaultReader = () => createVaultReader(vaultState.vaultRoot)
   const uploads = new UploadStore(path.join(dataRoot, '.cache', 'uploads'))
+
+  /**
+   * Older imports recorded the store-relative `pdfPath` in frontmatter but the
+   * PDF was never copied into the vault. Copy it on first use so existing
+   * papers become readable without a manual repair step.
+   */
+  const healVaultPdf = async (id: string): Promise<void> => {
+    if (!vaultReader().has(id)) return
+    if (existsSync(pdfFilePath(vaultState.vaultRoot, id))) return
+    const record = await paper.get(id)
+    const copied = ensureVaultPdf(vaultState.vaultRoot, id, [
+      record?.pdfPath === undefined ? undefined : store.absolute(record.pdfPath),
+    ])
+    diag('vault-pdf-healed', { id, copied: copied !== undefined })
+  }
 
   // Streaming chat jobs (polled by the client; removed once finished).
   const chatJobs = new Map<
@@ -267,14 +288,17 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     updateMeta: (id: string, patch: Record<string, unknown>) =>
       paper.updateMeta(id, patch as Parameters<typeof paper.updateMeta>[1]),
     open: async (id: string) => {
+      await healVaultPdf(id)
       const reader = vaultReader()
       return reader.has(id) ? reader.open(id) : paper.open(id)
     },
     openPage: async (id: string, pageNumber: number) => {
+      await healVaultPdf(id)
       const reader = vaultReader()
       return reader.has(id) ? reader.page(id, pageNumber) : paper.page(id, pageNumber)
     },
     pdfChunk: async (id: string, offset: number, length: number) => {
+      await healVaultPdf(id)
       const reader = vaultReader()
       return reader.has(id)
         ? reader.pdfChunk(id, offset, length)
@@ -298,6 +322,7 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       return removeHighlight(vaultState.vaultRoot, id, highlightId)
     },
     prepareContext: async (id: string) => {
+      await healVaultPdf(id)
       const result = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       diag('context-prepared', {
         id,
@@ -311,6 +336,7 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (llm === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
+      await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       const answer = await askPaper(prepared.context, question, { llm })
       diag('chat-answered', {
@@ -324,6 +350,7 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (llmService === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
+      await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       const prompt = buildChatPrompt(prepared.context, question)
       const jobId = randomUUID()
@@ -407,6 +434,7 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (llm === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
+      await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       const generated = await generateSummary(prepared.context, llm)
       const stored = writeStoredSummary(vaultState.vaultRoot, id, generated.markdown, 'ai')
