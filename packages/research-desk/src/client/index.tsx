@@ -99,7 +99,12 @@ interface PdfChunk {
     canvas: HTMLCanvasElement
     overlay: HTMLElement
     page?: ParsedPage
-  }): Promise<{ pageCount: number; width: number; height: number }>
+  }): Promise<{ pageCount: number; width: number; height: number; links: PageLinkBox[] }>
+  renderThumbnails(options: {
+    bytes: Uint8Array
+    width: number
+    pages: number[]
+  }): Promise<Record<number, string>>
   renderSample(
     canvas: HTMLCanvasElement,
     overlay: HTMLElement,
@@ -129,6 +134,16 @@ interface OpenPaperResult {
   pageCount: number
   page: ParsedPage
   pdfSize: number
+}
+
+/** Clickable PDF link annotation in page-local coordinates. */
+interface PageLinkBox {
+  page?: number
+  url?: string
+  x: number
+  y: number
+  width: number
+  height: number
 }
 
 function base64ToBytes(base64: string): Uint8Array {
@@ -455,6 +470,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [focusRect, setFocusRect] = React.useState<
     { left: number; top: number; width: number; height: number } | undefined
   >(undefined)
+  // PDF page links + page-list thumbnails (M8 reading aids).
+  const [pageLinks, setPageLinks] = React.useState<PageLinkBox[]>([])
+  const [thumbsOpen, setThumbsOpen] = React.useState(false)
+  const [thumbs, setThumbs] = React.useState<Record<number, string>>({})
+  const [thumbsLoading, setThumbsLoading] = React.useState(false)
+  const thumbsLoadedRef = React.useRef<Set<number>>(new Set())
   const [pdfPath, setPdfPath] = React.useState(
     '<local-path>',
   )
@@ -830,6 +851,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         setOpened(result)
         setCurrentPage(result.page.page)
+        setPageLinks([])
+        setThumbs({})
+        thumbsLoadedRef.current.clear()
         try {
           const last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
           resumePageRef.current = last ?? null
@@ -854,7 +878,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           return
         }
         const scale = computeScale(result.page.width)
-        await chunk.renderPage({
+        const initialRender = await chunk.renderPage({
           bytes,
           pageNumber: result.page.page,
           scale,
@@ -862,6 +886,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           overlay,
           page: result.page,
         })
+        setPageLinks(initialRender.links ?? [])
         pageLayoutRef.current = { regions: pageMarginRegions(result.page, scale) }
         const saved = await refreshHighlights(result.record.id)
         paintPageHighlights(overlay, result.page)
@@ -912,7 +937,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           return
         }
         const scale = computeScale(page.width)
-        await chunk.renderPage({
+        const rendered = await chunk.renderPage({
           bytes,
           pageNumber,
           scale,
@@ -920,6 +945,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           overlay,
           page,
         })
+        setPageLinks(rendered.links ?? [])
         pageLayoutRef.current = { regions: pageMarginRegions(page, scale) }
         setCurrentPage(pageNumber)
         void rpc('paper.lastPage.set', { id: opened.record.id, page: pageNumber }).catch(
@@ -1065,6 +1091,43 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }, 200)
     return () => window.clearTimeout(timer)
   }, [readerPaneWidth, opened, currentPage, renderPageAt])
+
+  // Progressive page thumbnails for the page-list sidebar (8 pages per batch).
+  React.useEffect(() => {
+    if (!thumbsOpen || opened === undefined) return
+    const bytes = pdfBytesRef.current
+    const chunk = chunkRef.current
+    if (bytes === undefined || chunk === undefined) return
+    const total = opened.pageCount
+    let next = 1
+    while (next <= total && thumbsLoadedRef.current.has(next)) next += 1
+    if (next > total) return
+    let cancelled = false
+    setThumbsLoading(true)
+    void (async () => {
+      for (let base = next; base <= total; base += 8) {
+        if (cancelled) return
+        const pages: number[] = []
+        for (let page = base; page < base + 8 && page <= total; page += 1) {
+          if (!thumbsLoadedRef.current.has(page)) pages.push(page)
+        }
+        if (pages.length === 0) continue
+        try {
+          const batch = await chunk.renderThumbnails({ bytes, width: 150, pages })
+          if (cancelled) return
+          for (const page of pages) thumbsLoadedRef.current.add(page)
+          setThumbs((prev) => ({ ...prev, ...batch }))
+        } catch {
+          return
+        }
+      }
+    })().finally(() => {
+      if (!cancelled) setThumbsLoading(false)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [thumbsOpen, opened])
 
   const placeForSelection = React.useCallback(
     (rect: DOMRect | undefined): SelectionPopover['place'] => {
@@ -1576,7 +1639,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   position: 'fixed',
                   left: focusRect?.left ?? 0,
                   top: focusRect?.top ?? 0,
-                  width: (focusRect?.width ?? window.innerWidth) - (chatOpen ? 428 : 0),
+                  width:
+                    (focusRect?.width ?? window.innerWidth) -
+                    (chatOpen ? 428 : 0) -
+                    (thumbsOpen ? 216 : 0),
                   height: focusRect?.height ?? '100vh',
                   zIndex: 60,
                   margin: 0,
@@ -1595,7 +1661,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   marginBottom: 24,
                   scrollMarginTop: 12,
                   // Reserve room for the chat panel so the PDF refits instead of being covered.
-                  marginRight: chatOpen ? 428 : 0,
+                  marginRight: (chatOpen ? 428 : 0) + (thumbsOpen ? 216 : 0),
                   transition: 'margin-right 0.2s ease',
                 },
           },
@@ -1810,9 +1876,22 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               '◀ 上一页',
             ),
             h(
-              'span',
-              { style: { fontSize: 13, color: colors.muted } },
-              `第 ${currentPage} / ${opened.pageCount} 页`,
+              'button',
+              {
+                type: 'button',
+                onClick: () => setThumbsOpen((value) => !value),
+                title: '打开页面缩略图列表',
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: thumbsOpen ? colors.surface : 'transparent',
+                  color: colors.fg,
+                  cursor: 'pointer',
+                  fontSize: 13,
+                },
+              },
+              `第 ${currentPage} / ${opened.pageCount} 页 ${thumbsOpen ? '▴' : '▾'}`,
             ),
             h(
               'button',
@@ -2318,6 +2397,42 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               style: { position: 'absolute', inset: 0 },
             }),
+            pageLinks.length > 0
+              ? h(
+                  'div',
+                  { style: { position: 'absolute', inset: 0, zIndex: 4, pointerEvents: 'none' } },
+                  ...pageLinks.map((link, index) =>
+                    h('button', {
+                      key: `${index}-${link.page ?? link.url ?? ''}`,
+                      type: 'button',
+                      title:
+                        link.page === undefined
+                          ? `打开链接：${link.url ?? ''}`
+                          : `跳到第 ${link.page} 页`,
+                      onClick: () => {
+                        if (link.page !== undefined) {
+                          void renderPageAt(link.page)
+                        } else if (link.url !== undefined) {
+                          window.open(link.url, '_blank', 'noopener')
+                        }
+                      },
+                      style: {
+                        position: 'absolute',
+                        left: link.x,
+                        top: link.y,
+                        width: link.width,
+                        height: link.height,
+                        padding: 0,
+                        border: 'none',
+                        borderRadius: 2,
+                        background: 'rgba(31,111,235,0.10)',
+                        cursor: 'pointer',
+                        pointerEvents: 'auto',
+                      },
+                    }),
+                  ),
+                )
+              : null,
             popover !== undefined && popover.place?.kind === 'page'
               ? h(
                   'div',
@@ -2399,9 +2514,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   '◀ 上一页',
                 ),
                 h(
-                  'span',
-                  { style: { color: colors.muted, minWidth: 120, textAlign: 'center' } },
-                  `第 ${currentPage} / ${opened.pageCount} 页`,
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => setThumbsOpen((value) => !value),
+                    title: '打开页面缩略图列表',
+                    style: {
+                      padding: '5px 14px',
+                      borderRadius: 8,
+                      border: `1px solid ${colors.border}`,
+                      background: thumbsOpen ? colors.surface : 'transparent',
+                      color: colors.muted,
+                      cursor: 'pointer',
+                      minWidth: 120,
+                      textAlign: 'center',
+                      fontSize: 13,
+                    },
+                  },
+                  `第 ${currentPage} / ${opened.pageCount} 页 ${thumbsOpen ? '▴' : '▾'}`,
                 ),
                 h(
                   'button',
@@ -2425,6 +2555,132 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 ),
               )
             : null,
+        )
+      : null,
+    thumbsOpen && opened !== undefined
+      ? h(
+          'aside',
+          {
+            'data-rd-thumbs': '1',
+            style: {
+              position: 'fixed',
+              right: chatOpen ? 432 : 16,
+              top: 72,
+              bottom: 16,
+              width: 204,
+              zIndex: 66,
+              display: 'flex',
+              flexDirection: 'column',
+              background: '#fff',
+              border: `1px solid ${colors.border}`,
+              borderRadius: 12,
+              boxShadow: '0 10px 30px rgba(0,0,0,0.18)',
+              overflow: 'hidden',
+              fontSize: 12,
+            },
+          },
+          h(
+            'div',
+            {
+              style: {
+                padding: '8px 10px',
+                borderBottom: `1px solid ${colors.border}`,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+              },
+            },
+            h('span', { style: { fontWeight: 600 } }, '页面'),
+            h('span', { style: { color: colors.muted } }, `${currentPage} / ${opened.pageCount}`),
+            thumbsLoading
+              ? h('span', { style: { color: colors.muted, fontSize: 11 } }, '加载中…')
+              : null,
+            h('span', { style: { flex: 1 } }),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => setThumbsOpen(false),
+                style: {
+                  border: 'none',
+                  background: 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                  fontSize: 14,
+                },
+              },
+              '×',
+            ),
+          ),
+          h(
+            'div',
+            {
+              style: {
+                flex: 1,
+                overflowY: 'auto',
+                padding: 8,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              },
+            },
+            ...Array.from({ length: opened.pageCount }, (_, index) => index + 1).map((page) =>
+              h(
+                'div',
+                {
+                  key: page,
+                  onClick: () => {
+                    void renderPageAt(page)
+                  },
+                  title: `跳到第 ${page} 页`,
+                  style: {
+                    cursor: 'pointer',
+                    borderRadius: 6,
+                    padding: 2,
+                    border:
+                      page === currentPage
+                        ? `2px solid ${colors.accent}`
+                        : `1px solid ${colors.border}`,
+                    background: '#fff',
+                  },
+                },
+                thumbs[page] === undefined
+                  ? h(
+                      'div',
+                      {
+                        style: {
+                          height: 180,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: colors.muted,
+                          background: 'rgba(127,127,127,0.06)',
+                          borderRadius: 4,
+                        },
+                      },
+                      '…',
+                    )
+                  : h('img', {
+                      src: thumbs[page],
+                      alt: `第 ${page} 页`,
+                      style: { width: '100%', display: 'block', borderRadius: 4 },
+                    }),
+                h(
+                  'div',
+                  {
+                    style: {
+                      textAlign: 'center',
+                      fontSize: 11,
+                      marginTop: 2,
+                      color: page === currentPage ? colors.accent : colors.muted,
+                      fontWeight: page === currentPage ? 600 : 400,
+                    },
+                  },
+                  String(page),
+                ),
+              ),
+            ),
+          ),
         )
       : null,
     notePreview !== undefined

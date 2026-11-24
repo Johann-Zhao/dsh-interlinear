@@ -210,6 +210,14 @@
 - 测试 199 通过；提交：`feat(focus): 专注阅读全屏模式`
 - **修（侧栏折叠后左下露出页面内容）**：专注层只监听 `window.resize`，而 Harness 侧栏折叠不触发 window resize → 覆盖层仍按旧 `left` 定位，左侧露出「科研工作台」标题与插件卡片。改为 `ResizeObserver(pageRootRef)` 实时更新边界（保留 window resize 兜底），真机验证：专注态折叠侧栏 → 覆盖全宽无露出；展开侧栏 → 覆盖层回缩到面板边界
 
+## 2026-11-24（页面缩略图侧栏 + PDF 目录链接）
+- 需求：点页码展开每页缩略图侧栏（参考手机 App 的「全部页面」），点缩略图跳页；恢复 PDF 第 2 页 Contents 的点击跳转
+- 缩略图：chunk 新增 `renderThumbnails({bytes,width,pages})`（一次加载文档、批量渲染 JPEG dataURL）；客户端按 8 页一批渐进加载，侧栏「页面」固定右栏、当前页描边、点缩略图 `renderPageAt(page)`
+- 链接：`renderPage` 返回 `links`（Link 注解 → viewport 坐标矩形 + 内部目标页/URL）；客户端在页面覆盖浅蓝按钮层，内部链接点按跳页、URL 用 `window.open`
+- 兼容修复：pdf.js 6 运行时无 `viewport.convertToViewportRectangle` → 用 `viewport.transform` 矩阵手动换算，修掉「翻页失败」；缩略图/侧栏宽度联动 PDF 重排（普通 + 专注模式都让位）
+- 真机：`nd-qin-towards-agentic` 第 2 页 Contents 显示浅蓝链接 → 点 Introduction 跳到第 3 页；点页码展开 79 页缩略图侧栏 → 点第 2 页缩略图跳到第 2 页；专注阅读下侧栏同样可用
+- 测试 199 通过；提交：`feat(reader): 页面缩略图侧栏 + PDF 内部链接`
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

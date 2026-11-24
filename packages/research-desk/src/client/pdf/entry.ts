@@ -91,6 +91,22 @@ export interface RenderResult {
   pageCount: number
   width: number
   height: number
+  /** Internal PDF links (TOC, cross references) and external URLs. */
+  links: PageLink[]
+}
+
+export interface PageLink {
+  page?: number
+  url?: string
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface ThumbnailResult {
+  /** page number -> data URL */
+  [page: number]: string
 }
 
 export interface SelectionInfo {
@@ -169,10 +185,109 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
       viewport,
     })
     await layer.render()
-    return { pageCount: doc.numPages, width: viewport.width, height: viewport.height }
+    const links = await collectPageLinks(doc, page, viewport)
+    return { pageCount: doc.numPages, width: viewport.width, height: viewport.height, links }
   } finally {
     const disposable = doc as unknown as { destroy?: () => Promise<void> }
     void disposable.destroy?.()
+  }
+}
+
+/** Render small page previews for the page-list sidebar (one document load). */
+export async function renderThumbnails(options: {
+  bytes: Uint8Array
+  width: number
+  pages: readonly number[]
+}): Promise<ThumbnailResult> {
+  ensureWorker()
+  const doc = await getDocument({ data: new Uint8Array(options.bytes) }).promise
+  const result: ThumbnailResult = {}
+  try {
+    for (const pageNumber of options.pages) {
+      if (pageNumber < 1 || pageNumber > doc.numPages) continue
+      const page = await doc.getPage(pageNumber)
+      const base = page.getViewport({ scale: 1 })
+      const scale = Math.max(0.05, Math.min(1, options.width / base.width))
+      const viewport = page.getViewport({ scale })
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.round(viewport.width))
+      canvas.height = Math.max(1, Math.round(viewport.height))
+      const context = canvas.getContext('2d')
+      if (context === null) continue
+      await page.render({ canvas, canvasContext: context, viewport }).promise
+      result[pageNumber] = canvas.toDataURL('image/jpeg', 0.72)
+    }
+  } finally {
+    const disposable = doc as unknown as { destroy?: () => Promise<void> }
+    void disposable.destroy?.()
+  }
+  return result
+}
+
+interface PdfAnnotationLike {
+  subtype?: string
+  url?: string
+  dest?: unknown
+  rect?: number[]
+}
+
+/** PDF link annotations → clickable boxes (internal page links + URLs). */
+async function collectPageLinks(
+  doc: Awaited<ReturnType<typeof getDocument>['promise']>,
+  page: Awaited<ReturnType<typeof doc.getPage>>,
+  viewport: ReturnType<Awaited<ReturnType<typeof doc.getPage>>['getViewport']>,
+): Promise<PageLink[]> {
+  const links: PageLink[] = []
+  let annotations: PdfAnnotationLike[]
+  try {
+    annotations = (await page.getAnnotations()) as unknown as PdfAnnotationLike[]
+  } catch {
+    return links
+  }
+  for (const annotation of annotations) {
+    if (annotation.subtype !== 'Link' || !Array.isArray(annotation.rect)) continue
+    // pdf.js 6 no longer ships `viewport.convertToViewportRectangle`; apply the
+    // viewport transform ourselves (rotation included).
+    const matrix = (viewport as unknown as { transform: number[] }).transform
+    const apply = (px: number, py: number): [number, number] => [
+      px * (matrix[0] ?? 1) + py * (matrix[2] ?? 0) + (matrix[4] ?? 0),
+      px * (matrix[1] ?? 0) + py * (matrix[3] ?? 1) + (matrix[5] ?? 0),
+    ]
+    const p1 = apply(annotation.rect[0] ?? 0, annotation.rect[1] ?? 0)
+    const p2 = apply(annotation.rect[2] ?? 0, annotation.rect[3] ?? 0)
+    const x = Math.min(p1[0], p2[0])
+    const y = Math.min(p1[1], p2[1])
+    const width = Math.abs(p2[0] - p1[0])
+    const height = Math.abs(p2[1] - p1[1])
+    if (width < 2 || height < 2) continue
+    const box = { x, y, width, height }
+    if (typeof annotation.url === 'string' && annotation.url.length > 0) {
+      links.push({ url: annotation.url, ...box })
+      continue
+    }
+    const target = await resolveDestinationPage(doc, annotation.dest)
+    if (target !== undefined) links.push({ page: target, ...box })
+  }
+  return links
+}
+
+async function resolveDestinationPage(
+  doc: Awaited<ReturnType<typeof getDocument>['promise']>,
+  dest: unknown,
+): Promise<number | undefined> {
+  try {
+    const explicit =
+      typeof dest === 'string'
+        ? ((await doc.getDestination(dest)) as unknown[] | null)
+        : Array.isArray(dest)
+          ? dest
+          : null
+    if (explicit === null || explicit.length === 0) return undefined
+    const reference = explicit[0] as Parameters<typeof doc.getPageIndex>[0]
+    const index = await doc.getPageIndex(reference)
+    return index + 1
+  } catch {
+    return undefined
   }
 }
 
