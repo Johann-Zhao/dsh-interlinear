@@ -226,6 +226,16 @@
 - 真机：重开 Cloud-Edge 直接停在第 2 页、无错位蓝框；专注下滑顶栏仍显示「阅读标题 + 退出专注阅读 + 问 AI」；页脚翻页正常
 - 追加修：专注下打开缩略图/聊天会触发宽度变化重渲染，原来无条件 `scrollTop=0` 导致阅读位置被重置；改为用 `currentPageRef` 判断「是否真正翻页」，只有翻页才回到页顶
 - 真机：专注页 1 滚到页尾 → 点页脚页码打开缩略图栏 → 页面仍在页尾附近（不再跳回页顶），顶栏吸顶，缩略图正常加载
+
+## 2026-11-24（执行 docs/12 阅读体验改进计划：第一批 T1/T4/T5/T3/T6）
+- 先读计划并做批判性吸收：保留 v2.1 选区契约（只有高亮/翻译、问 AI 独立、聊天态选区变引用 chip），不新增“查词”“引用到 AI”按钮；T2 缺图无样本不盲改资源；T3/T7 只做低风险部分
+- **T1**：`addHighlightFromSelection` / `removeHighlightEntry` 移除 `renderPageAt`，改为 `repaintHighlightsOnly()`（只重绘批注层并重放当前搜索命中）；去掉自动展开列表；状态进固定高度槽；按论文 id 丢弃过期响应；新增 `pageRender/documentLoad` 计数并写入调试日志
+- **T4**：删除 overlay `onMouseUp` 的重复 200ms 计时器，只保留 `selectionchange` 220ms 防抖入口；`selectionInfo` 用前缀 Range 解析任意端点（含元素节点）；单字符可选；菜单快照记录页号用 `currentPageRef`；新增全局 Esc 层级关闭
+- **T5**：`paintHighlightsReport`：offset 先校验文本一致，回退引文；无 offset 只有唯一匹配才画；状态栏提示未定位数量
+- **T3**：chunk 内 `acquireDocument` 按字节指纹缓存 PDFDocument，`renderPage`/`renderThumbnails` 共用，`releaseDocument` 在关闭论文时销毁；诊断面板显示 `documentLoad`
+- **T6**：阅读态隐藏标题/桥接/调试日志（诊断折叠到正文底部）；摘要/标签/高亮列表默认收起，顶部「笔记 ▾」展开；翻页统一到页脚，顶部仅页码+缩放+搜索；PDF 链接框改为悬停/聚焦显色
+- 新增 `docs/13-阅读基线-T0.md` 记录样本与诊断计数用法；`docs/12` 增加实施状态与冲突吸收说明
+- 测试 199 通过、typecheck/build 通过（提交 b375891）。**真机复测受阻**：切换插件后 DSH 桌面壳的插件列表/连接恢复失败（DevTools 显示 `ws://127.0.0.1:26693/api/remote.mux` 连接失败、`dsh-app://app/plugins/events` ERR_FAILED），侧栏插件入口与页面无法打开，需要重启 DSH 后按 `docs/13` 的验收项复测
 - 测试 199 通过；提交：`fix(reader): 专注阅读链接框错位/顶栏吸顶/滚动位置保留`
 
 <!-- 模板：
