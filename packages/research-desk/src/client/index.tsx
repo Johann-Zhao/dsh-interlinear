@@ -464,6 +464,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [currentPage, setCurrentPage] = React.useState(1)
+  const currentPageRef = React.useRef(1)
   /** Reader zoom multiplier on top of the fit-to-width scale. */
   const zoomRef = React.useRef(1)
   const [zoomLabel, setZoomLabel] = React.useState(100)
@@ -853,6 +854,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         setOpened(result)
         setCurrentPage(result.page.page)
+        currentPageRef.current = result.page.page
         setRenderReady(false)
         setPageLinks([])
         setThumbs({})
@@ -926,6 +928,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       const canvas = readerCanvasRef.current
       const overlay = readerOverlayRef.current
       if (bytes === undefined || chunk === undefined || canvas === null || overlay === null) return
+      const pageChanged = pageNumber !== currentPageRef.current
       try {
         const page =
           pageNumber === opened.page.page
@@ -952,6 +955,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setPageLinks(rendered.links ?? [])
         pageLayoutRef.current = { regions: pageMarginRegions(page, scale) }
         setCurrentPage(pageNumber)
+        currentPageRef.current = pageNumber
         void rpc('paper.lastPage.set', { id: opened.record.id, page: pageNumber }).catch(
           () => undefined,
         )
@@ -962,8 +966,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             ? `第 ${pageNumber} / ${opened.pageCount} 页`
             : `已跳到第 ${pageNumber} 页并高亮引用`,
         )
-        // Focus mode scrolls the overlay itself; start each new page at the top.
-        if (focusReading) {
+        // Focus mode scrolls the overlay itself; only a real page change should
+        // jump back to the top (width changes from thumbs/chat must not).
+        if (focusReading && pageChanged) {
           const section = readerSectionRef.current
           if (section !== null) section.scrollTop = 0
         }
