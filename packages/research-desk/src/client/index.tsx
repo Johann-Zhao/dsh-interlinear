@@ -1033,22 +1033,29 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   // Focus mode is a full-panel overlay: measure the workbench panel so the
   // app sidebar stays visible while everything else in the page is hidden.
+  // The sidebar can be collapsed/expanded without a window resize, so observe
+  // the panel itself instead of relying on `window.resize`.
   React.useLayoutEffect(() => {
     if (!(focusReading && opened !== undefined)) {
       setFocusRect(undefined)
       return
     }
+    const el = pageRootRef.current
+    if (el === null) return
     const update = (): void => {
-      const el = pageRootRef.current
-      if (el === null) return
       const rect = el.getBoundingClientRect()
       setFocusRect({ left: rect.left, top: rect.top, width: rect.width, height: rect.height })
     }
     update()
     const section = readerSectionRef.current
     if (section !== null) section.scrollTop = 0
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
     window.addEventListener('resize', update)
-    return () => window.removeEventListener('resize', update)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', update)
+    }
   }, [focusReading, opened])
 
   React.useEffect(() => {

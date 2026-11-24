@@ -208,6 +208,7 @@
 - 页脚翻页：每页正文下方渲染 `◀ 上一页 · 第 x / N 页 · 下一页 ▶`；翻页后 `readerSectionRef.scrollTop=0`，进入专注也重置到页顶
 - 真机：专注视图单行标题 + 全宽 PDF；划词浮条显示「高亮/翻译」；问 AI 打开面板并缩窄 PDF；页脚翻页 1→2 且回到页顶；退出恢复全部按钮
 - 测试 199 通过；提交：`feat(focus): 专注阅读全屏模式`
+- **修（侧栏折叠后左下露出页面内容）**：专注层只监听 `window.resize`，而 Harness 侧栏折叠不触发 window resize → 覆盖层仍按旧 `left` 定位，左侧露出「科研工作台」标题与插件卡片。改为 `ResizeObserver(pageRootRef)` 实时更新边界（保留 window resize 兜底），真机验证：专注态折叠侧栏 → 覆盖全宽无露出；展开侧栏 → 覆盖层回缩到面板边界
 
 <!-- 模板：
 ## YYYY-MM-DD
