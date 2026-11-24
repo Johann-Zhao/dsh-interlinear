@@ -451,6 +451,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const zoomRef = React.useRef(1)
   const [zoomLabel, setZoomLabel] = React.useState(100)
   const [focusReading, setFocusReading] = React.useState(false)
+  const pageRootRef = React.useRef<HTMLDivElement | null>(null)
+  const [focusRect, setFocusRect] = React.useState<
+    { left: number; top: number; width: number; height: number } | undefined
+  >(undefined)
   const [pdfPath, setPdfPath] = React.useState(
     '<local-path>',
   )
@@ -928,11 +932,16 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             ? `第 ${pageNumber} / ${opened.pageCount} 页`
             : `已跳到第 ${pageNumber} 页并高亮引用`,
         )
+        // Focus mode scrolls the overlay itself; start each new page at the top.
+        if (focusReading) {
+          const section = readerSectionRef.current
+          if (section !== null) section.scrollTop = 0
+        }
       } catch (error) {
         setReaderStatus(`翻页失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [opened, paintPageHighlights, rpc],
+    [focusReading, opened, paintPageHighlights, rpc],
   )
 
   // Resume the last read page once the paper is opened (note `last_page`).
@@ -1021,6 +1030,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     observer.observe(pane)
     return () => observer.disconnect()
   }, [opened])
+
+  // Focus mode is a full-panel overlay: measure the workbench panel so the
+  // app sidebar stays visible while everything else in the page is hidden.
+  React.useLayoutEffect(() => {
+    if (!(focusReading && opened !== undefined)) {
+      setFocusRect(undefined)
+      return
+    }
+    const update = (): void => {
+      const el = pageRootRef.current
+      if (el === null) return
+      const rect = el.getBoundingClientRect()
+      setFocusRect({ left: rect.left, top: rect.top, width: rect.width, height: rect.height })
+    }
+    update()
+    const section = readerSectionRef.current
+    if (section !== null) section.scrollTop = 0
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [focusReading, opened])
 
   React.useEffect(() => {
     if (opened === undefined || readerPaneWidth === 0) return
@@ -1346,11 +1375,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         ? t('bridge.loading')
         : t('bridge.error')
 
-  const hideLibrary = focusReading && opened !== undefined
+  /** Focus mode: full-viewport reader that hides everything except the paper. */
+  const inFocus = focusReading && opened !== undefined
 
   return h(
     'div',
     {
+      ref: pageRootRef,
       style: {
         padding: '24px 28px 64px',
         width: '100%',
@@ -1533,60 +1564,126 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           'section',
           {
             ref: readerSectionRef,
-            style: {
-              border: `1px solid ${colors.border}`,
-              borderRadius: 10,
-              padding: '16px 20px',
-              marginBottom: 24,
-              scrollMarginTop: 12,
-              // Reserve room for the chat panel so the PDF refits instead of being covered.
-              marginRight: chatOpen ? 428 : 0,
-              transition: 'margin-right 0.2s ease',
-            },
+            style: inFocus
+              ? {
+                  position: 'fixed',
+                  left: focusRect?.left ?? 0,
+                  top: focusRect?.top ?? 0,
+                  width: (focusRect?.width ?? window.innerWidth) - (chatOpen ? 428 : 0),
+                  height: focusRect?.height ?? '100vh',
+                  zIndex: 60,
+                  margin: 0,
+                  padding: '10px 24px 0',
+                  borderRadius: 0,
+                  border: 'none',
+                  background: 'var(--dsw-alias-bg-base, #fff)',
+                  overflowY: 'auto',
+                  boxSizing: 'border-box',
+                  transition: 'width 0.2s ease',
+                }
+              : {
+                  border: `1px solid ${colors.border}`,
+                  borderRadius: 10,
+                  padding: '16px 20px',
+                  marginBottom: 24,
+                  scrollMarginTop: 12,
+                  // Reserve room for the chat panel so the PDF refits instead of being covered.
+                  marginRight: chatOpen ? 428 : 0,
+                  transition: 'margin-right 0.2s ease',
+                },
           },
           h(
             'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 } },
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  setOpened(undefined)
-                  setReaderStatus('')
-                  setSelectionMenu(undefined)
-                  setPopover(undefined)
-                },
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.muted,
-                  cursor: 'pointer',
-                  fontSize: 12,
-                },
+            {
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: 12,
+                marginBottom: 8,
+                flexWrap: 'nowrap',
               },
-              '← 论文库',
-            ),
-            h('h2', { style: { fontSize: 16, margin: 0 } }, `阅读：${opened.record.title}`),
+            },
+            inFocus
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      setOpened(undefined)
+                      setReaderStatus('')
+                      setSelectionMenu(undefined)
+                      setPopover(undefined)
+                      setFocusReading(false)
+                    },
+                    style: {
+                      padding: '3px 10px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.muted,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  '← 论文库',
+                ),
             h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => setFocusReading((value) => !value),
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: focusReading ? colors.accent : 'transparent',
-                  color: focusReading ? '#fff' : colors.muted,
-                  cursor: 'pointer',
-                  fontSize: 12,
-                },
-              },
-              focusReading ? '退出专注' : '专注阅读',
+              'h2',
+              inFocus
+                ? {
+                    style: {
+                      fontSize: 15,
+                      margin: 0,
+                      flex: 1,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    },
+                  }
+                : { style: { fontSize: 16, margin: 0 } },
+              `阅读：${opened.record.title}`,
             ),
+            inFocus
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => setFocusReading((value) => !value),
+                    style: {
+                      padding: '3px 10px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: focusReading ? colors.accent : 'transparent',
+                      color: focusReading ? '#fff' : colors.muted,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  focusReading ? '退出专注' : '专注阅读',
+                ),
+            inFocus
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => setFocusReading(false),
+                    style: {
+                      padding: '3px 10px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.muted,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                      flexShrink: 0,
+                    },
+                  },
+                  '退出专注阅读',
+                )
+              : null,
             h(
               'button',
               {
@@ -1605,60 +1702,71 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               '问 AI',
             ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void generateSummaryForPaper()
-                },
-                disabled: summaryPending,
-                style: {
-                  padding: '3px 12px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: summaryPending ? 'default' : 'pointer',
-                  fontSize: 12,
-                  opacity: summaryPending ? 0.6 : 1,
-                },
-              },
-              summaryPending ? '摘要生成中…' : '生成摘要',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  if (opened === undefined) return
-                  void rpc<string>('note.preview', { id: opened.record.id })
-                    .then((markdown) => {
-                      if (markdown !== undefined) setNotePreview(markdown)
-                    })
-                    .catch((error: unknown) => {
-                      setMetaStatus(
-                        `预览笔记失败：${error instanceof Error ? error.message : String(error)}`,
-                      )
-                    })
-                },
-                style: {
-                  padding: '3px 12px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.muted,
-                  cursor: 'pointer',
-                  fontSize: 12,
-                },
-              },
-              '笔记预览',
-            ),
+            inFocus
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      void generateSummaryForPaper()
+                    },
+                    disabled: summaryPending,
+                    style: {
+                      padding: '3px 12px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.fg,
+                      cursor: summaryPending ? 'default' : 'pointer',
+                      fontSize: 12,
+                      opacity: summaryPending ? 0.6 : 1,
+                    },
+                  },
+                  summaryPending ? '摘要生成中…' : '生成摘要',
+                ),
+            inFocus
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      if (opened === undefined) return
+                      void rpc<string>('note.preview', { id: opened.record.id })
+                        .then((markdown) => {
+                          if (markdown !== undefined) setNotePreview(markdown)
+                        })
+                        .catch((error: unknown) => {
+                          setMetaStatus(
+                            `预览笔记失败：${error instanceof Error ? error.message : String(error)}`,
+                          )
+                        })
+                    },
+                    style: {
+                      padding: '3px 12px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.muted,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  '笔记预览',
+                ),
           ),
           readerStatus.length > 0
             ? h(
                 'p',
-                { style: { margin: '0 0 8px', fontSize: 13, color: colors.muted } },
+                {
+                  style: {
+                    margin: '0 0 8px',
+                    fontSize: 13,
+                    color: colors.muted,
+                    display: inFocus ? 'none' : 'block',
+                  },
+                },
                 readerStatus,
               )
             : null,
@@ -1666,7 +1774,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             'div',
             {
               style: {
-                display: 'flex',
+                display: inFocus ? 'none' : 'flex',
                 alignItems: 'center',
                 gap: 10,
                 marginBottom: 8,
@@ -1885,6 +1993,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 'div',
                 {
                   style: {
+                    display: inFocus ? 'none' : 'block',
                     marginBottom: 10,
                     padding: '8px 12px',
                     border: `1px solid ${colors.border}`,
@@ -2020,7 +2129,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 'div',
                 {
                   style: {
-                    display: 'flex',
+                    display: inFocus ? 'none' : 'flex',
                     alignItems: 'center',
                     gap: 8,
                     marginBottom: 8,
@@ -2092,7 +2201,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           highlights.length > 0 || highlightStatus.length > 0
             ? h(
                 'div',
-                { style: { marginBottom: 8, fontSize: 12 } },
+                { style: { marginBottom: 8, fontSize: 12, display: inFocus ? 'none' : 'block' } },
                 h(
                   'div',
                   { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 } },
@@ -2249,6 +2358,66 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 )
               : null,
           ),
+          inFocus
+            ? h(
+                'div',
+                {
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 16,
+                    padding: '14px 0 28px',
+                    fontSize: 14,
+                  },
+                },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: currentPage <= 1,
+                    onClick: () => {
+                      void renderPageAt(currentPage - 1)
+                    },
+                    style: {
+                      padding: '6px 18px',
+                      borderRadius: 8,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.fg,
+                      cursor: currentPage <= 1 ? 'default' : 'pointer',
+                      opacity: currentPage <= 1 ? 0.4 : 1,
+                    },
+                  },
+                  '◀ 上一页',
+                ),
+                h(
+                  'span',
+                  { style: { color: colors.muted, minWidth: 120, textAlign: 'center' } },
+                  `第 ${currentPage} / ${opened.pageCount} 页`,
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: currentPage >= opened.pageCount,
+                    onClick: () => {
+                      void renderPageAt(currentPage + 1)
+                    },
+                    style: {
+                      padding: '6px 18px',
+                      borderRadius: 8,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.fg,
+                      cursor: currentPage >= opened.pageCount ? 'default' : 'pointer',
+                      opacity: currentPage >= opened.pageCount ? 0.4 : 1,
+                    },
+                  },
+                  '下一页 ▶',
+                ),
+              )
+            : null,
         )
       : null,
     notePreview !== undefined
