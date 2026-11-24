@@ -238,6 +238,15 @@
 - 测试 199 通过、typecheck/build 通过（提交 b375891）。**真机复测受阻**：切换插件后 DSH 桌面壳的插件列表/连接恢复失败（DevTools 显示 `ws://127.0.0.1:26693/api/remote.mux` 连接失败、`dsh-app://app/plugins/events` ERR_FAILED），侧栏插件入口与页面无法打开，需要重启 DSH 后按 `docs/13` 的验收项复测
 - 测试 199 通过；提交：`fix(reader): 专注阅读链接框错位/顶栏吸顶/滚动位置保留`
 
+## 2026-11-24（高亮二次选中取消 + T2 缺图根因修复）
+- 用户反馈「高亮后的句子不能取消」：实现二次选中切换——选中已有高亮覆盖的文本时，浮条首按钮变「取消高亮」，点击只删该条并只重绘批注层
+- 匹配逻辑抽成 `src/client/highlight-match.ts` 纯函数：同页 +（span 重叠 ≥60% / 引文 token 重叠 ≥60% / 引文完全相等），取最高分；兼容无 span 旧高亮和边界略宽/略窄的重选；配套 8 条单测
+- 真机验证：Cloud-Edge 第 2 页新增高亮 → 再双击同一段出现「取消高亮」→ 点击后笔记恢复原 2 条，位置不动
+- **T2 缺图真正原因**：打开论文时 DevTools 控制台出现大量 `JpxError: OpenJPEG failed to initialize`（随后 `Dependent image isn't ready yet`）——pdf.js 6 的 JPEG2000 解码需要 `openjpeg.wasm`，插件路由无法静态托管资源，所以所有 JPX 图整块缺失
+- 修复：`scripts/build.mjs` 在构建时把 `openjpeg.wasm`/`jbig2.wasm`/`qcms_bg.wasm` 内联为 base64（`client.pdf.js` 2.19MB → 2.78MB），`pdf/entry.ts` 用自定义 `BinaryDataFactory`（`useWorkerFetch:false`、`wasmUrl:'inline:/'`）返回字节；真机 Cloud-Edge 第 4 页 Fig.1 框架图完整显示
+- 真机另外确认：普通阅读页脚翻页可用；新增高亮不跳动（T1）
+- 测试 207 通过（新增 8 条）、typecheck/build 通过
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### Added（高亮再次选中即取消 + T2 缺图修复，2026-11-24）
+- **高亮切换**：选中已高亮覆盖的文本时，浮条第一个按钮变为橙色「取消高亮」，点击删除该条高亮；只重绘批注层，不重渲染、不跳位置。匹配规则抽为纯函数 `highlight-match.ts`（span 重叠 / 引文 token 重叠 / 完全相等，取最高分），兼容旧的无 span 高亮，并容忍划选边界略宽/略窄
+- **T2 缺图修复**：DevTools 控制台确认 `JpxError: OpenJPEG failed to initialize`——pdf.js 6 的 JPEG2000 解码依赖 wasm，而插件无法静态托管资源。build 时把 `openjpeg/jbig2/qcms` 三种 wasm 内联为 base64（PDF chunk +约 0.6MB），通过自定义 `BinaryDataFactory`（`useWorkerFetch:false`、`wasmUrl:'inline:/'`）交给 pdf.js；Cloud-Edge 第 4 页 Fig.1 已验证完整渲染
+- 新增 8 条高亮匹配单测（总计 207 通过 / 2 跳过）
+
 ### Changed（阅读体验改进计划第一批：T1/T4/T5/T3/T6，2026-11-24）
 - **T1 高亮不再打断阅读**：保存/删除高亮只重绘批注层，不重新渲染页面、不移动阅读位置；取消保存后自动展开列表；状态信息进固定高度槽位；按论文 id 丢弃过期响应；调试日志输出 `pageRender/documentLoad` 计数
 - **T4 选区**：统一 `selectionchange` 单一入口（220ms 防抖，覆盖鼠标/双击/键盘选中）；元素端点正确解析为文本偏移；**单字符/变量也可弹出高亮/翻译**；菜单使用选区快照；Esc 按“选区菜单→翻译→笔记预览→缩略图→AI”只关最上层

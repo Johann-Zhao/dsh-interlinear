@@ -10,6 +10,7 @@
 import { GlobalWorkerOptions, getDocument, TextLayer } from 'pdfjs-dist'
 import type { ParsedPage } from '../../shared/documents.js'
 import { toScreenRect } from '../../shared/selection.js'
+import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
 
@@ -51,7 +52,13 @@ async function acquireDocument(bytes: Uint8Array): Promise<PdfDocument> {
     return cachedDocument.doc
   }
   await releaseDocument()
-  const loadingTask = getDocument({ data: new Uint8Array(bytes) })
+  const loadingTask = getDocument({
+    data: new Uint8Array(bytes),
+    // Inline wasm decoders (see InlinePdfBinaryDataFactory).
+    useWorkerFetch: false,
+    wasmUrl: 'inline:/',
+    BinaryDataFactory: InlinePdfBinaryDataFactory as unknown as object,
+  })
   documentLoadCount += 1
   const doc = await loadingTask.promise
   cachedDocument = { key, doc, loadingTask }
@@ -74,6 +81,26 @@ function ensureWorker(): void {
   if (workerUrl !== undefined) return
   workerUrl = URL.createObjectURL(new Blob([PDF_WORKER_SOURCE], { type: 'text/javascript' }))
   GlobalWorkerOptions.workerSrc = workerUrl
+}
+
+const wasmBytesCache = new Map<string, Uint8Array>()
+
+/**
+ * pdf.js 6 decodes JPEG2000/JBIG2 images with WebAssembly. The plugin route
+ * cannot serve static asset files, so the wasm binaries are inlined at build
+ * time and returned from this factory (T2: fixes missing figures).
+ */
+class InlinePdfBinaryDataFactory {
+  async fetch({ kind, filename }: { kind: string; filename: string }): Promise<Uint8Array> {
+    if (kind !== 'wasmUrl') throw new Error(`缺少内联资源（${kind}）：${filename}`)
+    const encoded = PDF_WASM_ASSETS[filename]
+    if (encoded === undefined) throw new Error(`缺少内联 wasm：${filename}`)
+    const cached = wasmBytesCache.get(filename)
+    if (cached !== undefined) return cached
+    const bytes = base64ToBytes(encoded)
+    wasmBytesCache.set(filename, bytes)
+    return bytes
+  }
 }
 
 /** Minimal subset of pdf.js `web/pdf_viewer.css` needed by the TextLayer. */

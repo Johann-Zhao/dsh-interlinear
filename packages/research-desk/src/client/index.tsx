@@ -29,6 +29,7 @@ import type {
   StoredSummary,
   VaultInfo,
 } from '../shared/vault.js'
+import { findMatchingHighlight } from './highlight-match.js'
 import { LibraryView } from './library-view.js'
 
 const h = React.createElement
@@ -355,6 +356,8 @@ interface SelectionMenuState {
   end: number
   left: number
   top: number
+  /** Existing highlight this selection covers; clicking 高亮 then removes it. */
+  toggleId?: string
 }
 
 function Workbench(props: WorkbenchProps): React.ReactElement {
@@ -1310,24 +1313,29 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const showSelectionMenu = React.useCallback(
     (text: string, rect: DOMRect, start: number, end: number) => {
+      const page = currentPageRef.current
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
       if (chatOpen) {
-        setQuoteChip({ text: text.trim().slice(0, 400), page: currentPageRef.current })
+        setQuoteChip({ text: text.trim().slice(0, 400), page })
         setSelectionMenu(undefined)
         return
       }
       const place = selectionMenuPlacement(rect)
+      // Same selection as a saved highlight → the toolbar offers "取消高亮".
+      // Matching (offset overlap + token fallback) lives in highlight-match.ts.
+      const existing = findMatchingHighlight(highlightsRef.current, { page, text, start, end })
       setSelectionMenu({
         text,
-        page: currentPageRef.current,
+        page,
         rect,
         start,
         end,
         left: place.left,
         top: place.top,
+        ...(existing === undefined ? {} : { toggleId: existing.id }),
       })
     },
-    [chatOpen, currentPage],
+    [chatOpen],
   )
 
   const openChatPanel = React.useCallback(() => {
@@ -1419,6 +1427,35 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     const quote = selectionMenu.text.trim()
     if (quote.length === 0) return
     const paperId = opened.record.id
+    const toggleId = selectionMenu.toggleId
+    // Second click on the same sentence removes the existing highlight.
+    if (toggleId !== undefined) {
+      setHighlightStatus('正在取消高亮…')
+      try {
+        const list = await rpc<HighlightEntry[]>('highlight.remove', {
+          id: paperId,
+          highlightId: toggleId,
+        })
+        if (list !== undefined) {
+          if (activePaperRef.current !== paperId) return
+          highlightsRef.current = list
+          setHighlights(list)
+          const report = repaintHighlightsOnly()
+          const unresolved = report.ambiguous + report.missing
+          setHighlightStatus(
+            `已取消高亮（剩 ${list.length} 条）${unresolved > 0 ? ` · ${unresolved} 条未定位` : ''}`,
+          )
+          pushDebug(`highlight.toggle remove：${toggleId}，剩 ${list.length} 条`)
+        }
+      } catch (error) {
+        const message = `取消高亮失败：${error instanceof Error ? error.message : String(error)}`
+        setHighlightStatus(message)
+        pushDebug(message)
+      } finally {
+        setSelectionMenu(undefined)
+      }
+      return
+    }
     setHighlightStatus('正在写入高亮…')
     try {
       const list = await rpc<HighlightEntry[]>('highlight.add', {
@@ -3166,16 +3203,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               onClick: () => {
                 void addHighlightFromSelection()
               },
+              title:
+                selectionMenu.toggleId === undefined
+                  ? '把选中的句子保存为高亮'
+                  : '这段已高亮，再点一次取消高亮',
               style: {
                 padding: '3px 12px',
                 borderRadius: 6,
                 border: 'none',
-                background: colors.accent,
+                background: selectionMenu.toggleId === undefined ? colors.accent : '#c2410c',
                 color: '#fff',
                 cursor: 'pointer',
               },
             },
-            '高亮',
+            selectionMenu.toggleId === undefined ? '高亮' : '取消高亮',
           ),
           h(
             'button',
