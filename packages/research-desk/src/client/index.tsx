@@ -121,7 +121,14 @@ interface PdfChunk {
     overlay: HTMLElement,
     targets: ReadonlyArray<{ quote: string; start?: number; end?: number }>,
   ): number
+  paintHighlightsReport?(
+    overlay: HTMLElement,
+    targets: ReadonlyArray<{ quote: string; start?: number; end?: number }>,
+  ): { painted: number; ambiguous: number; missing: number }
+  textForOffsets?(overlay: HTMLElement, start: number, end: number): string | undefined
   paintSearchMatch(overlay: HTMLElement, quote: string, ordinal: number): number
+  pdfStats?(): { documentLoads: number; pageRenders: number }
+  releaseDocument?(): Promise<void>
 }
 
 declare global {
@@ -208,6 +215,9 @@ const CHAT_MD_CSS = `
 .rd-chat-md blockquote { margin: 8px 0; padding-left: 10px; border-left: 3px solid rgba(127,127,127,0.4); color: inherit; opacity: 0.85; }
 .rd-chat-md h1, .rd-chat-md h2, .rd-chat-md h3 { font-size: 14px; margin: 10px 0 6px; }
 .rd-chat-md a { color: #1f6feb; }
+/* Page link annotations: visible only on hover/focus (less visual noise). */
+.rd-pdf-link { background: transparent; }
+.rd-pdf-link:hover, .rd-pdf-link:focus-visible { background: rgba(31,111,235,0.16); outline: none; }
 `
 
 let chatMdStyleInjected = false
@@ -392,6 +402,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   // --- AI chat panel (FR-CHAT-02..05) -----------------------------------
   const [chatOpen, setChatOpen] = React.useState(false)
+  /** Right-hand notes area (summary / tags / highlights), collapsed by default (T6). */
+  const [toolsOpen, setToolsOpen] = React.useState(false)
   const [chatPending, setChatPending] = React.useState(false)
   const [chatInput, setChatInput] = React.useState('')
   const [chatStatus, setChatStatus] = React.useState('')
@@ -465,6 +477,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [currentPage, setCurrentPage] = React.useState(1)
   const currentPageRef = React.useRef(1)
+  /** Parsed data of the page currently painted (lets us repaint annotations only). */
+  const currentPageDataRef = React.useRef<ParsedPage | undefined>(undefined)
+  /** Id of the paper currently open, used to drop stale async responses. */
+  const activePaperRef = React.useRef<string | undefined>(undefined)
   /** Reader zoom multiplier on top of the fit-to-width scale. */
   const zoomRef = React.useRef(1)
   const [zoomLabel, setZoomLabel] = React.useState(100)
@@ -640,7 +656,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const paintPageHighlights = React.useCallback(
     (overlay: HTMLElement, page: ParsedPage, extraQuotes: readonly string[] = []) => {
       const chunk = chunkRef.current
-      if (chunk?.paintHighlights === undefined) return
+      if (chunk?.paintHighlights === undefined) {
+        return { painted: 0, ambiguous: 0, missing: 0 }
+      }
       const targets = highlightsRef.current
         .filter((highlight) => highlight.page === page.page)
         .map((highlight) => ({
@@ -649,10 +667,39 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             ? {}
             : { start: highlight.start, end: highlight.end }),
         }))
-      chunk.paintHighlights(overlay, [...targets, ...extraQuotes.map((quote) => ({ quote }))])
+      const all = [...targets, ...extraQuotes.map((quote) => ({ quote }))]
+      if (chunk.paintHighlightsReport !== undefined) {
+        return chunk.paintHighlightsReport(overlay, all)
+      }
+      return { painted: chunk.paintHighlights(overlay, all), ambiguous: 0, missing: 0 }
     },
     [],
   )
+
+  /**
+   * Repaint only the annotation layer of the current page (T1): saving or
+   * deleting a highlight must not reload the document, re-render the canvas or
+   * move the reader. The active search hit is replayed afterwards.
+   */
+  const repaintHighlightsOnly = React.useCallback(() => {
+    const overlay = readerOverlayRef.current
+    const page = currentPageDataRef.current
+    if (overlay === null || page === undefined) {
+      return { painted: 0, ambiguous: 0, missing: 0 }
+    }
+    const report = paintPageHighlights(overlay, page)
+    const match = searchMatches[searchIndex]
+    const chunk = chunkRef.current
+    if (
+      match !== undefined &&
+      match.page === page.page &&
+      chunk?.paintSearchMatch !== undefined &&
+      searchQuery.trim().length > 0
+    ) {
+      chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
+    }
+    return report
+  }, [paintPageHighlights, searchIndex, searchMatches, searchQuery])
 
   const refreshHighlights = React.useCallback(
     async (paperId: string): Promise<HighlightEntry[]> => {
@@ -853,6 +900,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           return
         }
         setOpened(result)
+        activePaperRef.current = result.record.id
+        currentPageDataRef.current = result.page
         setCurrentPage(result.page.page)
         currentPageRef.current = result.page.page
         setRenderReady(false)
@@ -895,8 +944,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pageLayoutRef.current = { regions: pageMarginRegions(result.page, scale) }
         setRenderReady(true)
         const saved = await refreshHighlights(result.record.id)
-        paintPageHighlights(overlay, result.page)
-        setHighlightStatus(saved.length > 0 ? `已恢复 ${saved.length} 条高亮` : '')
+        const report = paintPageHighlights(overlay, result.page)
+        const unresolved = report.ambiguous + report.missing
+        setHighlightStatus(
+          saved.length > 0
+            ? `已恢复 ${saved.length} 条高亮${unresolved > 0 ? ` · ${unresolved} 条未定位（引文重复或已被修改）` : ''}`
+            : '',
+        )
         setChatMessages([])
         setQuoteChip(undefined)
         setContextSummary(undefined)
@@ -954,13 +1008,22 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         })
         setPageLinks(rendered.links ?? [])
         pageLayoutRef.current = { regions: pageMarginRegions(page, scale) }
+        currentPageDataRef.current = page
         setCurrentPage(pageNumber)
         currentPageRef.current = pageNumber
         void rpc('paper.lastPage.set', { id: opened.record.id, page: pageNumber }).catch(
           () => undefined,
         )
         setPopover(undefined)
-        paintPageHighlights(overlay, page, highlightQuote === undefined ? [] : [highlightQuote])
+        const report = paintPageHighlights(
+          overlay,
+          page,
+          highlightQuote === undefined ? [] : [highlightQuote],
+        )
+        const unresolved = report.ambiguous + report.missing
+        if (unresolved > 0) {
+          setHighlightStatus(`${unresolved} 条高亮未定位（引文重复或页面已变化）`)
+        }
         setReaderStatus(
           highlightQuote === undefined
             ? `第 ${pageNumber} / ${opened.pageCount} 页`
@@ -1231,7 +1294,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [placeForSelection, rpc],
   )
 
-  // Dismiss the translation panel when clicking any blank area (or pressing Esc).
+  // Dismiss the translation panel when clicking any blank area.
   React.useEffect(() => {
     if (popover === undefined) return
     const onPointerDown = (event: PointerEvent) => {
@@ -1239,14 +1302,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       if (target instanceof HTMLElement && target.closest('[data-rd-popover="1"]') !== null) return
       setPopover(undefined)
     }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setPopover(undefined)
-    }
     document.addEventListener('pointerdown', onPointerDown, true)
-    document.addEventListener('keydown', onKeyDown)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true)
-      document.removeEventListener('keydown', onKeyDown)
     }
   }, [popover])
 
@@ -1254,14 +1312,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     (text: string, rect: DOMRect, start: number, end: number) => {
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
       if (chatOpen) {
-        setQuoteChip({ text: text.trim().slice(0, 400), page: currentPage })
+        setQuoteChip({ text: text.trim().slice(0, 400), page: currentPageRef.current })
         setSelectionMenu(undefined)
         return
       }
       const place = selectionMenuPlacement(rect)
       setSelectionMenu({
         text,
-        page: currentPage,
+        page: currentPageRef.current,
         rect,
         start,
         end,
@@ -1360,22 +1418,30 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (selectionMenu === undefined || opened === undefined) return
     const quote = selectionMenu.text.trim()
     if (quote.length === 0) return
+    const paperId = opened.record.id
     setHighlightStatus('正在写入高亮…')
     try {
       const list = await rpc<HighlightEntry[]>('highlight.add', {
-        id: opened.record.id,
+        id: paperId,
         quote,
         page: selectionMenu.page,
         start: selectionMenu.start,
         end: selectionMenu.end,
       })
       if (list !== undefined) {
+        if (activePaperRef.current !== paperId) return
         highlightsRef.current = list
         setHighlights(list)
-        setShowHighlights(true)
-        await renderPageAt(currentPage)
-        setHighlightStatus(`已高亮（共 ${list.length} 条，已写入笔记）`)
-        pushDebug(`highlight.add ok：${list.length} 条`)
+        // T1: repaint the annotation layer only — no page re-render, no jump.
+        const report = repaintHighlightsOnly()
+        const unresolved = report.ambiguous + report.missing
+        setHighlightStatus(
+          `已高亮（共 ${list.length} 条，已写入笔记）${unresolved > 0 ? ` · ${unresolved} 条未定位（重复引文）` : ''}`,
+        )
+        const stats = chunkRef.current?.pdfStats?.()
+        pushDebug(
+          `highlight.add ok：${list.length} 条（仅重绘批注层；pageRender=${stats?.pageRenders ?? '?'} docLoad=${stats?.documentLoads ?? '?'}）`,
+        )
       }
     } catch (error) {
       const message = `高亮失败：${error instanceof Error ? error.message : String(error)}`
@@ -1384,30 +1450,36 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     } finally {
       setSelectionMenu(undefined)
     }
-  }, [currentPage, opened, pushDebug, renderPageAt, rpc, selectionMenu])
+  }, [opened, pushDebug, repaintHighlightsOnly, rpc, selectionMenu])
 
   const removeHighlightEntry = React.useCallback(
     async (highlightId: string) => {
       if (opened === undefined) return
+      const paperId = opened.record.id
+      setHighlightStatus('正在删除高亮…')
       try {
         const list = await rpc<HighlightEntry[]>('highlight.remove', {
-          id: opened.record.id,
+          id: paperId,
           highlightId,
         })
         if (list !== undefined) {
+          if (activePaperRef.current !== paperId) return
           highlightsRef.current = list
           setHighlights(list)
-          await renderPageAt(currentPage)
-          setHighlightStatus(`已删除 1 条高亮（剩 ${list.length} 条）`)
+          const report = repaintHighlightsOnly()
+          const unresolved = report.ambiguous + report.missing
+          setHighlightStatus(
+            `已删除 1 条高亮（剩 ${list.length} 条）${unresolved > 0 ? ` · ${unresolved} 条未定位` : ''}`,
+          )
         }
       } catch (error) {
         setHighlightStatus(`删除失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [currentPage, opened, renderPageAt, rpc],
+    [opened, repaintHighlightsOnly, rpc],
   )
 
-  // Dismiss the selection toolbar on outside click / Esc.
+  // Dismiss the selection toolbar on outside click.
   React.useEffect(() => {
     if (selectionMenu === undefined) return
     const onPointerDown = (event: PointerEvent) => {
@@ -1416,19 +1488,45 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         return
       setSelectionMenu(undefined)
     }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setSelectionMenu(undefined)
-    }
     document.addEventListener('pointerdown', onPointerDown, true)
-    document.addEventListener('keydown', onKeyDown)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true)
-      document.removeEventListener('keydown', onKeyDown)
     }
   }, [selectionMenu])
 
+  // Esc closes only the topmost panel (selection menu → translation → preview →
+  // page list → AI), so it never closes more than the user expects.
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      if (selectionMenu !== undefined) {
+        setSelectionMenu(undefined)
+        return
+      }
+      if (popover !== undefined) {
+        setPopover(undefined)
+        return
+      }
+      if (notePreview !== undefined) {
+        setNotePreview(undefined)
+        return
+      }
+      if (thumbsOpen) {
+        setThumbsOpen(false)
+        return
+      }
+      if (chatOpen) {
+        setChatOpen(false)
+      }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [chatOpen, notePreview, popover, selectionMenu, thumbsOpen])
+
   // Selection → small toolbar (高亮 / 翻译). Also covers double-click and keyboard
   // selections: mouseup alone fires before the browser finalises a dblclick range.
+  // T4: one debounced entry for every selection gesture; a single character or
+  // symbol is a valid selection.
   React.useEffect(() => {
     if (opened === undefined) return
     const onChange = () => {
@@ -1438,12 +1536,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         const overlay = readerOverlayRef.current
         if (chunk === undefined || overlay === null) return
         const info = chunk.selectionInfo(overlay)
-        if (info === undefined || info.text.trim().length < 2) {
+        if (info === undefined || info.text.trim().length === 0) {
           setSelectionMenu(undefined)
           return
         }
         showSelectionMenu(info.text, info.rect, info.start, info.end)
-      }, 250)
+      }, 220)
     }
     document.addEventListener('selectionchange', onChange)
     return () => document.removeEventListener('selectionchange', onChange)
@@ -1455,9 +1553,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       : bridge.status === 'loading'
         ? t('bridge.loading')
         : t('bridge.error')
+  const bridgePing = bridge.status === 'ok' ? bridge.ping : undefined
 
   /** Focus mode: full-viewport reader that hides everything except the paper. */
   const inFocus = focusReading && opened !== undefined
+  /** Reading mode hides the page header/bridge; diagnostics live in a disclosure. */
+  const inReading = opened !== undefined
 
   return h(
     'div',
@@ -1509,7 +1610,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ),
         )
       : null,
-    debugLog.length > 0
+    debugLog.length > 0 && !inReading
       ? h(
           'details',
           {
@@ -1524,12 +1625,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ...debugLog.map((line, index) => h('div', { key: `${index}-${line}` }, line)),
         )
       : null,
-    h('h1', { style: { fontSize: 24, margin: '0 0 8px' } }, t('page.title')),
-    h('p', { style: { margin: '0 0 24px', color: colors.muted } }, t('page.subtitle')),
+    inReading ? null : h('h1', { style: { fontSize: 24, margin: '0 0 8px' } }, t('page.title')),
+    inReading
+      ? null
+      : h('p', { style: { margin: '0 0 24px', color: colors.muted } }, t('page.subtitle')),
     h(
       'section',
       {
         style: {
+          display: inReading ? 'none' : 'block',
           border: `1px solid ${colors.border}`,
           borderRadius: 10,
           padding: '16px 20px',
@@ -1709,6 +1813,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     type: 'button',
                     onClick: () => {
                       setOpened(undefined)
+                      activePaperRef.current = undefined
+                      currentPageDataRef.current = undefined
                       setRenderReady(false)
                       resumePageRef.current = null
                       setPageLinks([])
@@ -1719,6 +1825,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       setSelectionMenu(undefined)
                       setPopover(undefined)
                       setFocusReading(false)
+                      pdfBytesRef.current = undefined
+                      void chunkRef.current?.releaseDocument?.()
                     },
                     style: {
                       padding: '3px 10px',
@@ -1812,6 +1920,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   'button',
                   {
                     type: 'button',
+                    onClick: () => setToolsOpen((value) => !value),
+                    title: '展开/收起摘要、标签与高亮列表',
+                    style: {
+                      padding: '3px 12px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: toolsOpen ? colors.surface : 'transparent',
+                      color: colors.fg,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  `笔记 ${toolsOpen ? '▴' : '▾'}`,
+                ),
+            inFocus
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
                     onClick: () => {
                       void generateSummaryForPaper()
                     },
@@ -1874,6 +2002,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 readerStatus,
               )
             : null,
+          // Fixed-height status slot so highlight saves/deletes never shift the page.
+          h(
+            'div',
+            { style: { minHeight: 18, margin: '0 0 6px', fontSize: 12, color: colors.muted } },
+            highlightStatus,
+          ),
           h(
             'div',
             {
@@ -1886,26 +2020,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 rowGap: 6,
               },
             },
-            h(
-              'button',
-              {
-                type: 'button',
-                disabled: currentPage <= 1,
-                onClick: () => {
-                  void renderPageAt(currentPage - 1)
-                },
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: currentPage <= 1 ? 'default' : 'pointer',
-                  opacity: currentPage <= 1 ? 0.4 : 1,
-                },
-              },
-              '◀ 上一页',
-            ),
             h(
               'button',
               {
@@ -1923,26 +2037,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 },
               },
               `第 ${currentPage} / ${opened.pageCount} 页 ${thumbsOpen ? '▴' : '▾'}`,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                disabled: currentPage >= opened.pageCount,
-                onClick: () => {
-                  void renderPageAt(currentPage + 1)
-                },
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: currentPage >= opened.pageCount ? 'default' : 'pointer',
-                  opacity: currentPage >= opened.pageCount ? 0.4 : 1,
-                },
-              },
-              '下一页 ▶',
             ),
             h(
               'button',
@@ -2105,7 +2199,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 )
               : null,
           ),
-          summary !== undefined && (summary.markdown.length > 0 || summaryStatus.length > 0)
+          toolsOpen &&
+            summary !== undefined &&
+            (summary.markdown.length > 0 || summaryStatus.length > 0)
             ? h(
                 'div',
                 {
@@ -2241,7 +2337,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   : null,
               )
             : null,
-          noteMeta !== undefined
+          toolsOpen && noteMeta !== undefined
             ? h(
                 'div',
                 {
@@ -2315,7 +2411,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   : null,
               )
             : null,
-          highlights.length > 0 || highlightStatus.length > 0
+          toolsOpen && (highlights.length > 0 || highlightStatus.length > 0)
             ? h(
                 'div',
                 { style: { marginBottom: 8, fontSize: 12, display: inFocus ? 'none' : 'block' } },
@@ -2340,9 +2436,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     `${showHighlights ? '收起' : '展开'}高亮`,
                   ),
                   h('span', { style: { color: colors.muted } }, `共 ${highlights.length} 条`),
-                  highlightStatus.length > 0
-                    ? h('span', { style: { color: colors.muted } }, highlightStatus)
-                    : null,
                 ),
                 showHighlights && highlights.length > 0
                   ? h(
@@ -2410,22 +2503,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             h('canvas', { ref: readerCanvasRef, style: { display: 'block' } }),
             h('div', {
               ref: readerOverlayRef,
-              onMouseUp: () => {
-                const chunk = chunkRef.current
-                const overlay = readerOverlayRef.current
-                if (chunk === undefined || overlay === null) return
-                const info = chunk.selectionInfo(overlay)
-                if (info === undefined || info.text.trim().length === 0) return
-                if (translateTimerRef.current !== undefined) clearTimeout(translateTimerRef.current)
-                translateTimerRef.current = setTimeout(() => {
-                  const latestChunk = chunkRef.current
-                  const latestOverlay = readerOverlayRef.current
-                  if (latestChunk === undefined || latestOverlay === null) return
-                  const latest = latestChunk.selectionInfo(latestOverlay)
-                  if (latest === undefined) return
-                  showSelectionMenu(latest.text, latest.rect, latest.start, latest.end)
-                }, 200)
-              },
+              // Selection is handled by the debounced `selectionchange` listener
+              // (T4: one entry for mouse, double-click and keyboard selection).
               style: { position: 'absolute', inset: 0 },
             }),
             pageLinks.length > 0
@@ -2436,6 +2515,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     h('button', {
                       key: `${index}-${link.page ?? link.url ?? ''}`,
                       type: 'button',
+                      className: 'rd-pdf-link',
                       title:
                         link.page === undefined
                           ? `打开链接：${link.url ?? ''}`
@@ -2456,7 +2536,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         padding: 0,
                         border: 'none',
                         borderRadius: 2,
-                        background: 'rgba(31,111,235,0.10)',
+                        background: 'transparent',
                         cursor: 'pointer',
                         pointerEvents: 'auto',
                       },
@@ -2511,81 +2591,102 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 )
               : null,
           ),
-          inFocus
-            ? h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 16,
-                    padding: '14px 0 28px',
-                    fontSize: 14,
-                  },
+          // Page navigation lives at the bottom of the page for every mode (T6).
+          h(
+            'div',
+            {
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 16,
+                padding: inFocus ? '14px 0 28px' : '10px 0 14px',
+                fontSize: inFocus ? 14 : 13,
+              },
+            },
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: currentPage <= 1,
+                onClick: () => {
+                  void renderPageAt(currentPage - 1)
                 },
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    disabled: currentPage <= 1,
-                    onClick: () => {
-                      void renderPageAt(currentPage - 1)
-                    },
-                    style: {
-                      padding: '6px 18px',
-                      borderRadius: 8,
-                      border: `1px solid ${colors.border}`,
-                      background: 'transparent',
-                      color: colors.fg,
-                      cursor: currentPage <= 1 ? 'default' : 'pointer',
-                      opacity: currentPage <= 1 ? 0.4 : 1,
-                    },
-                  },
-                  '◀ 上一页',
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => setThumbsOpen((value) => !value),
-                    title: '打开页面缩略图列表',
-                    style: {
-                      padding: '5px 14px',
-                      borderRadius: 8,
-                      border: `1px solid ${colors.border}`,
-                      background: thumbsOpen ? colors.surface : 'transparent',
-                      color: colors.muted,
-                      cursor: 'pointer',
-                      minWidth: 120,
-                      textAlign: 'center',
-                      fontSize: 13,
-                    },
-                  },
-                  `第 ${currentPage} / ${opened.pageCount} 页 ${thumbsOpen ? '▴' : '▾'}`,
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    disabled: currentPage >= opened.pageCount,
-                    onClick: () => {
-                      void renderPageAt(currentPage + 1)
-                    },
-                    style: {
-                      padding: '6px 18px',
-                      borderRadius: 8,
-                      border: `1px solid ${colors.border}`,
-                      background: 'transparent',
-                      color: colors.fg,
-                      cursor: currentPage >= opened.pageCount ? 'default' : 'pointer',
-                      opacity: currentPage >= opened.pageCount ? 0.4 : 1,
-                    },
-                  },
-                  '下一页 ▶',
-                ),
-              )
-            : null,
+                style: {
+                  padding: '6px 18px',
+                  borderRadius: 8,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: currentPage <= 1 ? 'default' : 'pointer',
+                  opacity: currentPage <= 1 ? 0.4 : 1,
+                },
+              },
+              '◀ 上一页',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => setThumbsOpen((value) => !value),
+                title: '打开页面缩略图列表',
+                style: {
+                  padding: '5px 14px',
+                  borderRadius: 8,
+                  border: `1px solid ${colors.border}`,
+                  background: thumbsOpen ? colors.surface : 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                  minWidth: 120,
+                  textAlign: 'center',
+                  fontSize: 13,
+                },
+              },
+              `第 ${currentPage} / ${opened.pageCount} 页 ${thumbsOpen ? '▴' : '▾'}`,
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: currentPage >= opened.pageCount,
+                onClick: () => {
+                  void renderPageAt(currentPage + 1)
+                },
+                style: {
+                  padding: '6px 18px',
+                  borderRadius: 8,
+                  border: `1px solid ${colors.border}`,
+                  background: 'transparent',
+                  color: colors.fg,
+                  cursor: currentPage >= opened.pageCount ? 'default' : 'pointer',
+                  opacity: currentPage >= opened.pageCount ? 0.4 : 1,
+                },
+              },
+              '下一页 ▶',
+            ),
+          ),
+          h(
+            'details',
+            {
+              style: {
+                marginTop: 6,
+                fontSize: 11,
+                color: colors.muted,
+                fontFamily: 'Consolas, monospace',
+              },
+            },
+            h('summary', { style: { cursor: 'pointer' } }, '诊断'),
+            h('div', null, `数据目录：${bridgePing?.dataRoot ?? '(未连接)'}`),
+            h('div', null, `插件 ${bridgePing?.version ?? '?'} · Host ${bridgePing?.time ?? '?'}`),
+            h(
+              'div',
+              null,
+              `PDF pageRender=${chunkRef.current?.pdfStats?.().pageRenders ?? '?'} · documentLoad=${chunkRef.current?.pdfStats?.().documentLoads ?? '?'}`,
+            ),
+            readerStatus.length > 0 ? h('div', null, `阅读器：${readerStatus}`) : null,
+            libraryStatus.length > 0 ? h('div', null, `论文库：${libraryStatus}`) : null,
+            ...debugLog.map((line, index) => h('div', { key: `${index}-${line}` }, line)),
+          ),
         )
       : null,
     thumbsOpen && opened !== undefined

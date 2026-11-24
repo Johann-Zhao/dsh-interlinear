@@ -14,6 +14,61 @@ import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
 
 let workerUrl: string | undefined
+/** Diagnostics: document loads and page renders (T0/T1 acceptance counters). */
+let documentLoadCount = 0
+let pageRenderCount = 0
+
+export function pdfStats(): { documentLoads: number; pageRenders: number } {
+  return { documentLoads: documentLoadCount, pageRenders: pageRenderCount }
+}
+
+type PdfDocument = Awaited<ReturnType<typeof getDocument>['promise']>
+interface CachedDocument {
+  key: string
+  doc: PdfDocument
+  loadingTask: { destroy?: () => Promise<void> }
+}
+
+/**
+ * T3: one PDF document per opened paper. Page rendering and thumbnail batches
+ * share this proxy instead of re-parsing the whole file on every call.
+ */
+let cachedDocument: CachedDocument | undefined
+
+function documentKey(bytes: Uint8Array): string {
+  let hash = 2166136261
+  hash = Math.imul(hash ^ bytes.length, 16777619) >>> 0
+  const step = Math.max(1, Math.floor(bytes.length / 4096))
+  for (let index = 0; index < bytes.length; index += step) {
+    hash = Math.imul(hash ^ (bytes[index] ?? 0), 16777619) >>> 0
+  }
+  return `${bytes.length}-${hash.toString(16)}`
+}
+
+async function acquireDocument(bytes: Uint8Array): Promise<PdfDocument> {
+  const key = documentKey(bytes)
+  if (cachedDocument !== undefined && cachedDocument.key === key) {
+    return cachedDocument.doc
+  }
+  await releaseDocument()
+  const loadingTask = getDocument({ data: new Uint8Array(bytes) })
+  documentLoadCount += 1
+  const doc = await loadingTask.promise
+  cachedDocument = { key, doc, loadingTask }
+  return doc
+}
+
+/** Destroy the cached PDF document (called when the reader closes). */
+export async function releaseDocument(): Promise<void> {
+  const current = cachedDocument
+  cachedDocument = undefined
+  if (current === undefined) return
+  try {
+    await current.loadingTask.destroy?.()
+  } catch {
+    // best effort
+  }
+}
 
 function ensureWorker(): void {
   if (workerUrl !== undefined) return
@@ -154,72 +209,63 @@ function prepareOverlay(overlay: HTMLElement): {
 export async function renderPage(options: RenderOptions): Promise<RenderResult> {
   ensureWorker()
   ensureTextLayerStyle()
-  // pdf.js transfers (detaches) the buffer to its worker; always hand over a copy
-  // so the caller can reuse the same bytes for the next page.
-  const doc = await getDocument({ data: new Uint8Array(options.bytes) }).promise
-  try {
-    const page = await doc.getPage(options.pageNumber)
-    const viewport = page.getViewport({ scale: options.scale })
-    const ratio = Math.max(1, Math.min(3, window.devicePixelRatio || 1))
-    const canvas = options.canvas
-    canvas.width = Math.round(viewport.width * ratio)
-    canvas.height = Math.round(viewport.height * ratio)
-    canvas.style.width = `${Math.round(viewport.width)}px`
-    canvas.style.height = `${Math.round(viewport.height)}px`
-    const context = canvas.getContext('2d')
-    if (context === null) throw new Error('无法创建 canvas 上下文')
-    await page.render({
-      canvas,
-      canvasContext: context,
-      viewport,
-      transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
-    }).promise
+  // T3: reuse the cached document (one parse per opened paper).
+  const doc = await acquireDocument(options.bytes)
+  const page = await doc.getPage(options.pageNumber)
+  const viewport = page.getViewport({ scale: options.scale })
+  const ratio = Math.max(1, Math.min(3, window.devicePixelRatio || 1))
+  const canvas = options.canvas
+  canvas.width = Math.round(viewport.width * ratio)
+  canvas.height = Math.round(viewport.height * ratio)
+  canvas.style.width = `${Math.round(viewport.width)}px`
+  canvas.style.height = `${Math.round(viewport.height)}px`
+  const context = canvas.getContext('2d')
+  if (context === null) throw new Error('无法创建 canvas 上下文')
+  pageRenderCount += 1
+  await page.render({
+    canvas,
+    canvasContext: context,
+    viewport,
+    transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
+  }).promise
 
-    const { textLayer } = prepareOverlay(options.overlay)
-    textLayer.style.setProperty('--total-scale-factor', String(options.scale))
-    textLayer.style.setProperty('--min-font-size', '1')
-    const textContent = await page.getTextContent()
-    const layer = new TextLayer({
-      textContentSource: textContent,
-      container: textLayer,
-      viewport,
-    })
-    await layer.render()
-    const links = await collectPageLinks(doc, page, viewport)
-    return { pageCount: doc.numPages, width: viewport.width, height: viewport.height, links }
-  } finally {
-    const disposable = doc as unknown as { destroy?: () => Promise<void> }
-    void disposable.destroy?.()
-  }
+  const { textLayer } = prepareOverlay(options.overlay)
+  textLayer.style.setProperty('--total-scale-factor', String(options.scale))
+  textLayer.style.setProperty('--min-font-size', '1')
+  const textContent = await page.getTextContent()
+  const layer = new TextLayer({
+    textContentSource: textContent,
+    container: textLayer,
+    viewport,
+  })
+  await layer.render()
+  const links = await collectPageLinks(doc, page, viewport)
+  return { pageCount: doc.numPages, width: viewport.width, height: viewport.height, links }
 }
 
-/** Render small page previews for the page-list sidebar (one document load). */
+/** Render small page previews for the page-list sidebar (shares the cached document). */
 export async function renderThumbnails(options: {
   bytes: Uint8Array
   width: number
   pages: readonly number[]
 }): Promise<ThumbnailResult> {
   ensureWorker()
-  const doc = await getDocument({ data: new Uint8Array(options.bytes) }).promise
+  const doc = await acquireDocument(options.bytes)
   const result: ThumbnailResult = {}
-  try {
-    for (const pageNumber of options.pages) {
-      if (pageNumber < 1 || pageNumber > doc.numPages) continue
-      const page = await doc.getPage(pageNumber)
-      const base = page.getViewport({ scale: 1 })
-      const scale = Math.max(0.05, Math.min(1, options.width / base.width))
-      const viewport = page.getViewport({ scale })
-      const canvas = document.createElement('canvas')
-      canvas.width = Math.max(1, Math.round(viewport.width))
-      canvas.height = Math.max(1, Math.round(viewport.height))
-      const context = canvas.getContext('2d')
-      if (context === null) continue
-      await page.render({ canvas, canvasContext: context, viewport }).promise
-      result[pageNumber] = canvas.toDataURL('image/jpeg', 0.72)
-    }
-  } finally {
-    const disposable = doc as unknown as { destroy?: () => Promise<void> }
-    void disposable.destroy?.()
+  for (const pageNumber of options.pages) {
+    if (pageNumber < 1 || pageNumber > doc.numPages) continue
+    const page = await doc.getPage(pageNumber)
+    const base = page.getViewport({ scale: 1 })
+    const scale = Math.max(0.05, Math.min(1, options.width / base.width))
+    const viewport = page.getViewport({ scale })
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(viewport.width))
+    canvas.height = Math.max(1, Math.round(viewport.height))
+    const context = canvas.getContext('2d')
+    if (context === null) continue
+    pageRenderCount += 1
+    await page.render({ canvas, canvasContext: context, viewport }).promise
+    result[pageNumber] = canvas.toDataURL('image/jpeg', 0.72)
   }
   return result
 }
@@ -417,22 +463,30 @@ export function rectsForRange(container: HTMLElement, start: number, end: number
     }))
 }
 
-/** Global text-layer offsets of the current DOM selection. */
-function selectionOffsets(container: HTMLElement, range: Range): { start: number; end: number } {
-  const textLayer = container.querySelector<HTMLElement>('.textLayer')
-  if (textLayer === null) return { start: 0, end: 0 }
-  const { nodes } = collectTextNodes(textLayer)
-  const offsetOf = (node: Node, offset: number): number => {
-    let accumulated = 0
-    for (const entry of nodes) {
-      if (entry.node === node) return entry.start + offset
-      accumulated = entry.start + entry.node.data.length
+/** Global text-layer offsets of the current DOM selection (T4: element endpoints OK). */
+function selectionOffsets(
+  textLayer: HTMLElement,
+  range: Range,
+): { start: number; end: number } | undefined {
+  const { text } = collectTextNodes(textLayer)
+  /** Length of the text from the start of the text layer to a boundary. */
+  const boundaryOffset = (node: Node, offset: number): number | undefined => {
+    const probe = document.createRange()
+    try {
+      probe.setStart(textLayer, 0)
+      probe.setEnd(node, offset)
+    } catch {
+      return undefined
     }
-    return accumulated
+    return Math.min(probe.toString().length, text.length)
   }
-  const start = offsetOf(range.startContainer, range.startOffset)
-  const end = offsetOf(range.endContainer, range.endOffset)
-  return { start: Math.min(start, end), end: Math.max(start, end) }
+  const a = boundaryOffset(range.startContainer, range.startOffset)
+  const b = boundaryOffset(range.endContainer, range.endOffset)
+  if (a === undefined || b === undefined) return undefined
+  const start = Math.min(a, b)
+  const end = Math.max(a, b)
+  if (end <= start) return undefined
+  return { start, end }
 }
 
 /** Current DOM selection inside the text layer (native, character-precise). */
@@ -443,31 +497,64 @@ export function selectionInfo(container: HTMLElement): SelectionInfo | undefined
   if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
     return undefined
   }
+  const textLayer = container.querySelector<HTMLElement>('.textLayer')
+  if (textLayer === null) return undefined
   const text = selection.toString()
   if (text.trim().length === 0) return undefined
   const rect = range.getBoundingClientRect()
   if (rect.width === 0 && rect.height === 0) return undefined
-  const { start, end } = selectionOffsets(container, range)
-  return { text, rect, start, end }
+  const offsets = selectionOffsets(textLayer, range)
+  if (offsets === undefined) return undefined
+  return { text, rect, start: offsets.start, end: offsets.end }
+}
+
+/** Text of the given text-layer offsets (used to validate stored highlight anchors). */
+export function textForOffsets(
+  container: HTMLElement,
+  start: number,
+  end: number,
+): string | undefined {
+  const textLayer = container.querySelector<HTMLElement>('.textLayer')
+  if (textLayer === null) return undefined
+  const { text } = collectTextNodes(textLayer)
+  if (start < 0 || end > text.length || end <= start) return undefined
+  return text.slice(start, end)
 }
 
 /**
- * Repaint the yellow layer from highlight targets. Offsets are preferred (they
- * disambiguate repeated phrases); the quote search is only a fallback.
+ * Repaint the yellow layer from highlight targets (T5 anchoring rules):
+ * - stored offsets are trusted only when the text they cover still equals the
+ *   saved quote; otherwise fall back to a quote search;
+ * - a quote-only anchor is painted only when it occurs exactly once, because a
+ *   repeated phrase must not silently land on the first occurrence.
+ * Returns counts so the UI can explain highlights that could not be located.
  */
 export function paintHighlights(
   container: HTMLElement,
   targets: readonly HighlightTarget[],
 ): number {
+  return paintHighlightsReport(container, targets).painted
+}
+
+export interface PaintHighlightsReport {
+  painted: number
+  ambiguous: number
+  missing: number
+}
+
+export function paintHighlightsReport(
+  container: HTMLElement,
+  targets: readonly HighlightTarget[],
+): PaintHighlightsReport {
   const layer = container.querySelector<HTMLElement>('[data-rd-highlights="1"]')
-  if (layer === null) return 0
+  const textLayer = container.querySelector<HTMLElement>('.textLayer')
+  if (layer === null || textLayer === null) return { painted: 0, ambiguous: 0, missing: 0 }
   layer.replaceChildren()
-  let painted = 0
-  for (const target of targets) {
-    const rects =
-      target.start !== undefined && target.end !== undefined && target.end > target.start
-        ? rectsForRange(container, target.start, target.end)
-        : findQuoteRects(container, target.quote)
+  const { text } = collectTextNodes(textLayer)
+  const normalize = (value: string): string => value.replace(/\s+/g, ' ').trim()
+  const paint = (
+    rects: readonly { x: number; y: number; width: number; height: number }[],
+  ): number => {
     for (const rect of rects) {
       const div = document.createElement('div')
       div.style.cssText = [
@@ -480,10 +567,34 @@ export function paintHighlights(
         'border-radius:2px',
       ].join(';')
       layer.appendChild(div)
-      painted += 1
+    }
+    return rects.length
+  }
+  let painted = 0
+  let ambiguous = 0
+  let missing = 0
+  for (const target of targets) {
+    const offsetText =
+      target.start !== undefined && target.end !== undefined && target.end > target.start
+        ? textForOffsets(container, target.start, target.end)
+        : undefined
+    if (offsetText !== undefined && normalize(offsetText) === normalize(target.quote)) {
+      painted += paint(rectsForRange(container, target.start as number, target.end as number))
+      continue
+    }
+    const matches = findQuoteMatches(text, target.quote)
+    if (matches.length === 1) {
+      const match = matches[0]
+      if (match !== undefined) {
+        painted += paint(rectsForRange(container, match.start, match.end))
+      }
+    } else if (matches.length > 1) {
+      ambiguous += 1
+    } else {
+      missing += 1
     }
   }
-  return painted
+  return { painted, ambiguous, missing }
 }
 
 /**
