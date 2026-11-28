@@ -53,6 +53,7 @@ const h = React.createElement
 const NS = 'research-desk'
 const PANEL_ID = 'research-desk'
 const CHAT_DOCK_WIDTH = 420
+const MAX_QUOTE_CHARS = 12000
 
 /** Services this Client half asks for before activation (verified against DSH shell). */
 export const inject = ['slots', 'locale', 'connection'] as const
@@ -713,6 +714,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [currentPage, setCurrentPage] = React.useState(1)
   const currentPageRef = React.useRef(1)
+  const chatAnchorRef = React.useRef<{ page: number; offset: number } | null>(null)
   /** Parsed data of the page currently painted (lets us repaint annotations only). */
   const currentPageDataRef = React.useRef<ParsedPage | undefined>(undefined)
   /** Id of the paper currently open, used to drop stale async responses. */
@@ -723,6 +725,80 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [zoomLabel, setZoomLabel] = React.useState(100)
   const [focusReading, setFocusReading] = React.useState(false)
   const pageRootRef = React.useRef<HTMLDivElement | null>(null)
+  /** The page + fractional offset at the pane top before a layout transition. */
+  const captureReadingAnchor = React.useCallback((): { page: number; offset: number } | null => {
+    const pane = focusReading ? readerSectionRef.current : pageRootRef.current
+    if (pane === null) return null
+    const paneTop = pane.getBoundingClientRect().top + 8
+    let fallbackPage = currentPageRef.current
+    let fallbackOffset = 0
+    for (const [page, wrapper] of pageWrapperRefs.current) {
+      const rect = wrapper.getBoundingClientRect()
+      if (rect.height <= 0) continue
+      if (rect.top <= paneTop && rect.bottom > paneTop) {
+        return {
+          page,
+          offset: Math.max(0, Math.min(1, (paneTop - rect.top) / rect.height)),
+        }
+      }
+      if (page === currentPageRef.current) {
+        fallbackPage = page
+        fallbackOffset = Math.max(0, Math.min(1, (paneTop - rect.top) / rect.height))
+      }
+    }
+    return { page: fallbackPage, offset: fallbackOffset }
+  }, [focusReading])
+
+  const restoreReadingAnchor = React.useCallback(
+    (anchor: { page: number; offset: number }): void => {
+      const pane = focusReading ? readerSectionRef.current : pageRootRef.current
+      const wrapper = pageWrapperRefs.current.get(anchor.page)
+      if (pane === null || wrapper === undefined) return
+      const paneTop = pane.getBoundingClientRect().top + 8
+      const rect = wrapper.getBoundingClientRect()
+      pane.scrollTop = Math.max(
+        0,
+        pane.scrollTop + rect.top - paneTop - anchor.offset * Math.max(1, rect.height),
+      )
+    },
+    [focusReading],
+  )
+
+  /** Close/open the dock while keeping the same paragraph at the pane top. */
+  const updateChatDock = React.useCallback(
+    (next: boolean) => {
+      if (next === chatOpen) return
+      chatAnchorRef.current = captureReadingAnchor()
+      setChatOpen(next)
+    },
+    [captureReadingAnchor, chatOpen],
+  )
+
+  React.useLayoutEffect(() => {
+    const anchor = chatAnchorRef.current
+    if (anchor === null) return
+    let cancelled = false
+    const restore = (): void => {
+      if (!cancelled) restoreReadingAnchor(anchor)
+    }
+    const first = window.requestAnimationFrame(() => {
+      restore()
+      window.requestAnimationFrame(restore)
+    })
+    const timers = [
+      window.setTimeout(restore, 120),
+      window.setTimeout(restore, 320),
+      window.setTimeout(() => {
+        restore()
+        chatAnchorRef.current = null
+      }, 700),
+    ]
+    return () => {
+      cancelled = true
+      window.cancelAnimationFrame(first)
+      for (const timer of timers) window.clearTimeout(timer)
+    }
+  }, [chatOpen, readerPaneWidth, readerScale, restoreReadingAnchor])
   const [focusRect, setFocusRect] = React.useState<
     { left: number; top: number; width: number; height: number } | undefined
   >(undefined)
@@ -1522,12 +1598,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       const next = !current
       translateModeRef.current = next
       if (next) {
-        setChatOpen(false)
+        updateChatDock(false)
         setTranslateStatus('滚动到哪一页，就翻译哪一页')
       }
       return next
     })
-  }, [])
+  }, [updateChatDock])
 
   React.useLayoutEffect(() => {
     translateModeRef.current = translateMode
@@ -1692,8 +1768,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         : 0
     resumePageRef.current = null
     const generation = ++renderEpochRef.current
-    for (const page of [...renderedPagesRef.current])
-      clearPageDom(page, Math.abs(page - target) <= 1)
+    // Keep the old bitmap on screen while the new scale renders: clearing all
+    // canvases here caused a white flash when the AI dock opened/closed.
+    for (const page of [...renderedPagesRef.current]) clearPageDom(page, true)
     setRenderedVersion((value) => value + 1)
     updateReaderScale()
     currentPageRef.current = target
@@ -1972,9 +2049,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
       if (chatOpen) {
         setQuoteChip({
-          text: selection.text.trim().slice(0, 400),
+          text: selection.text.trim().slice(0, MAX_QUOTE_CHARS),
           page: selection.page,
-          quoteText: selection.quote,
+          quoteText: selection.quote.slice(0, MAX_QUOTE_CHARS),
         })
         setSelectionMenu(undefined)
         return
@@ -2004,19 +2081,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       const current = selection ?? selectionMenu
       if (current !== undefined) {
         setQuoteChip({
-          text: current.text.trim().slice(0, 400),
+          text: current.text.trim().slice(0, MAX_QUOTE_CHARS),
           page: current.page,
-          quoteText: current.quote,
+          quoteText: current.quote.slice(0, MAX_QUOTE_CHARS),
         })
         setSelectionMenu(undefined)
       }
-      setChatOpen(true)
+      updateChatDock(true)
       if (opened === undefined) return
       if (contextSummary === undefined || contextSummary.id !== opened.record.id) {
         void prepareChatContext(opened.record.id)
       }
     },
-    [contextSummary, opened, prepareChatContext, selectionMenu],
+    [contextSummary, opened, prepareChatContext, selectionMenu, updateChatDock],
   )
 
   const sendChatQuestion = React.useCallback(async () => {
@@ -2254,12 +2331,21 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         return
       }
       if (chatOpen) {
-        setChatOpen(false)
+        updateChatDock(false)
       }
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [chatOpen, notePreview, popover, readerToolsOpen, selectionMenu, thumbsOpen, translateMode])
+  }, [
+    chatOpen,
+    notePreview,
+    popover,
+    readerToolsOpen,
+    selectionMenu,
+    thumbsOpen,
+    translateMode,
+    updateChatDock,
+  ])
 
   // Selection → small toolbar (高亮 / 翻译). Also covers double-click and keyboard
   // selections: mouseup alone fires before the browser finalises a dblclick range.
@@ -2756,7 +2842,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 type: 'button',
                 onClick: () => {
                   if (chatOpen) {
-                    setChatOpen(false)
+                    updateChatDock(false)
                     return
                   }
                   openChatPanel()
@@ -4151,7 +4237,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           onToggleTranslate: toggleTranslateMode,
           onAskAI: () => {
             if (chatOpen) {
-              setChatOpen(false)
+              updateChatDock(false)
               return
             }
             openChatPanel()
@@ -4223,7 +4309,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
                   event.stopPropagation()
                 },
-                onClick: () => setChatOpen(false),
+                onClick: () => updateChatDock(false),
                 'aria-label': '关闭 AI',
                 title: '关闭 AI 侧栏',
                 style: {
@@ -4333,12 +4419,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   {
                     style: {
                       flex: 1,
+                      minWidth: 0,
+                      maxHeight: 120,
+                      overflowY: 'auto',
                       fontSize: 11,
                       color: colors.muted,
                       whiteSpace: 'pre-wrap',
                     },
                   },
-                  `引用 p.${quoteChip.page}：${quoteChip.text.slice(0, 160)}`,
+                  `引用 p.${quoteChip.page}：${quoteChip.text}`,
                 ),
                 h(
                   'button',

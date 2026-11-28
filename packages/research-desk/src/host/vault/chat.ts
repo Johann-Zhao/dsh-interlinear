@@ -48,7 +48,7 @@ export function buildChatPrompt(context: PaperContext, question: ChatQuestion): 
   const sections: string[] = [buildContextText(context)]
   if (question.quoteText !== undefined && question.quoteText.trim().length > 0) {
     const page = question.quotePage === undefined ? '' : `（p.${question.quotePage}）`
-    sections.push(`\n学生选中的原文${page}：\n> ${question.quoteText.trim().slice(0, 1200)}\n`)
+    sections.push(`\n学生选中的原文${page}：\n> ${question.quoteText.trim().slice(0, 12000)}\n`)
   }
   const history = (question.history ?? []).slice(-6)
   if (history.length > 0) {

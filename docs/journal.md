@@ -295,6 +295,11 @@
 - 自检用 DOM click/PointerEvent 驱动真实气泡/AI 控件：展开、拖动、收起、开 AI、关 AI；结果固定右下角，不注入系统输入、不调模型、不写笔记
 - 自检结束恢复滚动位置和 localStorage 气泡位置（resetKey 重读）；249 项单测通过
 
+## 2026-11-28（长引用与 AI 开关跳页）
+- 用户选中长段落后右侧引用只显示前半段：根因是 quote chip 400 字、Host prompt 1200 字截断；改为 12000 字，用户消息/chip/prompt 都保留完整选区
+- 打开/关闭 AI 时页面闪烁并跳页：新增页顶锚点 capture/restore，统一 `updateChatDock` 入口，在宽度/缩放重排后多次恢复 page+offset；保留旧 canvas 减少白闪
+- 249 项单测通过；仍受 DSH 宿主输入限制，实际点击/滚动需用户或界面自检验证
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：
