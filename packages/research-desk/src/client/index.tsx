@@ -32,6 +32,7 @@ import type {
 } from '../shared/vault.js'
 import { findMatchingHighlight } from './highlight-match.js'
 import { LibraryView } from './library-view.js'
+import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
 import { estimatePageTokens, type TranslationGeometry, unionRects } from './translation-layout.js'
 import {
@@ -40,6 +41,7 @@ import {
   positionTranslations,
   TranslationInk,
 } from './translation-page.js'
+import { mapTranslatedSelection, textOffsetWithin } from './translation-selection.js'
 
 const h = React.createElement
 
@@ -376,12 +378,16 @@ function selectionMenuPlacement(rect: DOMRect): { left: number; top: number } {
 }
 
 interface SelectionMenuState {
+  /** Text shown in the menu / quote chip (Chinese when selected in translation). */
   text: string
+  /** Original English source used for highlight persistence and AI quote. */
+  quote: string
   page: number
   rect: DOMRect
   /** Text-layer offsets: the exact occurrence anchor for the saved highlight. */
-  start: number
-  end: number
+  start?: number
+  end?: number
+  source: 'pdf' | 'translation'
   left: number
   top: number
   /** Existing highlight this selection covers; clicking 高亮 then removes it. */
@@ -455,15 +461,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [translationErrors, setTranslationErrors] = React.useState<Record<number, string>>({})
   const [includeReferences, setIncludeReferences] = React.useState(false)
   const [translateStatus, setTranslateStatus] = React.useState('')
+  // --- Reader chrome: custom rail + scrolled-away toolbar bubble -----------
+  const [scrollPane, setScrollPane] = React.useState<HTMLElement>()
+  const [readerToolsVisible, setReaderToolsVisible] = React.useState(false)
+  const [readerToolsOpen, setReaderToolsOpen] = React.useState(false)
+  const readerToolsVisibleRef = React.useRef(false)
   /** Right-hand notes area (summary / tags / highlights), collapsed by default (T6). */
   const [toolsOpen, setToolsOpen] = React.useState(false)
   const [chatPending, setChatPending] = React.useState(false)
   const [chatInput, setChatInput] = React.useState('')
   const [chatStatus, setChatStatus] = React.useState('')
   const [contextSummary, setContextSummary] = React.useState<ContextSummary | undefined>(undefined)
-  const [quoteChip, setQuoteChip] = React.useState<{ text: string; page: number } | undefined>(
-    undefined,
-  )
+  const [quoteChip, setQuoteChip] = React.useState<
+    { text: string; page: number; quoteText?: string } | undefined
+  >(undefined)
   const [chatMessages, setChatMessages] = React.useState<
     Array<{
       role: 'user' | 'assistant'
@@ -1470,9 +1481,41 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (scrollRafRef.current !== 0) return
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = 0
+      const pane = focusReading ? readerSectionRef.current : pageRootRef.current
+      const visible = (pane?.scrollTop ?? 0) > 160
+      if (visible !== readerToolsVisibleRef.current) {
+        readerToolsVisibleRef.current = visible
+        setReaderToolsVisible(visible)
+        if (!visible) setReaderToolsOpen(false)
+      }
       updateVisiblePages()
     })
-  }, [updateVisiblePages])
+  }, [focusReading, updateVisiblePages])
+
+  React.useEffect(() => {
+    if (opened === undefined) {
+      setScrollPane(undefined)
+      readerToolsVisibleRef.current = false
+      setReaderToolsVisible(false)
+      setReaderToolsOpen(false)
+      return
+    }
+    let frame = 0
+    const sync = () => {
+      frame = 0
+      setScrollPane(
+        focusReading ? (readerSectionRef.current ?? undefined) : (pageRootRef.current ?? undefined),
+      )
+    }
+    frame = window.requestAnimationFrame(() => {
+      sync()
+      // The reader section can mount one frame later on a cold open.
+      window.setTimeout(sync, 120)
+    })
+    return () => {
+      if (frame !== 0) window.cancelAnimationFrame(frame)
+    }
+  }, [chunkReady, focusReading, opened])
 
   React.useEffect(() => {
     if (opened === undefined || !chunkReady || pageSizes.length === 0 || readerPaneWidth === 0) {
@@ -1740,24 +1783,50 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [popover])
 
+  React.useEffect(() => {
+    if (!readerToolsOpen) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (target instanceof HTMLElement && target.closest('[data-rd-reader-tools="1"]') !== null) {
+        return
+      }
+      setReaderToolsOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+  }, [readerToolsOpen])
+
   const showSelectionMenu = React.useCallback(
-    (text: string, rect: DOMRect, start: number, end: number, page = currentPageRef.current) => {
+    (selection: {
+      text: string
+      quote: string
+      page: number
+      rect: DOMRect
+      start?: number
+      end?: number
+      source: 'pdf' | 'translation'
+    }) => {
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
       if (chatOpen) {
-        setQuoteChip({ text: text.trim().slice(0, 400), page })
+        setQuoteChip({
+          text: selection.text.trim().slice(0, 400),
+          page: selection.page,
+          quoteText: selection.quote,
+        })
         setSelectionMenu(undefined)
         return
       }
-      const place = selectionMenuPlacement(rect)
+      const place = selectionMenuPlacement(selection.rect)
       // Same selection as a saved highlight → the toolbar offers "取消高亮".
       // Matching (offset overlap + token fallback) lives in highlight-match.ts.
-      const existing = findMatchingHighlight(highlightsRef.current, { page, text, start, end })
+      const existing = findMatchingHighlight(highlightsRef.current, {
+        page: selection.page,
+        text: selection.quote,
+        ...(selection.start === undefined ? {} : { start: selection.start }),
+        ...(selection.end === undefined ? {} : { end: selection.end }),
+      })
       setSelectionMenu({
-        text,
-        page,
-        rect,
-        start,
-        end,
+        ...selection,
         left: place.left,
         top: place.top,
         ...(existing === undefined ? {} : { toggleId: existing.id }),
@@ -1766,18 +1835,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [chatOpen],
   )
 
-  const openChatPanel = React.useCallback(() => {
-    if (translateModeRef.current) {
-      translateModeRef.current = false
-      setTranslateMode(false)
-      setTranslateStatus('已退出中文对照，以便打开 AI 对话')
-    }
-    setChatOpen(true)
-    if (opened === undefined) return
-    if (contextSummary === undefined || contextSummary.id !== opened.record.id) {
-      void prepareChatContext(opened.record.id)
-    }
-  }, [contextSummary, opened, prepareChatContext])
+  const openChatPanel = React.useCallback(
+    (selection?: SelectionMenuState) => {
+      // Keep the Chinese translation visible while asking AI.
+      const current = selection ?? selectionMenu
+      if (current !== undefined) {
+        setQuoteChip({
+          text: current.text.trim().slice(0, 400),
+          page: current.page,
+          quoteText: current.quote,
+        })
+        setSelectionMenu(undefined)
+      }
+      setChatOpen(true)
+      if (opened === undefined) return
+      if (contextSummary === undefined || contextSummary.id !== opened.record.id) {
+        void prepareChatContext(opened.record.id)
+      }
+    },
+    [contextSummary, opened, prepareChatContext, selectionMenu],
+  )
 
   const sendChatQuestion = React.useCallback(async () => {
     if (opened === undefined) return
@@ -1811,7 +1888,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       const job = await rpc<{ jobId: string }>('chat.start', {
         id: opened.record.id,
         question,
-        ...(quote === undefined ? {} : { quoteText: quote.text, quotePage: quote.page }),
+        ...(quote === undefined
+          ? {}
+          : { quoteText: quote.quoteText ?? quote.text, quotePage: quote.page }),
         ...(history.length === 0 ? {} : { history }),
       })
       if (job === undefined) throw new Error('无法创建问答任务')
@@ -1849,7 +1928,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [chatInput, chatMessages, chatPending, opened, pushDebug, quoteChip, rpc])
 
   const selectionTranslate = React.useCallback(() => {
-    if (selectionMenu === undefined) return
+    if (selectionMenu === undefined || selectionMenu.source === 'translation') return
     const { text, rect } = selectionMenu
     setSelectionMenu(undefined)
     void autoTranslate(text, rect)
@@ -1857,7 +1936,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const addHighlightFromSelection = React.useCallback(async () => {
     if (selectionMenu === undefined || opened === undefined) return
-    const quote = selectionMenu.text.trim()
+    const quote = selectionMenu.quote.trim()
     if (quote.length === 0) return
     const paperId = opened.record.id
     const toggleId = selectionMenu.toggleId
@@ -1895,8 +1974,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         id: paperId,
         quote,
         page: selectionMenu.page,
-        start: selectionMenu.start,
-        end: selectionMenu.end,
+        ...(selectionMenu.start === undefined || selectionMenu.end === undefined
+          ? {}
+          : { start: selectionMenu.start, end: selectionMenu.end }),
       })
       if (list !== undefined) {
         if (activePaperRef.current !== paperId) return
@@ -1986,6 +2066,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setThumbsOpen(false)
         return
       }
+      if (readerToolsOpen) {
+        setReaderToolsOpen(false)
+        return
+      }
       if (translateMode) {
         setTranslateMode(false)
         translateModeRef.current = false
@@ -1997,7 +2081,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [chatOpen, notePreview, popover, selectionMenu, thumbsOpen, translateMode])
+  }, [chatOpen, notePreview, popover, readerToolsOpen, selectionMenu, thumbsOpen, translateMode])
 
   // Selection → small toolbar (高亮 / 翻译). Also covers double-click and keyboard
   // selections: mouseup alone fires before the browser finalises a dblclick range.
@@ -2020,24 +2104,84 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           range.startContainer instanceof Element
             ? range.startContainer
             : range.startContainer.parentElement
+        const endNode =
+          range.endContainer instanceof Element
+            ? range.endContainer
+            : range.endContainer.parentElement
         const pageEl = startNode?.closest<HTMLElement>('[data-rd-page]')
         const pageNumber = Number(pageEl?.dataset.rdPage ?? currentPageRef.current)
         const overlay = pageOverlayRefs.current.get(pageNumber)
-        if (overlay === undefined) {
+        const info = overlay === undefined ? undefined : chunk.selectionInfo(overlay)
+        if (info !== undefined && info.text.trim().length > 0) {
+          showSelectionMenu({
+            text: info.text,
+            quote: info.text,
+            page: pageNumber,
+            rect: info.rect,
+            start: info.start,
+            end: info.end,
+            source: 'pdf',
+          })
+          return
+        }
+        const ink =
+          startNode?.closest<HTMLElement>('[data-rd-ink]') ??
+          endNode?.closest<HTMLElement>('[data-rd-ink]')
+        if (ink === null || ink === undefined) {
           setSelectionMenu(undefined)
           return
         }
-        const info = chunk.selectionInfo(overlay)
-        if (info === undefined || info.text.trim().length === 0) {
+        if (endNode !== null && endNode !== undefined && endNode.closest('[data-rd-ink]') !== ink) {
+          // Cross-block selections are handled as the first block's source.
+          setHighlightStatus('跨段选择按首段保存')
+        }
+        const inkPage = Number(ink.dataset.rdInkPage ?? pageNumber)
+        const box = (translationBoxes[inkPage] ?? []).find(
+          (candidate) => candidate.id === ink.dataset.rdInkId,
+        )
+        if (box === undefined) {
           setSelectionMenu(undefined)
           return
         }
-        showSelectionMenu(info.text, info.rect, info.start, info.end, pageNumber)
+        const startOffset = textOffsetWithin(ink, range.startContainer, range.startOffset)
+        const endOffset = textOffsetWithin(ink, range.endContainer, range.endOffset)
+        if (startOffset === undefined || endOffset === undefined) {
+          setSelectionMenu(undefined)
+          return
+        }
+        const from = Math.min(startOffset, endOffset)
+        const to = Math.max(startOffset, endOffset)
+        const mapping = mapTranslatedSelection(box, from, to)
+        if (mapping === undefined) {
+          setSelectionMenu(undefined)
+          return
+        }
+        const displayText = selection.toString().trim()
+        if (displayText.length === 0) {
+          setSelectionMenu(undefined)
+          return
+        }
+        let rect = range.getBoundingClientRect()
+        if (rect.width === 0 && rect.height === 0) {
+          const first = range.getClientRects()[0]
+          if (first === undefined) {
+            setSelectionMenu(undefined)
+            return
+          }
+          rect = first
+        }
+        showSelectionMenu({
+          text: displayText,
+          quote: mapping.quote,
+          page: inkPage,
+          rect,
+          source: 'translation',
+        })
       }, 220)
     }
     document.addEventListener('selectionchange', onChange)
     return () => document.removeEventListener('selectionchange', onChange)
-  }, [opened, showSelectionMenu])
+  }, [opened, showSelectionMenu, translationBoxes])
 
   const statusText =
     bridge.status === 'ok'
@@ -2056,6 +2200,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     'div',
     {
       ref: pageRootRef,
+      'data-rd-scroll-root': 'page',
       onScroll: opened !== undefined ? handleReaderScroll : undefined,
       style: {
         padding: '24px 28px 64px',
@@ -2242,6 +2387,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           'section',
           {
             ref: readerSectionRef,
+            'data-rd-scroll-root': inFocus ? 'focus' : undefined,
             onScroll: inFocus ? handleReaderScroll : undefined,
             style: inFocus
               ? {
@@ -2426,7 +2572,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               'button',
               {
                 type: 'button',
-                onClick: openChatPanel,
+                onClick: () => openChatPanel(),
                 style: {
                   padding: '3px 12px',
                   borderRadius: 6,
@@ -3153,7 +3299,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     visibility: translateMode && translateSingle ? 'hidden' : undefined,
                   },
                 }),
-                translateMode && translateSingle && rendered ? h(TranslationInk, { boxes }) : null,
+                translateMode && translateSingle && rendered
+                  ? h(TranslationInk, { boxes, page, highlights })
+                  : null,
                 rendered
                   ? null
                   : h(
@@ -3266,7 +3414,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       },
                       style: { display: 'block', width: '100%', height: '100%' },
                     }),
-                    rendered ? h(TranslationInk, { boxes }) : null,
+                    rendered ? h(TranslationInk, { boxes, page, highlights }) : null,
                   )
                 : null
               const footer = translateMode
@@ -3689,6 +3837,31 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ),
         )
       : null,
+    opened !== undefined
+      ? h(ReaderScrollRail, {
+          pane:
+            scrollPane ??
+            (focusReading
+              ? (readerSectionRef.current ?? undefined)
+              : (pageRootRef.current ?? undefined)),
+          focus: focusReading,
+          rightOffset: chatOpen ? 444 : thumbsOpen ? 228 : 30,
+        })
+      : null,
+    opened !== undefined
+      ? h(FloatingReaderTools, {
+          visible: readerToolsVisible,
+          open: readerToolsOpen,
+          page: currentPage,
+          pageCount: opened.pageCount,
+          translateMode,
+          rightOffset: chatOpen ? 454 : thumbsOpen ? 238 : 26,
+          onToggle: () => setReaderToolsOpen((value) => !value),
+          onJumpPage: (page: number) => scrollToPage(page, true),
+          onToggleTranslate: toggleTranslateMode,
+          onAskAI: () => openChatPanel(),
+        })
+      : null,
     chatOpen && opened !== undefined
       ? h(
           'div',
@@ -3940,6 +4113,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           'div',
           {
             'data-rd-selection-menu': '1',
+            onMouseDown: (event: React.MouseEvent<HTMLDivElement>) => {
+              // Keep the text selection alive while clicking the toolbar.
+              event.preventDefault()
+            },
             style: {
               position: 'fixed',
               left: selectionMenu.left,
@@ -3982,7 +4159,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             'button',
             {
               type: 'button',
-              onClick: selectionTranslate,
+              onClick:
+                selectionMenu.source === 'translation'
+                  ? () => openChatPanel(selectionMenu)
+                  : selectionTranslate,
               style: {
                 padding: '3px 12px',
                 borderRadius: 6,
@@ -3992,7 +4172,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 cursor: 'pointer',
               },
             },
-            '翻译',
+            selectionMenu.source === 'translation' ? '问 AI' : '翻译',
           ),
           h(
             'button',

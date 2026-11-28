@@ -48,6 +48,11 @@ describe('scoreHighlightMatch', () => {
     expect(scoreHighlightMatch(highlight, selection)).toBe(1)
   })
 
+  it('matches a translated selection that has no text-layer offsets', () => {
+    const highlight = entry({})
+    expect(scoreHighlightMatch(highlight, { page: 1, text: highlight.quote })).toBe(1)
+  })
+
   it('uses token overlap when offsets drifted', () => {
     const highlight = entry({ quote: 'cloud-edge test-time adaptation', start: 900, end: 940 })
     expect(scoreHighlightMatch(highlight, selection)).toBeGreaterThanOrEqual(0.6)

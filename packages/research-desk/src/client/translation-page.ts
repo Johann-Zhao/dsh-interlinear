@@ -1,12 +1,14 @@
 import * as React from 'react'
 import type { ParsedPage, TextBlock } from '../shared/documents.js'
 import type { TranslatedBlock, TranslatedPage } from '../shared/translate.js'
+import type { HighlightEntry } from '../shared/vault.js'
 import {
   type LocalBoxes,
   layoutTranslationText,
   TRANSLATION_LINE_HEIGHT,
   type TranslationGeometry,
 } from './translation-layout.js'
+import { highlightedLineIndexes } from './translation-selection.js'
 
 const h = React.createElement
 // Chinese papers use 宋体 for body text and Times New Roman for Western text;
@@ -291,7 +293,15 @@ function intersects(a: LocalBoxes, b: LocalBoxes): boolean {
   )
 }
 
-export function TranslationInk({ boxes }: { boxes: PositionedTranslation[] }) {
+export function TranslationInk({
+  boxes,
+  page,
+  highlights = [],
+}: {
+  boxes: PositionedTranslation[]
+  page: number
+  highlights?: readonly HighlightEntry[]
+}) {
   return h(
     'div',
     { style: { position: 'absolute', inset: 0, zIndex: 3, pointerEvents: 'none' } },
@@ -313,12 +323,19 @@ export function TranslationInk({ boxes }: { boxes: PositionedTranslation[] }) {
     ),
     boxes.map((box) => {
       const lastLine = box.lines.length - 1
+      const highlightedLines = highlightedLineIndexes(
+        box,
+        highlights.filter((highlight) => highlight.page === page),
+      )
       return h(
         'div',
         {
           key: box.id,
           title: box.source,
           lang: 'zh-CN',
+          'data-rd-ink': '1',
+          'data-rd-ink-id': box.id,
+          'data-rd-ink-page': page,
           style: {
             ...inkTextStyle,
             position: 'absolute',
@@ -342,6 +359,9 @@ export function TranslationInk({ boxes }: { boxes: PositionedTranslation[] }) {
               key: `${box.id}-line-${index}`,
               style: {
                 whiteSpace: 'pre',
+                backgroundColor: highlightedLines.has(index)
+                  ? 'rgba(250, 204, 21, 0.28)'
+                  : 'transparent',
                 // Even right edges for body text; the last line stays natural.
                 textAlign:
                   box.title || box.caption ? 'center' : index === lastLine ? 'left' : 'justify',

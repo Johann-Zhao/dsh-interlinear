@@ -4,8 +4,8 @@ import type { HighlightEntry } from '../shared/vault.js'
 export interface HighlightSelection {
   page: number
   text: string
-  start: number
-  end: number
+  start?: number
+  end?: number
 }
 
 function normalize(value: string): string {
@@ -39,6 +39,8 @@ export function scoreHighlightMatch(
   if (
     highlight.start !== undefined &&
     highlight.end !== undefined &&
+    selection.start !== undefined &&
+    selection.end !== undefined &&
     highlight.end > highlight.start
   ) {
     const overlap =
