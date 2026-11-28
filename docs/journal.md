@@ -290,6 +290,11 @@
 - 改为句级对齐（中文/英文句索引比例 + 英文完整句边界）；高亮保存可选 `zhQuote/zhBlockId`，Host 笔记写入 `<!-- zh:… -->`，中文页用精确字符区间上色；英文选区有译文时反查中文锚点；旧高亮按比例回退
 - 测试 249 通过 / 2 跳过；新增 `highlightedRanges`、`mapSourceQuoteToChinese` 和笔记 roundtrip 测试
 
+## 2026-11-28（界面自检入口）
+- 用户要求不修改 Computer Use 宿主权限，改用插件内自检；新增「诊断 → 运行界面自检」和 `Ctrl+Alt+Shift+D`
+- 自检用 DOM click/PointerEvent 驱动真实气泡/AI 控件：展开、拖动、收起、开 AI、关 AI；结果固定右下角，不注入系统输入、不调模型、不写笔记
+- 自检结束恢复滚动位置和 localStorage 气泡位置（resetKey 重读）；249 项单测通过
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

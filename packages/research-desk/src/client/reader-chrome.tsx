@@ -230,6 +230,8 @@ export interface FloatingReaderToolsProps {
   rightOffset: number
   /** Space reserved by the docked AI panel on the right. */
   reservedRight?: number
+  /** Increment to reload the persisted bubble position (used by self-test). */
+  resetKey?: number
   onToggle: () => void
   onJumpPage: (page: number) => void
   onToggleTranslate: () => void
@@ -277,7 +279,10 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
   React.useEffect(() => {
     try {
       const stored = localStorage.getItem(TOOLS_STORAGE_KEY)
-      if (stored === null) return
+      if (stored === null) {
+        setPosition(undefined)
+        return
+      }
       const parsed = JSON.parse(stored) as { left?: unknown; top?: unknown }
       if (typeof parsed.left === 'number' && typeof parsed.top === 'number') {
         setPosition({ left: parsed.left, top: parsed.top })
@@ -285,7 +290,7 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
     } catch {
       // Private mode / malformed storage: keep the default docked position.
     }
-  }, [])
+  }, [props.resetKey])
 
   React.useEffect(() => {
     if (position === undefined) return

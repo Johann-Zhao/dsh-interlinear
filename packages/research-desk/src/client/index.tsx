@@ -496,6 +496,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   >([])
   const [globalError, setGlobalError] = React.useState('')
   const [debugLog, setDebugLog] = React.useState<string[]>([])
+  const [selfTestRunning, setSelfTestRunning] = React.useState(false)
+  const [selfTestResults, setSelfTestResults] = React.useState<string[]>([])
+  const [readerToolsResetKey, setReaderToolsResetKey] = React.useState(0)
 
   const pushDebug = React.useCallback((message: string) => {
     setDebugLog((current) => [
@@ -503,6 +506,148 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       `${new Date().toLocaleTimeString()} ${message}`,
     ])
   }, [])
+
+  /**
+   * Development self-test: drives the real rendered controls with DOM events
+   * (no OS-level input), reports into the diagnostic panel, and restores the
+   * reader scroll position and saved bubble position afterwards.
+   */
+  const runReaderSelfTest = React.useCallback(async () => {
+    if (selfTestRunning) return
+    setSelfTestRunning(true)
+    const results: string[] = []
+    const check = (name: string, ok: boolean, detail?: string): void => {
+      results.push(`${ok ? '✅' : '❌'} ${name}${detail === undefined ? '' : `：${detail}`}`)
+    }
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        window.setTimeout(resolve, ms)
+      })
+    const root = document.querySelector<HTMLElement>(
+      '[data-rd-scroll-root="page"], [data-rd-scroll-root="focus"]',
+    )
+    const originalScroll = root?.scrollTop ?? 0
+    const storageKey = 'research-desk.readerToolsPosition'
+    const originalPosition = localStorage.getItem(storageKey)
+    let bubbleOpen = false
+    try {
+      if (root !== null) {
+        root.scrollTop = Math.min(root.scrollHeight, Math.max(360, root.clientHeight * 0.6))
+        root.dispatchEvent(new Event('scroll', { bubbles: true }))
+        await wait(220)
+      }
+      const bubble = document.querySelector<HTMLElement>('[data-rd-reader-tools]')
+      check('滚动后出现阅读工具气泡', bubble !== null)
+      if (bubble !== null) {
+        const expand = bubble.querySelector<HTMLButtonElement>('button[aria-label="展开阅读工具"]')
+        check('气泡可点开按钮存在', expand !== null)
+        expand?.click()
+        await wait(80)
+        bubbleOpen = true
+        const panel = bubble.querySelector<HTMLElement>('div[title="拖动移动阅读工具"]')
+        check('展开面板出现', panel !== null)
+        check('页码下拉出现', panel?.querySelector('select') !== null)
+        if (panel !== null) {
+          const before = panel.getBoundingClientRect()
+          const pointer = {
+            bubbles: true,
+            cancelable: true,
+            pointerId: 91,
+            isPrimary: true,
+            pointerType: 'mouse',
+            button: 0,
+          }
+          panel.dispatchEvent(
+            new window.PointerEvent('pointerdown', {
+              ...pointer,
+              clientX: before.left + 40,
+              clientY: before.top + 40,
+            }),
+          )
+          document.dispatchEvent(
+            new window.PointerEvent('pointermove', {
+              ...pointer,
+              clientX: before.left + 70,
+              clientY: before.top + 55,
+            }),
+          )
+          document.dispatchEvent(
+            new window.PointerEvent('pointerup', {
+              ...pointer,
+              clientX: before.left + 70,
+              clientY: before.top + 55,
+            }),
+          )
+          await wait(80)
+          const after = bubble.getBoundingClientRect()
+          check(
+            '气泡可拖动',
+            Math.abs(after.left - before.left) > 8 || Math.abs(after.top - before.top) > 8,
+          )
+        }
+        bubble.querySelector<HTMLButtonElement>('button[aria-label="收起阅读工具"]')?.click()
+        await wait(80)
+        bubbleOpen = false
+        check('气泡可收起', !bubble.querySelector('[title="拖动移动阅读工具"]'))
+        const reopened = document.querySelector<HTMLElement>('[data-rd-reader-tools]')
+        reopened?.querySelector<HTMLButtonElement>('button[aria-label="展开阅读工具"]')?.click()
+        await wait(80)
+        bubbleOpen = true
+        const activeBubble = document.querySelector<HTMLElement>('[data-rd-reader-tools]') ?? bubble
+        const chatWasOpen = document.querySelector('[data-rd-chat]') !== null
+        const ask = Array.from(activeBubble.querySelectorAll<HTMLButtonElement>('button')).find(
+          (button) => ['问 AI', '关闭 AI'].includes(button.textContent?.trim() ?? ''),
+        )
+        check('气泡问 AI/关闭按钮存在', ask !== undefined)
+        if (!chatWasOpen) ask?.click()
+        await wait(180)
+        const chat = document.querySelector<HTMLElement>('[data-rd-chat]')
+        check('问 AI 侧栏打开', chat !== null)
+        if (chat !== null) {
+          const closeAi = Array.from(chat.querySelectorAll<HTMLButtonElement>('button')).find(
+            (button) => button.textContent?.trim() === '关闭 AI',
+          )
+          check('AI 侧栏关闭按钮存在', closeAi !== undefined)
+          closeAi?.click()
+          await wait(100)
+          check('AI 侧栏可关闭', document.querySelector('[data-rd-chat]') === null)
+        }
+        activeBubble.querySelector<HTMLButtonElement>('button[aria-label="收起阅读工具"]')?.click()
+        bubbleOpen = false
+      }
+      check('自检过程中无页面异常', globalError === '')
+    } catch (error) {
+      check('自检执行异常', false, error instanceof Error ? error.message : String(error))
+    } finally {
+      if (bubbleOpen) {
+        document
+          .querySelector<HTMLButtonElement>(
+            '[data-rd-reader-tools] button[aria-label="收起阅读工具"]',
+          )
+          ?.click()
+      }
+      if (root !== null) root.scrollTop = originalScroll
+      if (originalPosition === null) localStorage.removeItem(storageKey)
+      else localStorage.setItem(storageKey, originalPosition)
+      setReaderToolsResetKey((value) => value + 1)
+      setSelfTestResults(results)
+      setSelfTestRunning(false)
+      pushDebug(
+        `界面自检完成：${results.filter((line) => line.startsWith('✅')).length}/${results.length} 通过`,
+      )
+    }
+  }, [globalError, pushDebug, selfTestRunning])
+
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.altKey && event.shiftKey && event.key.toLowerCase() === 'd') {
+        event.preventDefault()
+        void runReaderSelfTest()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [runReaderSelfTest])
 
   // Surface silent failures: React swallows exceptions thrown inside event handlers.
   React.useEffect(() => {
@@ -3664,6 +3809,47 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
             },
             h('summary', { style: { cursor: 'pointer' } }, '诊断'),
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0' } },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: selfTestRunning,
+                  onClick: () => {
+                    void runReaderSelfTest()
+                  },
+                  style: {
+                    padding: '3px 10px',
+                    borderRadius: 6,
+                    border: `1px solid ${colors.border}`,
+                    background: '#fff',
+                    color: colors.fg,
+                    cursor: selfTestRunning ? 'default' : 'pointer',
+                    fontSize: 11,
+                  },
+                },
+                selfTestRunning ? '界面自检中…' : '运行界面自检',
+              ),
+              h(
+                'span',
+                null,
+                selfTestResults.length > 0
+                  ? `${selfTestResults.filter((line) => line.startsWith('✅')).length}/${selfTestResults.length} 通过`
+                  : '不操作系统鼠标键盘，只触发页面内控件',
+              ),
+            ),
+            ...selfTestResults.map((line, index) =>
+              h(
+                'div',
+                {
+                  key: `self-test-${index}-${line}`,
+                  style: { color: line.startsWith('❌') ? '#b91c1c' : colors.muted },
+                },
+                line,
+              ),
+            ),
             h('div', null, `数据目录：${bridgePing?.dataRoot ?? '(未连接)'}`),
             h('div', null, `插件 ${bridgePing?.version ?? '?'} · Host ${bridgePing?.time ?? '?'}`),
             h(
@@ -3880,6 +4066,64 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ),
         )
       : null,
+    selfTestResults.length > 0
+      ? h(
+          'div',
+          {
+            'data-rd-self-test': '1',
+            style: {
+              position: 'fixed',
+              right: chatOpen ? CHAT_DOCK_WIDTH + 12 : 16,
+              bottom: 16,
+              zIndex: 80,
+              width: 360,
+              maxWidth: '42vw',
+              maxHeight: '45vh',
+              overflowY: 'auto',
+              background: '#fff',
+              border: `1px solid ${colors.border}`,
+              borderRadius: 10,
+              boxShadow: '0 10px 28px rgba(15,23,42,0.2)',
+              padding: '10px 12px',
+              fontSize: 11,
+              lineHeight: 1.65,
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 } },
+            h('strong', null, '界面自检结果'),
+            h('span', { style: { color: colors.muted } }, 'Ctrl+Alt+Shift+D 可重跑'),
+            h('span', { style: { flex: 1 } }),
+            h(
+              'button',
+              {
+                type: 'button',
+                'aria-label': '关闭自检结果',
+                onClick: () => setSelfTestResults([]),
+                style: {
+                  border: 'none',
+                  background: 'transparent',
+                  color: colors.muted,
+                  cursor: 'pointer',
+                  fontSize: 14,
+                },
+              },
+              '×',
+            ),
+          ),
+          ...selfTestResults.map((line, index) =>
+            h(
+              'div',
+              {
+                key: `self-test-toast-${index}-${line}`,
+                style: { color: line.startsWith('❌') ? '#b91c1c' : colors.fg },
+              },
+              line,
+            ),
+          ),
+        )
+      : null,
     opened !== undefined
       ? h(ReaderScrollRail, {
           pane:
@@ -3901,6 +4145,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           chatOpen,
           rightOffset: chatOpen ? CHAT_DOCK_WIDTH + 34 : thumbsOpen ? 238 : 26,
           reservedRight: chatOpen ? CHAT_DOCK_WIDTH : thumbsOpen ? 216 : 0,
+          resetKey: readerToolsResetKey,
           onToggle: () => setReaderToolsOpen((value) => !value),
           onJumpPage: (page: number) => scrollToPage(page, true),
           onToggleTranslate: toggleTranslateMode,
