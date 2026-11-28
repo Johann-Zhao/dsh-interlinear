@@ -226,6 +226,7 @@ export interface FloatingReaderToolsProps {
   page: number
   pageCount: number
   translateMode: boolean
+  chatOpen?: boolean
   rightOffset: number
   /** Space reserved by the docked AI panel on the right. */
   reservedRight?: number
@@ -259,6 +260,7 @@ function clampToolsPosition(
  */
 export function FloatingReaderTools(props: FloatingReaderToolsProps): React.ReactElement | null {
   const { visible, open, page, pageCount, translateMode, rightOffset } = props
+  const chatOpen = props.chatOpen ?? false
   const containerRef = React.useRef<HTMLDivElement>(null)
   const [position, setPosition] = React.useState<{ left: number; top: number }>()
   const dragRef = React.useRef<{
@@ -406,6 +408,8 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
       ? h(
           'div',
           {
+            onPointerDown: beginDrag,
+            title: '拖动移动阅读工具',
             style: {
               width: OPEN_WIDTH,
               borderRadius: 12,
@@ -418,21 +422,19 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
               gap: 10,
               fontSize: 12,
               color: '#24292f',
+              cursor: 'grab',
+              touchAction: 'none',
+              userSelect: 'none',
             },
           },
           h(
             'div',
             {
-              onPointerDown: beginDrag,
-              title: '拖动移动阅读工具',
               style: {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 8,
-                cursor: 'grab',
-                touchAction: 'none',
-                userSelect: 'none',
               },
             },
             h('strong', { style: { fontSize: 12 } }, '⠿ 阅读工具'),
@@ -440,16 +442,22 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
               'button',
               {
                 type: 'button',
+                onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+                  event.stopPropagation()
+                },
                 onClick: props.onToggle,
                 'aria-label': '收起阅读工具',
+                title: '收起阅读工具',
                 style: {
-                  border: 'none',
-                  background: 'transparent',
-                  color: '#57606a',
+                  border: '1px solid #d0d7de',
+                  background: '#fff',
+                  color: '#24292f',
                   cursor: 'pointer',
-                  fontSize: 15,
+                  fontSize: 14,
                   lineHeight: 1,
-                  padding: 2,
+                  minWidth: 28,
+                  height: 26,
+                  borderRadius: 6,
                 },
               },
               '×',
@@ -507,9 +515,14 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
             {
               type: 'button',
               onClick: props.onAskAI,
-              style: buttonStyle,
+              style: {
+                ...buttonStyle,
+                background: chatOpen ? '#111827' : '#fff',
+                color: chatOpen ? '#fff' : '#24292f',
+                fontWeight: chatOpen ? 600 : 400,
+              },
             },
-            '问 AI',
+            chatOpen ? '关闭 AI' : '问 AI',
           ),
         )
       : h(

@@ -2581,7 +2581,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               'button',
               {
                 type: 'button',
-                onClick: () => openChatPanel(),
+                onClick: () => {
+                  if (chatOpen) {
+                    setChatOpen(false)
+                    return
+                  }
+                  openChatPanel()
+                },
                 style: {
                   padding: '3px 12px',
                   borderRadius: 6,
@@ -2593,7 +2599,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   fontWeight: 600,
                 },
               },
-              '问 AI',
+              chatOpen ? '关闭 AI' : '问 AI',
             ),
             inFocus
               ? null
@@ -3864,12 +3870,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           page: currentPage,
           pageCount: opened.pageCount,
           translateMode,
+          chatOpen,
           rightOffset: chatOpen ? CHAT_DOCK_WIDTH + 34 : thumbsOpen ? 238 : 26,
           reservedRight: chatOpen ? CHAT_DOCK_WIDTH : thumbsOpen ? 216 : 0,
           onToggle: () => setReaderToolsOpen((value) => !value),
           onJumpPage: (page: number) => scrollToPage(page, true),
           onToggleTranslate: toggleTranslateMode,
-          onAskAI: () => openChatPanel(),
+          onAskAI: () => {
+            if (chatOpen) {
+              setChatOpen(false)
+              return
+            }
+            openChatPanel()
+          },
         })
       : null,
     chatOpen && opened !== undefined
@@ -3934,17 +3947,23 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               'button',
               {
                 type: 'button',
+                onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+                  event.stopPropagation()
+                },
                 onClick: () => setChatOpen(false),
+                'aria-label': '关闭 AI',
+                title: '关闭 AI 侧栏',
                 style: {
-                  border: 'none',
-                  background: 'transparent',
-                  color: colors.muted,
+                  border: `1px solid ${colors.border}`,
+                  background: '#fff',
+                  color: colors.fg,
                   cursor: 'pointer',
-                  fontSize: 15,
-                  padding: 2,
+                  fontSize: 12,
+                  padding: '4px 9px',
+                  borderRadius: 6,
                 },
               },
-              '×',
+              '关闭 AI',
             ),
           ),
           h(
