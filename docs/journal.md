@@ -247,6 +247,13 @@
 - 真机另外确认：普通阅读页脚翻页可用；新增高亮不跳动（T1）
 - 测试 207 通过（新增 8 条）、typecheck/build 通过
 
+## 2026-11-28（连续滚动 + 按页实时中文对照）
+- 先做开源复用复盘：pdf.js 官方 PDFViewer、react-pdf、react-pdf-viewer、PDFMathTranslate/BabelDoc、MinerU 等均评估后不引入（原因见 docs/14），继续复用 pdfjs 渲染/TextLayer/wasm 与现有高亮/选区/链接链路
+- **连续滚动**：阅读器改为每页一个 canvas/textLayer 的纵向列表，按可见页 ±1 懒渲染、离屏卸载；页码随滚动更新；缩略图/搜索/高亮/链接跳转改为滚动到页；缩放以当前页为锚点；专注模式复用
+- **按页翻译**：新增 `translate.page`/`translate.get` RPC 与 `host/translate/paper.ts`；打开「中文对照」后每页一行左右双页，当前页停留约 500ms 才请求翻译；块过滤（页眉页脚/公式/表格/算法/参考文献），只发本页块 + 命中术语；页级磁盘缓存，二次阅读 0 token；右页覆盖层用原 block 的 Range 并集定位，公式/表格保留英文
+- 解析器增加换栏分块与 `PARSER_VERSION`；新增 7 条翻译服务测试 + 9 条布局/覆盖层测试，总计 223 通过 / 2 跳过；build 通过（提交 7e6bbac）
+- **真机 UI 复测受阻**：插件重新加载后 DSH 桌面壳 `/plugins/events`、`/api/...` 持续 ERR_FAILED/404，侧栏插件入口消失（Host apply/注册正常）。需要重启 DSH 后按 `docs/14` 的 5 条清单复测连续滚动、按页翻译、图表保留和二次 0 调用
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

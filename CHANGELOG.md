@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Added（连续滚动阅读 + 按页实时中文对照，2026-11-28）
+- **连续滚动**：阅读器改为 Word 式纵向滚动，全部页面连续排列；可见页 ±1 懒渲染、离屏卸载；页码随滚动更新；缩略图/页码框/搜索/高亮跳转改为滚动到页；缩放以当前页为锚点
+- **中文对照**：顶部开关打开后每页一行（左原页、右中文页，同尺寸同版式）；只翻译当前页（停留约 500ms 后请求），已缓存即时显示；不预译未读页、无整篇任务、无视觉模型
+- **覆盖层**：译文按原 block 的 Range 并集定位，白底覆盖英文；公式/表格/页眉页脚不覆盖；图注表注翻译；表格内部与公式保留英文
+- **页级缓存**：`<vault>/Research/.research-desk/translations/<id>.json`，含 PDF mtime / parser / prompt / glossary 版本与页源 hash；每页原子写盘；Host 并发去重；二次阅读 0 token
+- parser 增加换栏分块（防止双栏块跨栏）与 `PARSER_VERSION` 解析缓存失效；新增 16 条布局/翻译服务单测（总计 223 通过 / 2 跳过）
+- 文档：`docs/14-连续滚动与按页对照翻译.md`（含开源复用复盘、真机复测清单；当前 DSH 壳连接退化，真机 UI 待重启复测）
+
 ### Added（高亮再次选中即取消 + T2 缺图修复，2026-11-24）
 - **高亮切换**：选中已高亮覆盖的文本时，浮条第一个按钮变为橙色「取消高亮」，点击删除该条高亮；只重绘批注层，不重渲染、不跳位置。匹配规则抽为纯函数 `highlight-match.ts`（span 重叠 / 引文 token 重叠 / 完全相等，取最高分），兼容旧的无 span 高亮，并容忍划选边界略宽/略窄
 - **T2 缺图修复**：DevTools 控制台确认 `JpxError: OpenJPEG failed to initialize`——pdf.js 6 的 JPEG2000 解码依赖 wasm，而插件无法静态托管资源。build 时把 `openjpeg/jbig2/qcms` 三种 wasm 内联为 base64（PDF chunk +约 0.6MB），通过自定义 `BinaryDataFactory`（`useWorkerFetch:false`、`wasmUrl:'inline:/'`）交给 pdf.js；Cloud-Edge 第 4 页 Fig.1 已验证完整渲染

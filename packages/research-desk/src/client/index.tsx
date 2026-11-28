@@ -1943,13 +1943,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setThumbsOpen(false)
         return
       }
+      if (translateMode) {
+        setTranslateMode(false)
+        translateModeRef.current = false
+        return
+      }
       if (chatOpen) {
         setChatOpen(false)
       }
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [chatOpen, notePreview, popover, selectionMenu, thumbsOpen])
+  }, [chatOpen, notePreview, popover, selectionMenu, thumbsOpen, translateMode])
 
   // Selection → small toolbar (高亮 / 翻译). Also covers double-click and keyboard
   // selections: mouseup alone fires before the browser finalises a dblclick range.
