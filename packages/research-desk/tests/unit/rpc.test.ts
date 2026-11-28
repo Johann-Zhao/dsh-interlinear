@@ -43,6 +43,13 @@ const gateway: LibraryGateway = {
     glossaryViolations: [],
     chunks: 1,
   }),
+  getTranslation: async () => ({ cachedPages: [] }),
+  translatePage: async (_id, page) => ({
+    page,
+    sourceHash: 'hash',
+    blocks: [],
+    updatedAt: fixedNow.toISOString(),
+  }),
   lookup: async () => undefined,
   highlights: async () => [],
   addHighlight: async (id, input) => [{ id: 'hl-01', quote: input.quote, page: input.page }],

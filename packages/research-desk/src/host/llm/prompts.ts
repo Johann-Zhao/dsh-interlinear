@@ -3,6 +3,7 @@ import type { PageSource } from '../evidence/binder.js'
 
 export const FIVEC_PROMPT_VERSION = 'fivec-v1'
 export const TRANSLATE_PROMPT_VERSION = 'translate-v1'
+export const PAPER_TRANSLATE_PROMPT_VERSION = 'paper-translate-v1'
 export const LOOKUP_PROMPT_VERSION = 'lookup-v1'
 
 export const FIVEC_SYSTEM = `你是科研阅读助教，只做定位、翻译和拆解，不替读者下结论。
@@ -75,8 +76,16 @@ export function buildTranslateUserPrompt(input: TranslatePromptInput): string {
   return `术语表：\n${glossary}\n\n上下文：\n${context}\n\n待翻译原文：\n${input.text}\n\n请只输出中文译文。`
 }
 
-export const LOOKUP_SYSTEM = `你是工科术语讲解助手，面向科研零基础的学生。
+export const PAPER_TRANSLATE_SYSTEM = `你是学术论文翻译助手，面向英语基础薄弱的中国工科学生。
 规则：
+1. 只输出一个 JSON 对象，不要 Markdown 围栏、不要解释；键必须与输入块编号完全一致。
+2. 只翻译输入中给出的英文块，不增删信息，不合并或拆分块。
+3. 术语必须使用给定术语表的固定译法；术语表没有的专有名词保留英文。
+4. 保留公式、变量名、引用编号（如 [15]）和图表编号（如 Fig. 1、Table 2）。
+5. 图注、表注要翻译；表格内部数字和公式块由程序跳过，不需要处理。
+6. 存在歧义时按字面直译，不要自由发挥。`
+
+export const LOOKUP_SYSTEM = `你是工科术语讲解助手，面向科研零基础的学生。规则：
 1. 只输出 JSON 对象，不要围栏或解释文字。
 2. 一句话定义不超过 40 个汉字；展开解释 3-5 句，说明它在这篇论文里承担什么作用。
 3. 如果需要先补前置知识，最多给 3 条，每条写清「先补什么」和一句建议材料方向。

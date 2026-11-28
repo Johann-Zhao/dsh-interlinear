@@ -117,6 +117,7 @@ export interface VaultPaths {
   cacheDir: string
   indexFile: string
   contextDir: string
+  translationsDir: string
 }
 
 export function vaultPaths(vaultRoot: string): VaultPaths {
@@ -129,6 +130,7 @@ export function vaultPaths(vaultRoot: string): VaultPaths {
     cacheDir,
     indexFile: path.join(cacheDir, 'index.json'),
     contextDir: path.join(cacheDir, 'context'),
+    translationsDir: path.join(cacheDir, 'translations'),
   }
 }
 
@@ -137,6 +139,7 @@ export function ensureVaultLayout(vaultRoot: string): VaultPaths {
   const paths = vaultPaths(vaultRoot)
   mkdirSync(paths.papersDir, { recursive: true })
   mkdirSync(paths.contextDir, { recursive: true })
+  mkdirSync(paths.translationsDir, { recursive: true })
   return paths
 }
 

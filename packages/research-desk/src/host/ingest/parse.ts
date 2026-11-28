@@ -61,9 +61,18 @@ function loadPdfjs(): Promise<PdfjsModule> {
 }
 
 const MAX_BLOCKS_PER_PAGE = 400
+/** Bump when block layout changes so the vault parse cache is rebuilt. */
+export const PARSER_VERSION = 'parse-v2'
 
 function isTextItem(item: PdfTextItem | { type: string }): item is PdfTextItem {
   return typeof (item as PdfTextItem).str === 'string'
+}
+
+function horizontallyAligned(a: Rect, b: Rect): boolean {
+  const left = Math.max(a.x, b.x)
+  const right = Math.min(a.x + a.width, b.x + b.width)
+  const overlap = right - left
+  return overlap > Math.min(a.width, b.width) * 0.5
 }
 
 function median(values: number[]): number {
@@ -200,7 +209,8 @@ function buildPage(pageNumber: number, lines: LineDraft[]): ParsedPage {
       headingLevel !== undefined ||
       !Number.isFinite(gap) ||
       gap > Math.max(line.fontSize * 1.9, bodySize * 1.9 + 1) ||
-      Math.abs(line.fontSize - (block?.lastSize ?? line.fontSize)) > bodySize * 0.25
+      Math.abs(line.fontSize - (block?.lastSize ?? line.fontSize)) > bodySize * 0.25 ||
+      (prev !== undefined && !horizontallyAligned(prev.rect, line.rect))
 
     if (newParagraph) {
       flushBlock()

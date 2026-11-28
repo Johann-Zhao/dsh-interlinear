@@ -15,6 +15,7 @@ import {
   pageMarginRegions,
   placePanelInMargin,
 } from '../shared/selection.js'
+import type { TranslatedPage } from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJobStatus,
@@ -31,6 +32,8 @@ import type {
 } from '../shared/vault.js'
 import { findMatchingHighlight } from './highlight-match.js'
 import { LibraryView } from './library-view.js'
+import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
+import { estimatePageTokens, fitFontSize, unionRects } from './translation-layout.js'
 
 const h = React.createElement
 
@@ -106,6 +109,9 @@ interface PdfChunk {
     width: number
     pages: number[]
   }): Promise<Record<number, string>>
+  pageSizes?(options: {
+    bytes: Uint8Array
+  }): Promise<Array<{ page: number; width: number; height: number }>>
   renderSample(
     canvas: HTMLCanvasElement,
     overlay: HTMLElement,
@@ -117,6 +123,11 @@ interface PdfChunk {
   findQuoteRects(
     overlay: HTMLElement,
     quote: string,
+  ): Array<{ x: number; y: number; width: number; height: number }>
+  blockRects?(
+    overlay: HTMLElement,
+    start: number,
+    end: number,
   ): Array<{ x: number; y: number; width: number; height: number }>
   paintHighlights(
     overlay: HTMLElement,
@@ -150,6 +161,22 @@ interface PageLinkBox {
   url?: string
   x: number
   y: number
+  width: number
+  height: number
+}
+
+interface PageSize {
+  page: number
+  width: number
+  height: number
+}
+
+interface TranslationBox {
+  id: string
+  text: string
+  source: string
+  left: number
+  top: number
   width: number
   height: number
 }
@@ -391,8 +418,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [vault, setVault] = React.useState<VaultInfo | undefined>(undefined)
   const [vaultStatus, setVaultStatus] = React.useState('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
-  /** True once the opening page finished rendering; gates the resume-page jump. */
-  const [renderReady, setRenderReady] = React.useState(false)
   const [readerStatus, setReaderStatus] = React.useState<string>('')
   const [popover, setPopover] = React.useState<SelectionPopover | undefined>(undefined)
   const [selectionMenu, setSelectionMenu] = React.useState<SelectionMenuState | undefined>(
@@ -405,6 +430,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   // --- AI chat panel (FR-CHAT-02..05) -----------------------------------
   const [chatOpen, setChatOpen] = React.useState(false)
+  // --- Bilingual reader: per-page lazy translation (no full-paper job) ---
+  const [translateMode, setTranslateMode] = React.useState(false)
+  const translateModeRef = React.useRef(false)
+  const [translatedPages, setTranslatedPages] = React.useState<Record<number, TranslatedPage>>({})
+  const translatedPagesRef = React.useRef<Record<number, TranslatedPage>>({})
+  const translatedCanvasRefs = React.useRef(new Map<number, HTMLCanvasElement>())
+  const [translationBoxes, setTranslationBoxes] = React.useState<Record<number, TranslationBox[]>>(
+    {},
+  )
+  const [pendingTranslationPages, setPendingTranslationPages] = React.useState<Set<number>>(
+    new Set(),
+  )
+  const pendingTranslationRef = React.useRef(new Set<number>())
+  const [translationErrors, setTranslationErrors] = React.useState<Record<number, string>>({})
+  const [includeReferences, setIncludeReferences] = React.useState(false)
+  const includeReferencesRef = React.useRef(false)
+  const [translateStatus, setTranslateStatus] = React.useState('')
+  const translateRequestedRef = React.useRef(new Set<number>())
+  const translateQueueRef = React.useRef<Array<{ page: number; force: boolean }>>([])
+  const translateRunningRef = React.useRef(false)
   /** Right-hand notes area (summary / tags / highlights), collapsed by default (T6). */
   const [toolsOpen, setToolsOpen] = React.useState(false)
   const [chatPending, setChatPending] = React.useState(false)
@@ -468,10 +513,23 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [searchIndex, setSearchIndex] = React.useState(0)
   const [searchStatus, setSearchStatus] = React.useState('')
 
-  const readerCanvasRef = React.useRef<HTMLCanvasElement | null>(null)
-  const readerOverlayRef = React.useRef<HTMLDivElement | null>(null)
   const readerPaneRef = React.useRef<HTMLDivElement | null>(null)
   const readerSectionRef = React.useRef<HTMLElement | null>(null)
+  /** Continuous reader: per-page DOM, parse data and rendered-page bookkeeping. */
+  const pageWrapperRefs = React.useRef(new Map<number, HTMLDivElement>())
+  const pageCanvasRefs = React.useRef(new Map<number, HTMLCanvasElement>())
+  const pageOverlayRefs = React.useRef(new Map<number, HTMLDivElement>())
+  const pageDataRefs = React.useRef(new Map<number, ParsedPage>())
+  const renderedPagesRef = React.useRef(new Set<number>())
+  const renderingPagesRef = React.useRef(new Map<number, Promise<void>>())
+  const renderEpochRef = React.useRef(0)
+  const scrollRafRef = React.useRef(0)
+  const lastPageTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const [pageSizes, setPageSizes] = React.useState<PageSize[]>([])
+  const [pageLinksByPage, setPageLinksByPage] = React.useState<Record<number, PageLinkBox[]>>({})
+  const [renderedVersion, setRenderedVersion] = React.useState(0)
+  const [readerScale, setReaderScale] = React.useState(1)
+  const [chunkReady, setChunkReady] = React.useState(false)
   /** Page to resume at when the note remembers `last_page`. */
   const resumePageRef = React.useRef<number | null>(null)
   const [readerPaneWidth, setReaderPaneWidth] = React.useState(0)
@@ -486,6 +544,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const activePaperRef = React.useRef<string | undefined>(undefined)
   /** Reader zoom multiplier on top of the fit-to-width scale. */
   const zoomRef = React.useRef(1)
+  const readerScaleRef = React.useRef(1)
   const [zoomLabel, setZoomLabel] = React.useState(100)
   const [focusReading, setFocusReading] = React.useState(false)
   const pageRootRef = React.useRef<HTMLDivElement | null>(null)
@@ -493,7 +552,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     { left: number; top: number; width: number; height: number } | undefined
   >(undefined)
   // PDF page links + page-list thumbnails (M8 reading aids).
-  const [pageLinks, setPageLinks] = React.useState<PageLinkBox[]>([])
   const [thumbsOpen, setThumbsOpen] = React.useState(false)
   const [thumbs, setThumbs] = React.useState<Record<number, string>>({})
   const [thumbsLoading, setThumbsLoading] = React.useState(false)
@@ -644,12 +702,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [loadLibrary, pdfPath, refreshVault, rpc, t])
 
-  /** Fit the PDF page to the available pane width, then apply the zoom factor. */
-  const computeScale = React.useCallback((pageWidth: number) => {
+  /** Fit one page column to the available reader width, then apply the zoom factor. */
+  const computeScale = React.useCallback(() => {
     const width = readerPaneRef.current?.clientWidth ?? 0
-    const base = width < 240 ? 1.15 : Math.max(0.5, Math.min(2.4, (width - 4) / pageWidth))
-    return Math.max(0.25, Math.min(5, base * zoomRef.current))
-  }, [])
+    const fallback = opened?.page.width ?? 600
+    const maxPageWidth = pageSizes.reduce((max, size) => Math.max(max, size.width), fallback)
+    if (width < 120) return Math.max(0.25, Math.min(5, 1.15 * zoomRef.current))
+    const pageWidthPx = fitPageWidth({
+      availableWidth: width,
+      maxPageWidth,
+      pagesPerRow: translateMode ? 2 : 1,
+      zoom: zoomRef.current,
+    })
+    return Math.max(0.25, Math.min(5, pageWidthPx / maxPageWidth))
+  }, [opened, pageSizes, translateMode])
 
   /**
    * Repaint character-precise highlights for a rendered page. Quotes are
@@ -684,25 +750,28 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
    * deleting a highlight must not reload the document, re-render the canvas or
    * move the reader. The active search hit is replayed afterwards.
    */
-  const repaintHighlightsOnly = React.useCallback(() => {
-    const overlay = readerOverlayRef.current
-    const page = currentPageDataRef.current
-    if (overlay === null || page === undefined) {
-      return { painted: 0, ambiguous: 0, missing: 0 }
-    }
-    const report = paintPageHighlights(overlay, page)
-    const match = searchMatches[searchIndex]
-    const chunk = chunkRef.current
-    if (
-      match !== undefined &&
-      match.page === page.page &&
-      chunk?.paintSearchMatch !== undefined &&
-      searchQuery.trim().length > 0
-    ) {
-      chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
-    }
-    return report
-  }, [paintPageHighlights, searchIndex, searchMatches, searchQuery])
+  const repaintHighlightsOnly = React.useCallback(
+    (pageNumber: number = currentPageRef.current) => {
+      const overlay = pageOverlayRefs.current.get(pageNumber)
+      const page = pageDataRefs.current.get(pageNumber)
+      if (overlay === undefined || page === undefined) {
+        return { painted: 0, ambiguous: 0, missing: 0 }
+      }
+      const report = paintPageHighlights(overlay, page)
+      const match = searchMatches[searchIndex]
+      const chunk = chunkRef.current
+      if (
+        match !== undefined &&
+        match.page === page.page &&
+        chunk?.paintSearchMatch !== undefined &&
+        searchQuery.trim().length > 0
+      ) {
+        chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
+      }
+      return report
+    },
+    [paintPageHighlights, searchIndex, searchMatches, searchQuery],
+  )
 
   const refreshHighlights = React.useCallback(
     async (paperId: string): Promise<HighlightEntry[]> => {
@@ -907,8 +976,28 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         currentPageDataRef.current = result.page
         setCurrentPage(result.page.page)
         currentPageRef.current = result.page.page
-        setRenderReady(false)
-        setPageLinks([])
+        setPageLinksByPage({})
+        pageDataRefs.current.clear()
+        pageDataRefs.current.set(result.page.page, result.page)
+        renderedPagesRef.current.clear()
+        renderingPagesRef.current.clear()
+        translatedPagesRef.current = {}
+        setTranslatedPages({})
+        setTranslationBoxes({})
+        setTranslationErrors({})
+        translateRequestedRef.current.clear()
+        translateQueueRef.current = []
+        pendingTranslationRef.current.clear()
+        setPendingTranslationPages(new Set())
+        setRenderedVersion((value) => value + 1)
+        setPageSizes(
+          Array.from({ length: result.pageCount }, (_, index) => ({
+            page: index + 1,
+            width: result.page.width,
+            height: result.page.height,
+          })),
+        )
+        setChunkReady(false)
         setThumbs({})
         thumbsLoadedRef.current.clear()
         try {
@@ -928,32 +1017,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         const chunk = await loadChunk('./client.pdf.js')
         chunkRef.current = chunk
-        const canvas = readerCanvasRef.current
-        const overlay = readerOverlayRef.current
-        if (canvas === null || overlay === null) {
-          setReaderStatus('阅读器容器未就绪')
-          return
+        setChunkReady(true)
+        if (activePaperRef.current !== result.record.id) return
+        if (chunk.pageSizes !== undefined) {
+          void chunk
+            .pageSizes({ bytes })
+            .then((sizes) => {
+              if (activePaperRef.current !== result.record.id || sizes.length === 0) return
+              setPageSizes(sizes)
+            })
+            .catch(() => undefined)
         }
-        const scale = computeScale(result.page.width)
-        const initialRender = await chunk.renderPage({
-          bytes,
-          pageNumber: result.page.page,
-          scale,
-          canvas,
-          overlay,
-          page: result.page,
-        })
-        setPageLinks(initialRender.links ?? [])
-        pageLayoutRef.current = { regions: pageMarginRegions(result.page, scale) }
-        setRenderReady(true)
         const saved = await refreshHighlights(result.record.id)
-        const report = paintPageHighlights(overlay, result.page)
-        const unresolved = report.ambiguous + report.missing
-        setHighlightStatus(
-          saved.length > 0
-            ? `已恢复 ${saved.length} 条高亮${unresolved > 0 ? ` · ${unresolved} 条未定位（引文重复或已被修改）` : ''}`
-            : '',
-        )
+        for (const pageNumber of renderedPagesRef.current) {
+          const overlay = pageOverlayRefs.current.get(pageNumber)
+          const page = pageDataRefs.current.get(pageNumber)
+          if (overlay !== undefined && page !== undefined) paintPageHighlights(overlay, page)
+        }
+        setHighlightStatus(saved.length > 0 ? `已恢复 ${saved.length} 条高亮` : '')
         setChatMessages([])
         setQuoteChip(undefined)
         setContextSummary(undefined)
@@ -977,97 +1058,418 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [loadPdfBytes, paintPageHighlights, prepareChatContext, pushDebug, refreshHighlights, rpc],
   )
 
-  const renderPageAt = React.useCallback(
-    async (pageNumber: number, highlightQuote?: string) => {
-      if (opened === undefined) return
+  const pageSizeOf = React.useCallback(
+    (pageNumber: number): { width: number; height: number } => {
+      const size = pageSizes.find((entry) => entry.page === pageNumber)
+      return size ?? { width: opened?.page.width ?? 600, height: opened?.page.height ?? 800 }
+    },
+    [opened, pageSizes],
+  )
+
+  const updateReaderScale = React.useCallback(() => {
+    const scale = computeScale()
+    readerScaleRef.current = scale
+    setReaderScale(scale)
+    return scale
+  }, [computeScale])
+
+  const clearPageDom = React.useCallback((pageNumber: number) => {
+    const canvas = pageCanvasRefs.current.get(pageNumber)
+    if (canvas !== undefined) {
+      canvas.width = 0
+      canvas.height = 0
+    }
+    pageOverlayRefs.current.get(pageNumber)?.replaceChildren()
+    const translated = translatedCanvasRefs.current.get(pageNumber)
+    if (translated !== undefined) {
+      translated.width = 0
+      translated.height = 0
+    }
+    renderedPagesRef.current.delete(pageNumber)
+    setRenderedVersion((value) => value + 1)
+    setPageLinksByPage((current) => {
+      if (!(pageNumber in current)) return current
+      const next = { ...current }
+      delete next[pageNumber]
+      return next
+    })
+    setTranslationBoxes((current) => {
+      if (!(pageNumber in current)) return current
+      const next = { ...current }
+      delete next[pageNumber]
+      return next
+    })
+  }, [])
+
+  const copyCanvasToTranslated = React.useCallback((pageNumber: number) => {
+    const source = pageCanvasRefs.current.get(pageNumber)
+    const target = translatedCanvasRefs.current.get(pageNumber)
+    if (source === undefined || target === undefined) return
+    if (source.width === 0 || source.height === 0) return
+    target.width = source.width
+    target.height = source.height
+    target.style.width = source.style.width
+    target.style.height = source.style.height
+    target.getContext('2d')?.drawImage(source, 0, 0)
+  }, [])
+
+  /** Map translated blocks back to DOM rectangles of the original text layer. */
+  const computeTranslationBoxes = React.useCallback((pageNumber: number) => {
+    const overlay = pageOverlayRefs.current.get(pageNumber)
+    const page = pageDataRefs.current.get(pageNumber)
+    const translated = translatedPagesRef.current[pageNumber]
+    const chunk = chunkRef.current
+    if (
+      overlay === undefined ||
+      page === undefined ||
+      translated === undefined ||
+      chunk?.blockRects === undefined
+    ) {
+      return
+    }
+    const boxes: TranslationBox[] = []
+    for (const translatedBlock of translated.blocks) {
+      const block = page.blocks.find((item) => item.id === translatedBlock.id)
+      if (block === undefined) continue
+      const union = unionRects(chunk.blockRects(overlay, block.start, block.end))
+      if (union === undefined) continue
+      boxes.push({
+        id: translatedBlock.id,
+        text: translatedBlock.zh,
+        source: block.text,
+        ...union,
+      })
+    }
+    setTranslationBoxes((current) => ({ ...current, [pageNumber]: boxes }))
+  }, [])
+
+  /** Render one page into its own canvas/textLayer; pages render lazily while scrolling. */
+  const renderPageNow = React.useCallback(
+    (pageNumber: number): Promise<void> => {
+      if (opened === undefined) return Promise.resolve()
+      if (renderedPagesRef.current.has(pageNumber)) return Promise.resolve()
+      const existing = renderingPagesRef.current.get(pageNumber)
+      if (existing !== undefined) return existing
       const bytes = pdfBytesRef.current
       const chunk = chunkRef.current
-      const canvas = readerCanvasRef.current
-      const overlay = readerOverlayRef.current
-      if (bytes === undefined || chunk === undefined || canvas === null || overlay === null) return
-      const pageChanged = pageNumber !== currentPageRef.current
+      const canvas = pageCanvasRefs.current.get(pageNumber)
+      const overlay = pageOverlayRefs.current.get(pageNumber)
+      if (
+        bytes === undefined ||
+        chunk === undefined ||
+        canvas === undefined ||
+        overlay === undefined
+      ) {
+        return Promise.resolve()
+      }
+      const epoch = renderEpochRef.current
+      const paperId = opened.record.id
+      const task = (async () => {
+        try {
+          const page =
+            pageDataRefs.current.get(pageNumber) ??
+            (pageNumber === opened.page.page
+              ? opened.page
+              : (
+                  await rpc<{ page: ParsedPage }>('paper.page', {
+                    id: paperId,
+                    page: pageNumber,
+                  })
+                )?.page)
+          if (page === undefined) return
+          pageDataRefs.current.set(pageNumber, page)
+          const rendered = await chunk.renderPage({
+            bytes,
+            pageNumber,
+            scale: readerScaleRef.current,
+            canvas,
+            overlay,
+            page,
+          })
+          if (epoch !== renderEpochRef.current || activePaperRef.current !== paperId) return
+          renderedPagesRef.current.add(pageNumber)
+          setRenderedVersion((value) => value + 1)
+          setPageLinksByPage((current) => ({ ...current, [pageNumber]: rendered.links ?? [] }))
+          const report = paintPageHighlights(overlay, page)
+          if (pageNumber === currentPageRef.current) {
+            currentPageDataRef.current = page
+            pageLayoutRef.current = { regions: pageMarginRegions(page, readerScaleRef.current) }
+            const unresolved = report.ambiguous + report.missing
+            if (unresolved > 0) {
+              setHighlightStatus(`${unresolved} 条高亮未定位（引文重复或页面已变化）`)
+            }
+          }
+          const match = searchMatches[searchIndex]
+          if (
+            match !== undefined &&
+            match.page === pageNumber &&
+            chunk.paintSearchMatch !== undefined &&
+            searchQuery.trim().length > 0
+          ) {
+            chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
+          }
+          if (translateModeRef.current) {
+            copyCanvasToTranslated(pageNumber)
+            computeTranslationBoxes(pageNumber)
+          }
+        } catch (error) {
+          if (epoch === renderEpochRef.current) {
+            setReaderStatus(
+              `第 ${pageNumber} 页渲染失败：${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
+        } finally {
+          renderingPagesRef.current.delete(pageNumber)
+        }
+      })()
+      renderingPagesRef.current.set(pageNumber, task)
+      return task
+    },
+    [
+      opened,
+      paintPageHighlights,
+      rpc,
+      searchIndex,
+      searchMatches,
+      searchQuery,
+      copyCanvasToTranslated,
+      computeTranslationBoxes,
+    ],
+  )
+
+  /** Keep memory bounded: unload pages that are far from the viewport. */
+  const unloadFarPages = React.useCallback(
+    (pageNumber: number) => {
+      const rendered = [...renderedPagesRef.current]
+      if (rendered.length <= 6) return
+      rendered.sort((a, b) => Math.abs(a - pageNumber) - Math.abs(b - pageNumber))
+      for (const page of rendered.slice(5)) clearPageDom(page)
+    },
+    [clearPageDom],
+  )
+
+  const scrollToPage = React.useCallback(
+    (pageNumber: number, smooth = false) => {
+      const wrapper = pageWrapperRefs.current.get(pageNumber)
+      if (wrapper === undefined) return
+      const container = focusReading ? readerSectionRef.current : pageRootRef.current
+      if (container === null) {
+        wrapper.scrollIntoView({ block: 'start' })
+        return
+      }
+      const target =
+        container.scrollTop +
+        wrapper.getBoundingClientRect().top -
+        container.getBoundingClientRect().top -
+        8
+      container.scrollTo({ top: Math.max(0, target), behavior: smooth ? 'smooth' : 'auto' })
+    },
+    [focusReading],
+  )
+
+  const updateVisiblePages = React.useCallback(() => {
+    if (opened === undefined) return
+    const container = focusReading ? readerSectionRef.current : pageRootRef.current
+    if (container === null) return
+    const containerRect = container.getBoundingClientRect()
+    const top = focusReading ? containerRect.top : Math.max(containerRect.top, 0)
+    const bottom = focusReading
+      ? containerRect.bottom
+      : Math.min(containerRect.bottom, window.innerHeight)
+    const boxes: Array<{ page: number; top: number; bottom: number }> = []
+    for (let page = 1; page <= opened.pageCount; page += 1) {
+      const wrapper = pageWrapperRefs.current.get(page)
+      if (wrapper === undefined) continue
+      const rect = wrapper.getBoundingClientRect()
+      boxes.push({ page, top: rect.top, bottom: rect.bottom })
+    }
+    if (boxes.length === 0) return
+    const center = top + Math.max(120, bottom - top) * 0.35
+    const page = pageAtViewportY(boxes, center)
+    if (page !== undefined && page !== currentPageRef.current) {
+      currentPageRef.current = page
+      setCurrentPage(page)
+      setReaderStatus(`第 ${page} / ${opened.pageCount} 页`)
+      const data = pageDataRefs.current.get(page)
+      if (data !== undefined) {
+        currentPageDataRef.current = data
+        pageLayoutRef.current = { regions: pageMarginRegions(data, readerScaleRef.current) }
+      }
+      if (lastPageTimerRef.current !== undefined) clearTimeout(lastPageTimerRef.current)
+      lastPageTimerRef.current = setTimeout(() => {
+        void rpc('paper.lastPage.set', { id: opened.record.id, page }).catch(() => undefined)
+      }, 600)
+    }
+    const pages = visiblePageNumbers(boxes, top, bottom, 1)
+    for (const pageNumber of pages) void renderPageNow(pageNumber)
+    if (page !== undefined) void renderPageNow(page)
+    unloadFarPages(page ?? currentPageRef.current)
+  }, [focusReading, opened, renderPageNow, rpc, unloadFarPages])
+
+  const translatePageNow = React.useCallback(
+    async (pageNumber: number, force = false) => {
+      if (opened === undefined) return
+      const paperId = opened.record.id
+      if (pendingTranslationRef.current.has(pageNumber)) return
+      pendingTranslationRef.current.add(pageNumber)
+      setPendingTranslationPages(new Set(pendingTranslationRef.current))
+      setTranslateStatus(`正在翻译第 ${pageNumber} 页…`)
       try {
-        const page =
-          pageNumber === opened.page.page
-            ? opened.page
-            : (
-                await rpc<{ page: ParsedPage }>('paper.page', {
-                  id: opened.record.id,
-                  page: pageNumber,
-                })
-              )?.page
-        if (page === undefined) {
-          setReaderStatus(`第 ${pageNumber} 页不存在`)
-          return
-        }
-        const scale = computeScale(page.width)
-        const rendered = await chunk.renderPage({
-          bytes,
-          pageNumber,
-          scale,
-          canvas,
-          overlay,
-          page,
+        const result = await rpc<TranslatedPage>('translate.page', {
+          id: paperId,
+          page: pageNumber,
+          ...(force ? { force: true } : {}),
+          ...(includeReferencesRef.current ? { includeReferences: true } : {}),
         })
-        setPageLinks(rendered.links ?? [])
-        pageLayoutRef.current = { regions: pageMarginRegions(page, scale) }
-        currentPageDataRef.current = page
-        setCurrentPage(pageNumber)
-        currentPageRef.current = pageNumber
-        void rpc('paper.lastPage.set', { id: opened.record.id, page: pageNumber }).catch(
-          () => undefined,
-        )
-        setPopover(undefined)
-        const report = paintPageHighlights(
-          overlay,
-          page,
-          highlightQuote === undefined ? [] : [highlightQuote],
-        )
-        const unresolved = report.ambiguous + report.missing
-        if (unresolved > 0) {
-          setHighlightStatus(`${unresolved} 条高亮未定位（引文重复或页面已变化）`)
-        }
-        setReaderStatus(
-          highlightQuote === undefined
-            ? `第 ${pageNumber} / ${opened.pageCount} 页`
-            : `已跳到第 ${pageNumber} 页并高亮引用`,
-        )
-        // Focus mode scrolls the overlay itself; only a real page change should
-        // jump back to the top (width changes from thumbs/chat must not).
-        if (focusReading && pageChanged) {
-          const section = readerSectionRef.current
-          if (section !== null) section.scrollTop = 0
-        }
+        if (result === undefined) throw new Error('RPC 无响应')
+        if (activePaperRef.current !== paperId) return
+        translatedPagesRef.current = { ...translatedPagesRef.current, [pageNumber]: result }
+        setTranslatedPages(translatedPagesRef.current)
+        setTranslationErrors((current) => {
+          if (!(pageNumber in current)) return current
+          const next = { ...current }
+          delete next[pageNumber]
+          return next
+        })
+        copyCanvasToTranslated(pageNumber)
+        computeTranslationBoxes(pageNumber)
+        const suffix =
+          result.skipped === 'references'
+            ? '（参考文献，已跳过）'
+            : result.skipped === 'chinese'
+              ? '（原文已是中文）'
+              : result.skipped === 'empty'
+                ? '（此页无文字层）'
+                : `（${result.blocks.length} 块）`
+        setTranslateStatus(`第 ${pageNumber} 页已处理${suffix}`)
       } catch (error) {
-        setReaderStatus(`翻页失败：${error instanceof Error ? error.message : String(error)}`)
+        const message = error instanceof Error ? error.message : String(error)
+        setTranslationErrors((current) => ({ ...current, [pageNumber]: message }))
+        setTranslateStatus(`第 ${pageNumber} 页翻译失败：${message}`)
+      } finally {
+        pendingTranslationRef.current.delete(pageNumber)
+        setPendingTranslationPages(new Set(pendingTranslationRef.current))
       }
     },
-    [focusReading, opened, paintPageHighlights, rpc],
+    [computeTranslationBoxes, copyCanvasToTranslated, opened, rpc],
   )
 
-  // Resume the last read page only after the opening page has finished
-  // rendering; otherwise the two renders race and the stale page-1 link boxes /
-  // canvas can win (that showed wrong link overlays on the resumed page).
-  React.useEffect(() => {
-    if (opened === undefined || !renderReady) return
-    const target = resumePageRef.current
-    if (target === null || target === undefined) return
-    resumePageRef.current = null
-    if (target > 1 && target <= opened.pageCount && target !== opened.page.page) {
-      void renderPageAt(target)
+  const pumpTranslationQueue = React.useCallback(async () => {
+    if (translateRunningRef.current) return
+    translateRunningRef.current = true
+    try {
+      while (translateQueueRef.current.length > 0) {
+        const next = translateQueueRef.current.shift()
+        if (next === undefined) break
+        if (!translateModeRef.current) continue
+        await translatePageNow(next.page, next.force)
+      }
+    } finally {
+      translateRunningRef.current = false
     }
-  }, [opened, renderPageAt, renderReady])
+  }, [translatePageNow])
 
-  /** Zoom in/out on top of fit-to-width and re-render the current page. */
-  const applyZoom = React.useCallback(
-    (next: number) => {
-      const zoom = Math.max(0.5, Math.min(3, Math.round(next * 4) / 4))
-      zoomRef.current = zoom
-      setZoomLabel(Math.round(zoom * 100))
-      if (opened !== undefined) void renderPageAt(currentPage)
+  const requestPageTranslation = React.useCallback(
+    (pageNumber: number, force = false) => {
+      if (translatedPagesRef.current[pageNumber] !== undefined && !force) return
+      if (translateRequestedRef.current.has(pageNumber) && !force) return
+      if (!force) translateRequestedRef.current.add(pageNumber)
+      translateQueueRef.current.push({ page: pageNumber, force })
+      void pumpTranslationQueue()
     },
-    [currentPage, opened, renderPageAt],
+    [pumpTranslationQueue],
   )
+
+  const toggleTranslateMode = React.useCallback(() => {
+    setTranslateMode((current) => {
+      const next = !current
+      translateModeRef.current = next
+      if (next) {
+        setChatOpen(false)
+        setTranslateStatus('滚动到哪一页，就翻译哪一页')
+      }
+      return next
+    })
+  }, [])
+
+  const toggleReferences = React.useCallback(() => {
+    setIncludeReferences((current) => {
+      const next = !current
+      includeReferencesRef.current = next
+      return next
+    })
+    translateRequestedRef.current.clear()
+    requestPageTranslation(currentPageRef.current, true)
+  }, [requestPageTranslation])
+
+  React.useEffect(() => {
+    translateModeRef.current = translateMode
+    if (!translateMode || opened === undefined) return
+    for (const pageNumber of renderedPagesRef.current) {
+      copyCanvasToTranslated(pageNumber)
+      computeTranslationBoxes(pageNumber)
+    }
+  }, [translateMode, opened, renderedVersion, copyCanvasToTranslated, computeTranslationBoxes])
+
+  React.useEffect(() => {
+    if (!translateMode || opened === undefined) return
+    const pageNumber = currentPageRef.current
+    if (
+      translatedPagesRef.current[pageNumber] !== undefined ||
+      translateRequestedRef.current.has(pageNumber)
+    ) {
+      return
+    }
+    const timer = window.setTimeout(() => {
+      requestPageTranslation(pageNumber)
+    }, 500)
+    return () => window.clearTimeout(timer)
+  }, [translateMode, currentPage, opened, translatedPages, requestPageTranslation])
+
+  const handleReaderScroll = React.useCallback(() => {
+    if (scrollRafRef.current !== 0) return
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = 0
+      updateVisiblePages()
+    })
+  }, [updateVisiblePages])
+
+  React.useEffect(() => {
+    if (opened === undefined || !chunkReady || pageSizes.length === 0 || readerPaneWidth === 0) {
+      return
+    }
+    const target = resumePageRef.current ?? currentPageRef.current
+    resumePageRef.current = null
+    renderEpochRef.current += 1
+    for (const page of [...renderedPagesRef.current]) clearPageDom(page)
+    setRenderedVersion((value) => value + 1)
+    updateReaderScale()
+    currentPageRef.current = target
+    setCurrentPage(target)
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        scrollToPage(target)
+        updateVisiblePages()
+      })
+    })
+  }, [
+    chunkReady,
+    clearPageDom,
+    focusReading,
+    opened,
+    pageSizes,
+    readerPaneWidth,
+    translateMode,
+    updateReaderScale,
+    zoomLabel,
+  ])
+
+  /** Zoom in/out on top of fit-to-width; the scale effect re-renders visible pages. */
+  const applyZoom = React.useCallback((next: number) => {
+    const zoom = Math.max(0.5, Math.min(3, Math.round(next * 4) / 4))
+    zoomRef.current = zoom
+    setZoomLabel(Math.round(zoom * 100))
+  }, [])
 
   const jumpToSearchMatch = React.useCallback(
     async (matches: Array<{ page: number; ordinal: number; snippet: string }>, index: number) => {
@@ -1077,14 +1479,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       setSearchStatus(
         `第 ${index + 1}/${matches.length} 处 · 第 ${match.page} 页：${match.snippet.slice(0, 60)}`,
       )
-      await renderPageAt(match.page)
-      const overlay = readerOverlayRef.current
+      scrollToPage(match.page)
+      await renderPageNow(match.page)
+      const overlay = pageOverlayRefs.current.get(match.page)
       const chunk = chunkRef.current
-      if (overlay !== null && chunk?.paintSearchMatch !== undefined) {
+      if (overlay !== undefined && chunk?.paintSearchMatch !== undefined) {
         chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
       }
     },
-    [renderPageAt, searchQuery],
+    [renderPageNow, scrollToPage, searchQuery],
   )
 
   const runSearch = React.useCallback(async () => {
@@ -1150,8 +1553,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       setFocusRect({ left: rect.left, top: rect.top, width: rect.width, height: rect.height })
     }
     update()
-    const section = readerSectionRef.current
-    if (section !== null) section.scrollTop = 0
     const observer = new ResizeObserver(update)
     observer.observe(el)
     window.addEventListener('resize', update)
@@ -1164,10 +1565,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   React.useEffect(() => {
     if (opened === undefined || readerPaneWidth === 0) return
     const timer = window.setTimeout(() => {
-      void renderPageAt(currentPage)
+      updateReaderScale()
+      updateVisiblePages()
     }, 200)
     return () => window.clearTimeout(timer)
-  }, [readerPaneWidth, opened, currentPage, renderPageAt])
+  }, [readerPaneWidth, opened, updateReaderScale, updateVisiblePages])
 
   // Progressive page thumbnails for the page-list sidebar (8 pages per batch).
   React.useEffect(() => {
@@ -1208,22 +1610,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const placeForSelection = React.useCallback(
     (rect: DOMRect | undefined): SelectionPopover['place'] => {
-      const pageEl = readerPaneRef.current
-      const layout = pageLayoutRef.current
-      if (rect !== undefined && pageEl !== null && layout !== undefined) {
-        const pageRect = pageEl.getBoundingClientRect()
-        const point = { x: rect.left + rect.width / 2 - pageRect.left, y: rect.top - pageRect.top }
-        const margin = placePanelInMargin(layout.regions, point, { width: 320, maxHeight: 170 })
-        if (margin !== undefined) {
-          return {
-            kind: 'page',
-            x: margin.x,
-            y: margin.y,
-            width: margin.width,
-            maxHeight: margin.maxHeight,
-          }
-        }
-      }
       if (rect !== undefined) {
         const fixed = fixedFallbackAnchor(rect)
         return { kind: 'fixed', x: fixed.x, y: fixed.y, width: 300 }
@@ -1312,8 +1698,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [popover])
 
   const showSelectionMenu = React.useCallback(
-    (text: string, rect: DOMRect, start: number, end: number) => {
-      const page = currentPageRef.current
+    (text: string, rect: DOMRect, start: number, end: number, page = currentPageRef.current) => {
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
       if (chatOpen) {
         setQuoteChip({ text: text.trim().slice(0, 400), page })
@@ -1339,6 +1724,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   )
 
   const openChatPanel = React.useCallback(() => {
+    if (translateModeRef.current) {
+      translateModeRef.current = false
+      setTranslateMode(false)
+      setTranslateStatus('已退出中文对照，以便打开 AI 对话')
+    }
     setChatOpen(true)
     if (opened === undefined) return
     if (contextSummary === undefined || contextSummary.id !== opened.record.id) {
@@ -1440,7 +1830,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           if (activePaperRef.current !== paperId) return
           highlightsRef.current = list
           setHighlights(list)
-          const report = repaintHighlightsOnly()
+          const report = repaintHighlightsOnly(selectionMenu.page)
           const unresolved = report.ambiguous + report.missing
           setHighlightStatus(
             `已取消高亮（剩 ${list.length} 条）${unresolved > 0 ? ` · ${unresolved} 条未定位` : ''}`,
@@ -1470,7 +1860,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         highlightsRef.current = list
         setHighlights(list)
         // T1: repaint the annotation layer only — no page re-render, no jump.
-        const report = repaintHighlightsOnly()
+        const report = repaintHighlightsOnly(selectionMenu.page)
         const unresolved = report.ambiguous + report.missing
         setHighlightStatus(
           `已高亮（共 ${list.length} 条，已写入笔记）${unresolved > 0 ? ` · ${unresolved} 条未定位（重复引文）` : ''}`,
@@ -1493,6 +1883,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     async (highlightId: string) => {
       if (opened === undefined) return
       const paperId = opened.record.id
+      const highlightPage = highlightsRef.current.find((entry) => entry.id === highlightId)?.page
       setHighlightStatus('正在删除高亮…')
       try {
         const list = await rpc<HighlightEntry[]>('highlight.remove', {
@@ -1503,7 +1894,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           if (activePaperRef.current !== paperId) return
           highlightsRef.current = list
           setHighlights(list)
-          const report = repaintHighlightsOnly()
+          const report = repaintHighlightsOnly(highlightPage ?? currentPageRef.current)
           const unresolved = report.ambiguous + report.missing
           setHighlightStatus(
             `已删除 1 条高亮（剩 ${list.length} 条）${unresolved > 0 ? ` · ${unresolved} 条未定位` : ''}`,
@@ -1570,14 +1961,30 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       if (translateTimerRef.current !== undefined) clearTimeout(translateTimerRef.current)
       translateTimerRef.current = setTimeout(() => {
         const chunk = chunkRef.current
-        const overlay = readerOverlayRef.current
-        if (chunk === undefined || overlay === null) return
+        if (chunk === undefined) return
+        const selection = window.getSelection()
+        if (selection === null || selection.rangeCount === 0) {
+          setSelectionMenu(undefined)
+          return
+        }
+        const range = selection.getRangeAt(0)
+        const startNode =
+          range.startContainer instanceof Element
+            ? range.startContainer
+            : range.startContainer.parentElement
+        const pageEl = startNode?.closest<HTMLElement>('[data-rd-page]')
+        const pageNumber = Number(pageEl?.dataset.rdPage ?? currentPageRef.current)
+        const overlay = pageOverlayRefs.current.get(pageNumber)
+        if (overlay === undefined) {
+          setSelectionMenu(undefined)
+          return
+        }
         const info = chunk.selectionInfo(overlay)
         if (info === undefined || info.text.trim().length === 0) {
           setSelectionMenu(undefined)
           return
         }
-        showSelectionMenu(info.text, info.rect, info.start, info.end)
+        showSelectionMenu(info.text, info.rect, info.start, info.end, pageNumber)
       }, 220)
     }
     document.addEventListener('selectionchange', onChange)
@@ -1601,6 +2008,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     'div',
     {
       ref: pageRootRef,
+      onScroll: opened !== undefined ? handleReaderScroll : undefined,
       style: {
         padding: '24px 28px 64px',
         width: '100%',
@@ -1786,6 +2194,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           'section',
           {
             ref: readerSectionRef,
+            onScroll: inFocus ? handleReaderScroll : undefined,
             style: inFocus
               ? {
                   position: 'fixed',
@@ -1852,9 +2261,23 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       setOpened(undefined)
                       activePaperRef.current = undefined
                       currentPageDataRef.current = undefined
-                      setRenderReady(false)
                       resumePageRef.current = null
-                      setPageLinks([])
+                      renderEpochRef.current += 1
+                      for (const page of [...renderedPagesRef.current]) clearPageDom(page)
+                      renderedPagesRef.current.clear()
+                      renderingPagesRef.current.clear()
+                      setRenderedVersion((value) => value + 1)
+                      setPageLinksByPage({})
+                      setChunkReady(false)
+                      setPageSizes([])
+                      setTranslateMode(false)
+                      translateModeRef.current = false
+                      translatedPagesRef.current = {}
+                      setTranslatedPages({})
+                      setTranslationBoxes({})
+                      setTranslationErrors({})
+                      translateRequestedRef.current.clear()
+                      translateQueueRef.current = []
                       setThumbsOpen(false)
                       setThumbs({})
                       thumbsLoadedRef.current.clear()
@@ -1933,6 +2356,25 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   '退出专注阅读',
                 )
               : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: toggleTranslateMode,
+                title: '显示中文译文；只翻译你滚动到的页面',
+                style: {
+                  padding: '3px 12px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: translateMode ? colors.accent : 'transparent',
+                  color: translateMode ? '#fff' : colors.fg,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                  fontWeight: translateMode ? 600 : 400,
+                },
+              },
+              translateMode ? '退出中文对照' : '中文对照',
+            ),
             h(
               'button',
               {
@@ -2491,7 +2933,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                             'span',
                             {
                               onClick: () => {
-                                void renderPageAt(highlight.page)
+                                scrollToPage(highlight.page, true)
                               },
                               title: '跳到该页',
                               style: { cursor: 'pointer' },
@@ -2529,58 +2971,373 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             'div',
             {
               ref: readerPaneRef,
+              onScroll: handleReaderScroll,
               style: {
                 position: 'relative',
                 width: '100%',
                 border: `1px solid ${colors.border}`,
-                overflow: 'auto',
-                background: '#fff',
+                background: '#eef0f3',
+                padding: '4px 0 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
               },
             },
-            h('canvas', { ref: readerCanvasRef, style: { display: 'block' } }),
-            h('div', {
-              ref: readerOverlayRef,
-              // Selection is handled by the debounced `selectionchange` listener
-              // (T4: one entry for mouse, double-click and keyboard selection).
-              style: { position: 'absolute', inset: 0 },
-            }),
-            pageLinks.length > 0
+            translateMode
               ? h(
                   'div',
-                  { style: { position: 'absolute', inset: 0, zIndex: 4, pointerEvents: 'none' } },
-                  ...pageLinks.map((link, index) =>
-                    h('button', {
-                      key: `${index}-${link.page ?? link.url ?? ''}`,
-                      type: 'button',
-                      className: 'rd-pdf-link',
-                      title:
-                        link.page === undefined
-                          ? `打开链接：${link.url ?? ''}`
-                          : `跳到第 ${link.page} 页`,
-                      onClick: () => {
-                        if (link.page !== undefined) {
-                          void renderPageAt(link.page)
-                        } else if (link.url !== undefined) {
-                          window.open(link.url, '_blank', 'noopener')
-                        }
-                      },
-                      style: {
-                        position: 'absolute',
-                        left: link.x,
-                        top: link.y,
-                        width: link.width,
-                        height: link.height,
-                        padding: 0,
-                        border: 'none',
-                        borderRadius: 2,
-                        background: 'transparent',
-                        cursor: 'pointer',
-                        pointerEvents: 'auto',
-                      },
+                  {
+                    style: {
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                      padding: '4px 8px',
+                      fontSize: 12,
+                      color: colors.muted,
+                    },
+                  },
+                  h('span', null, translateStatus || '滚动到哪一页，就翻译哪一页'),
+                  h(
+                    'label',
+                    { style: { cursor: 'pointer' } },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: includeReferences,
+                      onChange: () => toggleReferences(),
+                      style: { marginRight: 4 },
                     }),
+                    '包含参考文献',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => requestPageTranslation(currentPageRef.current, true),
+                      style: {
+                        padding: '2px 8px',
+                        borderRadius: 4,
+                        border: `1px solid ${colors.border}`,
+                        background: 'transparent',
+                        color: colors.muted,
+                        cursor: 'pointer',
+                        fontSize: 11,
+                      },
+                    },
+                    '重新翻译本页',
                   ),
                 )
               : null,
+            ...Array.from({ length: opened.pageCount }, (_, index) => {
+              const page = index + 1
+              const size = pageSizeOf(page)
+              const width = Math.max(80, Math.round(size.width * readerScale))
+              const height = Math.max(100, Math.round(size.height * readerScale))
+              const rendered = renderedPagesRef.current.has(page)
+              const links = pageLinksByPage[page] ?? []
+              const boxes = translationBoxes[page] ?? []
+              const translated = translatedPages[page]
+              const pending = pendingTranslationPages.has(page)
+              const error = translationErrors[page]
+              const pageInner = h(
+                'div',
+                {
+                  style: {
+                    position: 'relative',
+                    flex: '0 0 auto',
+                    width,
+                    height,
+                    background: '#fff',
+                    boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
+                  },
+                },
+                h('canvas', {
+                  'data-rd-canvas': page,
+                  ref: (element: HTMLCanvasElement | null): void => {
+                    if (element === null) pageCanvasRefs.current.delete(page)
+                    else pageCanvasRefs.current.set(page, element)
+                  },
+                  style: { display: 'block', width: '100%', height: '100%' },
+                }),
+                h('div', {
+                  'data-rd-overlay': page,
+                  ref: (element: HTMLDivElement | null): void => {
+                    if (element === null) pageOverlayRefs.current.delete(page)
+                    else pageOverlayRefs.current.set(page, element)
+                  },
+                  // Selection is handled by the debounced `selectionchange` listener
+                  // (T4: one entry for mouse, double-click and keyboard selection).
+                  style: { position: 'absolute', inset: 0, overflow: 'hidden' },
+                }),
+                rendered
+                  ? null
+                  : h(
+                      'div',
+                      {
+                        style: {
+                          position: 'absolute',
+                          inset: 0,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: colors.muted,
+                          fontSize: 12,
+                          background: '#fafafa',
+                          pointerEvents: 'none',
+                        },
+                      },
+                      `第 ${page} 页`,
+                    ),
+                links.length > 0
+                  ? h(
+                      'div',
+                      {
+                        style: {
+                          position: 'absolute',
+                          inset: 0,
+                          zIndex: 4,
+                          pointerEvents: 'none',
+                        },
+                      },
+                      ...links.map((link, linkIndex) =>
+                        h('button', {
+                          key: `${linkIndex}-${link.page ?? link.url ?? ''}`,
+                          type: 'button',
+                          className: 'rd-pdf-link',
+                          title:
+                            link.page === undefined
+                              ? `打开链接：${link.url ?? ''}`
+                              : `跳到第 ${link.page} 页`,
+                          onClick: () => {
+                            if (link.page !== undefined) {
+                              scrollToPage(link.page, true)
+                            } else if (link.url !== undefined) {
+                              window.open(link.url, '_blank', 'noopener')
+                            }
+                          },
+                          style: {
+                            position: 'absolute',
+                            left: link.x,
+                            top: link.y,
+                            width: link.width,
+                            height: link.height,
+                            padding: 0,
+                            border: 'none',
+                            borderRadius: 2,
+                            background: 'transparent',
+                            cursor: 'pointer',
+                            pointerEvents: 'auto',
+                          },
+                        }),
+                      ),
+                    )
+                  : null,
+              )
+              if (!translateMode) {
+                return h(
+                  'div',
+                  {
+                    key: page,
+                    'data-rd-page': page,
+                    ref: (element: HTMLDivElement | null): void => {
+                      if (element === null) pageWrapperRefs.current.delete(page)
+                      else pageWrapperRefs.current.set(page, element)
+                    },
+                    style: { margin: '0 auto' },
+                  },
+                  pageInner,
+                )
+              }
+              const pageData = pageDataRefs.current.get(page)
+              const pageChars = pageData?.text.length ?? Math.round(size.width * size.height * 0.5)
+              const status =
+                error !== undefined
+                  ? h(
+                      'div',
+                      {
+                        style: { padding: 10, fontSize: 12, color: '#b42318', textAlign: 'center' },
+                      },
+                      `翻译失败：${error.slice(0, 120)}`,
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          onClick: () => requestPageTranslation(page, true),
+                          style: { display: 'block', margin: '8px auto 0', cursor: 'pointer' },
+                        },
+                        '重试',
+                      ),
+                    )
+                  : pending
+                    ? h(
+                        'div',
+                        {
+                          style: {
+                            padding: 10,
+                            fontSize: 12,
+                            color: colors.muted,
+                            textAlign: 'center',
+                          },
+                        },
+                        `正在翻译本页…（约 ${estimatePageTokens(pageChars)} tokens）`,
+                      )
+                    : translated?.skipped === 'references'
+                      ? h(
+                          'div',
+                          {
+                            style: {
+                              padding: 10,
+                              fontSize: 12,
+                              color: colors.muted,
+                              textAlign: 'center',
+                            },
+                          },
+                          '参考文献，已跳过翻译',
+                        )
+                      : translated?.skipped === 'chinese'
+                        ? h(
+                            'div',
+                            {
+                              style: {
+                                padding: 10,
+                                fontSize: 12,
+                                color: colors.muted,
+                                textAlign: 'center',
+                              },
+                            },
+                            '原文已是中文，无需翻译',
+                          )
+                        : translated?.skipped === 'empty'
+                          ? h(
+                              'div',
+                              {
+                                style: {
+                                  padding: 10,
+                                  fontSize: 12,
+                                  color: colors.muted,
+                                  textAlign: 'center',
+                                },
+                              },
+                              '此页无文字层，保留原图',
+                            )
+                          : translated !== undefined && boxes.length === 0
+                            ? h(
+                                'div',
+                                {
+                                  style: {
+                                    padding: 10,
+                                    fontSize: 12,
+                                    color: colors.muted,
+                                    textAlign: 'center',
+                                  },
+                                },
+                                '译文已缓存，但本页无法对齐显示',
+                              )
+                            : translated === undefined
+                              ? h(
+                                  'div',
+                                  {
+                                    style: {
+                                      padding: 10,
+                                      fontSize: 12,
+                                      color: colors.muted,
+                                      textAlign: 'center',
+                                    },
+                                  },
+                                  `滚动到本页时自动翻译（约 ${estimatePageTokens(pageChars)} tokens）`,
+                                )
+                              : null
+              const translatedInner = h(
+                'div',
+                {
+                  style: {
+                    position: 'relative',
+                    flex: '0 0 auto',
+                    width,
+                    height,
+                    background: '#fff',
+                    boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
+                    overflow: 'hidden',
+                  },
+                },
+                h('canvas', {
+                  'data-rd-translated': page,
+                  ref: (element: HTMLCanvasElement | null): void => {
+                    if (element === null) translatedCanvasRefs.current.delete(page)
+                    else translatedCanvasRefs.current.set(page, element)
+                  },
+                  style: { display: 'block', width: '100%', height: '100%' },
+                }),
+                boxes.map((box) =>
+                  h(
+                    'div',
+                    {
+                      key: box.id,
+                      title: box.source,
+                      style: {
+                        position: 'absolute',
+                        left: box.left,
+                        top: box.top,
+                        width: Math.max(8, box.width),
+                        height: Math.max(8, box.height),
+                        background: '#fffdf7',
+                        color: '#111',
+                        fontSize: fitFontSize(box.text, box.width, box.height),
+                        lineHeight: 1.3,
+                        padding: '1px 2px',
+                        boxSizing: 'border-box',
+                        overflow: 'hidden',
+                        zIndex: 2,
+                        borderRadius: 2,
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                      },
+                    },
+                    box.text,
+                  ),
+                ),
+                boxes.length === 0 && status !== null
+                  ? h(
+                      'div',
+                      {
+                        style: {
+                          position: 'absolute',
+                          inset: 0,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          padding: 12,
+                          background: '#fff',
+                          zIndex: 1,
+                        },
+                      },
+                      status,
+                    )
+                  : null,
+              )
+              return h(
+                'div',
+                {
+                  key: page,
+                  'data-rd-page': page,
+                  ref: (element: HTMLDivElement | null): void => {
+                    if (element === null) pageWrapperRefs.current.delete(page)
+                    else pageWrapperRefs.current.set(page, element)
+                  },
+                  style: {
+                    display: 'flex',
+                    gap: 12,
+                    justifyContent: 'center',
+                    margin: '0 auto',
+                    width: width * 2 + 12,
+                    minHeight: height,
+                  },
+                },
+                pageInner,
+                translatedInner,
+              )
+            }),
             popover !== undefined && popover.place?.kind === 'page'
               ? h(
                   'div',
@@ -2647,7 +3404,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 type: 'button',
                 disabled: currentPage <= 1,
                 onClick: () => {
-                  void renderPageAt(currentPage - 1)
+                  scrollToPage(currentPage - 1, true)
                 },
                 style: {
                   padding: '6px 18px',
@@ -2687,7 +3444,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 type: 'button',
                 disabled: currentPage >= opened.pageCount,
                 onClick: () => {
-                  void renderPageAt(currentPage + 1)
+                  scrollToPage(currentPage + 1, true)
                 },
                 style: {
                   padding: '6px 18px',
@@ -2799,7 +3556,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 {
                   key: page,
                   onClick: () => {
-                    void renderPageAt(page)
+                    scrollToPage(page, true)
                   },
                   title: `跳到第 ${page} 页`,
                   style: {
@@ -3057,7 +3814,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                             key: citation.page,
                             type: 'button',
                             onClick: () => {
-                              void renderPageAt(citation.page)
+                              scrollToPage(citation.page, true)
                             },
                             title: '跳到该页',
                             style: {

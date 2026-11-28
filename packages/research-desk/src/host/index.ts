@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError } from '../shared/errors.js'
@@ -21,6 +21,7 @@ import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import { createPaperService } from './services/paper-service.js'
 import { LibraryStore } from './store/library.js'
+import { getTranslationSummary, translatePaperPage } from './translate/paper.js'
 import { askPaper, buildChatPrompt, finalizeChatAnswer } from './vault/chat.js'
 import {
   ensureVaultLayout,
@@ -156,6 +157,11 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const chatJobs = new Map<
     string,
     { text: string; done: boolean; answer?: ChatAnswer; error?: string }
+  >()
+  /** Deduplicate concurrent per-page translation requests for the same page. */
+  const translationTasks = new Map<
+    string,
+    Promise<import('../shared/translate.js').TranslatedPage>
   >()
 
   const readNoteMeta = (id: string): NoteMeta => {
@@ -462,6 +468,62 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       return searchContext(prepared.context, query)
     },
     translate: (input: { text: string; context?: string }) => paper.translate(input),
+    getTranslation: async (id: string) => {
+      const reader = vaultReader()
+      if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
+      const info = reader.info(id)
+      const pdf = pdfFilePath(vaultState.vaultRoot, id)
+      const pdfMtimeMs = existsSync(pdf) ? statSync(pdf).mtimeMs : 0
+      return getTranslationSummary(vaultState.vaultRoot, {
+        id,
+        title: info?.title ?? id,
+        pdfMtimeMs,
+      })
+    },
+    translatePage: async (
+      id: string,
+      page: number,
+      options: { force?: boolean; includeReferences?: boolean } = {},
+    ) => {
+      if (llm === undefined) {
+        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+      }
+      await healVaultPdf(id)
+      const reader = vaultReader()
+      if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
+      const key = `${id}:${page}:${options.force === true ? 'f' : 'n'}:${options.includeReferences === true ? 'r' : 'b'}`
+      const running = translationTasks.get(key)
+      if (running !== undefined) return running
+      const task = (async () => {
+        const info = reader.info(id)
+        const pdf = pdfFilePath(vaultState.vaultRoot, id)
+        const pdfMtimeMs = existsSync(pdf) ? statSync(pdf).mtimeMs : 0
+        const pageResult = await reader.page(id, page)
+        const translated = await translatePaperPage(
+          vaultState.vaultRoot,
+          { id, title: info?.title ?? id, pdfMtimeMs },
+          pageResult.page,
+          {
+            llm,
+            ...(options.force === true ? { force: true } : {}),
+            ...(options.includeReferences === true ? { includeReferences: true } : {}),
+          },
+        )
+        diag('paper-translated', {
+          id,
+          page,
+          blocks: translated.blocks.length,
+          skipped: translated.skipped ?? null,
+        })
+        return translated
+      })()
+      translationTasks.set(key, task)
+      try {
+        return await task
+      } finally {
+        translationTasks.delete(key)
+      }
+    },
     lookup: (input: { term: string; context?: string }) => paper.lookup(input),
   }
 }

@@ -1,5 +1,6 @@
 /** Channel + endpoint names and payload types shared by Host and Client. */
 import type { PaperRecord, PaperSummary } from './library.js'
+import type { PaperTranslationSummary, TranslatedPage } from './translate.js'
 import type {
   ChatAnswer,
   ChatJob,
@@ -35,6 +36,8 @@ export const RPC_METHODS = [
   'paper.lastPage.set',
   'paper.search',
   'translate.selection',
+  'translate.get',
+  'translate.page',
   'lookup.term',
   'vault.get',
   'vault.set',
@@ -117,6 +120,8 @@ export interface RpcResults {
   'note.preview': string
   'paper.lastPage.get': number | null
   'paper.lastPage.set': number
+  'translate.get': PaperTranslationSummary
+  'translate.page': TranslatedPage
   'paper.search': SearchHit[]
 }
 

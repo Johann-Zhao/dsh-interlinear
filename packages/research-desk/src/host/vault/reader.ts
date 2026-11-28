@@ -8,7 +8,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { ParsedPage, ParsedPaper } from '../../shared/documents.js'
 import { appError } from '../../shared/errors.js'
-import { parsePdf } from '../ingest/parse.js'
+import { PARSER_VERSION, parsePdf } from '../ingest/parse.js'
 import { ensureVaultLayout, noteFilePath, pdfFilePath, vaultPaths } from './config.js'
 import { parseNote } from './note.js'
 
@@ -88,15 +88,26 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     try {
       const cached = JSON.parse(await fs.readFile(cacheFile, 'utf8')) as {
         mtimeMs?: number
+        parserVersion?: string
         parsed?: ParsedPaper
       }
-      if (cached.mtimeMs === mtimeMs && cached.parsed?.pages?.length) return cached.parsed
+      if (
+        cached.parserVersion === PARSER_VERSION &&
+        cached.mtimeMs === mtimeMs &&
+        cached.parsed?.pages?.length
+      ) {
+        return cached.parsed
+      }
     } catch {
       // cache miss is normal
     }
     const parsed = await parsePdf(new Uint8Array(await fs.readFile(pdf)))
     await fs.mkdir(path.dirname(cacheFile), { recursive: true })
-    await fs.writeFile(cacheFile, JSON.stringify({ mtimeMs, parsed }), 'utf8')
+    await fs.writeFile(
+      cacheFile,
+      JSON.stringify({ mtimeMs, parserVersion: PARSER_VERSION, parsed }),
+      'utf8',
+    )
     return parsed
   }
 

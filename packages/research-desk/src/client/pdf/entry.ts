@@ -270,6 +270,21 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
   return { pageCount: doc.numPages, width: viewport.width, height: viewport.height, links }
 }
 
+/** Page dimensions at scale 1, used to lay out the continuous scroll column. */
+export async function pageSizes(options: {
+  bytes: Uint8Array
+}): Promise<Array<{ page: number; width: number; height: number }>> {
+  ensureWorker()
+  const doc = await acquireDocument(options.bytes)
+  const sizes: Array<{ page: number; width: number; height: number }> = []
+  for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber += 1) {
+    const page = await doc.getPage(pageNumber)
+    const viewport = page.getViewport({ scale: 1 })
+    sizes.push({ page: pageNumber, width: viewport.width, height: viewport.height })
+  }
+  return sizes
+}
+
 /** Render small page previews for the page-list sidebar (shares the cached document). */
 export async function renderThumbnails(options: {
   bytes: Uint8Array
@@ -474,6 +489,11 @@ export function findQuoteRects(container: HTMLElement, quote: string): LocalRect
 
 /** Rectangles (element-local) for an explicit text-layer offset range. */
 export function rectsForRange(container: HTMLElement, start: number, end: number): LocalRect[] {
+  return blockRects(container, start, end)
+}
+
+/** Alias used by the bilingual reader: the DOM rectangles of one parsed block. */
+export function blockRects(container: HTMLElement, start: number, end: number): LocalRect[] {
   const textLayer = container.querySelector<HTMLElement>('.textLayer')
   if (textLayer === null) return []
   const { nodes } = collectTextNodes(textLayer)

@@ -8,6 +8,7 @@ import {
   type RpcMethod,
   type SettingsSnapshot,
 } from '../shared/rpc.js'
+import type { PaperTranslationSummary, TranslatedPage } from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJob,
@@ -46,6 +47,12 @@ export interface LibraryGateway {
   openPage(id: string, page: number): Promise<unknown>
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
   translate(input: { text: string; context?: string }): Promise<unknown>
+  getTranslation(id: string): Promise<PaperTranslationSummary>
+  translatePage(
+    id: string,
+    page: number,
+    options?: { force?: boolean; includeReferences?: boolean },
+  ): Promise<TranslatedPage>
   lookup(input: { term: string; context?: string }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(
@@ -271,6 +278,25 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             value: await requireLibrary(deps).translate(
               context === undefined ? { text } : { text, context },
             ),
+          }
+        }
+        case 'translate.get':
+          return {
+            ok: true,
+            value: await requireLibrary(deps).getTranslation(requireString(params, 'id')),
+          }
+        case 'translate.page': {
+          const id = requireString(params, 'id')
+          const page = params.page
+          if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
+            throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
+          }
+          return {
+            ok: true,
+            value: await requireLibrary(deps).translatePage(id, page, {
+              ...(params.force === true ? { force: true } : {}),
+              ...(params.includeReferences === true ? { includeReferences: true } : {}),
+            }),
           }
         }
         case 'lookup.term': {
