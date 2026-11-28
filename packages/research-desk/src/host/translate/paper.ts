@@ -84,9 +84,10 @@ export function pageSkipReason(page: ParsedPage): TranslationSkipReason | undefi
 
 /** A page that continues a reference list without a "References" heading. */
 export function looksLikeReferencePage(page: ParsedPage): boolean {
-  const text = page.text
-  const citations = countMatches(text, /\[\d{1,4}\]/g)
-  return citations >= 8 && !/^\s*(?:fig(?:ure)?\.?|table)\s*\d+/im.test(text)
+  if (page.blocks.length === 0) return false
+  const referenceBlocks = page.blocks.filter((block) => /^\s*\[\d{1,4}\]\s+\S/.test(block.text))
+  // Inline citations in the body do not start a block; reference entries do.
+  return referenceBlocks.length >= 3 && referenceBlocks.length / page.blocks.length >= 0.35
 }
 
 export function isReferencesHeading(text: string): boolean {
@@ -325,7 +326,8 @@ export async function translatePaperPage(
       if (
         cached !== undefined &&
         cached.sourceHash === hash &&
-        (!referencesPage || (cached.includeReferences ?? false) === includeReferences)
+        (!referencesPage || (cached.includeReferences ?? false) === includeReferences) &&
+        !(cached.skipped === 'references' && !referencesPage)
       ) {
         return cached
       }

@@ -429,13 +429,17 @@ function rangeFromOffsets(nodes: TextNodeEntry[], start: number, end: number): R
 }
 
 /** All whitespace-tolerant matches of a quote inside the page text. */
-function findQuoteMatches(pageText: string, quote: string): Array<{ start: number; end: number }> {
+function findQuoteMatches(
+  pageText: string,
+  quote: string,
+  maxTokens = 24,
+): Array<{ start: number; end: number }> {
   const tokens = quote
     .replace(/\s+/g, ' ')
     .trim()
     .split(' ')
     .filter((token) => token.length > 0)
-    .slice(0, 24)
+    .slice(0, maxTokens)
     .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
   if (tokens.length === 0) return []
   const pattern = tokens.join('[\\s\\S]{0,4}')
@@ -473,6 +477,26 @@ export function findQuoteRects(container: HTMLElement, quote: string): LocalRect
   if (textLayer === null) return []
   const { text, nodes } = collectTextNodes(textLayer)
   const offsets = findQuoteOffsets(text, quote)
+  if (offsets === undefined) return []
+  const range = rangeFromOffsets(nodes, offsets.start, offsets.end)
+  if (range === undefined) return []
+  const base = container.getBoundingClientRect()
+  return Array.from(range.getClientRects())
+    .filter((rect) => rect.width > 0.5 && rect.height > 0.5)
+    .map((rect) => ({
+      x: rect.left - base.left,
+      y: rect.top - base.top,
+      width: rect.width,
+      height: rect.height,
+    }))
+}
+
+/** Rectangles (element-local) covering a full parsed block (all words, not 24-token cap). */
+export function findTextRects(container: HTMLElement, text: string): LocalRect[] {
+  const textLayer = container.querySelector<HTMLElement>('.textLayer')
+  if (textLayer === null) return []
+  const { text: pageText, nodes } = collectTextNodes(textLayer)
+  const offsets = findQuoteMatches(pageText, text, Number.POSITIVE_INFINITY)[0]
   if (offsets === undefined) return []
   const range = rangeFromOffsets(nodes, offsets.start, offsets.end)
   if (range === undefined) return []

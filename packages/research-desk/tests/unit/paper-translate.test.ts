@@ -147,11 +147,11 @@ describe('translatePaperPage', () => {
 
   it('skips reference pages without calling the model', async () => {
     const llm = fakeLlm()
-    const referenceText = Array.from(
-      { length: 10 },
-      (_, index) => `[${index + 1}] A. Author, A paper title, Journal, 2020.`,
-    ).join(' ')
-    const refPage = makePage(14, [{ text: referenceText }], referenceText)
+    const referenceBlocks = Array.from({ length: 10 }, (_, index) => ({
+      text: `[${index + 1}] A. Author, A paper title, Journal, 2020.`,
+    }))
+    const referenceText = referenceBlocks.map((block) => block.text).join('\n')
+    const refPage = makePage(14, referenceBlocks, referenceText)
     const result = await translatePaperPage(vaultRoot, context, refPage, { llm })
     expect(result.skipped).toBe('references')
     expect(llm.calls).toHaveLength(0)
@@ -160,10 +160,9 @@ describe('translatePaperPage', () => {
 
 describe('looksLikeReferencePage', () => {
   it('detects continuation pages of a reference list', () => {
-    const text = Array.from(
-      { length: 10 },
-      (_, index) => `[${index + 1}] Author, Title, 2020.`,
-    ).join(' ')
-    expect(looksLikeReferencePage(makePage(14, [{ text }], text))).toBe(true)
+    const blocks = Array.from({ length: 10 }, (_, index) => ({
+      text: `[${index + 1}] Author, Title, Journal, 2020.`,
+    }))
+    expect(looksLikeReferencePage(makePage(14, blocks))).toBe(true)
   })
 })

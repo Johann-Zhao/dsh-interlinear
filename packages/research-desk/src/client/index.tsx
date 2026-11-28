@@ -124,6 +124,10 @@ interface PdfChunk {
     overlay: HTMLElement,
     quote: string,
   ): Array<{ x: number; y: number; width: number; height: number }>
+  findTextRects?(
+    overlay: HTMLElement,
+    text: string,
+  ): Array<{ x: number; y: number; width: number; height: number }>
   blockRects?(
     overlay: HTMLElement,
     start: number,
@@ -179,6 +183,9 @@ interface TranslationBox {
   top: number
   width: number
   height: number
+  /** Original line height (CSS px at the current zoom) for font sizing. */
+  lineHeight: number
+  heading: boolean
 }
 
 function base64ToBytes(base64: string): Uint8Array {
@@ -433,6 +440,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   // --- Bilingual reader: per-page lazy translation (no full-paper job) ---
   const [translateMode, setTranslateMode] = React.useState(false)
   const translateModeRef = React.useRef(false)
+  /** `true`: show only the translated page at full width (readable Chinese). */
+  const [translateSingle, setTranslateSingle] = React.useState(false)
   const [translatedPages, setTranslatedPages] = React.useState<Record<number, TranslatedPage>>({})
   const translatedPagesRef = React.useRef<Record<number, TranslatedPage>>({})
   const translatedCanvasRefs = React.useRef(new Map<number, HTMLCanvasElement>())
@@ -711,11 +720,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     const pageWidthPx = fitPageWidth({
       availableWidth: width,
       maxPageWidth,
-      pagesPerRow: translateMode ? 2 : 1,
+      pagesPerRow: translateMode && !translateSingle ? 2 : 1,
       zoom: zoomRef.current,
     })
     return Math.max(0.25, Math.min(5, pageWidthPx / maxPageWidth))
-  }, [opened, pageSizes, translateMode])
+  }, [opened, pageSizes, translateMode, translateSingle])
 
   /**
    * Repaint character-precise highlights for a rendered page. Quotes are
@@ -1119,24 +1128,126 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       overlay === undefined ||
       page === undefined ||
       translated === undefined ||
-      chunk?.blockRects === undefined
+      chunk?.findQuoteRects === undefined
     ) {
       return
     }
-    const boxes: TranslationBox[] = []
+    let boxes: TranslationBox[] = []
+    const pageHeight = page.height * readerScaleRef.current
+    const locate = (text: string) =>
+      chunk.findTextRects !== undefined
+        ? chunk.findTextRects(overlay, text)
+        : chunk.findQuoteRects(overlay, text)
+    let abstractTop: number | undefined
+    if (page.page === 1) {
+      // Use the short heading "Abstract" rather than the whole paragraph: short
+      // quotes survive the Host/DOM string mismatch and give a reliable anchor.
+      abstractTop = unionRects(locate('Abstract'))?.top
+      if (abstractTop === undefined) {
+        const abstractBlock = page.blocks.find((item) => /^\s*abstract\b/i.test(item.text))
+        if (abstractBlock !== undefined) {
+          abstractTop = unionRects(locate(abstractBlock.text))?.top
+        }
+      }
+    }
     for (const translatedBlock of translated.blocks) {
       const block = page.blocks.find((item) => item.id === translatedBlock.id)
       if (block === undefined) continue
-      const union = unionRects(chunk.blockRects(overlay, block.start, block.end))
-      if (union === undefined) continue
+      // The Host text offsets and the client text layer are built from different
+      // strings (trimmed lines vs. DOM runs), so never use start/end for geometry.
+      // Locate the block by its own text in the text layer instead.
+      const rects = locate(block.text).filter((rect) => rect.width > 1 && rect.height > 1)
+      if (rects.length === 0) continue
+      const union = unionRects(rects)
+      if (union === undefined || union.width < 16 || union.height < 5) continue
+      // Page header/footer text stays in the original language (journal name,
+      // page numbers, conference footer). Guards against margin boxes.
+      const centerY = union.top + union.height / 2
+      if (pageHeight > 0 && (centerY < pageHeight * 0.04 || centerY > pageHeight * 0.94)) {
+        continue
+      }
+      // Page 1 author/affiliation lines above the abstract are kept in English.
+      if (abstractTop !== undefined && !block.headingLevel && union.top < abstractTop - 2) {
+        continue
+      }
+      const heights = rects.map((rect) => rect.height).sort((a, b) => a - b)
+      const lineHeight = heights[Math.floor(heights.length / 2)] ?? union.height
+      // Vertical page-edge labels (e.g. the rotated arXiv stamp) are not body text.
+      if (union.width < union.height * 1.4 && union.width < 90) continue
+      if (/^\s*arxiv:/i.test(block.text)) continue
+      // A box that spans two columns or mostly empty space would cover figures.
+      const covered = rects.reduce((sum, rect) => sum + rect.width * rect.height, 0)
+      if (rects.length > 1 && covered / (union.width * union.height) < 0.35) continue
+      if (rects.length > 2 && union.width > page.width * readerScaleRef.current * 0.55) {
+        const leftCount = rects.filter((rect) => rect.x < union.left + union.width / 2).length
+        const ratio = leftCount / rects.length
+        if (ratio > 0.2 && ratio < 0.8) continue
+      }
       boxes.push({
         id: translatedBlock.id,
         text: translatedBlock.zh,
         source: block.text,
-        ...union,
+        left: union.left,
+        top: union.top,
+        width: union.width,
+        height: union.height,
+        lineHeight,
+        heading: block.headingLevel !== undefined && block.text.length <= 160,
       })
     }
-    setTranslationBoxes((current) => ({ ...current, [pageNumber]: boxes }))
+    // Page 1: keep the title and the caption/abstract; leave the author block and
+    // the labels drawn inside Figure 1 in their original pixels. The protected
+    // region runs from the title bottom to the figure caption / abstract.
+    if (page.page === 1 && abstractTop !== undefined && boxes.length > 0) {
+      const maxLineHeight = Math.max(...boxes.map((box) => box.lineHeight))
+      const titleBoxes = boxes.filter(
+        (box) => box.lineHeight >= maxLineHeight * 0.85 && box.top < abstractTop,
+      )
+      const titleBottom = titleBoxes.reduce(
+        (bottom, box) => Math.max(bottom, box.top + box.height),
+        0,
+      )
+      const captionBox = boxes.find((box) =>
+        /^\s*(?:fig(?:ure)?\.?\s*\d+|table\s*\d+)/i.test(box.source),
+      )
+      const protectedEnd = Math.min(captionBox?.top ?? abstractTop, abstractTop)
+      if (titleBottom > 0 && protectedEnd > titleBottom) {
+        boxes = boxes.filter(
+          (box) =>
+            box.top < titleBottom - 2 ||
+            box.top >= protectedEnd - 2 ||
+            box.lineHeight >= maxLineHeight * 0.85,
+        )
+      }
+    }
+    // A title can be split into two adjacent heading lines by the parser. Merge
+    // them into one translated heading so the full Chinese title is visible.
+    const merged: TranslationBox[] = []
+    for (const box of boxes.sort((a, b) => a.top - b.top)) {
+      const previous = merged[merged.length - 1]
+      const gap =
+        previous === undefined
+          ? Number.POSITIVE_INFINITY
+          : box.top - (previous.top + previous.height)
+      if (
+        previous !== undefined &&
+        previous.heading &&
+        box.heading &&
+        gap >= 0 &&
+        gap < Math.max(previous.lineHeight, box.lineHeight) * 1.6 &&
+        box.left < previous.left + previous.width &&
+        box.left + box.width > previous.left
+      ) {
+        previous.text = `${previous.text}${box.text}`
+        previous.source = `${previous.source}\n${box.source}`
+        previous.width = Math.max(previous.width, box.left + box.width - previous.left)
+        previous.height = box.top + box.height - previous.top
+        previous.lineHeight = Math.max(previous.lineHeight, box.lineHeight)
+        continue
+      }
+      merged.push(box)
+    }
+    setTranslationBoxes((current) => ({ ...current, [pageNumber]: merged }))
   }, [])
 
   /** Render one page into its own canvas/textLayer; pages render lazily while scrolling. */
@@ -1302,6 +1413,22 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     unloadFarPages(page ?? currentPageRef.current)
   }, [focusReading, opened, renderPageNow, rpc, unloadFarPages])
 
+  React.useEffect(() => {
+    if (opened === undefined || !chunkReady || readerPaneWidth === 0) return
+    // Passive effects can run before the newly laid-out page wrappers report
+    // real rectangles (especially after reopening a paper). Re-run the visibility
+    // pass a few times so the first page is never left as an empty placeholder.
+    const timers = [120, 400, 900].map((delay) =>
+      window.setTimeout(() => {
+        updateVisiblePages()
+        void renderPageNow(currentPageRef.current)
+      }, delay),
+    )
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer)
+    }
+  }, [chunkReady, opened, readerPaneWidth, readerScale, renderPageNow, updateVisiblePages])
+
   const translatePageNow = React.useCallback(
     async (pageNumber: number, force = false) => {
       if (opened === undefined) return
@@ -1405,7 +1532,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       copyCanvasToTranslated(pageNumber)
       computeTranslationBoxes(pageNumber)
     }
-  }, [translateMode, opened, renderedVersion, copyCanvasToTranslated, computeTranslationBoxes])
+  }, [
+    translateMode,
+    translateSingle,
+    opened,
+    renderedVersion,
+    copyCanvasToTranslated,
+    computeTranslationBoxes,
+  ])
 
   React.useEffect(() => {
     if (!translateMode || opened === undefined) return
@@ -1461,6 +1595,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     pageSizes,
     readerPaneWidth,
     translateMode,
+    translateSingle,
     updateReaderScale,
     zoomLabel,
   ])
@@ -3020,6 +3155,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     'button',
                     {
                       type: 'button',
+                      onClick: () => setTranslateSingle((value) => !value),
+                      title: '只显示中文页，字更大；再点回到左右对照',
+                      style: {
+                        padding: '2px 8px',
+                        borderRadius: 4,
+                        border: `1px solid ${colors.border}`,
+                        background: translateSingle ? colors.accent : 'transparent',
+                        color: translateSingle ? '#fff' : colors.muted,
+                        cursor: 'pointer',
+                        fontSize: 11,
+                      },
+                    },
+                    translateSingle ? '左右对照' : '中文单页',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
                       onClick: () => requestPageTranslation(currentPageRef.current, true),
                       style: {
                         padding: '2px 8px',
@@ -3275,8 +3428,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   },
                   style: { display: 'block', width: '100%', height: '100%' },
                 }),
-                boxes.map((box) =>
-                  h(
+                boxes.map((box) => {
+                  const preferred = box.heading ? box.lineHeight * 1.05 : box.lineHeight * 0.98
+                  return h(
                     'div',
                     {
                       key: box.id,
@@ -3286,42 +3440,85 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         left: box.left,
                         top: box.top,
                         width: Math.max(8, box.width),
-                        height: Math.max(8, box.height),
-                        background: '#fffdf7',
+                        height: 'auto',
+                        minHeight: Math.max(8, box.height),
+                        background: '#fff',
                         color: '#111',
-                        fontSize: fitFontSize(box.text, box.width, box.height),
-                        lineHeight: 1.3,
-                        padding: '1px 2px',
+                        fontSize: fitFontSize(box.text, box.width, box.height, preferred),
+                        lineHeight: 1.35,
+                        padding: '0 1px',
                         boxSizing: 'border-box',
                         overflow: 'hidden',
                         zIndex: 2,
-                        borderRadius: 2,
+                        borderRadius: 1,
                         whiteSpace: 'pre-wrap',
                         wordBreak: 'break-word',
+                        textAlign: box.heading ? 'center' : 'left',
+                        fontWeight: box.heading ? 700 : 400,
                       },
                     },
                     box.text,
-                  ),
-                ),
+                  )
+                }),
                 boxes.length === 0 && status !== null
                   ? h(
                       'div',
                       {
                         style: {
                           position: 'absolute',
-                          inset: 0,
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          padding: 12,
-                          background: '#fff',
-                          zIndex: 1,
+                          left: 8,
+                          top: 8,
+                          maxWidth: 'calc(100% - 16px)',
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          background: 'rgba(255,255,255,0.94)',
+                          border: `1px solid ${colors.border}`,
+                          zIndex: 3,
+                          fontSize: 11,
+                          lineHeight: 1.5,
                         },
                       },
                       status,
                     )
                   : null,
               )
+              if (translateSingle) {
+                return h(
+                  'div',
+                  {
+                    key: page,
+                    'data-rd-page': page,
+                    ref: (element: HTMLDivElement | null): void => {
+                      if (element === null) pageWrapperRefs.current.delete(page)
+                      else pageWrapperRefs.current.set(page, element)
+                    },
+                    style: {
+                      display: 'flex',
+                      justifyContent: 'center',
+                      position: 'relative',
+                      margin: '0 auto',
+                      width,
+                      minHeight: height,
+                    },
+                  },
+                  h(
+                    'div',
+                    {
+                      style: {
+                        position: 'absolute',
+                        left: -10000,
+                        top: 0,
+                        width,
+                        height,
+                        visibility: 'hidden',
+                        pointerEvents: 'none',
+                      },
+                    },
+                    pageInner,
+                  ),
+                  translatedInner,
+                )
+              }
               return h(
                 'div',
                 {
