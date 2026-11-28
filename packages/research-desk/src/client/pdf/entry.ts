@@ -7,12 +7,20 @@
  * highlights are painted from `Range.getClientRects()`, so a highlight covers
  * exactly the selected characters instead of a whole line.
  */
-import { GlobalWorkerOptions, getDocument, TextLayer } from 'pdfjs-dist'
+import { GlobalWorkerOptions, getDocument, OPS, TextLayer } from 'pdfjs-dist'
 import type { ParsedPage } from '../../shared/documents.js'
 import { toScreenRect } from '../../shared/selection.js'
 import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
+import {
+  type LocalBoxes,
+  matchTranslationText,
+  normalizeTranslationText,
+  overlap,
+  type TranslationGeometry,
+  translationGeometry,
+} from '../translation-layout.js'
 
 let workerUrl: string | undefined
 /** Diagnostics: document loads and page renders (T0/T1 acceptance counters). */
@@ -25,9 +33,8 @@ export function pdfStats(): { documentLoads: number; pageRenders: number } {
 
 type PdfDocument = Awaited<ReturnType<typeof getDocument>['promise']>
 interface CachedDocument {
-  key: string
-  doc: PdfDocument
-  loadingTask: { destroy?: () => Promise<void> }
+  bytes: Uint8Array
+  loadingTask: ReturnType<typeof getDocument>
 }
 
 /**
@@ -36,22 +43,11 @@ interface CachedDocument {
  */
 let cachedDocument: CachedDocument | undefined
 
-function documentKey(bytes: Uint8Array): string {
-  let hash = 2166136261
-  hash = Math.imul(hash ^ bytes.length, 16777619) >>> 0
-  const step = Math.max(1, Math.floor(bytes.length / 4096))
-  for (let index = 0; index < bytes.length; index += step) {
-    hash = Math.imul(hash ^ (bytes[index] ?? 0), 16777619) >>> 0
-  }
-  return `${bytes.length}-${hash.toString(16)}`
-}
-
 async function acquireDocument(bytes: Uint8Array): Promise<PdfDocument> {
-  const key = documentKey(bytes)
-  if (cachedDocument !== undefined && cachedDocument.key === key) {
-    return cachedDocument.doc
+  if (cachedDocument?.bytes === bytes) {
+    return cachedDocument.loadingTask.promise
   }
-  await releaseDocument()
+  void releaseDocument()
   const loadingTask = getDocument({
     data: new Uint8Array(bytes),
     // Inline wasm decoders (see InlinePdfBinaryDataFactory).
@@ -60,9 +56,13 @@ async function acquireDocument(bytes: Uint8Array): Promise<PdfDocument> {
     BinaryDataFactory: InlinePdfBinaryDataFactory as unknown as object,
   })
   documentLoadCount += 1
-  const doc = await loadingTask.promise
-  cachedDocument = { key, doc, loadingTask }
-  return doc
+  cachedDocument = { bytes, loadingTask }
+  try {
+    return await loadingTask.promise
+  } catch (error) {
+    if (cachedDocument?.loadingTask === loadingTask) await releaseDocument()
+    throw error
+  }
 }
 
 /** Destroy the cached PDF document (called when the reader closes). */
@@ -249,14 +249,31 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
   const context = canvas.getContext('2d')
   if (context === null) throw new Error('无法创建 canvas 上下文')
   pageRenderCount += 1
+  const drawingOperations = new Set<number>()
   await page.render({
     canvas,
     canvasContext: context,
     viewport,
     transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
+    recordImages: true,
+    recordOperations: true,
+    operationsFilter(index, { fnArray, argsArray }) {
+      const op = fnArray[index]
+      const path = op === OPS.constructPath && argsArray[index]?.[0] !== OPS.endPath
+      if (
+        path ||
+        op === OPS.shadingFill ||
+        op === OPS.rawFillPath ||
+        GROUPED_IMAGES.has(op ?? -1)
+      ) {
+        drawingOperations.add(index)
+      }
+      return true
+    },
   }).promise
 
   const { textLayer } = prepareOverlay(options.overlay)
+  graphicsByLayer.set(textLayer, collectGraphics(page, drawingOperations))
   textLayer.style.setProperty('--total-scale-factor', String(options.scale))
   textLayer.style.setProperty('--min-font-size', '1')
   const textContent = await page.getTextContent()
@@ -268,6 +285,70 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
   await layer.render()
   const links = await collectPageLinks(doc, page, viewport)
   return { pageCount: doc.numPages, width: viewport.width, height: viewport.height, links }
+}
+
+const GROUPED_IMAGES = new Set([
+  OPS.paintImageMaskXObject,
+  OPS.paintImageMaskXObjectGroup,
+  OPS.paintImageMaskXObjectRepeat,
+  OPS.paintSolidColorImageMask,
+  OPS.paintInlineImageXObjectGroup,
+  OPS.paintImageXObjectRepeat,
+])
+
+interface RecordedOperationBoxes {
+  isEmpty(index: number): boolean
+  minX(index: number): number
+  minY(index: number): number
+  maxX(index: number): number
+  maxY(index: number): number
+}
+
+// PDF.js records drawing bounds as fractions of the rendered canvas.
+const graphicsByLayer = new WeakMap<HTMLElement, LocalBoxes[]>()
+
+function collectGraphics(
+  page: Awaited<ReturnType<PdfDocument['getPage']>>,
+  drawingOperations: ReadonlySet<number>,
+): LocalBoxes[] {
+  const boxes: LocalBoxes[] = []
+  const add = (left: number, top: number, right: number, bottom: number): void => {
+    if (right > left && bottom > top) {
+      boxes.push({ left, top, width: right - left, height: bottom - top })
+    }
+  }
+  const operations = page.recordedBBoxes as RecordedOperationBoxes | null | undefined
+  if (operations !== undefined && operations !== null) {
+    for (const index of drawingOperations) {
+      if (operations.isEmpty(index)) continue
+      add(
+        operations.minX(index),
+        operations.minY(index),
+        operations.maxX(index),
+        operations.maxY(index),
+      )
+    }
+  }
+  const images = page.imageCoordinates as ArrayLike<number> | null | undefined
+  if (images !== undefined && images !== null) {
+    for (let index = 0; index + 5 < images.length; index += 6) {
+      const ax = images[index] as number
+      const ay = images[index + 1] as number
+      const bx = images[index + 2] as number
+      const by = images[index + 3] as number
+      const cx = images[index + 4] as number
+      const cy = images[index + 5] as number
+      const dx = bx + cx - ax
+      const dy = by + cy - ay
+      add(
+        Math.min(ax, bx, cx, dx),
+        Math.min(ay, by, cy, dy),
+        Math.max(ax, bx, cx, dx),
+        Math.max(ay, by, cy, dy),
+      )
+    }
+  }
+  return boxes
 }
 
 /** Page dimensions at scale 1, used to lay out the continuous scroll column. */
@@ -491,24 +572,204 @@ export function findQuoteRects(container: HTMLElement, quote: string): LocalRect
     }))
 }
 
-/** Rectangles (element-local) covering a full parsed block (all words, not 24-token cap). */
+/** Rectangles for a complete, unambiguous block in the translation layer. */
 export function findTextRects(container: HTMLElement, text: string): LocalRect[] {
-  const textLayer = container.querySelector<HTMLElement>('.textLayer')
-  if (textLayer === null) return []
-  const { text: pageText, nodes } = collectTextNodes(textLayer)
-  const offsets = findQuoteMatches(pageText, text, Number.POSITIVE_INFINITY)[0]
-  if (offsets === undefined) return []
-  const range = rangeFromOffsets(nodes, offsets.start, offsets.end)
-  if (range === undefined) return []
+  return (
+    locateTranslationBlock(container, text)?.eraseRects.map(({ left, top, width, height }) => ({
+      x: left,
+      y: top,
+      width,
+      height,
+    })) ?? []
+  )
+}
+
+interface TranslationRun extends TextNodeEntry {
+  rect: LocalBoxes
+  fontSize: number
+  rotated: boolean
+}
+
+interface TranslationPageGeometry {
+  width: number
+  height: number
+  runs: TranslationRun[]
+  graphics: LocalBoxes[]
+  normalized: ReturnType<typeof normalizeTranslationText>
+}
+
+const translationPages = new WeakMap<HTMLElement, TranslationPageGeometry>()
+
+function getTranslationPage(container: HTMLElement): TranslationPageGeometry | undefined {
+  const layer = container.querySelector<HTMLElement>('.textLayer')
+  if (layer === null) return undefined
+  const graphics = graphicsByLayer.get(layer)
+  if (graphics === undefined) return undefined
   const base = container.getBoundingClientRect()
-  return Array.from(range.getClientRects())
-    .filter((rect) => rect.width > 0.5 && rect.height > 0.5)
-    .map((rect) => ({
-      x: rect.left - base.left,
-      y: rect.top - base.top,
-      width: rect.width,
-      height: rect.height,
-    }))
+  if (base.width <= 0 || base.height <= 0) return undefined
+  const cached = translationPages.get(layer)
+  if (cached?.width === base.width && cached.height === base.height) return cached
+  const { text, nodes } = collectTextNodes(layer)
+  const runs: TranslationRun[] = []
+  const probe = document.createRange()
+  const metrics = layer.ownerDocument.createElement('canvas').getContext('2d')
+  if (metrics === null) return undefined
+  for (const entry of nodes) {
+    const trimmed = entry.node.data.trim()
+    if (trimmed === '') continue
+    const start = entry.node.data.indexOf(trimmed)
+    probe.setStart(entry.node, start)
+    probe.setEnd(entry.node, start + trimmed.length)
+    const rect = probe.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) continue
+    const parent = entry.node.parentElement
+    if (parent === null) continue
+    const angle = Number.parseFloat(parent.style.getPropertyValue('--rotate'))
+    const rotated = Number.isFinite(angle) && Math.abs(angle) > 1
+    const style = getComputedStyle(parent)
+    const fontSize = Number.parseFloat(style.fontSize)
+    metrics.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+    const ink = metrics.measureText(trimmed)
+    const fontHeight = ink.fontBoundingBoxAscent + ink.fontBoundingBoxDescent
+    // Adjacent PDF baselines can have overlapping typographic boxes while
+    // their visible glyphs are separated by several pixels.
+    const inkScale = rect.height / fontHeight
+    const useInk =
+      !rotated && fontHeight > 0 && ink.actualBoundingBoxAscent + ink.actualBoundingBoxDescent > 0
+    const topInset = useInk
+      ? Math.max(0, ink.fontBoundingBoxAscent - ink.actualBoundingBoxAscent) * inkScale
+      : 0
+    const bottomInset = useInk
+      ? Math.max(0, ink.fontBoundingBoxDescent - ink.actualBoundingBoxDescent) * inkScale
+      : 0
+    runs.push({
+      ...entry,
+      rect: {
+        left: rect.left - base.left,
+        top: rect.top - base.top + topInset,
+        width: rect.width,
+        height: rect.height - topInset - bottomInset,
+      },
+      fontSize: Number.isFinite(fontSize) ? fontSize : rect.height,
+      rotated,
+    })
+  }
+  const geometry: TranslationPageGeometry = {
+    width: base.width,
+    height: base.height,
+    runs,
+    graphics: graphics.map((rect) => ({
+      left: rect.left * base.width,
+      top: rect.top * base.height,
+      width: rect.width * base.width,
+      height: rect.height * base.height,
+    })),
+    normalized: normalizeTranslationText(text),
+  }
+  translationPages.set(layer, geometry)
+  return geometry
+}
+
+function containsBox(outer: LocalBoxes, inner: LocalBoxes): boolean {
+  return (
+    outer.left <= inner.left &&
+    outer.top <= inner.top &&
+    outer.left + outer.width >= inner.left + inner.width - 0.02 &&
+    outer.top + outer.height >= inner.top + inner.height - 0.02
+  )
+}
+
+function isSafeTranslationArea(
+  page: TranslationPageGeometry,
+  bounds: LocalBoxes,
+  eraseRects: readonly LocalBoxes[],
+): boolean {
+  const inside = (rect: LocalBoxes): boolean =>
+    containsBox({ left: 0, top: 0, width: page.width, height: page.height }, rect)
+  const intersects = (first: LocalBoxes, second: LocalBoxes, tolerance = 0): boolean => {
+    const intersection = overlap(first, second)
+    return intersection.width > tolerance && intersection.height > tolerance
+  }
+  if (!inside(bounds) || !eraseRects.every(inside)) return false
+  const areas = [bounds, ...eraseRects]
+  // Glyph rectangles occasionally touch the adjacent line by a fractional pixel.
+  return (
+    page.graphics.every((graphic) => areas.every((area) => !intersects(area, graphic))) &&
+    page.runs.every(
+      ({ rect, rotated }) =>
+        areas.every((area) => !intersects(area, rect, 0.35)) ||
+        (!rotated && eraseRects.some((erase) => containsBox(erase, rect))),
+    )
+  )
+}
+
+/** Locate unique full-block text and return separate erase strips and a verified drawing box. */
+export function locateTranslationBlock(
+  container: HTMLElement,
+  text: string,
+): TranslationGeometry | undefined {
+  const page = getTranslationPage(container)
+  if (page === undefined) return undefined
+  const match = matchTranslationText(page.normalized, text)
+  if (match === undefined) return undefined
+  const runs: LocalBoxes[] = []
+  const fontSizes: number[] = []
+  let covered = ''
+  for (const run of page.runs) {
+    const value = run.node.data
+    if (run.start >= match.end || run.start + value.length <= match.start) continue
+    // The Host parser assigns full PDF text items to its blocks.
+    if (
+      run.rotated ||
+      value.slice(0, Math.max(0, match.start - run.start)).trim() !== '' ||
+      value.slice(Math.min(value.length, match.end - run.start)).trim() !== ''
+    )
+      return undefined
+    runs.push(run.rect)
+    fontSizes.push(run.fontSize)
+    covered += value
+  }
+  if (normalizeTranslationText(covered).text !== normalizeTranslationText(text).text)
+    return undefined
+  fontSizes.sort((a, b) => a - b)
+  const geometry = translationGeometry(runs, fontSizes[Math.floor(fontSizes.length / 2)])
+  if (geometry === undefined) return undefined
+  const padErasure = (vertical: number): LocalBoxes[] =>
+    geometry.eraseRects.map((rect) => {
+      const wider = { ...rect, left: rect.left - 0.45, width: rect.width + 0.9 }
+      const bottom = rect.top + rect.height
+      let paddedTop = rect.top - vertical
+      let paddedBottom = bottom + vertical
+      // At smaller scales the measured whitespace between a figure and its
+      // caption can be less than one pixel. Keep only the available margin.
+      for (const graphic of page.graphics) {
+        if (overlap(wider, graphic).width <= 0) continue
+        const graphicBottom = graphic.top + graphic.height
+        if (graphicBottom <= rect.top) paddedTop = Math.max(paddedTop, graphicBottom)
+        if (graphic.top >= bottom) paddedBottom = Math.min(paddedBottom, graphic.top)
+      }
+      return { ...wider, top: paddedTop, height: paddedBottom - paddedTop }
+    })
+  let eraseRects = padErasure(0.6)
+  if (!isSafeTranslationArea(page, geometry.bounds, eraseRects)) {
+    eraseRects = padErasure(0.25)
+    if (!isSafeTranslationArea(page, geometry.bounds, eraseRects)) return undefined
+  }
+  let bounds = geometry.bounds
+  const top = bounds.top
+  const bottom = top + bounds.height
+  const pad = geometry.lineHeight * 0.25
+  let expandedTop = Math.max(0, top - pad)
+  let expandedBottom = Math.min(page.height, bottom + pad)
+  for (const rect of [...page.graphics, ...page.runs.map((run) => run.rect)]) {
+    if (overlap(bounds, rect).width <= 0) continue
+    const rectBottom = rect.top + rect.height
+    if (rectBottom <= top) expandedTop = Math.max(expandedTop, (rectBottom + top) / 2)
+    if (rect.top >= bottom) expandedBottom = Math.min(expandedBottom, (rect.top + bottom) / 2)
+  }
+  const expanded = { ...bounds, top: expandedTop, height: expandedBottom - expandedTop }
+  if (isSafeTranslationArea(page, expanded, eraseRects)) bounds = expanded
+  return { ...geometry, bounds, eraseRects }
 }
 
 /** Rectangles (element-local) for an explicit text-layer offset range. */

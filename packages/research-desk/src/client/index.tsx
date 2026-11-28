@@ -33,7 +33,13 @@ import type {
 import { findMatchingHighlight } from './highlight-match.js'
 import { LibraryView } from './library-view.js'
 import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
-import { estimatePageTokens, fitFontSize, unionRects } from './translation-layout.js'
+import { estimatePageTokens, type TranslationGeometry, unionRects } from './translation-layout.js'
+import {
+  PageTranslationDialog,
+  type PositionedTranslation,
+  positionTranslations,
+  TranslationInk,
+} from './translation-page.js'
 
 const h = React.createElement
 
@@ -128,6 +134,7 @@ interface PdfChunk {
     overlay: HTMLElement,
     text: string,
   ): Array<{ x: number; y: number; width: number; height: number }>
+  locateTranslationBlock?(overlay: HTMLElement, text: string): TranslationGeometry | undefined
   blockRects?(
     overlay: HTMLElement,
     start: number,
@@ -173,19 +180,6 @@ interface PageSize {
   page: number
   width: number
   height: number
-}
-
-interface TranslationBox {
-  id: string
-  text: string
-  source: string
-  left: number
-  top: number
-  width: number
-  height: number
-  /** Original line height (CSS px at the current zoom) for font sizing. */
-  lineHeight: number
-  heading: boolean
 }
 
 function base64ToBytes(base64: string): Uint8Array {
@@ -445,20 +439,22 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [translatedPages, setTranslatedPages] = React.useState<Record<number, TranslatedPage>>({})
   const translatedPagesRef = React.useRef<Record<number, TranslatedPage>>({})
   const translatedCanvasRefs = React.useRef(new Map<number, HTMLCanvasElement>())
-  const [translationBoxes, setTranslationBoxes] = React.useState<Record<number, TranslationBox[]>>(
-    {},
-  )
+  const [translationBoxes, setTranslationBoxes] = React.useState<
+    Record<number, PositionedTranslation[]>
+  >({})
+  const [translationDialogPage, setTranslationDialogPage] = React.useState<number>()
   const [pendingTranslationPages, setPendingTranslationPages] = React.useState<Set<number>>(
     new Set(),
   )
-  const pendingTranslationRef = React.useRef(new Set<number>())
+  const [manualTranslation, setManualTranslation] = React.useState<{
+    page: number
+    force: boolean
+    ticket: number
+  }>()
+  const consumedTicket = React.useRef(0)
   const [translationErrors, setTranslationErrors] = React.useState<Record<number, string>>({})
   const [includeReferences, setIncludeReferences] = React.useState(false)
-  const includeReferencesRef = React.useRef(false)
   const [translateStatus, setTranslateStatus] = React.useState('')
-  const translateRequestedRef = React.useRef(new Set<number>())
-  const translateQueueRef = React.useRef<Array<{ page: number; force: boolean }>>([])
-  const translateRunningRef = React.useRef(false)
   /** Right-hand notes area (summary / tags / highlights), collapsed by default (T6). */
   const [toolsOpen, setToolsOpen] = React.useState(false)
   const [chatPending, setChatPending] = React.useState(false)
@@ -530,13 +526,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const pageOverlayRefs = React.useRef(new Map<number, HTMLDivElement>())
   const pageDataRefs = React.useRef(new Map<number, ParsedPage>())
   const renderedPagesRef = React.useRef(new Set<number>())
-  const renderingPagesRef = React.useRef(new Map<number, Promise<void>>())
+  const renderingPagesRef = React.useRef(
+    new Map<number, { epoch: number; canvas: HTMLCanvasElement; done: Promise<void> }>(),
+  )
   const renderEpochRef = React.useRef(0)
   const scrollRafRef = React.useRef(0)
   const lastPageTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [pageSizes, setPageSizes] = React.useState<PageSize[]>([])
   const [pageLinksByPage, setPageLinksByPage] = React.useState<Record<number, PageLinkBox[]>>({})
-  const [renderedVersion, setRenderedVersion] = React.useState(0)
+  const [, setRenderedVersion] = React.useState(0)
   const [readerScale, setReaderScale] = React.useState(1)
   const [chunkReady, setChunkReady] = React.useState(false)
   /** Page to resume at when the note remembers `last_page`. */
@@ -993,10 +991,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         translatedPagesRef.current = {}
         setTranslatedPages({})
         setTranslationBoxes({})
+        setTranslationDialogPage(undefined)
         setTranslationErrors({})
-        translateRequestedRef.current.clear()
-        translateQueueRef.current = []
-        pendingTranslationRef.current.clear()
         setPendingTranslationPages(new Set())
         setRenderedVersion((value) => value + 1)
         setPageSizes(
@@ -1018,6 +1014,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setLibraryStatus(`正在读取 PDF 字节（${Math.round(result.pdfSize / 1024)} KB）…`)
         const bytes = await loadPdfBytes(result.record.id, result.pdfSize)
         pushDebug(`PDF 字节读取完成：${bytes.length}`)
+        if (activePaperRef.current !== result.record.id) return
         pdfBytesRef.current = bytes
         const loadChunk = globalThis.__RD_LOAD_CHUNK__
         if (typeof loadChunk !== 'function') {
@@ -1025,9 +1022,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           return
         }
         const chunk = await loadChunk('./client.pdf.js')
+        if (activePaperRef.current !== result.record.id) return
         chunkRef.current = chunk
         setChunkReady(true)
-        if (activePaperRef.current !== result.record.id) return
         if (chunk.pageSizes !== undefined) {
           void chunk
             .pageSizes({ bytes })
@@ -1078,15 +1075,16 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     return scale
   }, [computeScale])
 
-  const clearPageDom = React.useCallback((pageNumber: number) => {
+  const clearPageDom = React.useCallback((pageNumber: number, keepBitmap = false) => {
     const canvas = pageCanvasRefs.current.get(pageNumber)
-    if (canvas !== undefined) {
+    if (canvas !== undefined && !keepBitmap) {
+      delete canvas.dataset.painted
       canvas.width = 0
       canvas.height = 0
     }
     pageOverlayRefs.current.get(pageNumber)?.replaceChildren()
     const translated = translatedCanvasRefs.current.get(pageNumber)
-    if (translated !== undefined) {
+    if (translated !== undefined && !keepBitmap) {
       translated.width = 0
       translated.height = 0
     }
@@ -1111,143 +1109,39 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     const target = translatedCanvasRefs.current.get(pageNumber)
     if (source === undefined || target === undefined) return
     if (source.width === 0 || source.height === 0) return
-    target.width = source.width
-    target.height = source.height
-    target.style.width = source.style.width
-    target.style.height = source.style.height
+    if (target.width !== source.width) target.width = source.width
+    if (target.height !== source.height) target.height = source.height
     target.getContext('2d')?.drawImage(source, 0, 0)
   }, [])
 
-  /** Map translated blocks back to DOM rectangles of the original text layer. */
+  /** Place translated blocks only when the current PDF text layer is ready. */
   const computeTranslationBoxes = React.useCallback((pageNumber: number) => {
     const overlay = pageOverlayRefs.current.get(pageNumber)
     const page = pageDataRefs.current.get(pageNumber)
     const translated = translatedPagesRef.current[pageNumber]
     const chunk = chunkRef.current
+    const locate = chunk?.locateTranslationBlock
     if (
       overlay === undefined ||
       page === undefined ||
       translated === undefined ||
-      chunk?.findQuoteRects === undefined
+      locate === undefined ||
+      !renderedPagesRef.current.has(pageNumber)
     ) {
       return
     }
-    let boxes: TranslationBox[] = []
-    const pageHeight = page.height * readerScaleRef.current
-    const locate = (text: string) =>
-      chunk.findTextRects !== undefined
-        ? chunk.findTextRects(overlay, text)
-        : chunk.findQuoteRects(overlay, text)
-    let abstractTop: number | undefined
-    if (page.page === 1) {
-      // Use the short heading "Abstract" rather than the whole paragraph: short
-      // quotes survive the Host/DOM string mismatch and give a reliable anchor.
-      abstractTop = unionRects(locate('Abstract'))?.top
-      if (abstractTop === undefined) {
-        const abstractBlock = page.blocks.find((item) => /^\s*abstract\b/i.test(item.text))
-        if (abstractBlock !== undefined) {
-          abstractTop = unionRects(locate(abstractBlock.text))?.top
-        }
-      }
-    }
-    for (const translatedBlock of translated.blocks) {
-      const block = page.blocks.find((item) => item.id === translatedBlock.id)
-      if (block === undefined) continue
-      // The Host text offsets and the client text layer are built from different
-      // strings (trimmed lines vs. DOM runs), so never use start/end for geometry.
-      // Locate the block by its own text in the text layer instead.
-      const rects = locate(block.text).filter((rect) => rect.width > 1 && rect.height > 1)
-      if (rects.length === 0) continue
-      const union = unionRects(rects)
-      if (union === undefined || union.width < 16 || union.height < 5) continue
-      // Page header/footer text stays in the original language (journal name,
-      // page numbers, conference footer). Guards against margin boxes.
-      const centerY = union.top + union.height / 2
-      if (pageHeight > 0 && (centerY < pageHeight * 0.04 || centerY > pageHeight * 0.94)) {
-        continue
-      }
-      // Page 1 author/affiliation lines above the abstract are kept in English.
-      if (abstractTop !== undefined && !block.headingLevel && union.top < abstractTop - 2) {
-        continue
-      }
-      const heights = rects.map((rect) => rect.height).sort((a, b) => a - b)
-      const lineHeight = heights[Math.floor(heights.length / 2)] ?? union.height
-      // Vertical page-edge labels (e.g. the rotated arXiv stamp) are not body text.
-      if (union.width < union.height * 1.4 && union.width < 90) continue
-      if (/^\s*arxiv:/i.test(block.text)) continue
-      // A box that spans two columns or mostly empty space would cover figures.
-      const covered = rects.reduce((sum, rect) => sum + rect.width * rect.height, 0)
-      if (rects.length > 1 && covered / (union.width * union.height) < 0.35) continue
-      if (rects.length > 2 && union.width > page.width * readerScaleRef.current * 0.55) {
-        const leftCount = rects.filter((rect) => rect.x < union.left + union.width / 2).length
-        const ratio = leftCount / rects.length
-        if (ratio > 0.2 && ratio < 0.8) continue
-      }
-      boxes.push({
-        id: translatedBlock.id,
-        text: translatedBlock.zh,
-        source: block.text,
-        left: union.left,
-        top: union.top,
-        width: union.width,
-        height: union.height,
-        lineHeight,
-        heading: block.headingLevel !== undefined && block.text.length <= 160,
-      })
-    }
-    // Page 1: keep the title and the caption/abstract; leave the author block and
-    // the labels drawn inside Figure 1 in their original pixels. The protected
-    // region runs from the title bottom to the figure caption / abstract.
-    if (page.page === 1 && abstractTop !== undefined && boxes.length > 0) {
-      const maxLineHeight = Math.max(...boxes.map((box) => box.lineHeight))
-      const titleBoxes = boxes.filter(
-        (box) => box.lineHeight >= maxLineHeight * 0.85 && box.top < abstractTop,
-      )
-      const titleBottom = titleBoxes.reduce(
-        (bottom, box) => Math.max(bottom, box.top + box.height),
-        0,
-      )
-      const captionBox = boxes.find((box) =>
-        /^\s*(?:fig(?:ure)?\.?\s*\d+|table\s*\d+)/i.test(box.source),
-      )
-      const protectedEnd = Math.min(captionBox?.top ?? abstractTop, abstractTop)
-      if (titleBottom > 0 && protectedEnd > titleBottom) {
-        boxes = boxes.filter(
-          (box) =>
-            box.top < titleBottom - 2 ||
-            box.top >= protectedEnd - 2 ||
-            box.lineHeight >= maxLineHeight * 0.85,
-        )
-      }
-    }
-    // A title can be split into two adjacent heading lines by the parser. Merge
-    // them into one translated heading so the full Chinese title is visible.
-    const merged: TranslationBox[] = []
-    for (const box of boxes.sort((a, b) => a.top - b.top)) {
-      const previous = merged[merged.length - 1]
-      const gap =
-        previous === undefined
-          ? Number.POSITIVE_INFINITY
-          : box.top - (previous.top + previous.height)
-      if (
-        previous !== undefined &&
-        previous.heading &&
-        box.heading &&
-        gap >= 0 &&
-        gap < Math.max(previous.lineHeight, box.lineHeight) * 1.6 &&
-        box.left < previous.left + previous.width &&
-        box.left + box.width > previous.left
-      ) {
-        previous.text = `${previous.text}${box.text}`
-        previous.source = `${previous.source}\n${box.source}`
-        previous.width = Math.max(previous.width, box.left + box.width - previous.left)
-        previous.height = box.top + box.height - previous.top
-        previous.lineHeight = Math.max(previous.lineHeight, box.lineHeight)
-        continue
-      }
-      merged.push(box)
-    }
-    setTranslationBoxes((current) => ({ ...current, [pageNumber]: merged }))
+    const abstractTop =
+      pageNumber === 1 && chunk !== undefined
+        ? unionRects(chunk.findQuoteRects(overlay, 'Abstract'))?.top
+        : undefined
+    const boxes = positionTranslations(
+      overlay,
+      page,
+      translated,
+      (text) => locate(overlay, text),
+      abstractTop,
+    )
+    setTranslationBoxes((current) => ({ ...current, [pageNumber]: boxes }))
   }, [])
 
   /** Render one page into its own canvas/textLayer; pages render lazily while scrolling. */
@@ -1255,8 +1149,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     (pageNumber: number): Promise<void> => {
       if (opened === undefined) return Promise.resolve()
       if (renderedPagesRef.current.has(pageNumber)) return Promise.resolve()
-      const existing = renderingPagesRef.current.get(pageNumber)
-      if (existing !== undefined) return existing
       const bytes = pdfBytesRef.current
       const chunk = chunkRef.current
       const canvas = pageCanvasRefs.current.get(pageNumber)
@@ -1271,8 +1163,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       }
       const epoch = renderEpochRef.current
       const paperId = opened.record.id
+      const existing = renderingPagesRef.current.get(pageNumber)
+      if (existing?.epoch === epoch && existing.canvas === canvas) return existing.done
+      const relevant = () =>
+        epoch === renderEpochRef.current &&
+        activePaperRef.current === paperId &&
+        pageCanvasRefs.current.get(pageNumber) === canvas &&
+        pageOverlayRefs.current.get(pageNumber) === overlay
       const task = (async () => {
         try {
+          // pdf.js allows one active render per canvas. A newer layout queues
+          // behind the stale paint instead of mistaking it for a completed page.
+          await existing?.done
+          if (!relevant()) return
           const page =
             pageDataRefs.current.get(pageNumber) ??
             (pageNumber === opened.page.page
@@ -1283,17 +1186,27 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     page: pageNumber,
                   })
                 )?.page)
-          if (page === undefined) return
+          if (page === undefined || !relevant()) return
           pageDataRefs.current.set(pageNumber, page)
+          const surface = canvas.dataset.painted ? document.createElement('canvas') : canvas
           const rendered = await chunk.renderPage({
             bytes,
             pageNumber,
             scale: readerScaleRef.current,
-            canvas,
+            canvas: surface,
             overlay,
             page,
           })
-          if (epoch !== renderEpochRef.current || activePaperRef.current !== paperId) return
+          if (!relevant()) return
+          if (surface !== canvas) {
+            canvas.width = surface.width
+            canvas.height = surface.height
+            canvas.getContext('2d')?.drawImage(surface, 0, 0)
+            surface.width = 0
+          }
+          canvas.style.width = '100%'
+          canvas.style.height = '100%'
+          canvas.dataset.painted = '1'
           renderedPagesRef.current.add(pageNumber)
           setRenderedVersion((value) => value + 1)
           setPageLinksByPage((current) => ({ ...current, [pageNumber]: rendered.links ?? [] }))
@@ -1326,10 +1239,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             )
           }
         } finally {
-          renderingPagesRef.current.delete(pageNumber)
+          const current = renderingPagesRef.current.get(pageNumber)
+          if (current?.epoch === epoch && current.canvas === canvas) {
+            renderingPagesRef.current.delete(pageNumber)
+          }
         }
       })()
-      renderingPagesRef.current.set(pageNumber, task)
+      renderingPagesRef.current.set(pageNumber, { epoch, canvas, done: task })
       return task
     },
     [
@@ -1415,92 +1331,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   React.useEffect(() => {
     if (opened === undefined || !chunkReady || readerPaneWidth === 0) return
-    // Passive effects can run before the newly laid-out page wrappers report
-    // real rectangles (especially after reopening a paper). Re-run the visibility
-    // pass a few times so the first page is never left as an empty placeholder.
-    const timers = [120, 400, 900].map((delay) =>
-      window.setTimeout(() => {
-        updateVisiblePages()
-        void renderPageNow(currentPageRef.current)
-      }, delay),
-    )
-    return () => {
-      for (const timer of timers) window.clearTimeout(timer)
-    }
+    // The host can scroll ancestors outside the plugin.
+    const observer = new IntersectionObserver(() => updateVisiblePages())
+    for (const wrapper of pageWrapperRefs.current.values()) observer.observe(wrapper)
+    return () => observer.disconnect()
   }, [chunkReady, opened, readerPaneWidth, readerScale, renderPageNow, updateVisiblePages])
 
-  const translatePageNow = React.useCallback(
-    async (pageNumber: number, force = false) => {
-      if (opened === undefined) return
-      const paperId = opened.record.id
-      if (pendingTranslationRef.current.has(pageNumber)) return
-      pendingTranslationRef.current.add(pageNumber)
-      setPendingTranslationPages(new Set(pendingTranslationRef.current))
-      setTranslateStatus(`正在翻译第 ${pageNumber} 页…`)
-      try {
-        const result = await rpc<TranslatedPage>('translate.page', {
-          id: paperId,
-          page: pageNumber,
-          ...(force ? { force: true } : {}),
-          ...(includeReferencesRef.current ? { includeReferences: true } : {}),
-        })
-        if (result === undefined) throw new Error('RPC 无响应')
-        if (activePaperRef.current !== paperId) return
-        translatedPagesRef.current = { ...translatedPagesRef.current, [pageNumber]: result }
-        setTranslatedPages(translatedPagesRef.current)
-        setTranslationErrors((current) => {
-          if (!(pageNumber in current)) return current
-          const next = { ...current }
-          delete next[pageNumber]
-          return next
-        })
-        copyCanvasToTranslated(pageNumber)
-        computeTranslationBoxes(pageNumber)
-        const suffix =
-          result.skipped === 'references'
-            ? '（参考文献，已跳过）'
-            : result.skipped === 'chinese'
-              ? '（原文已是中文）'
-              : result.skipped === 'empty'
-                ? '（此页无文字层）'
-                : `（${result.blocks.length} 块）`
-        setTranslateStatus(`第 ${pageNumber} 页已处理${suffix}`)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        setTranslationErrors((current) => ({ ...current, [pageNumber]: message }))
-        setTranslateStatus(`第 ${pageNumber} 页翻译失败：${message}`)
-      } finally {
-        pendingTranslationRef.current.delete(pageNumber)
-        setPendingTranslationPages(new Set(pendingTranslationRef.current))
-      }
-    },
-    [computeTranslationBoxes, copyCanvasToTranslated, opened, rpc],
-  )
-
-  const pumpTranslationQueue = React.useCallback(async () => {
-    if (translateRunningRef.current) return
-    translateRunningRef.current = true
-    try {
-      while (translateQueueRef.current.length > 0) {
-        const next = translateQueueRef.current.shift()
-        if (next === undefined) break
-        if (!translateModeRef.current) continue
-        await translatePageNow(next.page, next.force)
-      }
-    } finally {
-      translateRunningRef.current = false
-    }
-  }, [translatePageNow])
-
   const requestPageTranslation = React.useCallback(
-    (pageNumber: number, force = false) => {
-      if (translatedPagesRef.current[pageNumber] !== undefined && !force) return
-      if (translateRequestedRef.current.has(pageNumber) && !force) return
-      if (!force) translateRequestedRef.current.add(pageNumber)
-      translateQueueRef.current.push({ page: pageNumber, force })
-      void pumpTranslationQueue()
+    (page: number, force = false) => {
+      if (page !== currentPageRef.current) scrollToPage(page)
+      setManualTranslation((last) => ({ page, force, ticket: (last?.ticket ?? 0) + 1 }))
     },
-    [pumpTranslationQueue],
+    [scrollToPage],
   )
 
   const toggleTranslateMode = React.useCallback(() => {
@@ -1515,50 +1357,113 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     })
   }, [])
 
+  React.useLayoutEffect(() => {
+    translateModeRef.current = translateMode
+    if (!translateMode || !opened) return
+    for (const page of renderedPagesRef.current) {
+      copyCanvasToTranslated(page)
+      computeTranslationBoxes(page)
+    }
+  }, [translateMode, translateSingle, opened, copyCanvasToTranslated, computeTranslationBoxes])
+
   const toggleReferences = React.useCallback(() => {
-    setIncludeReferences((current) => {
-      const next = !current
-      includeReferencesRef.current = next
-      return next
-    })
-    translateRequestedRef.current.clear()
-    requestPageTranslation(currentPageRef.current, true)
-  }, [requestPageTranslation])
+    setIncludeReferences((current) => !current)
+  }, [])
 
   React.useEffect(() => {
-    translateModeRef.current = translateMode
     if (!translateMode || opened === undefined) return
-    for (const pageNumber of renderedPagesRef.current) {
-      copyCanvasToTranslated(pageNumber)
-      computeTranslationBoxes(pageNumber)
+    const pageNumber = currentPage
+    const id = opened.record.id
+    const manual =
+      manualTranslation?.page === pageNumber && manualTranslation.ticket !== consumedTicket.current
+    let force = manual && manualTranslation.force
+    const previous = translatedPagesRef.current[pageNumber]
+    if (
+      !manual &&
+      previous &&
+      !previous.missingBlockIds?.length &&
+      ((!previous.hasReferences && previous.skipped !== 'references') ||
+        (previous.includeReferences ?? false) === includeReferences)
+    ) {
+      setTranslateStatus(`第 ${pageNumber} 页已缓存`)
+      setPendingTranslationPages(new Set())
+      return
+    }
+
+    let cancelled = false
+    let timer = 0
+    const active = () => !cancelled && activePaperRef.current === id && translateModeRef.current
+    async function run(cacheOnly: boolean): Promise<void> {
+      if (!active()) return
+      try {
+        let before = -1
+        for (;;) {
+          if (!cacheOnly) {
+            setPendingTranslationPages(new Set([pageNumber]))
+            setTranslateStatus(`正在翻译第 ${pageNumber} 页…`)
+          }
+          if (manual && manualTranslation) consumedTicket.current = manualTranslation.ticket
+          const result = await rpc<TranslatedPage>('translate.page', {
+            id,
+            page: pageNumber,
+            includeReferences,
+            cacheOnly,
+            blockBudget: before < 0 ? 2 : 6,
+            force,
+          })
+          if (!active()) return
+          if (!result) throw new Error('RPC 无响应')
+          force = false
+          const missing = result.missingBlockIds?.length ?? 0
+          if (!cacheOnly || result.blocks.length || !missing) {
+            translatedPagesRef.current = { ...translatedPagesRef.current, [pageNumber]: result }
+            setTranslatedPages(translatedPagesRef.current)
+            computeTranslationBoxes(pageNumber)
+          }
+          setTranslationErrors((current) => {
+            if (!(pageNumber in current)) return current
+            const next = { ...current }
+            delete next[pageNumber]
+            return next
+          })
+          if (!missing) {
+            setTranslateStatus(`第 ${pageNumber} 页已处理（${result.blocks.length} 块）`)
+            return
+          }
+          if (cacheOnly) {
+            timer = window.setTimeout(() => {
+              void run(false)
+            }, 350)
+            return
+          }
+          if (before === missing || (!result.blocks.length && before < 0)) {
+            throw new Error(`还有 ${missing} 段待译，可重试`)
+          }
+          before = missing
+        }
+      } catch (error) {
+        if (!active()) return
+        const message = error instanceof Error ? error.message : String(error)
+        setTranslationErrors((current) => ({ ...current, [pageNumber]: message }))
+        setTranslateStatus(`第 ${pageNumber} 页：${message}`)
+      } finally {
+        if (active()) setPendingTranslationPages(new Set())
+      }
+    }
+    setPendingTranslationPages(new Set())
+    void run(!manual)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
     }
   }, [
     translateMode,
-    translateSingle,
     opened,
-    renderedVersion,
-    copyCanvasToTranslated,
-    computeTranslationBoxes,
-  ])
-
-  React.useEffect(() => {
-    if (!translateMode || opened === undefined) return
-    const pageNumber = currentPageRef.current
-    const existing = translatedPagesRef.current[pageNumber]
-    const needsReferencesRetry = includeReferencesRef.current && existing?.skipped === 'references'
-    if (existing !== undefined && !needsReferencesRetry) return
-    if (translateRequestedRef.current.has(pageNumber) && !needsReferencesRetry) return
-    const timer = window.setTimeout(() => {
-      requestPageTranslation(pageNumber, needsReferencesRetry)
-    }, 500)
-    return () => window.clearTimeout(timer)
-  }, [
-    translateMode,
     currentPage,
-    opened,
-    translatedPages,
     includeReferences,
-    requestPageTranslation,
+    manualTranslation,
+    computeTranslationBoxes,
+    rpc,
   ])
 
   const handleReaderScroll = React.useCallback(() => {
@@ -1573,17 +1478,28 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (opened === undefined || !chunkReady || pageSizes.length === 0 || readerPaneWidth === 0) {
       return
     }
+    const resuming = resumePageRef.current !== null
     const target = resumePageRef.current ?? currentPageRef.current
+    const pane = focusReading ? readerSectionRef.current : pageRootRef.current
+    const bounds = pageWrapperRefs.current.get(target)?.getBoundingClientRect()
+    const offset =
+      !resuming && pane && bounds?.height
+        ? Math.max(0, Math.min(1, (pane.getBoundingClientRect().top - bounds.top) / bounds.height))
+        : 0
     resumePageRef.current = null
-    renderEpochRef.current += 1
-    for (const page of [...renderedPagesRef.current]) clearPageDom(page)
+    const generation = ++renderEpochRef.current
+    for (const page of [...renderedPagesRef.current])
+      clearPageDom(page, Math.abs(page - target) <= 1)
     setRenderedVersion((value) => value + 1)
     updateReaderScale()
     currentPageRef.current = target
     setCurrentPage(target)
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
+        if (generation !== renderEpochRef.current) return
         scrollToPage(target)
+        const resized = pageWrapperRefs.current.get(target)?.getBoundingClientRect()
+        if (pane && resized && offset > 0) pane.scrollTop += resized.height * offset
         updateVisiblePages()
       })
     })
@@ -1697,15 +1613,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       window.removeEventListener('resize', update)
     }
   }, [focusReading, opened])
-
-  React.useEffect(() => {
-    if (opened === undefined || readerPaneWidth === 0) return
-    const timer = window.setTimeout(() => {
-      updateReaderScale()
-      updateVisiblePages()
-    }, 200)
-    return () => window.clearTimeout(timer)
-  }, [readerPaneWidth, opened, updateReaderScale, updateVisiblePages])
 
   // Progressive page thumbnails for the page-list sidebar (8 pages per batch).
   React.useEffect(() => {
@@ -2416,9 +2323,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       translatedPagesRef.current = {}
                       setTranslatedPages({})
                       setTranslationBoxes({})
+                      setTranslationDialogPage(undefined)
                       setTranslationErrors({})
-                      translateRequestedRef.current.clear()
-                      translateQueueRef.current = []
                       setThumbsOpen(false)
                       setThumbs({})
                       thumbsLoadedRef.current.clear()
@@ -3139,7 +3045,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       color: colors.muted,
                     },
                   },
-                  h('span', null, translateStatus || '滚动到哪一页，就翻译哪一页'),
+                  h(
+                    'span',
+                    {
+                      title: translateStatus,
+                      style: {
+                        minWidth: 0,
+                        flex: '1 1 150px',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      },
+                    },
+                    translateStatus || '滚动到哪一页，就翻译哪一页',
+                  ),
                   h(
                     'label',
                     { style: { cursor: 'pointer' } },
@@ -3193,7 +3112,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               const size = pageSizeOf(page)
               const width = Math.max(80, Math.round(size.width * readerScale))
               const height = Math.max(100, Math.round(size.height * readerScale))
-              const rendered = renderedPagesRef.current.has(page)
+              const rendered =
+                renderedPagesRef.current.has(page) ||
+                Boolean(pageCanvasRefs.current.get(page)?.dataset.painted)
               const links = pageLinksByPage[page] ?? []
               const boxes = translationBoxes[page] ?? []
               const translated = translatedPages[page]
@@ -3225,10 +3146,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     if (element === null) pageOverlayRefs.current.delete(page)
                     else pageOverlayRefs.current.set(page, element)
                   },
-                  // Selection is handled by the debounced `selectionchange` listener
-                  // (T4: one entry for mouse, double-click and keyboard selection).
-                  style: { position: 'absolute', inset: 0, overflow: 'hidden' },
+                  style: {
+                    position: 'absolute',
+                    inset: 0,
+                    overflow: 'hidden',
+                    visibility: translateMode && translateSingle ? 'hidden' : undefined,
+                  },
                 }),
+                translateMode && translateSingle && rendered ? h(TranslationInk, { boxes }) : null,
                 rendered
                   ? null
                   : h(
@@ -3293,232 +3218,106 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     )
                   : null,
               )
-              if (!translateMode) {
-                return h(
-                  'div',
-                  {
-                    key: page,
-                    'data-rd-page': page,
-                    ref: (element: HTMLDivElement | null): void => {
-                      if (element === null) pageWrapperRefs.current.delete(page)
-                      else pageWrapperRefs.current.set(page, element)
-                    },
-                    style: { margin: '0 auto' },
-                  },
-                  pageInner,
-                )
-              }
               const pageData = pageDataRefs.current.get(page)
               const pageChars = pageData?.text.length ?? Math.round(size.width * size.height * 0.5)
+              const tokenEstimate = `约 ${estimatePageTokens(pageChars)} tokens`
+              const positionedCount = boxes.reduce((count, box) => count + box.sourceIds.length, 0)
+              const offPageCount = (translated?.blocks.length ?? 0) - positionedCount
+              const missingCount = translated?.missingBlockIds?.length ?? 0
               const status =
                 error !== undefined
-                  ? h(
-                      'div',
-                      {
-                        style: { padding: 10, fontSize: 12, color: '#b42318', textAlign: 'center' },
-                      },
-                      `翻译失败：${error.slice(0, 120)}`,
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          onClick: () => requestPageTranslation(page, true),
-                          style: { display: 'block', margin: '8px auto 0', cursor: 'pointer' },
-                        },
-                        '重试',
-                      ),
-                    )
+                  ? `翻译失败：${error}`
                   : pending
-                    ? h(
-                        'div',
-                        {
-                          style: {
-                            padding: 10,
-                            fontSize: 12,
-                            color: colors.muted,
-                            textAlign: 'center',
-                          },
-                        },
-                        `正在翻译本页…（约 ${estimatePageTokens(pageChars)} tokens）`,
-                      )
+                    ? `正在翻译（${tokenEstimate}）`
                     : translated?.skipped === 'references'
-                      ? h(
-                          'div',
-                          {
-                            style: {
-                              padding: 10,
-                              fontSize: 12,
-                              color: colors.muted,
-                              textAlign: 'center',
-                            },
-                          },
-                          '参考文献，已跳过翻译',
-                        )
+                      ? '参考文献，已跳过翻译'
                       : translated?.skipped === 'chinese'
-                        ? h(
-                            'div',
-                            {
-                              style: {
-                                padding: 10,
-                                fontSize: 12,
-                                color: colors.muted,
-                                textAlign: 'center',
-                              },
-                            },
-                            '原文已是中文，无需翻译',
-                          )
+                        ? '原文已是中文'
                         : translated?.skipped === 'empty'
-                          ? h(
-                              'div',
-                              {
-                                style: {
-                                  padding: 10,
-                                  fontSize: 12,
-                                  color: colors.muted,
-                                  textAlign: 'center',
-                                },
-                              },
-                              '此页无文字层，保留原图',
-                            )
-                          : translated !== undefined && boxes.length === 0
-                            ? h(
-                                'div',
-                                {
-                                  style: {
-                                    padding: 10,
-                                    fontSize: 12,
-                                    color: colors.muted,
-                                    textAlign: 'center',
-                                  },
-                                },
-                                '译文已缓存，但本页无法对齐显示',
-                              )
-                            : translated === undefined
-                              ? h(
-                                  'div',
-                                  {
-                                    style: {
-                                      padding: 10,
-                                      fontSize: 12,
-                                      color: colors.muted,
-                                      textAlign: 'center',
-                                    },
-                                  },
-                                  `滚动到本页时自动翻译（约 ${estimatePageTokens(pageChars)} tokens）`,
-                                )
-                              : null
-              const translatedInner = h(
-                'div',
-                {
-                  style: {
-                    position: 'relative',
-                    flex: '0 0 auto',
-                    width,
-                    height,
-                    background: '#fff',
-                    boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
-                    overflow: 'hidden',
-                  },
-                },
-                h('canvas', {
-                  'data-rd-translated': page,
-                  ref: (element: HTMLCanvasElement | null): void => {
-                    if (element === null) translatedCanvasRefs.current.delete(page)
-                    else translatedCanvasRefs.current.set(page, element)
-                  },
-                  style: { display: 'block', width: '100%', height: '100%' },
-                }),
-                boxes.map((box) => {
-                  const preferred = box.heading ? box.lineHeight * 1.05 : box.lineHeight * 0.98
-                  return h(
+                          ? '此页无文字层'
+                          : translated === undefined
+                            ? `滚动到本页时翻译（${tokenEstimate}）`
+                            : missingCount > 0
+                              ? `已有 ${translated.blocks.length} 段译文，${missingCount} 段待翻译`
+                              : offPageCount > 0
+                                ? `${offPageCount} 段译文可在旁注阅读`
+                                : '本页翻译完成'
+              const sideBySide = translateMode && !translateSingle
+              const translatedInner = sideBySide
+                ? h(
                     'div',
                     {
-                      key: box.id,
-                      title: box.source,
                       style: {
-                        position: 'absolute',
-                        left: box.left,
-                        top: box.top,
-                        width: Math.max(8, box.width),
-                        height: 'auto',
-                        minHeight: Math.max(8, box.height),
+                        position: 'relative',
+                        flex: '0 0 auto',
+                        width,
+                        height,
                         background: '#fff',
-                        color: '#111',
-                        fontSize: fitFontSize(box.text, box.width, box.height, preferred),
-                        lineHeight: 1.35,
-                        padding: '0 1px',
-                        boxSizing: 'border-box',
+                        boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
                         overflow: 'hidden',
-                        zIndex: 2,
-                        borderRadius: 1,
-                        whiteSpace: 'pre-wrap',
-                        wordBreak: 'break-word',
-                        textAlign: box.heading ? 'center' : 'left',
-                        fontWeight: box.heading ? 700 : 400,
                       },
                     },
-                    box.text,
+                    h('canvas', {
+                      'data-rd-translated': page,
+                      'aria-label': `第 ${page} 页译文底图`,
+                      ref: (element: HTMLCanvasElement | null): void => {
+                        if (element === null) translatedCanvasRefs.current.delete(page)
+                        else translatedCanvasRefs.current.set(page, element)
+                      },
+                      style: { display: 'block', width: '100%', height: '100%' },
+                    }),
+                    rendered ? h(TranslationInk, { boxes }) : null,
                   )
-                }),
-                boxes.length === 0 && status !== null
-                  ? h(
-                      'div',
+                : null
+              const footer = translateMode
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        minWidth: 0,
+                        height: 28,
+                        padding: '0 3px',
+                        fontSize: 12,
+                        color: error === undefined ? colors.muted : '#b42318',
+                      },
+                    },
+                    h(
+                      'span',
                       {
+                        title: status,
+                        'aria-live': page === currentPage ? 'polite' : undefined,
                         style: {
-                          position: 'absolute',
-                          left: 8,
-                          top: 8,
-                          maxWidth: 'calc(100% - 16px)',
-                          padding: '6px 8px',
-                          borderRadius: 6,
-                          background: 'rgba(255,255,255,0.94)',
-                          border: `1px solid ${colors.border}`,
-                          zIndex: 3,
-                          fontSize: 11,
-                          lineHeight: 1.5,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
                         },
                       },
                       status,
-                    )
-                  : null,
-              )
-              if (translateSingle) {
-                return h(
-                  'div',
-                  {
-                    key: page,
-                    'data-rd-page': page,
-                    ref: (element: HTMLDivElement | null): void => {
-                      if (element === null) pageWrapperRefs.current.delete(page)
-                      else pageWrapperRefs.current.set(page, element)
-                    },
-                    style: {
-                      display: 'flex',
-                      justifyContent: 'center',
-                      position: 'relative',
-                      margin: '0 auto',
-                      width,
-                      minHeight: height,
-                    },
-                  },
-                  h(
-                    'div',
-                    {
-                      style: {
-                        position: 'absolute',
-                        left: -10000,
-                        top: 0,
-                        width,
-                        height,
-                        visibility: 'hidden',
-                        pointerEvents: 'none',
-                      },
-                    },
-                    pageInner,
-                  ),
-                  translatedInner,
-                )
-              }
+                    ),
+                    h(
+                      'div',
+                      { style: { display: 'flex', gap: 6, flexShrink: 0 } },
+                      error === undefined
+                        ? null
+                        : h(
+                            'button',
+                            { type: 'button', onClick: () => requestPageTranslation(page) },
+                            '重试',
+                          ),
+                      translated === undefined || translated.blocks.length === 0
+                        ? null
+                        : h(
+                            'button',
+                            { type: 'button', onClick: () => setTranslationDialogPage(page) },
+                            missingCount > 0 ? '查看译文' : '完整译文',
+                          ),
+                    ),
+                  )
+                : null
               return h(
                 'div',
                 {
@@ -3528,19 +3327,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     if (element === null) pageWrapperRefs.current.delete(page)
                     else pageWrapperRefs.current.set(page, element)
                   },
-                  style: {
-                    display: 'flex',
-                    gap: 12,
-                    justifyContent: 'center',
-                    margin: '0 auto',
-                    width: width * 2 + 12,
-                    minHeight: height,
-                  },
+                  style: { margin: '0 auto', width: sideBySide ? width * 2 + 12 : width },
                 },
-                pageInner,
-                translatedInner,
+                h('div', { style: { display: 'flex', gap: 12 } }, pageInner, translatedInner),
+                footer,
               )
             }),
+            translateMode &&
+              translationDialogPage !== undefined &&
+              translatedPages[translationDialogPage] !== undefined
+              ? h(PageTranslationDialog, {
+                  translated: translatedPages[translationDialogPage],
+                  onClose: () => setTranslationDialogPage(undefined),
+                })
+              : null,
             popover !== undefined && popover.place?.kind === 'page'
               ? h(
                   'div',

@@ -7,8 +7,8 @@
  * - only filtered body blocks are sent, with a per-page glossary;
  * - every finished page is cached on disk (atomic write) so a second read is free.
  */
-import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { ParsedPage, TextBlock } from '../../shared/documents.js'
@@ -37,11 +37,18 @@ export interface PaperTranslateContext {
 }
 
 export interface TranslatePageDeps {
-  llm: LlmTextPort
+  llm?: LlmTextPort
   glossary?: readonly LexiconEntry[]
   model?: string
   /** Max source characters sent in one model call (default 3000). */
   maxChars?: number
+}
+
+export interface TranslatePageOptions {
+  includeReferences?: boolean
+  force?: boolean
+  blockBudget?: number
+  cacheOnly?: boolean
 }
 
 interface TranslationFile {
@@ -55,17 +62,26 @@ interface TranslationFile {
 }
 
 const MAX_PAGE_CHARS = 3000
+const LEGACY_PROMPT_VERSION = 'paper-translate-v1'
 const CJK_ALL = /[\u3400-\u9fff]/g
 const MATH = /[=≈≤≥∑∫√±×÷∞∂∇+-]/g
-const REFERENCES_HEADING = /^\s*(?:references|bibliography|acknowledg(?:e)?ments?)\s*$/i
-const CAPTION = /^\s*(?:fig(?:ure)?\.?\s*\d+|table\s*\d+)\b/i
+const REFERENCES_HEADING =
+  /^\s*(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|acknowledg(?:e)?ments?)\s*[:.]?\s*$/i
+const REFERENCE_ENTRY = /^\s*\[\d{1,4}\]\s+\S/
+const CAPTION = /^\s*(?:fig(?:ure)?\.?\s*\d+|table\s*\d+)\s*[:.]/i
+const TABLE_CAPTION = /^\s*table\s*\d+\s*[:.]/i
+const DEMO_TOKEN = /<(?:eos|bos|pad|unk)>/i
+const AUTHOR_EMAIL = /[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/i
 
-function translationFile(vaultRoot: string, id: string): string {
-  return path.join(vaultPaths(vaultRoot).translationsDir, `${id}.json`)
+function translationFile(vaultRoot: string, id: string, legacy = false): string {
+  const dir = vaultPaths(vaultRoot).translationsDir
+  return path.join(legacy ? dir : path.join(dir, PAPER_TRANSLATE_PROMPT_VERSION), `${id}.json`)
 }
 
 function sourceHash(page: ParsedPage): string {
-  return createHash('sha1').update(page.text.replace(/\r\n/g, '\n').trim()).digest('hex')
+  return createHash('sha1')
+    .update(JSON.stringify([page.text, page.blocks.map(({ id, text }) => [id, text])]))
+    .digest('hex')
 }
 
 function countMatches(value: string, regex: RegExp): number {
@@ -75,7 +91,9 @@ function countMatches(value: string, regex: RegExp): number {
 /** CJK-heavy pages (already Chinese) and empty/scanned pages are not translated. */
 export function pageSkipReason(page: ParsedPage): TranslationSkipReason | undefined {
   const trimmed = page.text.trim()
-  if (trimmed.length < 120) return 'empty'
+  if (trimmed.length < 12 && !page.blocks.some((block) => block.headingLevel !== undefined)) {
+    return 'empty'
+  }
   const cjkCount = countMatches(trimmed, CJK_ALL)
   const englishWords = trimmed.match(/[A-Za-z]{2,}/g) ?? []
   if (cjkCount / Math.max(1, trimmed.length) > 0.3 && englishWords.length < 40) return 'chinese'
@@ -84,10 +102,14 @@ export function pageSkipReason(page: ParsedPage): TranslationSkipReason | undefi
 
 /** A page that continues a reference list without a "References" heading. */
 export function looksLikeReferencePage(page: ParsedPage): boolean {
-  if (page.blocks.length === 0) return false
-  const referenceBlocks = page.blocks.filter((block) => /^\s*\[\d{1,4}\]\s+\S/.test(block.text))
-  // Inline citations in the body do not start a block; reference entries do.
-  return referenceBlocks.length >= 3 && referenceBlocks.length / page.blocks.length >= 0.35
+  const body = page.blocks.filter((block) => !isHeaderOrFooter(block) && block.text.trim() !== '')
+  const first = body[0]
+  if (first === undefined || !REFERENCE_ENTRY.test(first.text)) return false
+  const entries = page.lines.length > 0 ? page.lines : body
+  return (
+    entries.filter((entry) => REFERENCE_ENTRY.test(entry.text)).length >= 2 &&
+    body.filter((block) => REFERENCE_ENTRY.test(block.text)).length / body.length >= 0.5
+  )
 }
 
 export function isReferencesHeading(text: string): boolean {
@@ -95,20 +117,44 @@ export function isReferencesHeading(text: string): boolean {
 }
 
 function hasReferencesContent(page: ParsedPage): boolean {
-  return (
-    page.blocks.some((block) => isReferencesHeading(block.text)) || looksLikeReferencePage(page)
-  )
+  return page.blocks.some((block) => startsReferences(page, block)) || looksLikeReferencePage(page)
+}
+
+function startsReferences(page: ParsedPage, block: TextBlock): boolean {
+  if (isReferencesHeading(block.text)) return true
+  const firstLine = page.lines.find((line) => line.start === block.start)
+  return firstLine !== undefined && isReferencesHeading(firstLine.text)
 }
 
 function isCaption(text: string): boolean {
   return CAPTION.test(text)
 }
 
+function tableCaptionText(page: ParsedPage, block: TextBlock): string {
+  if (!TABLE_CAPTION.test(block.text)) return block.text
+  const lines = page.lines.filter((line) => line.start >= block.start && line.end <= block.end)
+  const tableStarts = lines.findIndex((line, index) => {
+    const previous = lines[index - 1]
+    return (
+      previous !== undefined &&
+      /[.!?]$/.test(previous.text) &&
+      previous.rect.y - line.rect.y > previous.fontSize * 2 &&
+      line.fontSize <= previous.fontSize
+    )
+  })
+  return tableStarts < 0
+    ? block.text
+    : lines
+        .slice(0, tableStarts)
+        .map(({ text }) => text)
+        .join(' ')
+}
+
 function isHeaderOrFooter(block: TextBlock): boolean {
   const text = block.text.trim()
   if (/^\d{1,4}$/.test(text)) return true
   if (text.length < 12) return false
-  return /^(?:advanced engineering informatics|proceedings of|ieee transactions|arxiv|preprint|doi:)/i.test(
+  return /^(?:advanced engineering informatics|proceedings of|ieee transactions|arxiv\s*:|preprint\b|doi\s*:)/i.test(
     text,
   )
 }
@@ -117,15 +163,101 @@ function isHeaderOrFooter(block: TextBlock): boolean {
 export function isSkippableBlock(block: TextBlock): boolean {
   const text = block.text.trim()
   if (text.length === 0) return true
-  if (block.headingLevel !== undefined || isCaption(text)) return false
-  if (isHeaderOrFooter(block)) return true
-  if (text.length < 12) return true
+  if (isHeaderOrFooter(block) || block.rect.height <= 0 || DEMO_TOKEN.test(text)) return true
+  if (isCaption(text)) return false
+  if (!/\p{L}/u.test(text)) return true
   if (/^algorithm\s*\d+/i.test(text)) return true
+  if (
+    /^(?:[\p{L}\d_. -]+\([^)]*\)|[\p{L}\d_]+)\s*=/u.test(text) &&
+    !/(?:\p{L}{2,}\s+){4}\p{L}{2,}/u.test(text)
+  )
+    return true
   const mathRatio = countMatches(text, MATH) / Math.max(1, text.length)
   if (mathRatio > 0.15) return true
   const nonSpace = text.replace(/\s/g, '')
   const digitRatio = (nonSpace.match(/\d/g)?.length ?? 0) / Math.max(1, nonSpace.length)
-  return digitRatio > 0.35 && text.length > 25
+  if (digitRatio > 0.35) return true
+  return block.headingLevel === undefined && text.length < 12
+}
+
+/** Text positioned inside a figure or table can be part of the PDF text layer. */
+function visualContent(page: ParsedPage): Set<string> {
+  const labels = new Set<string>()
+  const blocks = page.blocks
+  let tableRightAfterCaption = false
+  let captionEnd: ParsedPage['lines'][number] | undefined
+  let endOfDemo = -1
+  let pseudocodeFont: number | undefined
+  const lineByStart = new Map(page.lines.map((line) => [line.start, line]))
+  for (const [index, block] of blocks.entries()) {
+    const text = block.text.trim()
+    const line = lineByStart.get(block.start)
+    if (
+      /\balgorithm\s+\d+\b/i.test(text) &&
+      text.length < 95 &&
+      line !== undefined &&
+      !/[.!?]$/.test(text)
+    ) {
+      labels.add(block.id)
+      pseudocodeFont = line.fontSize
+      continue
+    }
+    if (pseudocodeFont !== undefined && line !== undefined && line.fontSize < pseudocodeFont * 0.85)
+      labels.add(block.id)
+    else pseudocodeFont = undefined
+    if (isCaption(text)) {
+      tableRightAfterCaption = TABLE_CAPTION.test(text)
+      captionEnd = page.lines.find((candidate) => candidate.end === block.end)
+      if (!tableRightAfterCaption && line !== undefined) {
+        for (const previous of blocks.slice(0, index).reverse()) {
+          const previousLine = lineByStart.get(previous.start)
+          if (previousLine === undefined || previousLine.fontSize > line.fontSize * 0.82) break
+          labels.add(previous.id)
+        }
+      }
+      continue
+    }
+    if (
+      line !== undefined &&
+      captionEnd !== undefined &&
+      Math.abs(captionEnd.rect.x - line.rect.x) < captionEnd.fontSize &&
+      captionEnd.rect.y - line.rect.y > 0 &&
+      captionEnd.rect.y - line.rect.y < captionEnd.fontSize * 1.55 &&
+      line.fontSize <= captionEnd.fontSize
+    ) {
+      captionEnd = page.lines.find((candidate) => candidate.end === block.end)
+      continue
+    }
+    captionEnd = undefined
+    if (DEMO_TOKEN.test(text) && index >= endOfDemo) {
+      endOfDemo = blocks.findIndex((candidate, next) => next > index && isCaption(candidate.text))
+    }
+    if (index < endOfDemo) labels.add(block.id)
+    if (tableRightAfterCaption) {
+      // Paragraphs and numbered sections mark the return to prose. A period in
+      // a decimal value or model name does not count as sentence punctuation.
+      const prose =
+        /[.!?](?:\s|$)/.test(text.replace(/\b\d+\./g, '')) &&
+        /(?:\p{L}{2,}\s+){4}\p{L}{2,}/u.test(text)
+      const section = /^\d+(?:\.\d+)*\.?\s+\p{L}/u.test(text) && block.headingLevel !== undefined
+      if (prose || section || startsReferences(page, block)) tableRightAfterCaption = false
+      else labels.add(block.id)
+    }
+  }
+  // A figure label may be the sole text above the caption on a figure-led page.
+  const [first, second] = blocks
+  if (
+    first !== undefined &&
+    second !== undefined &&
+    /^fig(?:ure)?\b/i.test(second.text) &&
+    isCaption(second.text) &&
+    first.headingLevel === undefined &&
+    first.text.length < 90 &&
+    !/[.!?]$/.test(first.text) &&
+    first.rect.y - second.rect.y > page.height * 0.12
+  )
+    labels.add(first.id)
+  return labels
 }
 
 export interface FilteredPageBlocks {
@@ -141,14 +273,61 @@ export interface FilteredPageBlocks {
  */
 export function filterPageBlocks(page: ParsedPage, includeReferences = false): FilteredPageBlocks {
   const blocks: TextBlock[] = []
+  const labels = visualContent(page)
+  const abstract =
+    page.page === 1 ? page.blocks.findIndex((block) => /^abstract\b/i.test(block.text)) : -1
+  const authorDetails =
+    abstract > 0
+      ? page.blocks.findIndex((block, index) => index < abstract && AUTHOR_EMAIL.test(block.text))
+      : -1
+  const frontLines =
+    abstract > 0
+      ? new Map(page.lines.map((line) => [line.start, line.fontSize]))
+      : new Map<number, number>()
+  const frontBlocks = page.blocks.slice(0, Math.max(0, abstract))
+  const titleSize = Math.max(
+    0,
+    ...frontBlocks
+      .filter((block) => block.headingLevel !== undefined && !isHeaderOrFooter(block))
+      .map((block) => frontLines.get(block.start) ?? 0),
+  )
+  const titleEnd = frontBlocks.reduce(
+    (end, block, index) =>
+      (frontLines.get(block.start) ?? 0) >= titleSize * 0.95 &&
+      !isHeaderOrFooter(block) &&
+      block.headingLevel !== undefined
+        ? index
+        : end,
+    -1,
+  )
   let cutAtReferences = false
-  for (const block of page.blocks) {
-    if (!includeReferences && isReferencesHeading(block.text)) {
+  for (const [index, block] of page.blocks.entries()) {
+    if (!includeReferences && startsReferences(page, block)) {
       cutAtReferences = true
       break
     }
-    if (isSkippableBlock(block)) continue
-    blocks.push(block)
+    const titleMetadata =
+      titleSize > 0 &&
+      index > titleEnd &&
+      index < abstract &&
+      (frontLines.get(block.start) ?? titleSize) < titleSize * 0.84 &&
+      !isCaption(block.text) &&
+      !/[.!?]$/.test(block.text)
+    const author =
+      index < abstract &&
+      authorDetails >= 0 &&
+      (index >= authorDetails ||
+        (index === authorDetails - 1 &&
+          /\b(?:university|institute|department|laboratory)\b/i.test(block.text)))
+    if (author || titleMetadata || labels.has(block.id) || isSkippableBlock(block)) continue
+    const figureLabel = /\s*\p{Lu}[\p{Ll}]+-\p{Lu}[\p{Ll}]+\s+[Ll]ayer\s*\d+\s*$/u.exec(block.text)
+    if (figureLabel !== null && labels.size > 0) {
+      const text = block.text.slice(0, figureLabel.index).trim()
+      if (text !== '') blocks.push({ ...block, text })
+      continue
+    }
+    const text = tableCaptionText(page, block)
+    blocks.push(text === block.text ? block : { ...block, text })
   }
   return { blocks, cutAtReferences }
 }
@@ -187,14 +366,14 @@ function parseTranslatedBlocks(raw: unknown): Map<string, string> {
 }
 
 async function translateBlocks(
-  deps: TranslatePageDeps,
+  deps: TranslatePageDeps & { llm: LlmTextPort },
   input: {
     title: string
     pageNumber: number
     blocks: TextBlock[]
     glossary: readonly LexiconEntry[]
   },
-): Promise<Map<string, string>> {
+): Promise<{ translated: Map<string, string>; error: unknown }> {
   const maxChars = deps.maxChars ?? MAX_PAGE_CHARS
   const groups: Array<Array<{ promptId: string; block: TextBlock }>> = []
   let current: Array<{ promptId: string; block: TextBlock }> = []
@@ -212,37 +391,46 @@ async function translateBlocks(
   if (current.length > 0) groups.push(current)
 
   const translated = new Map<string, string>()
+  let error: unknown
   for (const group of groups) {
-    const proposal = buildPagePrompt({
-      title: input.title,
-      pageNumber: input.pageNumber,
-      glossary: input.glossary.map((entry) => ({ term: entry.term, zh: entry.zh })),
-      blocks: group.map((item) => ({ id: item.promptId, text: item.block.text })),
-    })
-    const request = {
-      system: proposal.system,
-      user: proposal.user,
-      ...(deps.model === undefined ? {} : { model: deps.model }),
-      temperature: 0.2,
-    }
-    let parsed = parseTranslatedBlocks(await completeJson(deps.llm, request))
-    // One retry if the model skipped blocks (still partial results are kept).
-    if (group.some((item) => !parsed.has(item.promptId))) {
-      parsed = parseTranslatedBlocks(await completeJson(deps.llm, request))
-    }
-    for (const item of group) {
-      const zh = parsed.get(item.promptId)
-      if (zh !== undefined) translated.set(item.block.id, zh)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const missing = group.filter((item) => !translated.has(item.block.id))
+      if (missing.length === 0) break
+      const proposal = buildPagePrompt({
+        title: input.title,
+        pageNumber: input.pageNumber,
+        glossary: input.glossary.map((entry) => ({ term: entry.term, zh: entry.zh })),
+        blocks: missing.map((item) => ({ id: item.promptId, text: item.block.text })),
+      })
+      try {
+        const parsed = parseTranslatedBlocks(
+          await completeJson(
+            deps.llm,
+            {
+              ...proposal,
+              ...(deps.model === undefined ? {} : { model: deps.model }),
+              temperature: 0.2,
+            },
+            { retries: 0 },
+          ),
+        )
+        for (const item of missing) {
+          const zh = parsed.get(item.promptId)
+          if (zh !== undefined) translated.set(item.block.id, zh)
+        }
+      } catch (failure) {
+        error = failure
+      }
     }
   }
-  return translated
+  return { translated, error }
 }
 
-function readFile(vaultRoot: string, id: string): TranslationFile | undefined {
-  const file = translationFile(vaultRoot, id)
+function readFile(file: string): TranslationFile | undefined {
   if (!existsSync(file)) return undefined
   try {
-    return JSON.parse(readFileSync(file, 'utf8')) as TranslationFile
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as TranslationFile | null
+    return parsed !== null && Array.isArray(parsed.pages) ? parsed : undefined
   } catch {
     return undefined
   }
@@ -252,12 +440,14 @@ function validFile(
   file: TranslationFile | undefined,
   context: PaperTranslateContext,
   glossary: readonly LexiconEntry[],
+  promptVersion = PAPER_TRANSLATE_PROMPT_VERSION,
 ): file is TranslationFile {
   return (
     file !== undefined &&
+    file.id === context.id &&
     file.pdfMtimeMs === context.pdfMtimeMs &&
     file.parserVersion === PARSER_VERSION &&
-    file.promptVersion === PAPER_TRANSLATE_PROMPT_VERSION &&
+    file.promptVersion === promptVersion &&
     file.glossaryVersion === glossaryVersion(glossary)
   )
 }
@@ -268,11 +458,33 @@ export function getTranslationSummary(
   context: PaperTranslateContext,
   glossary: readonly LexiconEntry[] = DEFAULT_PHM_GLOSSARY,
 ): PaperTranslationSummary {
-  const file = readFile(vaultRoot, context.id)
-  if (!validFile(file, context, glossary)) return { cachedPages: [] }
+  const stored = readFile(translationFile(vaultRoot, context.id))
+  const file = validFile(stored, context, glossary) ? stored : undefined
+  const legacyStored = readFile(translationFile(vaultRoot, context.id, true))
+  const legacy = validFile(legacyStored, context, glossary, LEGACY_PROMPT_VERSION)
+    ? legacyStored
+    : undefined
+  if (file === undefined && legacy === undefined) return { cachedPages: [] }
+  const pages = file?.pages ?? []
+  const current = new Set(pages.map(({ page }) => page))
+  const complete = new Set(
+    pages.filter((page) => !page.missingBlockIds?.length).map((page) => page.page),
+  )
+  // Legacy caches can supply individual blocks. Eligibility and coverage are
+  // verified against the parsed source when the page is requested.
+  const partial = new Set([...current].filter((page) => !complete.has(page)))
+  for (const page of legacy?.pages ?? []) {
+    if (!current.has(page.page) && page.blocks.length > 0) partial.add(page.page)
+  }
+  const partialPages = [...partial].sort((a, b) => a - b)
   return {
-    cachedPages: file.pages.map((page) => page.page).sort((a, b) => a - b),
-    updatedAt: file.updatedAt,
+    cachedPages: [...complete].sort((a, b) => a - b),
+    ...(partialPages.length === 0 ? {} : { partialPages }),
+    ...(file !== undefined
+      ? { updatedAt: file.updatedAt }
+      : legacy !== undefined
+        ? { updatedAt: legacy.updatedAt }
+        : {}),
   }
 }
 
@@ -284,7 +496,7 @@ async function writePage(
 ): Promise<void> {
   const file = translationFile(vaultRoot, context.id)
   await fs.mkdir(path.dirname(file), { recursive: true })
-  const existing = readFile(vaultRoot, context.id)
+  const existing = readFile(file)
   const base: TranslationFile = validFile(existing, context, glossary)
     ? existing
     : {
@@ -297,13 +509,28 @@ async function writePage(
         pages: [],
       }
   base.updatedAt = new Date().toISOString()
-  base.pages = [...base.pages.filter((item) => item.page !== page.page), page].sort(
+  base.pages = [...base.pages.filter((item) => !samePageVariant(item, page)), page].sort(
     (a, b) => a.page - b.page,
   )
-  const temporary = `${file}.tmp`
-  await fs.writeFile(temporary, JSON.stringify(base), 'utf8')
-  await fs.rename(temporary, file)
+  const temporary = `${file}.${randomUUID()}.tmp`
+  // Keep the read/modify/write synchronous after mkdir. Requests for separate
+  // pages can complete at the same time without dropping each other's entries.
+  try {
+    writeFileSync(temporary, JSON.stringify(base), 'utf8')
+    renameSync(temporary, file)
+  } finally {
+    rmSync(temporary, { force: true })
+  }
 }
+
+function samePageVariant(
+  a: Pick<TranslatedPage, 'page' | 'includeReferences'>,
+  b: Pick<TranslatedPage, 'page' | 'includeReferences'>,
+): boolean {
+  return a.page === b.page && Boolean(a.includeReferences) === Boolean(b.includeReferences)
+}
+
+const runningPages = new Map<string, Promise<TranslatedPage>>()
 
 /**
  * Translate one page (cache first). `force` bypasses a cached page.
@@ -313,90 +540,134 @@ export async function translatePaperPage(
   vaultRoot: string,
   context: PaperTranslateContext,
   page: ParsedPage,
-  deps: TranslatePageDeps & { includeReferences?: boolean; force?: boolean },
+  deps: TranslatePageDeps & TranslatePageOptions,
+): Promise<TranslatedPage> {
+  if (deps.cacheOnly === true) return translateCachedPage(vaultRoot, context, page, deps)
+  const key = JSON.stringify([vaultRoot, context.id, page.page])
+  const previous = runningPages.get(key)
+  const task = (previous === undefined ? Promise.resolve() : previous.catch(() => undefined)).then(
+    () => translateCachedPage(vaultRoot, context, page, deps),
+  )
+  runningPages.set(key, task)
+  try {
+    return await task
+  } finally {
+    if (runningPages.get(key) === task) runningPages.delete(key)
+  }
+}
+
+async function translateCachedPage(
+  vaultRoot: string,
+  context: PaperTranslateContext,
+  page: ParsedPage,
+  deps: TranslatePageDeps & TranslatePageOptions,
 ): Promise<TranslatedPage> {
   const glossary = deps.glossary ?? DEFAULT_PHM_GLOSSARY
   const hash = sourceHash(page)
-  const includeReferences = deps.includeReferences ?? false
-  const referencesPage = hasReferencesContent(page)
-  if (deps.force !== true) {
-    const file = readFile(vaultRoot, context.id)
-    if (validFile(file, context, glossary)) {
-      const cached = file.pages.find((item) => item.page === page.page)
-      if (
-        cached !== undefined &&
-        cached.sourceHash === hash &&
-        (!referencesPage || (cached.includeReferences ?? false) === includeReferences) &&
-        !(cached.skipped === 'references' && !referencesPage)
-      ) {
-        return cached
+  const hasReferences = hasReferencesContent(page)
+  const includeReferences = hasReferences && deps.includeReferences === true
+  const variant = { page: page.page, includeReferences }
+  const file = readFile(translationFile(vaultRoot, context.id))
+  const cachedPages = validFile(file, context, glossary)
+    ? file.pages.filter((item) => item.sourceHash === hash && item.page === page.page)
+    : []
+  const cached = cachedPages.find((item) => samePageVariant(item, variant))
+  const force = deps.cacheOnly !== true && deps.force === true
+  if (
+    !force &&
+    cached !== undefined &&
+    (deps.cacheOnly === true || !cached.missingBlockIds?.length)
+  ) {
+    return cached
+  }
+
+  const filtered = filterPageBlocks(page, includeReferences)
+  const skip =
+    !includeReferences &&
+    (looksLikeReferencePage(page) || (filtered.blocks.length === 0 && filtered.cutAtReferences))
+      ? 'references'
+      : (pageSkipReason(page) ?? (filtered.blocks.length === 0 ? 'empty' : undefined))
+  const base = {
+    ...variant,
+    sourceHash: hash,
+    ...(hasReferences ? { hasReferences: true } : {}),
+    updatedAt: new Date().toISOString(),
+  }
+  if (skip !== undefined) {
+    const skipped: TranslatedPage = {
+      ...base,
+      blocks: [],
+      skipped: skip,
+    }
+    if (deps.cacheOnly !== true) await writePage(vaultRoot, context, glossary, skipped)
+    return skipped
+  }
+
+  const fallback = cached ?? cachedPages.find((item) => item.skipped === undefined)
+  const originalTexts = new Map(page.blocks.map(({ id, text }) => [id, text]))
+  const translated = new Map<string, string>()
+  if (cached === undefined) {
+    const legacy = readFile(translationFile(vaultRoot, context.id, true))
+    if (validFile(legacy, context, glossary, LEGACY_PROMPT_VERSION)) {
+      const legacyHash = createHash('sha1')
+        .update(page.text.replace(/\r\n/g, '\n').trim())
+        .digest('hex')
+      const legacyPage = legacy.pages.find(
+        (item) => item.page === page.page && item.sourceHash === legacyHash,
+      )
+      const reusableIds = new Set(
+        filtered.blocks
+          .filter(({ id, text }) => text === originalTexts.get(id))
+          .map(({ id }) => id),
+      )
+      for (const { id, zh } of legacyPage?.blocks ?? []) {
+        if (reusableIds.has(id) && typeof zh === 'string' && zh.trim() !== '')
+          translated.set(id, zh)
       }
     }
   }
-
-  const skip = pageSkipReason(page)
-  if (skip !== undefined) {
-    const skipped: TranslatedPage = {
-      page: page.page,
-      sourceHash: hash,
-      blocks: [],
-      skipped: skip,
-      updatedAt: new Date().toISOString(),
+  for (const { id, zh } of fallback?.blocks ?? []) translated.set(id, zh)
+  const previousMissing = new Set(fallback?.missingBlockIds)
+  const pending = filtered.blocks.filter(
+    (block) => force || previousMissing.has(block.id) || !translated.has(block.id),
+  )
+  if (deps.cacheOnly !== true && deps.llm === undefined && translated.size === 0) {
+    throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+  }
+  let refreshed = new Map<string, string>()
+  if (deps.cacheOnly !== true && deps.llm !== undefined && pending.length > 0) {
+    const result = await translateBlocks(
+      { ...deps, llm: deps.llm },
+      {
+        title: context.title,
+        pageNumber: page.page,
+        blocks: pending.slice(0, deps.blockBudget),
+        glossary: glossaryEntriesFor(page.text, glossary),
+      },
+    )
+    refreshed = result.translated
+    if (refreshed.size === 0 && translated.size === 0) {
+      throw (
+        result.error ?? appError('ERR_MODEL_RESPONSE_INVALID', `第 ${page.page} 页没有可用的译文`)
+      )
     }
-    await writePage(vaultRoot, context, glossary, skipped)
-    return skipped
+    for (const [id, zh] of refreshed) translated.set(id, zh)
   }
 
-  if (!includeReferences && looksLikeReferencePage(page)) {
-    const skipped: TranslatedPage = {
-      page: page.page,
-      sourceHash: hash,
-      blocks: [],
-      skipped: 'references',
-      includeReferences,
-      updatedAt: new Date().toISOString(),
-    }
-    await writePage(vaultRoot, context, glossary, skipped)
-    return skipped
-  }
-  const filtered = filterPageBlocks(page, includeReferences)
-  if (!includeReferences && filtered.blocks.length === 0 && filtered.cutAtReferences) {
-    const skipped: TranslatedPage = {
-      page: page.page,
-      sourceHash: hash,
-      blocks: [],
-      skipped: 'references',
-      includeReferences,
-      updatedAt: new Date().toISOString(),
-    }
-    await writePage(vaultRoot, context, glossary, skipped)
-    return skipped
-  }
-
-  const pageGlossary = glossaryEntriesFor(page.text, glossary)
-  let translated = new Map<string, string>()
-  if (filtered.blocks.length > 0) {
-    translated = await translateBlocks(deps, {
-      title: context.title,
-      pageNumber: page.page,
-      blocks: filtered.blocks,
-      glossary: pageGlossary,
-    })
-  }
-
-  if (translated.size === 0) {
-    throw appError('ERR_MODEL_RESPONSE_INVALID', `第 ${page.page} 页没有可用的译文`)
-  }
-
+  const missingBlockIds = pending
+    .filter((block) => !refreshed.has(block.id))
+    .map((block) => block.id)
   const result: TranslatedPage = {
-    page: page.page,
-    sourceHash: hash,
-    blocks: filtered.blocks
-      .filter((block) => translated.has(block.id))
-      .map((block) => ({ id: block.id, zh: translated.get(block.id) as string })),
-    includeReferences,
-    updatedAt: new Date().toISOString(),
+    ...base,
+    blocks: filtered.blocks.flatMap(({ id, text }) => {
+      const zh = translated.get(id)
+      if (zh === undefined) return []
+      return [{ id, zh, ...(text === originalTexts.get(id) ? {} : { sourceText: text }) }]
+    }),
+    ...(missingBlockIds.length === 0 ? {} : { missingBlockIds }),
   }
-  await writePage(vaultRoot, context, glossary, result)
+  if (deps.cacheOnly !== true && (deps.llm !== undefined || translated.size > 0)) {
+    await writePage(vaultRoot, context, glossary, result)
+  }
   return result
 }

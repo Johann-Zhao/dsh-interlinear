@@ -3,7 +3,7 @@ import type { PageSource } from '../evidence/binder.js'
 
 export const FIVEC_PROMPT_VERSION = 'fivec-v1'
 export const TRANSLATE_PROMPT_VERSION = 'translate-v1'
-export const PAPER_TRANSLATE_PROMPT_VERSION = 'paper-translate-v1'
+export const PAPER_TRANSLATE_PROMPT_VERSION = 'paper-translate-v2'
 export const LOOKUP_PROMPT_VERSION = 'lookup-v1'
 
 export const FIVEC_SYSTEM = `你是科研阅读助教，只做定位、翻译和拆解，不替读者下结论。

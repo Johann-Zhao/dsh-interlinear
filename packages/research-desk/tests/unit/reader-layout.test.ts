@@ -5,7 +5,15 @@ import {
   pageAtViewportY,
   visiblePageNumbers,
 } from '../../src/client/reader-layout.js'
-import { estimatePageTokens, fitFontSize, unionRects } from '../../src/client/translation-layout.js'
+import {
+  estimatePageTokens,
+  layoutTranslationText,
+  matchTranslationText,
+  normalizeTranslationText,
+  TRANSLATION_LINE_HEIGHT,
+  translationGeometry,
+  unionRects,
+} from '../../src/client/translation-layout.js'
 
 describe('fitPageWidth', () => {
   it('fits one page to the reader width', () => {
@@ -66,12 +74,74 @@ describe('visiblePageNumbers', () => {
 })
 
 describe('translation layout', () => {
-  it('shrinks the font until the Chinese block roughly fits', () => {
-    const big = fitFontSize('这是测试译文。'.repeat(20), 200, 80)
-    const small = fitFontSize('短译文', 200, 20)
-    expect(big).toBeLessThanOrEqual(13)
-    expect(small).toBeGreaterThanOrEqual(8.5)
-    expect(fitFontSize('x', 0, 10)).toBe(8.5)
+  const measureText = (text: string, fontSize: number): number => [...text].length * fontSize
+
+  it('fits using the measured width and the PDF block’s preferred size', () => {
+    const bounds = { width: 120, height: 37 }
+    const text = '这是一段较长的标题，需要完整显示'
+    const fit = layoutTranslationText(text, bounds, 19, measureText)
+    expect(fit).toBeDefined()
+    if (fit === undefined) throw new Error('Expected the title to fit')
+    expect(fit.lines.join('')).toBe(text)
+    expect(fit.fontSize).toBeGreaterThan(13)
+    expect(fit.lines.length * fit.fontSize * TRANSLATION_LINE_HEIGHT).toBeLessThanOrEqual(
+      bounds.height,
+    )
+    expect(fit.lines.every((line) => measureText(line, fit.fontSize) <= bounds.width)).toBe(true)
+    expect(
+      layoutTranslationText('短译文', { width: 100, height: 50 }, 32, measureText)?.fontSize,
+    ).toBe(32)
+    expect(layoutTranslationText(text, { width: 20, height: 15 }, 19, measureText)).toBeUndefined()
+  })
+
+  it('keeps Chinese punctuation off line starts and Latin words whole', () => {
+    const punctuation = layoutTranslationText(
+      '第一句。第二句，第三句！',
+      { width: 50, height: 100 },
+      10,
+      measureText,
+    )
+    expect(punctuation).toBeDefined()
+    if (punctuation === undefined) throw new Error('Expected punctuation text to fit')
+    expect(punctuation.lines.join('')).toBe('第一句。第二句，第三句！')
+    expect(punctuation.lines.every((line) => !/^[。，！？、；：]/u.test(line))).toBe(true)
+
+    const latin = layoutTranslationText(
+      '使用 Graph-as-Policy 框架',
+      { width: 180, height: 100 },
+      10,
+      measureText,
+    )
+    expect(latin).toBeDefined()
+    if (latin === undefined) throw new Error('Expected mixed text to fit')
+    expect(latin.lines.some((line) => line.includes('Graph-as-Policy'))).toBe(true)
+  })
+
+  it('allows span and ligature normalization while rejecting fuzzy and duplicate matches', () => {
+    const page = normalizeTranslationText('A ﬁgure\ncaption follows')
+    expect(matchTranslationText(page, 'A figure caption')).toEqual({ start: 0, end: 15 })
+    expect(matchTranslationText(page, 'igure caption')).toBeUndefined()
+    expect(matchTranslationText(page, 'A diagram caption')).toBeUndefined()
+    expect(
+      matchTranslationText(normalizeTranslationText('a table a table'), 'a table'),
+    ).toBeUndefined()
+    expect(
+      matchTranslationText(normalizeTranslationText('Abstract: a second part'), 'Abstract part'),
+    ).toBeUndefined()
+  })
+
+  it('keeps the line-by-line erase widths and rejects geometry across columns or large gaps', () => {
+    const first = { left: 18, top: 22, width: 160, height: 12 }
+    const firstTail = { left: 181, top: 22, width: 20, height: 12 }
+    const second = { left: 18, top: 37, width: 62, height: 12 }
+    expect(translationGeometry([first, firstTail, second])).toEqual({
+      bounds: { left: 18, top: 22, width: 183, height: 27 },
+      eraseRects: [{ left: 18, top: 22, width: 183, height: 12 }, second],
+      lineHeight: 12,
+    })
+    expect(translationGeometry([first, { ...second, left: 240 }])).toBeUndefined()
+    expect(translationGeometry([first, { ...second, left: 240, top: 22 }])).toBeUndefined()
+    expect(translationGeometry([first, { ...second, top: 80 }])).toBeUndefined()
   })
 
   it('unions the line rectangles of a block', () => {

@@ -1,8 +1,12 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { glossaryVersion } from '../../src/host/content/phm-glossary.js'
+import { PARSER_VERSION, parsePdf } from '../../src/host/ingest/parse.js'
 import type { LlmTextPort, LlmTextRequest } from '../../src/host/llm/port.js'
+import { PAPER_TRANSLATE_PROMPT_VERSION } from '../../src/host/llm/prompts.js'
 import {
   filterPageBlocks,
   getTranslationSummary,
@@ -10,6 +14,7 @@ import {
   pageSkipReason,
   translatePaperPage,
 } from '../../src/host/translate/paper.js'
+import { vaultPaths } from '../../src/host/vault/config.js'
 import type { ParsedPage } from '../../src/shared/documents.js'
 
 let vaultRoot: string
@@ -134,14 +139,107 @@ describe('translatePaperPage', () => {
     expect(llm.calls).toHaveLength(1)
     const summary = getTranslationSummary(vaultRoot, context)
     expect(summary.cachedPages).toEqual([2])
-    const file = path.join(vaultRoot, 'Research/.research-desk/translations/paper-1.json')
-    expect(JSON.parse(await readFile(file, 'utf8')).promptVersion).toBe('paper-translate-v1')
+    const file = path.join(
+      vaultPaths(vaultRoot).translationsDir,
+      PAPER_TRANSLATE_PROMPT_VERSION,
+      'paper-1.json',
+    )
+    expect(JSON.parse(await readFile(file, 'utf8')).promptVersion).toBe(
+      PAPER_TRANSLATE_PROMPT_VERSION,
+    )
   })
 
   it('retranslates when forced', async () => {
     const llm = fakeLlm()
     await translatePaperPage(vaultRoot, context, page, { llm })
     await translatePaperPage(vaultRoot, context, page, { llm, force: true })
+    expect(llm.calls).toHaveLength(2)
+  })
+
+  it('reads the cache and resumes a budgeted refresh without repeating completed blocks', async () => {
+    const llm = fakeLlm()
+    const [body, caption] = page.blocks
+    if (!body || !caption) throw new Error('fixture must contain two blocks')
+    const cold = await translatePaperPage(vaultRoot, context, page, { cacheOnly: true })
+    expect(cold.blocks).toEqual([])
+    expect(cold.missingBlockIds).toEqual([body.id, caption.id])
+    const first = await translatePaperPage(vaultRoot, context, page, { llm, blockBudget: 1 })
+    expect(first.blocks.map(({ id }) => id)).toEqual([body.id])
+    expect(first.missingBlockIds).toEqual([caption.id])
+    expect(getTranslationSummary(vaultRoot, context).partialPages).toEqual([2])
+    expect(await translatePaperPage(vaultRoot, context, page, { cacheOnly: true })).toEqual(first)
+    expect(llm.calls).toHaveLength(1)
+    const second = await translatePaperPage(vaultRoot, context, page, { llm, blockBudget: 1 })
+    expect(second.blocks).toHaveLength(2)
+    expect(second.missingBlockIds).toBeUndefined()
+    expect(llm.calls[1]?.user).not.toContain(body.text)
+    expect(await translatePaperPage(vaultRoot, context, page, {})).toEqual(second)
+    const refreshing = await translatePaperPage(vaultRoot, context, page, {
+      llm,
+      force: true,
+      blockBudget: 1,
+    })
+    expect(refreshing.blocks).toHaveLength(2)
+    expect(refreshing.missingBlockIds).toEqual([caption.id])
+    await translatePaperPage(vaultRoot, context, page, { llm, blockBudget: 1 })
+    expect(llm.calls[3]?.user).not.toContain(body.text)
+    expect(llm.calls).toHaveLength(4)
+  })
+
+  it('retains a partial response when the missing-only retry is invalid', async () => {
+    const [body, caption] = page.blocks
+    if (!body || !caption) throw new Error('fixture must contain two blocks')
+    const requests: LlmTextRequest[] = []
+    const llm = {
+      async complete(request: LlmTextRequest) {
+        requests.push(request)
+        return requests.length === 1 ? '{"b1":"正文"}' : 'broken JSON'
+      },
+    }
+    const first = await translatePaperPage(vaultRoot, context, page, { llm })
+    expect(first.blocks).toEqual([{ id: body.id, zh: '正文' }])
+    expect(first.missingBlockIds).toEqual([caption.id])
+    expect(requests).toHaveLength(2)
+    expect(requests[1]?.user).not.toContain(body.text)
+    const next = fakeLlm()
+    const second = await translatePaperPage(vaultRoot, context, page, { llm: next })
+    expect(second.blocks[0]).toEqual(first.blocks[0])
+    expect(second.missingBlockIds).toBeUndefined()
+    expect(next.calls[0]?.user).not.toContain(body.text)
+  })
+
+  it('shares body translations across reference modes and keeps both variants', async () => {
+    const llm = fakeLlm()
+    const mixed = makePage(5, [
+      { text: 'A complete body paragraph ends here.' },
+      { text: '8. References', headingLevel: 1 },
+      { text: '[1] Example reference entry with a title.' },
+    ])
+    const body = await translatePaperPage(vaultRoot, context, mixed, { llm })
+    const withReferences = await translatePaperPage(vaultRoot, context, mixed, {
+      llm,
+      includeReferences: true,
+    })
+    expect(body.hasReferences).toBe(true)
+    expect(body.blocks).toHaveLength(1)
+    expect(withReferences.blocks).toHaveLength(3)
+    expect(llm.calls[1]?.user).not.toContain(mixed.blocks[0]?.text)
+    expect(await translatePaperPage(vaultRoot, context, mixed, { llm })).toEqual(body)
+    expect(
+      await translatePaperPage(vaultRoot, context, mixed, { llm, includeReferences: true }),
+    ).toEqual(withReferences)
+    expect(llm.calls).toHaveLength(2)
+  })
+
+  it('preserves independent pages written concurrently', async () => {
+    const llm = fakeLlm()
+    const another = makePage(10, [{ text: 'Another body page with a full scientific statement.' }])
+    await Promise.all([
+      translatePaperPage(vaultRoot, context, page, { llm }),
+      translatePaperPage(vaultRoot, context, another, { llm }),
+      translatePaperPage(vaultRoot, context, page, { llm }),
+    ])
+    expect(getTranslationSummary(vaultRoot, context).cachedPages).toEqual([2, 10])
     expect(llm.calls).toHaveLength(2)
   })
 
@@ -164,5 +262,88 @@ describe('looksLikeReferencePage', () => {
       text: `[${index + 1}] Author, Title, Journal, 2020.`,
     }))
     expect(looksLikeReferencePage(makePage(14, blocks))).toBe(true)
+  })
+})
+
+describe('real PDF translation classification', () => {
+  it('reuses eligible legacy translations offline and preserves untouched v1 pages', async () => {
+    const file = new URL('../fixtures/arxiv-1706-03762-attention.pdf', import.meta.url)
+    const { pages } = await parsePdf(new Uint8Array(await readFile(file)))
+    const last = pages[12] as ParsedPage
+    const another = makePage(16, [{ text: 'Another body page with a complete statement.' }])
+    const stale = makePage(17, [{ text: 'This cached page has changed since translation.' }])
+    const legacy = path.join(vaultPaths(vaultRoot).translationsDir, `${context.id}.json`)
+    const oldPage = (page: ParsedPage, text = page.text) => ({
+      page: page.page,
+      sourceHash: createHash('sha1').update(text.replace(/\r\n/g, '\n').trim()).digest('hex'),
+      blocks: page.blocks.map(({ id }) => ({ id, zh: `旧译 ${id}` })),
+      updatedAt: '2026-01-15T00:00:00.000Z',
+    })
+    const oldContent = JSON.stringify({
+      id: context.id,
+      pdfMtimeMs: context.pdfMtimeMs,
+      parserVersion: PARSER_VERSION,
+      promptVersion: 'paper-translate-v1',
+      glossaryVersion: glossaryVersion(),
+      updatedAt: '2026-01-15T00:00:00.000Z',
+      pages: [oldPage(last), oldPage(another), oldPage(stale, 'different source')],
+    })
+    await mkdir(path.dirname(legacy), { recursive: true })
+    await writeFile(legacy, oldContent)
+
+    const heading = last.blocks.find(({ text }) => text.startsWith('Attention Visualizations'))
+    const caption = last.blocks.find(({ text }) => text.startsWith('Figure 3:'))
+    if (!heading || !caption) throw new Error('fixture must contain heading and caption')
+    const offline = await translatePaperPage(vaultRoot, context, last, {})
+    expect(offline.blocks).toEqual([{ id: caption.id, zh: `旧译 ${caption.id}` }])
+    expect(offline.missingBlockIds).toEqual([heading.id])
+    const llm = fakeLlm()
+    const refreshed = await translatePaperPage(vaultRoot, context, last, { llm })
+    expect(refreshed.blocks).toHaveLength(2)
+    expect(refreshed.missingBlockIds).toBeUndefined()
+    expect(llm.calls).toHaveLength(1)
+    expect(llm.calls[0]?.user).not.toContain(caption.text)
+    expect(
+      (await translatePaperPage(vaultRoot, context, another, { cacheOnly: true })).blocks,
+    ).toEqual(oldPage(another).blocks)
+    expect(
+      (await translatePaperPage(vaultRoot, context, stale, { cacheOnly: true })).blocks,
+    ).toEqual([])
+    expect(await readFile(legacy, 'utf8')).toBe(oldContent)
+  })
+
+  it('keeps Attention captions and skips figure labels, tables, authors and references', async () => {
+    const file = new URL('../fixtures/arxiv-1706-03762-attention.pdf', import.meta.url)
+    const { pages } = await parsePdf(new Uint8Array(await readFile(file)))
+    const eligible = (page: number) =>
+      filterPageBlocks(pages[page - 1] as ParsedPage).blocks.map(({ text }) => text)
+    expect(eligible(1).join('\n')).toContain('Attention Is All You Need')
+    expect(eligible(1).join('\n')).not.toMatch(/@google\.com|arXiv:1706/)
+    expect(eligible(9).join('\n')).not.toContain('4.89 25.5 80')
+    expect(eligible(10).join('\n')).not.toContain('Layer normalization')
+    expect(looksLikeReferencePage(pages[10] as ParsedPage)).toBe(true)
+    expect(eligible(13)).toEqual(['Attention Visualizations', expect.stringMatching(/^Figure 3:/)])
+    expect(eligible(14)).toEqual([expect.stringMatching(/^Figure 4:/)])
+    const page = pages[12] as ParsedPage
+    const translated = await translatePaperPage(vaultRoot, context, page, { llm: fakeLlm() })
+    expect(translated.blocks[0]).toMatchObject({
+      id: page.blocks[0]?.id,
+      sourceText: 'Attention Visualizations',
+    })
+    expect(
+      (await translatePaperPage(vaultRoot, context, page, { cacheOnly: true })).blocks,
+    ).toEqual(translated.blocks)
+  })
+
+  it('preserves numbered body items and finds Keshav references', async () => {
+    const file = new URL('../fixtures/keshav-2007-how-to-read-a-paper.pdf', import.meta.url)
+    const { pages } = await parsePdf(new Uint8Array(await readFile(file)))
+    const first = filterPageBlocks(pages[0] as ParsedPage)
+      .blocks.map(({ text }) => text)
+      .join('\n')
+    expect(first).toContain('1. Carefully read the title')
+    expect(first).not.toContain('University of Waterloo')
+    expect(filterPageBlocks(pages[1] as ParsedPage).cutAtReferences).toBe(true)
+    expect(looksLikeReferencePage(pages[2] as ParsedPage)).toBe(true)
   })
 })

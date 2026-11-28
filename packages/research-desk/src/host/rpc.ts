@@ -25,6 +25,7 @@ import type {
   VaultPaperSummary,
 } from '../shared/vault.js'
 import { diag } from './diagnostics.js'
+import type { TranslatePageOptions } from './translate/paper.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
 export interface LibraryGateway {
@@ -48,11 +49,7 @@ export interface LibraryGateway {
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
   translate(input: { text: string; context?: string }): Promise<unknown>
   getTranslation(id: string): Promise<PaperTranslationSummary>
-  translatePage(
-    id: string,
-    page: number,
-    options?: { force?: boolean; includeReferences?: boolean },
-  ): Promise<TranslatedPage>
+  translatePage(id: string, page: number, options?: TranslatePageOptions): Promise<TranslatedPage>
   lookup(input: { term: string; context?: string }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(
@@ -291,11 +288,22 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
             throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
           }
+          const blockBudget = params.blockBudget
+          if (
+            blockBudget !== undefined &&
+            (typeof blockBudget !== 'number' ||
+              !Number.isSafeInteger(blockBudget) ||
+              blockBudget < 1)
+          ) {
+            throw appError('ERR_VALIDATION', 'blockBudget 参数必须是正整数')
+          }
           return {
             ok: true,
             value: await requireLibrary(deps).translatePage(id, page, {
               ...(params.force === true ? { force: true } : {}),
               ...(params.includeReferences === true ? { includeReferences: true } : {}),
+              ...(params.cacheOnly === true ? { cacheOnly: true } : {}),
+              ...(blockBudget === undefined ? {} : { blockBudget }),
             }),
           }
         }
