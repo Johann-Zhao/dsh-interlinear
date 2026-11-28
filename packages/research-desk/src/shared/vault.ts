@@ -13,6 +13,10 @@ export interface HighlightEntry {
   /** Exact offsets in the page's text layer (disambiguates repeated phrases). */
   start?: number
   end?: number
+  /** Chinese text selected in the translated page (for bilingual highlight sync). */
+  zhQuote?: string
+  /** Translation block id that owns zhQuote (validated when painting Chinese). */
+  zhBlockId?: string
   note?: string
 }
 

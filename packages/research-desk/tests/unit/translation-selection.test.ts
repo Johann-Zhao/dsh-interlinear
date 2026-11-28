@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import type { PositionedTranslation } from '../../src/client/translation-page.js'
 import {
   highlightedLineIndexes,
+  highlightedRanges,
+  mapSourceQuoteToChinese,
   mapTranslatedSelection,
   splitSentences,
 } from '../../src/client/translation-selection.js'
@@ -82,5 +84,29 @@ describe('translation selection mapping', () => {
       highlightedLineIndexes(value, [{ id: 'hl-02', page: 1, quote: 'not present in source' }])
         .size,
     ).toBe(0)
+  })
+
+  it('prefers the exact stored Chinese quote over a proportional guess', () => {
+    const value = box()
+    const ranges = highlightedRanges(value, [
+      {
+        id: 'hl-03',
+        page: 1,
+        quote: 'The robot learns from experience.',
+        zhQuote: '随时间改进',
+        zhBlockId: value.id,
+      },
+    ])
+    const text = value.lines.join('')
+    expect(ranges).toHaveLength(1)
+    expect(text.slice(ranges[0]?.start, ranges[0]?.end)).toBe('随时间改进')
+  })
+
+  it('maps an English quote back to Chinese for bilingual sync', () => {
+    const value = box()
+    const mapped = mapSourceQuoteToChinese(value, 'It improves over time.')
+    expect(mapped).toBeDefined()
+    expect(mapped?.zhBlockId).toBe(value.id)
+    expect(value.lines.join('')).toContain(mapped?.zhQuote ?? '')
   })
 })

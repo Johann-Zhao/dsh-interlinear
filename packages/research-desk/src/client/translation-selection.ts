@@ -102,44 +102,147 @@ export function mapTranslatedSelection(
   const enSentences = splitSentences(source)
   let sourceStart: number
   let sourceEnd: number
-  if (zhSentences.length > 0 && zhSentences.length === enSentences.length) {
+  if (zhSentences.length > 0 && enSentences.length > 0) {
     const localStart = start - indentation
     const localEnd = end - indentation
-    const index = Math.max(
+    const zhStartIndex = Math.max(
       0,
-      zhSentences.findIndex((span) => span.end > localStart && span.start < localEnd),
+      zhSentences.findIndex((span) => span.end > localStart),
     )
-    const zhSpan = zhSentences[index] ?? zhSentences[0]
-    const enSpan = enSentences[index] ?? enSentences[0]
-    if (zhSpan === undefined || enSpan === undefined) return undefined
-    const zhLength = Math.max(1, zhSpan.end - zhSpan.start)
-    const ratioStart = Math.max(0, (localStart - zhSpan.start) / zhLength)
-    const ratioEnd = Math.min(1, (localEnd - zhSpan.start) / zhLength)
-    sourceStart = enSpan.start + ratioStart * (enSpan.end - enSpan.start)
-    sourceEnd = enSpan.start + ratioEnd * (enSpan.end - enSpan.start)
+    const zhEndIndex = Math.max(
+      zhStartIndex,
+      zhSentences.findIndex((span) => span.end >= localEnd),
+    )
+    const mapSentence = (index: number): number =>
+      Math.max(
+        0,
+        Math.min(
+          enSentences.length - 1,
+          Math.round(((index + 0.5) / zhSentences.length) * enSentences.length - 0.5),
+        ),
+      )
+    const zhStartSpan = zhSentences[zhStartIndex] ?? zhSentences[0]
+    const zhEndSpan = zhSentences[zhEndIndex] ?? zhStartSpan
+    const enStartSpan = enSentences[mapSentence(zhStartIndex)] ?? enSentences[0]
+    const enEndSpan = enSentences[mapSentence(zhEndIndex)] ?? enStartSpan
+    if (
+      zhStartSpan === undefined ||
+      zhEndSpan === undefined ||
+      enStartSpan === undefined ||
+      enEndSpan === undefined
+    ) {
+      return undefined
+    }
+    const startRatio = Math.max(
+      0,
+      Math.min(
+        1,
+        (localStart - zhStartSpan.start) / Math.max(1, zhStartSpan.end - zhStartSpan.start),
+      ),
+    )
+    const endRatio = Math.max(
+      0,
+      Math.min(1, (localEnd - zhEndSpan.start) / Math.max(1, zhEndSpan.end - zhEndSpan.start)),
+    )
+    // Keep the English highlight on sentence boundaries; a selected Chinese
+    // sentence then maps to its corresponding English sentence instead of a
+    // mid-sentence character slice.
+    sourceStart = enStartSpan.start + startRatio * Math.max(1, enStartSpan.end - enStartSpan.start)
+    sourceEnd = enEndSpan.start + endRatio * Math.max(1, enEndSpan.end - enEndSpan.start)
   } else {
     const length = Math.max(1, zhText.length)
     sourceStart = ((start - indentation) / length) * source.length
     sourceEnd = ((end - indentation) / length) * source.length
   }
 
-  const span = clampSpan(
-    wordStart(source, Math.floor(sourceStart)),
-    wordEnd(source, Math.ceil(sourceEnd)),
-    source.length,
-  )
-  if (span === undefined) return undefined
-  const quote = source.slice(span.start, span.end).trim()
+  const sourceSpan = clampSpan(Math.floor(sourceStart), Math.ceil(sourceEnd), source.length)
+  if (sourceSpan === undefined) return undefined
+  // Keep the saved English quote on sentence boundaries so a Chinese selection
+  // corresponds to a complete English sentence rather than a mid-word slice.
+  const containingStart =
+    enSentences.find((span) => span.end > sourceSpan.start)?.start ?? sourceSpan.start
+  const containingEnd =
+    [...enSentences].reverse().find((span) => span.start < sourceSpan.end)?.end ?? sourceSpan.end
+  const expanded = clampSpan(containingStart, containingEnd, source.length) ?? sourceSpan
+  const quote = source.slice(expanded.start, expanded.end).trim()
   if (quote === '') return undefined
   return {
     quote: quote.slice(0, 500),
-    sourceStart: span.start,
-    sourceEnd: span.end,
+    sourceStart: expanded.start,
+    sourceEnd: expanded.end,
   }
 }
 
 function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, ' ').trim()
+}
+
+export interface HighlightRange {
+  start: number
+  end: number
+}
+
+/** Character ranges in a translation box that should be highlighted. */
+export function highlightedRanges(
+  box: PositionedTranslation,
+  highlights: readonly HighlightEntry[],
+): HighlightRange[] {
+  const chinese = box.lines.join('')
+  if (chinese === '') return []
+  const source = normalizeWhitespace(box.source)
+  const found: HighlightRange[] = []
+  for (const highlight of highlights) {
+    if (highlight.zhBlockId !== undefined && highlight.zhBlockId !== box.id) continue
+    if (highlight.zhQuote !== undefined && highlight.zhQuote.trim() !== '') {
+      const exact = chinese.indexOf(highlight.zhQuote.trim())
+      if (exact >= 0) {
+        found.push({ start: exact, end: exact + highlight.zhQuote.trim().length })
+        continue
+      }
+    }
+    const quote = normalizeWhitespace(highlight.quote)
+    if (quote === '' || source === '') continue
+    const index = source.indexOf(quote)
+    if (index < 0) continue
+    const ratioStart = index / source.length
+    const ratioEnd = (index + quote.length) / source.length
+    const start = Math.floor(ratioStart * chinese.length)
+    const end = Math.max(start + 1, Math.ceil(ratioEnd * chinese.length))
+    found.push({ start, end })
+  }
+  found.sort((a, b) => a.start - b.start)
+  const merged: HighlightRange[] = []
+  for (const range of found) {
+    const previous = merged.at(-1)
+    if (previous !== undefined && range.start <= previous.end) {
+      previous.end = Math.max(previous.end, range.end)
+    } else {
+      merged.push({ ...range })
+    }
+  }
+  return merged
+}
+
+/** Map an English source quote to the matching Chinese ink text (best effort). */
+export function mapSourceQuoteToChinese(
+  box: PositionedTranslation,
+  quote: string,
+): { zhQuote: string; zhBlockId: string } | undefined {
+  const source = normalizeWhitespace(box.source)
+  const target = normalizeWhitespace(quote)
+  if (source === '' || target === '') return undefined
+  const index = source.indexOf(target)
+  if (index < 0) return undefined
+  const chinese = box.lines.join('')
+  const indentation = /^\u3000+/u.exec(chinese)?.[0].length ?? 0
+  const text = chinese.slice(indentation)
+  const ratioStart = index / source.length
+  const ratioEnd = (index + target.length) / source.length
+  const zhStart = Math.floor(ratioStart * text.length)
+  const zhEnd = Math.max(zhStart + 1, Math.ceil(ratioEnd * text.length))
+  const value = text.slice(zhStart, zhEnd).trim()
+  if (value === '') return undefined
+  return { zhQuote: value, zhBlockId: box.id }
 }
 
 /** Chinese ink line indices covered by stored highlights (line-level tint). */

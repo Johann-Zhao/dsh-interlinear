@@ -54,7 +54,14 @@ export interface LibraryGateway {
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(
     id: string,
-    input: { quote: string; page: number; start?: number; end?: number },
+    input: {
+      quote: string
+      page: number
+      start?: number
+      end?: number
+      zhQuote?: string
+      zhBlockId?: string
+    },
   ): Promise<HighlightEntry[]>
   removeHighlight(id: string, highlightId: string): Promise<HighlightEntry[]>
   prepareContext(id: string): Promise<ContextSummary>
@@ -348,12 +355,22 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             Number.isInteger(end) &&
             start >= 0 &&
             end > start
+          const zhQuote =
+            typeof params.zhQuote === 'string' && params.zhQuote.trim().length > 0
+              ? params.zhQuote.trim().slice(0, 500)
+              : undefined
+          const zhBlockId =
+            typeof params.zhBlockId === 'string' && params.zhBlockId.trim().length > 0
+              ? params.zhBlockId.trim()
+              : undefined
           return {
             ok: true,
             value: await requireLibrary(deps).addHighlight(id, {
               quote,
               page,
               ...(validSpan ? { start: start as number, end: end as number } : {}),
+              ...(zhQuote === undefined ? {} : { zhQuote }),
+              ...(zhBlockId === undefined ? {} : { zhBlockId }),
             }),
           }
         }

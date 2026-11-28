@@ -9,7 +9,7 @@ import {
   TRANSLATION_LINE_HEIGHT,
   type TranslationGeometry,
 } from './translation-layout.js'
-import { highlightedLineIndexes } from './translation-selection.js'
+import { highlightedRanges } from './translation-selection.js'
 
 const h = React.createElement
 // Chinese papers use 宋体 for body text and Times New Roman for Western text;
@@ -349,10 +349,11 @@ export function TranslationInk({
     ),
     boxes.map((box) => {
       const lastLine = box.lines.length - 1
-      const highlightedLines = highlightedLineIndexes(
+      const ranges = highlightedRanges(
         box,
         highlights.filter((highlight) => highlight.page === page),
       )
+      let lineOffset = 0
       return h(
         'div',
         {
@@ -378,16 +379,36 @@ export function TranslationInk({
             userSelect: 'text',
           },
         },
-        box.lines.map((line, index) =>
-          h(
+        box.lines.map((line, index) => {
+          const lineStart = lineOffset
+          lineOffset += line.length
+          const lineEnd = lineStart + line.length
+          const parts: React.ReactNode[] = []
+          let cursor = 0
+          for (const range of ranges) {
+            const from = Math.max(range.start, lineStart) - lineStart
+            const to = Math.min(range.end, lineEnd) - lineStart
+            if (to <= from) continue
+            if (from > cursor) parts.push(line.slice(cursor, from))
+            parts.push(
+              h(
+                'span',
+                {
+                  key: `${box.id}-${index}-${from}`,
+                  style: { backgroundColor: 'rgba(250, 204, 21, 0.32)' },
+                },
+                line.slice(from, to),
+              ),
+            )
+            cursor = to
+          }
+          if (cursor < line.length) parts.push(line.slice(cursor))
+          return h(
             'div',
             {
               key: `${box.id}-line-${index}`,
               style: {
                 whiteSpace: 'pre',
-                backgroundColor: highlightedLines.has(index)
-                  ? 'rgba(250, 204, 21, 0.28)'
-                  : 'transparent',
                 // Even right edges for body text; the last line stays natural.
                 textAlign:
                   box.title || box.caption ? 'center' : index === lastLine ? 'left' : 'justify',
@@ -395,9 +416,9 @@ export function TranslationInk({
                   box.title || box.caption ? 'center' : index === lastLine ? 'left' : 'justify',
               },
             },
-            line,
-          ),
-        ),
+            ...parts,
+          )
+        }),
       )
     }),
   )

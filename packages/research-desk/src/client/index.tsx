@@ -41,7 +41,11 @@ import {
   positionTranslations,
   TranslationInk,
 } from './translation-page.js'
-import { mapTranslatedSelection, textOffsetWithin } from './translation-selection.js'
+import {
+  mapSourceQuoteToChinese,
+  mapTranslatedSelection,
+  textOffsetWithin,
+} from './translation-selection.js'
 
 const h = React.createElement
 
@@ -392,6 +396,9 @@ interface SelectionMenuState {
   /** Text-layer offsets: the exact occurrence anchor for the saved highlight. */
   start?: number
   end?: number
+  /** Exact Chinese selection and its ink block, used for bilingual sync. */
+  zhQuote?: string
+  zhBlockId?: string
   source: 'pdf' | 'translation'
   left: number
   top: number
@@ -1813,6 +1820,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       rect: DOMRect
       start?: number
       end?: number
+      zhQuote?: string
+      zhBlockId?: string
       source: 'pdf' | 'translation'
     }) => {
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
@@ -1979,6 +1988,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
     setHighlightStatus('正在写入高亮…')
     try {
+      let zhQuote = selectionMenu.zhQuote
+      let zhBlockId = selectionMenu.zhBlockId
+      if (zhQuote === undefined && selectionMenu.source === 'pdf') {
+        const boxes = translationBoxes[selectionMenu.page] ?? []
+        for (const box of boxes) {
+          const mapped = mapSourceQuoteToChinese(box, quote)
+          if (mapped !== undefined) {
+            zhQuote = mapped.zhQuote
+            zhBlockId = mapped.zhBlockId
+            break
+          }
+        }
+      }
       const list = await rpc<HighlightEntry[]>('highlight.add', {
         id: paperId,
         quote,
@@ -1986,6 +2008,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         ...(selectionMenu.start === undefined || selectionMenu.end === undefined
           ? {}
           : { start: selectionMenu.start, end: selectionMenu.end }),
+        ...(zhQuote === undefined ? {} : { zhQuote }),
+        ...(zhBlockId === undefined ? {} : { zhBlockId }),
       })
       if (list !== undefined) {
         if (activePaperRef.current !== paperId) return
@@ -2185,6 +2209,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           page: inkPage,
           rect,
           source: 'translation',
+          zhQuote: displayText,
+          zhBlockId: box.id,
         })
       }, 220)
     }

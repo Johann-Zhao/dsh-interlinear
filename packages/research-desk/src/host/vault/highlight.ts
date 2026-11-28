@@ -23,13 +23,15 @@ export interface AddHighlightInput {
   page: number
   start?: number
   end?: number
+  zhQuote?: string
+  zhBlockId?: string
   note?: string
 }
 
 const QUOTE_LINE = /^>\s*(.*?)\s*[（(]p\.?(\d+)[）)]\s*\^([A-Za-z0-9_-]+)\s*$/
 const NOTE_LINE = /^💡\s*我的想法[:：]\s*(.*)$/
 const SPAN_COMMENT = /^<!--\s*span:\s*(\d+)\s*-\s*(\d+)\s*-->$/
-
+const ZH_COMMENT = /^<!--\s*zh:\s*(\S+)\s*-->$/
 /** Extract the raw `## 高亮` section text (without the heading). */
 export function highlightSection(content: string): string {
   const parsed = parseNote(content)
@@ -69,6 +71,24 @@ export function parseHighlights(content: string): HighlightEntry[] {
       }
       cursor += 1
     }
+    const zhMatch = ZH_COMMENT.exec((lines[cursor] ?? '').trim())
+    if (zhMatch !== null) {
+      try {
+        const payload = JSON.parse(decodeURIComponent(zhMatch[1] ?? '')) as {
+          quote?: unknown
+          blockId?: unknown
+        }
+        if (typeof payload.quote === 'string' && payload.quote.trim() !== '') {
+          entry.zhQuote = payload.quote.trim().slice(0, 500)
+        }
+        if (typeof payload.blockId === 'string' && payload.blockId !== '') {
+          entry.zhBlockId = payload.blockId
+        }
+      } catch {
+        // Malformed optional annotation: ignore it, keep the English highlight.
+      }
+      cursor += 1
+    }
     const noteMatch = NOTE_LINE.exec((lines[cursor] ?? '').trim())
     if (noteMatch !== null) {
       const note = (noteMatch[1] ?? '').trim()
@@ -91,6 +111,16 @@ export function renderHighlights(entries: readonly HighlightEntry[]): string {
       entry.end > entry.start
     ) {
       lines.push(`<!-- span: ${entry.start}-${entry.end} -->`)
+    }
+    if (entry.zhQuote !== undefined && entry.zhQuote.length > 0) {
+      lines.push(
+        `<!-- zh: ${encodeURIComponent(
+          JSON.stringify({
+            quote: entry.zhQuote,
+            ...(entry.zhBlockId === undefined ? {} : { blockId: entry.zhBlockId }),
+          }),
+        )} -->`,
+      )
     }
     if (entry.note !== undefined && entry.note.length > 0) lines.push(`💡 我的想法：${entry.note}`)
     return lines.join('\n')
@@ -133,6 +163,12 @@ export function addHighlightToContent(
     ...(input.start === undefined || input.end === undefined
       ? {}
       : { start: input.start, end: input.end }),
+    ...(input.zhQuote === undefined || input.zhQuote.trim() === ''
+      ? {}
+      : { zhQuote: input.zhQuote.trim().slice(0, 500) }),
+    ...(input.zhBlockId === undefined || input.zhBlockId === ''
+      ? {}
+      : { zhBlockId: input.zhBlockId }),
     ...(input.note === undefined ? {} : { note: input.note }),
   }
   const next = [...entries, entry]
@@ -181,6 +217,12 @@ export function addHighlight(
     ...(input.start === undefined || input.end === undefined
       ? {}
       : { start: input.start, end: input.end }),
+    ...(input.zhQuote === undefined || input.zhQuote.trim() === ''
+      ? {}
+      : { zhQuote: input.zhQuote.trim().slice(0, 500) }),
+    ...(input.zhBlockId === undefined || input.zhBlockId === ''
+      ? {}
+      : { zhBlockId: input.zhBlockId }),
     ...(input.note === undefined ? {} : { note: input.note }),
   }
   const next = [...current, entry]

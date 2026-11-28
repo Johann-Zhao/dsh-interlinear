@@ -49,6 +49,19 @@ describe('highlight markdown', () => {
     expect(parsed2[1]).toMatchObject({ id: 'hl-02', note: '和我的课题相关' })
   })
 
+  it('round-trips the Chinese selection used for bilingual sync', () => {
+    const content = addHighlightToContent(renderNote(seed), {
+      quote: 'It improves over time.',
+      page: 2,
+      zhQuote: '它随时间改进。',
+      zhBlockId: 'p2-b4',
+    }).content
+    const [entry] = parseHighlights(content)
+    expect(entry?.zhQuote).toBe('它随时间改进。')
+    expect(entry?.zhBlockId).toBe('p2-b4')
+    expect(highlightSection(content)).toContain('<!-- zh:')
+  })
+
   it('is idempotent for the same quote+page and skips empty quotes', () => {
     const content = renderNote(seed)
     const once = addHighlightToContent(content, { quote: 'same sentence', page: 1 })
