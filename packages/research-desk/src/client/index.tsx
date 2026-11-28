@@ -1044,10 +1044,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
         pushDebug('打开完成')
-        // The reader renders below the library; bring it into view.
-        window.setTimeout(() => {
-          readerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-        }, 150)
       } catch (error) {
         const message = `打开失败：${error instanceof Error ? error.message : String(error)}`
         setReaderStatus(message)
