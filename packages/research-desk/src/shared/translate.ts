@@ -14,6 +14,8 @@ export interface TranslatedPage {
   sourceHash: string
   blocks: TranslatedBlock[]
   skipped?: TranslationSkipReason
+  /** Whether reference blocks were included (only meaningful for reference pages). */
+  includeReferences?: boolean
   updatedAt: string
 }
 

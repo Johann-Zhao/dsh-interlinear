@@ -1414,17 +1414,22 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   React.useEffect(() => {
     if (!translateMode || opened === undefined) return
     const pageNumber = currentPageRef.current
-    if (
-      translatedPagesRef.current[pageNumber] !== undefined ||
-      translateRequestedRef.current.has(pageNumber)
-    ) {
-      return
-    }
+    const existing = translatedPagesRef.current[pageNumber]
+    const needsReferencesRetry = includeReferencesRef.current && existing?.skipped === 'references'
+    if (existing !== undefined && !needsReferencesRetry) return
+    if (translateRequestedRef.current.has(pageNumber) && !needsReferencesRetry) return
     const timer = window.setTimeout(() => {
-      requestPageTranslation(pageNumber)
+      requestPageTranslation(pageNumber, needsReferencesRetry)
     }, 500)
     return () => window.clearTimeout(timer)
-  }, [translateMode, currentPage, opened, translatedPages, requestPageTranslation])
+  }, [
+    translateMode,
+    currentPage,
+    opened,
+    translatedPages,
+    includeReferences,
+    requestPageTranslation,
+  ])
 
   const handleReaderScroll = React.useCallback(() => {
     if (scrollRafRef.current !== 0) return

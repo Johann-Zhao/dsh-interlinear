@@ -93,6 +93,12 @@ export function isReferencesHeading(text: string): boolean {
   return REFERENCES_HEADING.test(text.trim())
 }
 
+function hasReferencesContent(page: ParsedPage): boolean {
+  return (
+    page.blocks.some((block) => isReferencesHeading(block.text)) || looksLikeReferencePage(page)
+  )
+}
+
 function isCaption(text: string): boolean {
   return CAPTION.test(text)
 }
@@ -310,11 +316,19 @@ export async function translatePaperPage(
 ): Promise<TranslatedPage> {
   const glossary = deps.glossary ?? DEFAULT_PHM_GLOSSARY
   const hash = sourceHash(page)
+  const includeReferences = deps.includeReferences ?? false
+  const referencesPage = hasReferencesContent(page)
   if (deps.force !== true) {
     const file = readFile(vaultRoot, context.id)
     if (validFile(file, context, glossary)) {
       const cached = file.pages.find((item) => item.page === page.page)
-      if (cached !== undefined && cached.sourceHash === hash) return cached
+      if (
+        cached !== undefined &&
+        cached.sourceHash === hash &&
+        (!referencesPage || (cached.includeReferences ?? false) === includeReferences)
+      ) {
+        return cached
+      }
     }
   }
 
@@ -331,13 +345,13 @@ export async function translatePaperPage(
     return skipped
   }
 
-  const includeReferences = deps.includeReferences ?? false
   if (!includeReferences && looksLikeReferencePage(page)) {
     const skipped: TranslatedPage = {
       page: page.page,
       sourceHash: hash,
       blocks: [],
       skipped: 'references',
+      includeReferences,
       updatedAt: new Date().toISOString(),
     }
     await writePage(vaultRoot, context, glossary, skipped)
@@ -350,6 +364,7 @@ export async function translatePaperPage(
       sourceHash: hash,
       blocks: [],
       skipped: 'references',
+      includeReferences,
       updatedAt: new Date().toISOString(),
     }
     await writePage(vaultRoot, context, glossary, skipped)
@@ -377,6 +392,7 @@ export async function translatePaperPage(
     blocks: filtered.blocks
       .filter((block) => translated.has(block.id))
       .map((block) => ({ id: block.id, zh: translated.get(block.id) as string })),
+    includeReferences,
     updatedAt: new Date().toISOString(),
   }
   await writePage(vaultRoot, context, glossary, result)
