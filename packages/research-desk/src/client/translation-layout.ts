@@ -38,7 +38,8 @@ function inkAtoms(text: string): InkAtom[] {
   const atoms: InkAtom[] = []
   let pendingSpace = false
   for (const { segment } of graphemes.segment(text)) {
-    if (!segment.trim()) {
+    // U+3000 is the Chinese first-line indent, not collapsible whitespace.
+    if (segment !== '\u3000' && !segment.trim()) {
       pendingSpace = true
       continue
     }
@@ -67,7 +68,7 @@ function titleAtoms(text: string): InkAtom[] {
   const atoms: InkAtom[] = []
   let pendingSpace = false
   for (const { segment } of segments.segment(text)) {
-    if (!segment.trim()) {
+    if (segment !== '\u3000' && !segment.trim()) {
       pendingSpace = true
       continue
     }
@@ -142,11 +143,17 @@ function wrapAtoms(
       continue
     }
     // A closing punctuation mark may not start a line: move the preceding
-    // character down with it instead of letting it hang.
+    // character down with it instead of letting it hang. When the moved pair is
+    // still too wide, keep the mark on the current line as a hanging mark.
     if (closingPunctuation.test(atom.text)) {
       const moved = line.pop()
-      lines.push(renderAtoms(line))
-      line = moved === undefined ? [atom] : [{ ...moved, space: false }, atom]
+      if (moved !== undefined && widthOf([moved, atom]) <= width + size * 0.6) {
+        lines.push(renderAtoms(line))
+        line = [{ ...moved, space: false }, atom]
+      } else {
+        if (moved !== undefined) line.push(moved)
+        line.push(atom)
+      }
       continue
     }
     // An opening bracket may not end a line: move it to the next line too.
@@ -159,7 +166,14 @@ function wrapAtoms(
     line = [{ ...atom, space: false }]
   }
   if (line.length > 0) lines.push(renderAtoms(line))
-  if (lines.some((value) => measureText(value, size) > width + 0.01)) return undefined
+  // A hanging punctuation mark may exceed the box by less than one em; any
+  // other overflow means the wrap is unsafe.
+  for (const value of lines) {
+    const overflow = measureText(value, size) - width
+    if (overflow <= 0.5) continue
+    if (overflow <= size * 1.05 && closingPunctuation.test(value.at(-1) ?? '')) continue
+    return undefined
+  }
   return lines
 }
 
@@ -192,8 +206,10 @@ export function layoutTranslationText(
     }
     return lines
   }
-  // A relative lower limit preserves the page's typography at every zoom.
-  let low = preferredSize * 0.7
+  // A relative lower limit preserves the page's typography at every zoom. The
+  // caption/body boxes can be tight; allow a smaller fallback before dropping
+  // the block to the side-reading list.
+  let low = preferredSize * 0.55
   let high = Math.min(preferredSize, bounds.height / TRANSLATION_LINE_HEIGHT)
   if (low > high) return undefined
   let lines = layout(high)

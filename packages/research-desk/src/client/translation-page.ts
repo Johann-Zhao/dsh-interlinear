@@ -9,12 +9,16 @@ import {
 } from './translation-layout.js'
 
 const h = React.createElement
-// Latin words keep Segoe UI's tighter forms; CJK falls back to the best local
-// Chinese face. The same stack is used for canvas measurement and for paint.
-const fontFamily =
-  '"Segoe UI", "Microsoft YaHei", "PingFang SC", "Source Han Sans SC", "Noto Sans CJK SC", sans-serif'
-const textStyle: React.CSSProperties = {
-  fontFamily,
+// Chinese papers use 宋体 for body text and Times New Roman for Western text;
+// headings use 黑体. The same stacks are used for measurement and painting.
+const bodyFont = '"Times New Roman", "SimSun", "Songti SC", "Noto Serif CJK SC", serif'
+const headingFont = '"SimHei", "Heiti SC", "Microsoft YaHei", sans-serif'
+const titleFont = '"Times New Roman", "SimHei", "Heiti SC", sans-serif'
+// Captions stay a little more compact than body text so long captions still fit
+// under the figure; Times keeps Western symbols consistent with the body.
+const captionFont = '"Times New Roman", "Microsoft YaHei", "PingFang SC", sans-serif'
+const bodyTextStyle: React.CSSProperties = {
+  fontFamily: bodyFont,
   lineHeight: TRANSLATION_LINE_HEIGHT,
   whiteSpace: 'pre-wrap',
   overflowWrap: 'normal',
@@ -24,7 +28,7 @@ const textStyle: React.CSSProperties = {
   textRendering: 'optimizeLegibility',
 }
 const inkTextStyle: React.CSSProperties = {
-  ...textStyle,
+  ...bodyTextStyle,
   whiteSpace: 'pre',
   overflowWrap: 'normal',
   fontVariantLigatures: 'normal',
@@ -70,6 +74,9 @@ export interface PositionedTranslation extends TranslationGeometry {
   heading: boolean
   /** Page title: centered and visually stronger than a section heading. */
   title: boolean
+  /** Figure/table caption: centered, serif, no first-line indent. */
+  caption: boolean
+  fontFamily: string
 }
 
 /** Join title fragments without inventing a space between Chinese characters. */
@@ -185,12 +192,12 @@ export function positionTranslations(
     const first = items[0]
     if (first === undefined) return false
     const sourceText = items.map((item) => item.sourceText).join('\n')
+    const caption = captionContinuation || captionPattern.test(first.sourceText)
     const geometry = locate(sourceText)
     if (geometry === undefined) return false
     const { bounds, lineHeight } = geometry
     const centerY = bounds.top + bounds.height / 2
     if (centerY < pageHeight * 0.04 || centerY > pageHeight * 0.94) return false
-    const caption = captionContinuation || captionPattern.test(first.sourceText)
     if (
       page.page === 1 &&
       !caption &&
@@ -207,16 +214,29 @@ export function positionTranslations(
         first.source.headingLevel !== undefined &&
         first.sourceText.length <= 160)
     const fontWeight = heading ? 700 : 400
-    const text = joinTranslated(
+    const roleFont = first.title
+      ? titleFont
+      : heading
+        ? headingFont
+        : caption
+          ? captionFont
+          : bodyFont
+    const indent =
+      !first.title &&
+      !heading &&
+      !caption &&
+      !abstractPattern.test(first.sourceText) &&
+      !/^\s*(?:keywords|index terms)\b/i.test(first.sourceText)
+    const text = `${indent ? '\u3000\u3000' : ''}${joinTranslated(
       items.map((item) => item.block.zh),
       first.title,
-    )
+    )}`
     const layout = layoutTranslationText(
       text,
       { width: bounds.width - 0.5, height: bounds.height - 0.1 },
       lineHeight * (heading ? 1.03 : 0.98),
       (value, size) => {
-        context.font = `${fontWeight} ${size}px ${fontFamily}`
+        context.font = `${fontWeight} ${size}px ${roleFont}`
         return context.measureText(value).width
       },
       first.title,
@@ -225,14 +245,15 @@ export function positionTranslations(
     probe.style.width = `${bounds.width}px`
     probe.style.fontSize = `${layout.fontSize}px`
     probe.style.fontWeight = String(fontWeight)
+    probe.style.fontFamily = roleFont
     probeText.textContent = layout.lines.join('\n')
     const range = probe.ownerDocument.createRange()
     range.selectNodeContents(probeText)
     const probeBounds = probeText.getBoundingClientRect()
     const textBounds = range.getBoundingClientRect()
     if (
-      probeBounds.height > bounds.height + 0.1 ||
-      textBounds.right > probeBounds.right + 0.1 ||
+      probeBounds.height > bounds.height + Math.max(2, lineHeight * 0.45) ||
+      textBounds.right > probeBounds.right + 2 ||
       result.some((other) => intersects(other.bounds, bounds))
     ) {
       return false
@@ -245,6 +266,8 @@ export function positionTranslations(
       source: sourceText,
       heading,
       title: first.title,
+      caption,
+      fontFamily: roleFont,
     })
     return true
   }
@@ -302,10 +325,11 @@ export function TranslationInk({ boxes }: { boxes: PositionedTranslation[] }) {
             left: box.bounds.left,
             top: box.bounds.top,
             width: box.bounds.width,
-            color: '#111',
+            color: '#000',
+            fontFamily: box.fontFamily,
             fontSize: box.fontSize,
             fontWeight: box.heading ? 700 : 400,
-            textAlign: box.title ? 'center' : 'left',
+            textAlign: box.title || box.caption ? 'center' : 'left',
             hyphens: 'none',
             pointerEvents: 'auto',
             userSelect: 'text',
@@ -319,9 +343,10 @@ export function TranslationInk({ boxes }: { boxes: PositionedTranslation[] }) {
               style: {
                 whiteSpace: 'pre',
                 // Even right edges for body text; the last line stays natural.
-                textAlign: box.title ? 'center' : index === lastLine ? 'left' : 'justify',
+                textAlign:
+                  box.title || box.caption ? 'center' : index === lastLine ? 'left' : 'justify',
                 textAlignLast:
-                  box.title || index === lastLine ? (box.title ? 'center' : 'left') : 'justify',
+                  box.title || box.caption ? 'center' : index === lastLine ? 'left' : 'justify',
               },
             },
             line,
@@ -448,7 +473,7 @@ export function PageTranslationDialog({
       {
         lang: 'zh-CN',
         style: {
-          ...textStyle,
+          ...bodyTextStyle,
           maxWidth: '68ch',
           margin: '0 auto',
           padding: '18px 22px 26px',
