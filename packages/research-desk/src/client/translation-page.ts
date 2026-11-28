@@ -2,6 +2,7 @@ import * as React from 'react'
 import type { ParsedPage, TextBlock } from '../shared/documents.js'
 import type { TranslatedBlock, TranslatedPage } from '../shared/translate.js'
 import type { HighlightEntry } from '../shared/vault.js'
+import { sourceBlockGeometry } from './translation-fallback.js'
 import {
   type LocalBoxes,
   layoutTranslationText,
@@ -122,6 +123,7 @@ export function positionTranslations(
   translated: TranslatedPage,
   locate: (text: string) => TranslationGeometry | undefined,
   abstractTop: number | undefined,
+  validateGeometry?: (geometry: TranslationGeometry) => boolean,
 ): PositionedTranslation[] {
   const pageHeight = overlay.clientHeight
   const context = overlay.ownerDocument.createElement('canvas').getContext('2d')
@@ -195,9 +197,20 @@ export function positionTranslations(
     if (first === undefined) return false
     const sourceText = items.map((item) => item.sourceText).join('\n')
     const caption = captionContinuation || captionPattern.test(first.sourceText)
-    const geometry = locate(sourceText)
-    if (geometry === undefined) return false
-    const { bounds, lineHeight } = geometry
+    let geometry = locate(sourceText)
+    if (geometry === undefined) {
+      const fallback = sourceBlockGeometry(
+        page,
+        items.map((item) => item.source.id),
+        overlay.clientWidth,
+        overlay.clientHeight,
+      )
+      if (fallback === undefined) return false
+      if (validateGeometry !== undefined && !validateGeometry(fallback)) return false
+      geometry = fallback
+    }
+    const bounds = geometry.bounds
+    const lineHeight = geometry.lineHeight
     const centerY = bounds.top + bounds.height / 2
     if (centerY < pageHeight * 0.04 || centerY > pageHeight * 0.94) return false
     if (
@@ -223,46 +236,59 @@ export function positionTranslations(
         : caption
           ? captionFont
           : bodyFont
-    const indent =
+    const wantsIndent =
       !first.title &&
       !heading &&
       !caption &&
       !abstractPattern.test(first.sourceText) &&
       !/^\s*(?:keywords|index terms)\b/i.test(first.sourceText)
-    const text = `${indent ? '\u3000\u3000' : ''}${joinTranslated(
+    const joined = joinTranslated(
       items.map((item) => item.block.zh),
       first.title,
-    )}`
-    const layout = layoutTranslationText(
-      text,
-      { width: bounds.width - 0.5, height: bounds.height - 0.1 },
-      lineHeight * (heading ? 1.03 : 0.98),
-      (value, size) => {
-        context.font = `${fontWeight} ${size}px ${roleFont}`
-        return context.measureText(value).width
-      },
-      first.title,
     )
-    if (layout === undefined) return false
-    probe.style.width = `${bounds.width}px`
-    probe.style.fontSize = `${layout.fontSize}px`
-    probe.style.fontWeight = String(fontWeight)
-    probe.style.fontFamily = roleFont
-    probeText.textContent = layout.lines.join('\n')
-    const range = probe.ownerDocument.createRange()
-    range.selectNodeContents(probeText)
-    const probeBounds = probeText.getBoundingClientRect()
-    const textBounds = range.getBoundingClientRect()
-    if (
-      probeBounds.height > bounds.height + Math.max(2, lineHeight * 0.45) ||
-      textBounds.right > probeBounds.right + 2 ||
-      result.some((other) => intersects(other.bounds, bounds))
-    ) {
-      return false
+    let accepted: { fontSize: number; lines: string[] } | undefined
+    for (const attempt of [
+      { indent: wantsIndent, scale: 1 },
+      { indent: false, scale: 1 },
+      { indent: false, scale: 0.85 },
+      { indent: false, scale: 0.7 },
+    ]) {
+      const text = `${attempt.indent ? '\u3000\u3000' : ''}${joined}`
+      const preferred = lineHeight * (heading ? 1.03 : 0.98) * attempt.scale
+      const layout = layoutTranslationText(
+        text,
+        { width: bounds.width - 0.5, height: bounds.height - 0.1 },
+        preferred,
+        (value, size) => {
+          context.font = `${fontWeight} ${size}px ${roleFont}`
+          return context.measureText(value).width
+        },
+        first.title,
+      )
+      if (layout === undefined) continue
+      probe.style.width = `${bounds.width}px`
+      probe.style.fontSize = `${layout.fontSize}px`
+      probe.style.fontWeight = String(fontWeight)
+      probe.style.fontFamily = roleFont
+      probeText.textContent = layout.lines.join('\n')
+      const range = probe.ownerDocument.createRange()
+      range.selectNodeContents(probeText)
+      const probeBounds = probeText.getBoundingClientRect()
+      const textBounds = range.getBoundingClientRect()
+      if (
+        probeBounds.height > bounds.height + Math.max(2, lineHeight * 0.45) ||
+        textBounds.right > probeBounds.right + 2 ||
+        result.some((other) => intersects(other.bounds, bounds))
+      ) {
+        continue
+      }
+      accepted = layout
+      break
     }
+    if (accepted === undefined) return false
     result.push({
       ...geometry,
-      ...layout,
+      ...accepted,
       id: first.block.id,
       sourceIds: items.map((item) => item.block.id),
       source: sourceText,

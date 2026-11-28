@@ -48,6 +48,7 @@ const h = React.createElement
 /** Display name / panel id; `main.key` must equal `sidebar.panellist.id`. */
 const NS = 'research-desk'
 const PANEL_ID = 'research-desk'
+const CHAT_DOCK_WIDTH = 420
 
 /** Services this Client half asks for before activation (verified against DSH shell). */
 export const inject = ['slots', 'locale', 'connection'] as const
@@ -137,6 +138,10 @@ interface PdfChunk {
     text: string,
   ): Array<{ x: number; y: number; width: number; height: number }>
   locateTranslationBlock?(overlay: HTMLElement, text: string): TranslationGeometry | undefined
+  isTranslationAreaSafe?(
+    overlay: HTMLElement,
+    geometry: Pick<TranslationGeometry, 'bounds' | 'eraseRects'>,
+  ): boolean
   blockRects?(
     overlay: HTMLElement,
     start: number,
@@ -1136,6 +1141,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       overlay === undefined ||
       page === undefined ||
       translated === undefined ||
+      chunk === undefined ||
       locate === undefined ||
       !renderedPagesRef.current.has(pageNumber)
     ) {
@@ -1151,6 +1157,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       translated,
       (text) => locate(overlay, text),
       abstractTop,
+      chunk.isTranslationAreaSafe === undefined
+        ? undefined
+        : (geometry) => chunk.isTranslationAreaSafe?.(overlay, geometry) ?? false,
     )
     setTranslationBoxes((current) => ({ ...current, [pageNumber]: boxes }))
   }, [])
@@ -2396,7 +2405,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   top: focusRect?.top ?? 0,
                   width:
                     (focusRect?.width ?? window.innerWidth) -
-                    (chatOpen ? 428 : 0) -
+                    (chatOpen ? CHAT_DOCK_WIDTH : 0) -
                     (thumbsOpen ? 216 : 0),
                   height: focusRect?.height ?? '100vh',
                   zIndex: 60,
@@ -2416,7 +2425,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   marginBottom: 24,
                   scrollMarginTop: 12,
                   // Reserve room for the chat panel so the PDF refits instead of being covered.
-                  marginRight: (chatOpen ? 428 : 0) + (thumbsOpen ? 216 : 0),
+                  marginRight: (chatOpen ? CHAT_DOCK_WIDTH : 0) + (thumbsOpen ? 216 : 0),
                   transition: 'margin-right 0.2s ease',
                 },
           },
@@ -3641,7 +3650,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             'data-rd-thumbs': '1',
             style: {
               position: 'fixed',
-              right: chatOpen ? 432 : 16,
+              right: chatOpen ? CHAT_DOCK_WIDTH + 12 : 16,
               top: 72,
               bottom: 16,
               width: 204,
@@ -3845,7 +3854,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               ? (readerSectionRef.current ?? undefined)
               : (pageRootRef.current ?? undefined)),
           focus: focusReading,
-          rightOffset: chatOpen ? 444 : thumbsOpen ? 228 : 30,
+          rightOffset: chatOpen ? CHAT_DOCK_WIDTH + 24 : thumbsOpen ? 228 : 30,
         })
       : null,
     opened !== undefined
@@ -3855,7 +3864,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           page: currentPage,
           pageCount: opened.pageCount,
           translateMode,
-          rightOffset: chatOpen ? 454 : thumbsOpen ? 238 : 26,
+          rightOffset: chatOpen ? CHAT_DOCK_WIDTH + 34 : thumbsOpen ? 238 : 26,
+          reservedRight: chatOpen ? CHAT_DOCK_WIDTH : thumbsOpen ? 216 : 0,
           onToggle: () => setReaderToolsOpen((value) => !value),
           onJumpPage: (page: number) => scrollToPage(page, true),
           onToggleTranslate: toggleTranslateMode,
@@ -3869,19 +3879,21 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             'data-rd-chat': '1',
             style: {
               position: 'fixed',
-              right: 16,
-              top: 72,
-              bottom: 16,
-              width: 400,
-              maxWidth: '40vw',
-              minWidth: 320,
+              right: 0,
+              top: 0,
+              bottom: 0,
+              width: CHAT_DOCK_WIDTH,
+              maxWidth: '45vw',
+              minWidth: 340,
               zIndex: 65,
               display: 'flex',
               flexDirection: 'column',
+              minHeight: 0,
               background: '#fff',
-              border: `1px solid ${colors.border}`,
-              borderRadius: 12,
-              boxShadow: '0 10px 30px rgba(0,0,0,0.18)',
+              border: 'none',
+              borderLeft: `1px solid ${colors.border}`,
+              borderRadius: 0,
+              boxShadow: 'none',
               overflow: 'hidden',
               fontSize: 13,
             },
@@ -3940,8 +3952,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             {
               style: {
                 flex: 1,
+                minHeight: 0,
                 overflowY: 'auto',
-                padding: '10px 12px',
+                padding: '12px 14px',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 10,

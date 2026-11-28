@@ -277,6 +277,12 @@
 - 真机：拖动条从第 1 页拖到第 29 页、气泡展开/页码/问 AI（聊天打开后翻译仍在）、中文选区工具栏均验证；高亮保存后的行黄底与引用精度待冷缓存复测
 - 测试 243 通过 / 2 跳过；实现文件 `reader-scroll.ts`/`reader-chrome.tsx`/`translation-selection.ts` + index/translation-page/highlight-match 接线
 
+## 2026-11-28（译文 fallback + AI 停靠 + 气泡拖动）
+- 用户反馈第 9 页译文已有但只在完整译文/旁阅读；定位原因是全文 locator 或 DOM 探针失败。新增 source-block 行矩形 fallback + `isTranslationAreaSafe` 安全复核，排版按去缩进/0.85/0.7 字号重试
+- 问 AI 从右侧浮窗改为 420px 全高停靠栏（无圆角/阴影，左边框），阅读区 margin/专注宽度同步让位；气泡与滚动条偏移联动
+- 阅读工具气泡可拖：localStorage 保存位置，4px 阈值区分点击/拖动，自动 clamp 并避让 AI 停靠栏
+- 测试 246 通过 / 2 跳过；新增 translation-fallback 测试。DSH 重启后新桌面输入策略拒绝对 Host 窗口注入，仍需用户手动复测第 9 页、停靠栏和气泡位置
+
 <!-- 模板：
 ## YYYY-MM-DD
 - 做了什么：

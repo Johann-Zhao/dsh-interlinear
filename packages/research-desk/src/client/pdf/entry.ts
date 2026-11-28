@@ -703,6 +703,16 @@ function isSafeTranslationArea(
   )
 }
 
+/** Validate a caller-provided overlay geometry against the page's graphics/text runs. */
+export function isTranslationAreaSafe(
+  container: HTMLElement,
+  geometry: { bounds: LocalBoxes; eraseRects: readonly LocalBoxes[] },
+): boolean {
+  const page = getTranslationPage(container)
+  if (page === undefined) return false
+  return isSafeTranslationArea(page, geometry.bounds, geometry.eraseRects)
+}
+
 /** Locate unique full-block text and return separate erase strips and a verified drawing box. */
 export function locateTranslationBlock(
   container: HTMLElement,

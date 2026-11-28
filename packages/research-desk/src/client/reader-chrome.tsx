@@ -227,10 +227,30 @@ export interface FloatingReaderToolsProps {
   pageCount: number
   translateMode: boolean
   rightOffset: number
+  /** Space reserved by the docked AI panel on the right. */
+  reservedRight?: number
   onToggle: () => void
   onJumpPage: (page: number) => void
   onToggleTranslate: () => void
   onAskAI: () => void
+}
+
+const TOOLS_STORAGE_KEY = 'research-desk.readerToolsPosition'
+const OPEN_WIDTH = 224
+const CLOSED_WIDTH = 38
+const CLOSED_HEIGHT = 64
+
+function clampToolsPosition(
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+  reservedRight: number,
+): { left: number; top: number } {
+  return {
+    left: Math.max(8, Math.min(window.innerWidth - width - 8 - reservedRight, left)),
+    top: Math.max(8, Math.min(window.innerHeight - height - 8, top)),
+  }
 }
 
 /**
@@ -239,6 +259,116 @@ export interface FloatingReaderToolsProps {
  */
 export function FloatingReaderTools(props: FloatingReaderToolsProps): React.ReactElement | null {
   const { visible, open, page, pageCount, translateMode, rightOffset } = props
+  const containerRef = React.useRef<HTMLDivElement>(null)
+  const [position, setPosition] = React.useState<{ left: number; top: number }>()
+  const dragRef = React.useRef<{
+    startX: number
+    startY: number
+    originLeft: number
+    originTop: number
+    moved: boolean
+    pointerId: number
+  }>()
+  const suppressClickRef = React.useRef(false)
+  const reservedRight = props.reservedRight ?? 0
+
+  React.useEffect(() => {
+    try {
+      const stored = localStorage.getItem(TOOLS_STORAGE_KEY)
+      if (stored === null) return
+      const parsed = JSON.parse(stored) as { left?: unknown; top?: unknown }
+      if (typeof parsed.left === 'number' && typeof parsed.top === 'number') {
+        setPosition({ left: parsed.left, top: parsed.top })
+      }
+    } catch {
+      // Private mode / malformed storage: keep the default docked position.
+    }
+  }, [])
+
+  React.useEffect(() => {
+    if (position === undefined) return
+    const frame = window.requestAnimationFrame(() => {
+      const rect = containerRef.current?.getBoundingClientRect()
+      const width = rect?.width ?? (open ? OPEN_WIDTH : CLOSED_WIDTH)
+      const height = rect?.height ?? (open ? 220 : CLOSED_HEIGHT)
+      const clamped = clampToolsPosition(position.left, position.top, width, height, reservedRight)
+      if (clamped.left !== position.left || clamped.top !== position.top) setPosition(clamped)
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [open, position, reservedRight])
+
+  const beginDrag = React.useCallback(
+    (event: React.PointerEvent<HTMLElement>) => {
+      if (event.button !== 0) return
+      if (
+        open &&
+        event.target instanceof HTMLElement &&
+        event.target.closest('button,select,input,label') !== null
+      ) {
+        return
+      }
+      const rect = containerRef.current?.getBoundingClientRect()
+      if (rect === undefined) return
+      dragRef.current = {
+        startX: event.clientX,
+        startY: event.clientY,
+        originLeft: rect.left,
+        originTop: rect.top,
+        moved: false,
+        pointerId: event.pointerId,
+      }
+      const onMove = (move: PointerEvent) => {
+        const drag = dragRef.current
+        if (drag === undefined || move.pointerId !== drag.pointerId) return
+        const dx = move.clientX - drag.startX
+        const dy = move.clientY - drag.startY
+        if (!drag.moved && Math.hypot(dx, dy) < 4) return
+        drag.moved = true
+        move.preventDefault()
+        const width =
+          containerRef.current?.getBoundingClientRect().width ?? (open ? OPEN_WIDTH : CLOSED_WIDTH)
+        const height =
+          containerRef.current?.getBoundingClientRect().height ?? (open ? 220 : CLOSED_HEIGHT)
+        setPosition(
+          clampToolsPosition(
+            drag.originLeft + dx,
+            drag.originTop + dy,
+            width,
+            height,
+            reservedRight,
+          ),
+        )
+      }
+      const onUp = (up: PointerEvent) => {
+        const drag = dragRef.current
+        document.removeEventListener('pointermove', onMove)
+        document.removeEventListener('pointerup', onUp)
+        document.removeEventListener('pointercancel', onUp)
+        dragRef.current = undefined
+        if (drag === undefined || !drag.moved) return
+        suppressClickRef.current = true
+        const rect = containerRef.current?.getBoundingClientRect()
+        if (rect !== undefined) {
+          try {
+            localStorage.setItem(
+              TOOLS_STORAGE_KEY,
+              JSON.stringify({ left: rect.left, top: rect.top }),
+            )
+          } catch {
+            // A non-persistent position is still usable for this session.
+          }
+        }
+        window.setTimeout(() => {
+          suppressClickRef.current = false
+        }, 0)
+      }
+      document.addEventListener('pointermove', onMove, { passive: false })
+      document.addEventListener('pointerup', onUp)
+      document.addEventListener('pointercancel', onUp)
+    },
+    [open, reservedRight],
+  )
+
   if (!visible) return null
   const buttonStyle: React.CSSProperties = {
     border: '1px solid #d0d7de',
@@ -254,21 +384,30 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
     'div',
     {
       'data-rd-reader-tools': '1',
-      style: {
-        position: 'fixed',
-        right: rightOffset,
-        top: '50%',
-        transform: 'translateY(-50%)',
-        zIndex: 68,
-        transition: 'right 0.2s ease',
-      },
+      ref: containerRef,
+      style:
+        position === undefined
+          ? {
+              position: 'fixed',
+              right: rightOffset,
+              top: '50%',
+              transform: 'translateY(-50%)',
+              zIndex: 68,
+              transition: 'right 0.2s ease',
+            }
+          : {
+              position: 'fixed',
+              left: position.left,
+              top: position.top,
+              zIndex: 68,
+            },
     },
     open
       ? h(
           'div',
           {
             style: {
-              width: 224,
+              width: OPEN_WIDTH,
               borderRadius: 12,
               border: '1px solid #d0d7de',
               background: 'rgba(255,255,255,0.98)',
@@ -284,14 +423,19 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
           h(
             'div',
             {
+              onPointerDown: beginDrag,
+              title: '拖动移动阅读工具',
               style: {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 8,
+                cursor: 'grab',
+                touchAction: 'none',
+                userSelect: 'none',
               },
             },
-            h('strong', { style: { fontSize: 12 } }, '阅读工具'),
+            h('strong', { style: { fontSize: 12 } }, '⠿ 阅读工具'),
             h(
               'button',
               {
@@ -372,18 +516,24 @@ export function FloatingReaderTools(props: FloatingReaderToolsProps): React.Reac
           'button',
           {
             type: 'button',
-            onClick: props.onToggle,
+            onClick: () => {
+              if (suppressClickRef.current) return
+              props.onToggle()
+            },
+            onPointerDown: beginDrag,
             'aria-label': '展开阅读工具',
-            title: '阅读工具：页码 / 中文对照 / 问 AI',
+            title: '阅读工具：点击展开，拖动可移动',
             style: {
-              width: 38,
-              minHeight: 64,
+              width: CLOSED_WIDTH,
+              minHeight: CLOSED_HEIGHT,
               borderRadius: 10,
               border: '1px solid #d0d7de',
               background: 'rgba(255,255,255,0.97)',
               boxShadow: '0 6px 20px rgba(15,23,42,0.2)',
               color: '#24292f',
-              cursor: 'pointer',
+              cursor: 'grab',
+              touchAction: 'none',
+              userSelect: 'none',
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
