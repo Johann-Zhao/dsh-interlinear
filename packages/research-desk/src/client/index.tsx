@@ -2209,7 +2209,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           page: inkPage,
           rect,
           source: 'translation',
-          zhQuote: displayText,
+          // Use the contiguous ink text (no DOM newlines) so the saved anchor
+          // can be found again after re-layout/zoom.
+          zhQuote: box.lines.join('').slice(from, to).trim() || displayText,
           zhBlockId: box.id,
         })
       }, 220)
