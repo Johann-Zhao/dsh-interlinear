@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { appError } from '../shared/errors.js'
+import { appError, isAppError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
 import type {
   ChatAnswer,
@@ -88,28 +88,43 @@ function createHttpClient(): HttpClient {
 }
 
 /** Markdown-backed library + paper services + Obsidian vault exposed to the RPC layer. */
-function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
+export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const dataRoot = config.dataRoot
   const store = new LibraryStore({ root: dataRoot })
   const http = createHttpClient()
   let llm: ReturnType<typeof createDshLlmPort> | undefined
   let llmService: DshLlmService | undefined
-  try {
-    const service = ctx.get('llm') as DshLlmService | undefined
-    if (service !== undefined) {
-      llmService = service
-      llm = createDshLlmPort({
-        llm: service,
-        provider: 'deepseek-account',
-        model: 'deepseek-flash',
-      })
-      diag('llm-port-ready', { provider: 'deepseek-account' })
-    } else {
-      diag('llm-port-missing', {})
+  let llmModel = ''
+  const provider = 'deepseek-account'
+  const model = config.model
+
+  /**
+   * Resolve the LLM service lazily: Cordis may mount `llm` after this plugin's
+   * `apply`, and the gateway must not stay permanently model-less in that case.
+   */
+  const getLlmService = (): DshLlmService | undefined => {
+    if (llmService !== undefined) return llmService
+    try {
+      const service = ctx.get('llm') as DshLlmService | undefined
+      if (service !== undefined) {
+        llmService = service
+        diag('llm-port-ready', { provider, model })
+      }
+    } catch (error) {
+      diag('llm-port-error', { message: error instanceof Error ? error.message : String(error) })
     }
-  } catch (error) {
-    diag('llm-port-error', { message: error instanceof Error ? error.message : String(error) })
+    return llmService
   }
+  const getLlm = (): ReturnType<typeof createDshLlmPort> | undefined => {
+    const service = getLlmService()
+    if (service === undefined) return undefined
+    if (llm === undefined || llmModel !== model) {
+      llm = createDshLlmPort({ llm: service, provider, model })
+      llmModel = model
+    }
+    return llm
+  }
+  getLlmService()
   const paper = createPaperService({ store, ...(llm === undefined ? {} : { llm }) })
 
   // --- Obsidian vault (ADR-0007) -----------------------------------------
@@ -189,12 +204,14 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     }
   }
 
-  /** Ingest one PDF file and publish the note + PDF copy into the vault. */
-  const ingestAndPublish = async (pdfPath: string): Promise<LibraryImportResult> => {
+  /**
+   * Ingest one PDF and publish it into the vault. The vault is the user-facing
+   * library, so "created" is only reported after the note + PDF are on disk.
+   * Duplicate legacy records are still re-published: this repairs imports whose
+   * earlier vault publish failed instead of leaving them permanently invisible.
+   */
+  const ingestAndPublishNow = async (pdfPath: string): Promise<LibraryImportResult> => {
     const result = await ingestPdfFile({ store, http }, { pdfPath })
-    if (result.status === 'duplicate') {
-      return { status: 'duplicate', record: result.record, duplicateOf: result.duplicateOf }
-    }
     try {
       const published = publishImportedPaper(vaultState.vaultRoot, result.record, pdfPath)
       diag('vault-publish', {
@@ -202,18 +219,43 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         created: published.created,
         noteFile: published.noteFile,
       })
+      if (result.status === 'duplicate') {
+        return published.created
+          ? {
+              status: 'created',
+              record: result.record,
+              quality: result.record.parseQuality ?? 'high',
+            }
+          : { status: 'duplicate', record: result.record, duplicateOf: result.duplicateOf }
+      }
+      return {
+        status: 'created',
+        record: result.record,
+        pageCount: result.pageCount,
+        quality: result.quality.level,
+      }
     } catch (error) {
       diag('vault-publish-failed', {
         id: result.record.id,
         message: error instanceof Error ? error.message : String(error),
       })
+      if (isAppError(error)) throw error
+      throw appError(
+        'ERR_VAULT_PUBLISH',
+        `论文已入库，但发布到 Obsidian 失败：${error instanceof Error ? error.message : String(error)}`,
+      )
     }
-    return {
-      status: 'created',
-      record: result.record,
-      pageCount: result.pageCount,
-      quality: result.quality.level,
-    }
+  }
+  // Serialize imports: two concurrent uploads of the same PDF must not fight
+  // over id allocation / vault publication.
+  let importChain: Promise<unknown> = Promise.resolve()
+  const ingestAndPublish = (pdfPath: string): Promise<LibraryImportResult> => {
+    const run = importChain.then(
+      () => ingestAndPublishNow(pdfPath),
+      () => ingestAndPublishNow(pdfPath),
+    )
+    importChain = run.catch(() => undefined)
+    return run
   }
 
   return {
@@ -343,12 +385,13 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       return summarizeContext(result.context, result.cached)
     },
     askPaper: async (id: string, question: ChatQuestion) => {
-      if (llm === undefined) {
+      const activeLlm = getLlm()
+      if (activeLlm === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
       await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
-      const answer = await askPaper(prepared.context, question, { llm })
+      const answer = await askPaper(prepared.context, question, { llm: activeLlm })
       diag('chat-answered', {
         id,
         chars: answer.contextChars,
@@ -357,7 +400,8 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       return answer
     },
     startChat: async (id: string, question: ChatQuestion) => {
-      if (llmService === undefined) {
+      const service = getLlmService()
+      if (service === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
       await healVaultPdf(id)
@@ -371,9 +415,9 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       chatJobs.set(jobId, job)
       void (async () => {
         try {
-          const stream = llmService?.stream({
-            provider: 'deepseek-account',
-            model: 'deepseek-flash',
+          const stream = service.stream({
+            provider,
+            model,
             messages: [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }],
             system: prompt.system,
             temperature: 0.3,
@@ -441,15 +485,21 @@ function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     },
     getSummary: async (id: string) => readStoredSummary(vaultState.vaultRoot, id),
     generateSummary: async (id: string) => {
-      if (llm === undefined) {
+      const activeLlm = getLlm()
+      if (activeLlm === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
       await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
-      const generated = await generateSummary(prepared.context, llm)
+      const generated = await generateSummary(prepared.context, activeLlm)
       const stored = writeStoredSummary(vaultState.vaultRoot, id, generated.markdown, 'ai')
-      diag('summary-generated', { id, chars: generated.markdown.length })
-      return stored
+      const notice = (generated as { notice?: string }).notice
+      diag('summary-generated', {
+        id,
+        chars: generated.markdown.length,
+        ...(notice === undefined ? {} : { notice }),
+      })
+      return notice === undefined ? stored : { ...stored, notice }
     },
     saveSummary: async (id: string, markdown: string) => {
       return writeStoredSummary(vaultState.vaultRoot, id, markdown, 'edited')

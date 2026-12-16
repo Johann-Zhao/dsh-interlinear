@@ -6,9 +6,20 @@
  *   - the three sections `## 摘要`, `## 高亮`, `## AI 摘录`
  * Everything else in the file belongs to the user and must be preserved.
  */
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
+import { appError } from '../../shared/errors.js'
 import type { ReadingStatus, SummaryState } from '../../shared/vault.js'
 
 export type { ReadingStatus, SummaryState }
@@ -97,31 +108,65 @@ export function renderNote(seed: NoteSeed): string {
 export interface ParsedNote {
   frontmatter: Record<string, unknown>
   body: string
-  /** True when the file did not start with a YAML frontmatter block. */
+  /**
+   * True when the file did not start with a YAML frontmatter block. Kept for
+   * backwards compatibility: an unclosed opening fence also reports true.
+   */
   missingFrontmatter: boolean
+  /**
+   * True when a frontmatter block exists but its YAML is broken, unclosed or
+   * not a mapping (e.g. a list/scalar). Missing frontmatter alone is not
+   * "invalid": check `invalidFrontmatter || missingFrontmatter` before writing.
+   */
+  invalidFrontmatter?: boolean
 }
 
 /** Tolerant parser: user-edited files must never crash the tool. */
 export function parseNote(content: string): ParsedNote {
   const normalized = content.replace(/\r\n/g, '\n')
   if (!normalized.startsWith('---\n')) {
-    return { frontmatter: {}, body: normalized, missingFrontmatter: true }
+    return {
+      frontmatter: {},
+      body: normalized,
+      missingFrontmatter: true,
+      invalidFrontmatter: false,
+    }
   }
-  const end = normalized.indexOf('\n---', 4)
-  if (end < 0) return { frontmatter: {}, body: normalized, missingFrontmatter: true }
-  const yamlText = normalized.slice(4, end)
-  const body = normalized.slice(end + 4).replace(/^\n+/, '')
+  // Closing fence must be a line of its own (tolerate trailing spaces/tabs).
+  const closing = /\n---[ \t]*(?=\n|$)/.exec(normalized)
+  if (closing === null) {
+    // An opening fence without a closing one is a damaged note, not a note
+    // that merely has no frontmatter.
+    return {
+      frontmatter: {},
+      body: normalized,
+      missingFrontmatter: true,
+      invalidFrontmatter: true,
+    }
+  }
+  const yamlText = normalized.slice(4, closing.index)
+  const body = normalized.slice(closing.index + closing[0].length).replace(/^\n+/, '')
   try {
     const data = parseYaml(yamlText)
+    if (!isFrontmatterMapping(data)) {
+      return { frontmatter: {}, body, missingFrontmatter: false, invalidFrontmatter: true }
+    }
     return {
-      frontmatter:
-        typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {},
+      frontmatter: data,
       body,
       missingFrontmatter: false,
+      invalidFrontmatter: false,
     }
   } catch {
-    return { frontmatter: {}, body: normalized, missingFrontmatter: true }
+    return { frontmatter: {}, body, missingFrontmatter: false, invalidFrontmatter: true }
   }
+}
+
+/** Only a YAML mapping is a usable frontmatter block (empty/list/scalar are not). */
+function isFrontmatterMapping(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const prototype = Object.getPrototypeOf(value) as unknown
+  return prototype === Object.prototype || prototype === null
 }
 
 /** Find a `## heading` section and return [start, end) line indexes. */
@@ -168,41 +213,230 @@ export interface NotePatch {
   aiExcerpt?: string
 }
 
-/** Pure merge: returns the new file content. Idempotent for identical patches. */
+/** A function patch is evaluated against the freshly read content on every attempt. */
+export type NotePatchResolver = (currentContent: string) => NotePatch | null
+
+/**
+ * Pure merge: returns the new file content. Idempotent for identical patches.
+ * Refuses to rebuild the frontmatter when it is missing or damaged, so a bad
+ * note is never silently rewritten with an empty object plus the patch.
+ */
 export function applyNotePatch(content: string, patch: NotePatch): string {
   const parsed = parseNote(content)
+  if (parsed.missingFrontmatter || parsed.invalidFrontmatter === true) {
+    throw appError(
+      'ERR_NOTE_CORRUPT',
+      '笔记的 YAML frontmatter 缺失或损坏，已拒绝自动写入以免覆盖你的内容。',
+      '请先修复该笔记开头的 YAML frontmatter，或从 Research/.research-desk/backups/notes/ 下的备份恢复后再试。',
+    )
+  }
   let body = parsed.body
   if (patch.summary !== undefined) body = replaceSection(body, SECTION_SUMMARY, patch.summary)
   if (patch.highlights !== undefined)
     body = replaceSection(body, SECTION_HIGHLIGHTS, patch.highlights)
   if (patch.aiExcerpt !== undefined) body = replaceSection(body, SECTION_AI, patch.aiExcerpt)
 
-  const fm = { ...parsed.frontmatter, ...(patch.frontmatter ?? {}) }
+  // Keep every existing field (including user-owned ones) and only override the
+  // keys explicitly present in the patch. `undefined` means "leave unchanged".
+  const changes = Object.fromEntries(
+    Object.entries(patch.frontmatter ?? {}).filter(([, value]) => value !== undefined),
+  )
+  const fm = { ...parsed.frontmatter, ...changes }
   const yamlText = stringifyYaml(fm, { lineWidth: 100 }).trimEnd()
   return `---\n${yamlText}\n---\n\n${body.replace(/\s+$/, '')}\n`
 }
 
-/** Atomic write (tmp + rename) so Obsidian never reads a half-written note. */
-export function writeNoteAtomic(file: string, content: string): void {
-  mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
-  writeFileSync(tmp, content, 'utf8')
-  renameSync(tmp, file)
+/** How many backups are kept per note under `<vault>/Research/.research-desk/backups/notes/<id>/`. */
+export const NOTE_BACKUP_RETENTION = 10
+
+export interface WriteNoteOptions {
+  /**
+   * Compare-and-swap guard used by `updateNoteFile`: when the content on disk
+   * no longer equals this snapshot, nothing is backed up or overwritten and a
+   * conflict is reported to the caller for a retry.
+   */
+  expectedContent?: string
+}
+
+/** Internal signal: the file changed between our read and our write. */
+class NoteWriteConflictError extends Error {}
+
+let lastBackupTimestamp = 0
+
+/** Strictly increasing timestamp so backup filenames also sort chronologically. */
+function nextBackupTimestamp(): number {
+  const now = Date.now()
+  lastBackupTimestamp = now > lastBackupTimestamp ? now : lastBackupTimestamp + 1
+  return lastBackupTimestamp
 }
 
 /**
- * Read → merge → write, re-reading once if the file changed underneath us
- * (Obsidian may have saved while the plugin was preparing its update).
+ * Where pre-overwrite backups of a note are stored. For the vault contract
+ * `<vault>/Research/Papers/<id>/<id>.md` this is
+ * `<vault>/Research/.research-desk/backups/notes/<id>/`. Other note paths
+ * (legacy/tests) get a sibling `.research-desk/backups/notes/<id>/` directory.
  */
-export function updateNoteFile(file: string, patch: NotePatch): string {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const before = statSync(file)
-    const content = readFileSync(file, 'utf8')
-    const next = applyNotePatch(content, patch)
-    const after = statSync(file)
-    if (after.mtimeMs !== before.mtimeMs && attempt === 0) continue
-    if (next !== content) writeNoteAtomic(file, next)
-    return next
+export function noteBackupDir(file: string): string {
+  const absolute = path.resolve(file)
+  const noteDir = path.dirname(absolute)
+  const paperId = path.basename(noteDir)
+  const papersDir = path.dirname(noteDir)
+  const researchDir = path.dirname(papersDir)
+  if (
+    path.basename(absolute) === `${paperId}.md` &&
+    path.basename(papersDir) === 'Papers' &&
+    path.basename(researchDir) === 'Research'
+  ) {
+    return path.join(researchDir, '.research-desk', 'backups', 'notes', paperId)
   }
-  throw new Error(`笔记在写入过程中被外部修改：${file}`)
+  return path.join(noteDir, '.research-desk', 'backups', 'notes', paperId)
+}
+
+function pruneNoteBackups(dir: string, keep: number): void {
+  try {
+    const entries = readdirSync(dir, { withFileTypes: true }).filter(
+      (entry) => entry.isFile() && entry.name.endsWith('.md'),
+    )
+    if (entries.length <= keep) return
+    const stamp = (name: string): number => {
+      const value = Number.parseInt(name, 10)
+      return Number.isFinite(value) ? value : 0
+    }
+    entries.sort((a, b) => stamp(b.name) - stamp(a.name) || b.name.localeCompare(a.name))
+    for (const entry of entries.slice(keep)) {
+      try {
+        rmSync(path.join(dir, entry.name), { force: true })
+      } catch {
+        // Retention is best-effort; the fresh backup is already safely on disk.
+      }
+    }
+  } catch {
+    // Retention is best-effort; never fail a save because old backups could not be listed.
+  }
+}
+
+/** Save the exact bytes of the existing note; throws before any overwrite happens. */
+function backupExistingNote(file: string): void {
+  const previous = readFileSync(file)
+  const dir = noteBackupDir(file)
+  mkdirSync(dir, { recursive: true })
+  const destination = path.join(
+    dir,
+    `${nextBackupTimestamp()}-${randomBytes(6).toString('hex')}.md`,
+  )
+  writeFileSync(destination, previous, { flag: 'wx' })
+  pruneNoteBackups(dir, NOTE_BACKUP_RETENTION)
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/** Rename onto the target, retrying briefly on transient Windows locks. */
+function renameReplacing(tmp: string, target: string): void {
+  const attempts = 5
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(tmp, target)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+      if (!transient || attempt >= attempts - 1) throw error
+      sleepSync(10 * (attempt + 1))
+    }
+  }
+}
+
+/**
+ * Atomic write (tmp + rename) so Obsidian never reads a half-written note.
+ * Before replacing an existing note its exact old bytes are copied to the
+ * backup directory; if the backup cannot be written, the note is left untouched.
+ */
+export function writeNoteAtomic(
+  file: string,
+  content: string,
+  options: WriteNoteOptions = {},
+): void {
+  mkdirSync(path.dirname(file), { recursive: true })
+  const exists = existsSync(file)
+  if (options.expectedContent !== undefined) {
+    if (!exists || readFileSync(file, 'utf8') !== options.expectedContent) {
+      throw new NoteWriteConflictError(file)
+    }
+  }
+  if (exists) {
+    backupExistingNote(file)
+    if (
+      options.expectedContent !== undefined &&
+      readFileSync(file, 'utf8') !== options.expectedContent
+    ) {
+      throw new NoteWriteConflictError(file)
+    }
+  }
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`
+  try {
+    writeFileSync(tmp, content, 'utf8')
+    renameReplacing(tmp, file)
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {
+      // The temporary file may already have been renamed into place.
+    }
+    throw error
+  }
+}
+
+/** Total attempts (initial try + retries) before updateNoteFile gives up on a busy note. */
+export const NOTE_UPDATE_MAX_ATTEMPTS = 5
+
+function statSignature(file: string): string {
+  const stat = statSync(file)
+  return `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${stat.ino}`
+}
+
+/**
+ * Read → merge → verify → write. Every retry re-stats, re-reads, re-evaluates
+ * the patch (including function patches) and merges onto the latest content.
+ * When the file keeps changing underneath us we throw a structured error
+ * instead of overwriting somebody else's edit. A no-op returns without writing
+ * or creating a backup.
+ */
+export function updateNoteFile(file: string, patch: NotePatch | NotePatchResolver): string {
+  for (let attempt = 0; attempt < NOTE_UPDATE_MAX_ATTEMPTS; attempt += 1) {
+    if (!existsSync(file)) {
+      throw appError('ERR_NOT_FOUND', `要更新的笔记不存在或已被移走：${file}`)
+    }
+    const before = statSignature(file)
+    const content = readFileSync(file, 'utf8')
+    if (statSignature(file) !== before) continue
+
+    let next: string
+    if (typeof patch === 'function') {
+      const resolved = patch(content)
+      if (statSignature(file) !== before || readFileSync(file, 'utf8') !== content) continue
+      if (resolved === null) return content
+      next = applyNotePatch(content, resolved)
+    } else {
+      next = applyNotePatch(content, patch)
+    }
+
+    // Final stability check right before the write (and writeNoteAtomic checks
+    // the raw content again as a compare-and-swap guard).
+    if (statSignature(file) !== before || readFileSync(file, 'utf8') !== content) continue
+    if (next === content) return content
+    try {
+      writeNoteAtomic(file, next, { expectedContent: content })
+      return next
+    } catch (error) {
+      if (error instanceof NoteWriteConflictError) continue
+      throw error
+    }
+  }
+  throw appError(
+    'ERR_INTERNAL',
+    `笔记在写入过程中持续被外部修改（已重试 ${NOTE_UPDATE_MAX_ATTEMPTS} 次），已放弃写入以免覆盖：${file}`,
+    '本次没有写入任何内容；请稍后重试，或先关闭正在保存该笔记的其他程序。',
+  )
 }

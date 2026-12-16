@@ -1,3 +1,4 @@
+import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,7 +14,7 @@ import {
   removeHighlightFromContent,
   renderHighlights,
 } from '../../src/host/vault/highlight'
-import { renderNote } from '../../src/host/vault/note'
+import { renderNote, updateNoteFile } from '../../src/host/vault/note'
 
 let root: string
 let vault: string
@@ -156,6 +157,117 @@ describe('highlight file operations', () => {
 
     const remaining = removeHighlight(vault, seed.id, 'hl-01')
     expect(remaining.map((entry) => entry.id)).toEqual(['hl-02'])
+    expect(await readFile(file, 'utf8')).not.toContain('^hl-01')
+  })
+
+  it('computes ids from the latest on-disk highlights and preserves manual entries', async () => {
+    const dir = path.join(vaultPaths(vault).papersDir, seed.id)
+    await mkdir(dir, { recursive: true })
+    const file = path.join(dir, `${seed.id}.md`)
+    await writeFile(file, renderNote(seed), 'utf8')
+
+    // A highlight already written by the user (or another process) before we start.
+    updateNoteFile(file, {
+      highlights: renderHighlights([{ id: 'hl-01', quote: 'user manual entry', page: 1 }]),
+    })
+    const afterAdd = addHighlight(vault, seed.id, { quote: 'plugin entry', page: 2 })
+    expect(afterAdd.map((entry) => [entry.id, entry.quote])).toEqual([
+      ['hl-01', 'user manual entry'],
+      ['hl-02', 'plugin entry'],
+    ])
+
+    const afterRemove = removeHighlight(vault, seed.id, 'hl-01')
+    expect(afterRemove.map((entry) => entry.quote)).toEqual(['plugin entry'])
+    const content = await readFile(file, 'utf8')
+    expect(content).toContain('^hl-02')
+    expect(content).not.toContain('user manual entry')
+  })
+
+  it('merges onto the freshest content when another writer saves during the update', async () => {
+    const dir = path.join(vaultPaths(vault).papersDir, seed.id)
+    await mkdir(dir, { recursive: true })
+    const file = path.join(dir, `${seed.id}.md`)
+    await writeFile(file, renderNote(seed), 'utf8')
+    let calls = 0
+    const final = updateNoteFile(file, (current) => {
+      calls += 1
+      if (calls === 1) {
+        // Another writer adds a highlight while we are still working on the old snapshot.
+        const other = addHighlightToContent(current, { quote: 'other writer', page: 1 })
+        writeFileSync(file, other.content, 'utf8')
+      }
+      // A stale-list implementation would assign hl-01 again and drop the other entry.
+      const merged = addHighlightToContent(current, { quote: 'my highlight', page: 2 })
+      return { highlights: highlightSection(merged.content) }
+    })
+    expect(calls).toBe(2)
+    expect(parseHighlights(final).map((entry) => [entry.id, entry.quote])).toEqual([
+      ['hl-01', 'other writer'],
+      ['hl-02', 'my highlight'],
+    ])
+    expect(await readFile(file, 'utf8')).toBe(final)
+
+    // Removing one entry keeps the concurrently added one intact.
+    const remaining = removeHighlight(vault, seed.id, 'hl-02')
+    expect(remaining.map((entry) => entry.quote)).toEqual(['other writer'])
+    expect(parseHighlights(await readFile(file, 'utf8')).map((entry) => entry.id)).toEqual([
+      'hl-01',
+    ])
+  })
+
+  it('does not write or create backups for idempotent add / no-op remove', async () => {
+    const id = '2024-idempotent'
+    const dir = path.join(vaultPaths(vault).papersDir, id)
+    await mkdir(dir, { recursive: true })
+    const file = path.join(dir, `${id}.md`)
+    await writeFile(file, renderNote({ ...seed, id }), 'utf8')
+    const backupDir = path.join(vaultPaths(vault).cacheDir, 'backups', 'notes', id)
+    expect(existsSync(backupDir)).toBe(false)
+
+    // Removing a missing highlight is a no-op: no write, no backup.
+    expect(removeHighlight(vault, id, 'hl-99')).toEqual([])
+    expect(existsSync(backupDir)).toBe(false)
+
+    const first = addHighlight(vault, id, { quote: 'once', page: 3 })
+    expect(first).toHaveLength(1)
+    const afterFirst = await readFile(file)
+    expect(readdirSync(backupDir)).toHaveLength(1)
+
+    // Identical selection again: same list, no second backup, bytes untouched.
+    const again = addHighlight(vault, id, { quote: 'once', page: 3 })
+    expect(again).toEqual(first)
+    expect(readdirSync(backupDir)).toHaveLength(1)
+    expect((await readFile(file)).equals(afterFirst)).toBe(true)
+    expect(await readFile(path.join(backupDir, readdirSync(backupDir)[0] ?? ''), 'utf8')).toBe(
+      renderNote({ ...seed, id }),
+    )
+
+    // Removing a non-existent id after a real highlight exists is still a no-op.
+    expect(removeHighlight(vault, id, 'hl-99')).toEqual(first)
+    expect(readdirSync(backupDir)).toHaveLength(1)
+    expect((await readFile(file)).equals(afterFirst)).toBe(true)
+  })
+
+  it('backs up the previous note before removing a highlight and returns the latest entries', async () => {
+    const id = '2024-remove'
+    const dir = path.join(vaultPaths(vault).papersDir, id)
+    await mkdir(dir, { recursive: true })
+    const file = path.join(dir, `${id}.md`)
+    await writeFile(file, renderNote({ ...seed, id }), 'utf8')
+    addHighlight(vault, id, { quote: 'keep me', page: 1 })
+    addHighlight(vault, id, { quote: 'remove me', page: 2 })
+    const beforeRemove = await readFile(file)
+    const backupDir = path.join(vaultPaths(vault).cacheDir, 'backups', 'notes', id)
+    const backupsBefore = readdirSync(backupDir).length
+
+    const remaining = removeHighlight(vault, id, 'hl-01')
+    expect(remaining.map((entry) => entry.quote)).toEqual(['remove me'])
+    const backupsAfter = readdirSync(backupDir)
+    expect(backupsAfter).toHaveLength(backupsBefore + 1)
+    const latest = [...backupsAfter].sort(
+      (a, b) => Number.parseInt(b, 10) - Number.parseInt(a, 10),
+    )[0]
+    expect((await readFile(path.join(backupDir, latest ?? ''))).equals(beforeRemove)).toBe(true)
     expect(await readFile(file, 'utf8')).not.toContain('^hl-01')
   })
 })

@@ -146,17 +146,12 @@ function sameEntry(entry: HighlightEntry, input: AddHighlightInput): boolean {
   return entry.start === input.start && entry.end === input.end
 }
 
-/** Add one highlight to note content; idempotent for the identical selection. */
-export function addHighlightToContent(
-  content: string,
+function buildHighlightEntry(
+  entries: readonly HighlightEntry[],
   input: AddHighlightInput,
-): { content: string; entry: HighlightEntry; created: boolean } {
-  const quote = input.quote.replace(/\s+/g, ' ').trim()
-  if (quote.length === 0) throw new Error('高亮原文为空')
-  const entries = parseHighlights(content)
-  const existing = entries.find((entry) => sameEntry(entry, input))
-  if (existing !== undefined) return { content, entry: existing, created: false }
-  const entry: HighlightEntry = {
+  quote: string,
+): HighlightEntry {
+  return {
     id: nextHighlightId(entries),
     quote,
     page: input.page,
@@ -171,6 +166,19 @@ export function addHighlightToContent(
       : { zhBlockId: input.zhBlockId }),
     ...(input.note === undefined ? {} : { note: input.note }),
   }
+}
+
+/** Add one highlight to note content; idempotent for the identical selection. */
+export function addHighlightToContent(
+  content: string,
+  input: AddHighlightInput,
+): { content: string; entry: HighlightEntry; created: boolean } {
+  const quote = input.quote.replace(/\s+/g, ' ').trim()
+  if (quote.length === 0) throw new Error('高亮原文为空')
+  const entries = parseHighlights(content)
+  const existing = entries.find((entry) => sameEntry(entry, input))
+  if (existing !== undefined) return { content, entry: existing, created: false }
+  const entry = buildHighlightEntry(entries, input, quote)
   const next = [...entries, entry]
   return {
     content: replaceSection(content, SECTION_HIGHLIGHTS, renderHighlights(next)),
@@ -205,29 +213,17 @@ export function addHighlight(
   input: AddHighlightInput,
 ): HighlightEntry[] {
   const file = noteFilePath(vaultRoot, id)
-  const current = parseHighlights(readFileSync(file, 'utf8'))
   const quote = input.quote.replace(/\s+/g, ' ').trim()
   if (quote.length === 0) throw new Error('高亮原文为空')
-  const existing = current.find((entry) => sameEntry(entry, input))
-  if (existing !== undefined) return current
-  const entry: HighlightEntry = {
-    id: nextHighlightId(current),
-    quote,
-    page: input.page,
-    ...(input.start === undefined || input.end === undefined
-      ? {}
-      : { start: input.start, end: input.end }),
-    ...(input.zhQuote === undefined || input.zhQuote.trim() === ''
-      ? {}
-      : { zhQuote: input.zhQuote.trim().slice(0, 500) }),
-    ...(input.zhBlockId === undefined || input.zhBlockId === ''
-      ? {}
-      : { zhBlockId: input.zhBlockId }),
-    ...(input.note === undefined ? {} : { note: input.note }),
-  }
-  const next = [...current, entry]
-  updateNoteFile(file, { highlights: renderHighlights(next) })
-  return next
+  // Compute the new list INSIDE updateNoteFile's read-modify-write loop so the
+  // merge always uses the freshest content on disk (never a stale pre-read).
+  const content = updateNoteFile(file, (currentContent) => {
+    const current = parseHighlights(currentContent)
+    if (current.some((entry) => sameEntry(entry, input))) return null
+    const entry = buildHighlightEntry(current, input, quote)
+    return { highlights: renderHighlights([...current, entry]) }
+  })
+  return parseHighlights(content)
 }
 
 export function removeHighlight(
@@ -236,10 +232,11 @@ export function removeHighlight(
   highlightId: string,
 ): HighlightEntry[] {
   const file = noteFilePath(vaultRoot, id)
-  const current = parseHighlights(readFileSync(file, 'utf8'))
-  const next = current.filter((entry) => entry.id !== highlightId)
-  if (next.length !== current.length) {
-    updateNoteFile(file, { highlights: renderHighlights(next) })
-  }
-  return next
+  const content = updateNoteFile(file, (currentContent) => {
+    const current = parseHighlights(currentContent)
+    const next = current.filter((entry) => entry.id !== highlightId)
+    if (next.length === current.length) return null
+    return { highlights: renderHighlights(next) }
+  })
+  return parseHighlights(content)
 }

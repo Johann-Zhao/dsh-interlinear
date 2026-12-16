@@ -13,7 +13,7 @@ import type {
   LibraryQuery,
   LibrarySort,
 } from '../../shared/vault.js'
-import { ensureVaultLayout, pdfFilePath, vaultPaths } from './config.js'
+import { ensureVaultLayout, isSafePaperId, pdfFilePath, vaultPaths } from './config.js'
 import { parseHighlights } from './highlight.js'
 import { parseNote } from './note.js'
 
@@ -67,7 +67,7 @@ export function collectLibraryItems(vaultRoot: string): LibraryItem[] {
     const fm = parsed.frontmatter
     const id = asString(fm['id'])
     const title = asString(fm['title'])
-    if (id === undefined || title === undefined) continue
+    if (id === undefined || title === undefined || !isSafePaperId(id)) continue
     const pdf = pdfFilePath(vaultRoot, id)
     let fileSize: number | undefined
     try {

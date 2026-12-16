@@ -3,7 +3,7 @@
  * Obsidian vault (`Research/Papers/<id>/<id>.pdf`), so migrated notes are
  * readable without the legacy library. Parse results are cached per paper.
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { ParsedPage, ParsedPaper } from '../../shared/documents.js'
@@ -59,17 +59,50 @@ function readVaultPaper(vaultRoot: string, id: string): VaultPaperInfo | undefin
   }
 }
 
-/** Resolve the PDF path for a vault paper (frontmatter pdf_path or the convention). */
+/** True when `candidate` is strictly below `root` (path.relative based). */
+function isWithinRoot(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate)
+  return (
+    relative.length > 0 &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  )
+}
+
+/**
+ * Resolve the PDF path for a vault paper (frontmatter pdf_path or the convention).
+ * `pdf_path` is user-editable, so it is untrusted: absolute or relative values
+ * must resolve inside `<vault>/Research/`, and symlinks must not escape it
+ * (checked with realpath). Anything invalid/outside is ignored and we fall
+ * back to the conventional `<vault>/Research/Papers/<id>/<id>.pdf`.
+ */
 function resolveVaultPdf(vaultRoot: string, id: string): string {
+  // Validates the id even when the note below is unreadable.
+  const fallback = pdfFilePath(vaultRoot, id)
   const file = noteFilePath(vaultRoot, id)
-  const parsed = parseNote(readFileSync(file, 'utf8'))
-  const relative =
-    typeof parsed.frontmatter['pdf_path'] === 'string' ? parsed.frontmatter['pdf_path'] : ''
-  if (relative.length > 0) {
-    const absolute = path.isAbsolute(relative) ? relative : path.resolve(vaultRoot, relative)
-    if (existsSync(absolute)) return absolute
+  let stored = ''
+  try {
+    const parsed = parseNote(readFileSync(file, 'utf8'))
+    stored =
+      typeof parsed.frontmatter['pdf_path'] === 'string' ? parsed.frontmatter['pdf_path'] : ''
+  } catch {
+    return fallback
   }
-  return pdfFilePath(vaultRoot, id)
+  if (stored.length === 0 || stored.includes('\0')) return fallback
+  const researchRoot = path.resolve(vaultPaths(vaultRoot).researchRoot)
+  const absolute = path.isAbsolute(stored) ? path.resolve(stored) : path.resolve(vaultRoot, stored)
+  if (!isWithinRoot(researchRoot, absolute)) return fallback
+  try {
+    const realResearchRoot = realpathSync(researchRoot)
+    const realCandidate = realpathSync(absolute)
+    if (!isWithinRoot(realResearchRoot, realCandidate)) return fallback
+    if (!statSync(realCandidate).isFile()) return fallback
+    return realCandidate
+  } catch {
+    // Missing target (or a broken link): use the conventional vault PDF path.
+    return fallback
+  }
 }
 
 export function createVaultReader(vaultRoot: string): VaultReader {
@@ -112,8 +145,21 @@ export function createVaultReader(vaultRoot: string): VaultReader {
   }
 
   return {
-    has: (id) => existsSync(noteFilePath(vaultRoot, id)),
-    info: (id) => readVaultPaper(vaultRoot, id),
+    has: (id) => {
+      try {
+        return existsSync(noteFilePath(vaultRoot, id))
+      } catch {
+        // Invalid ids are simply "not in the vault" for read-only probes.
+        return false
+      }
+    },
+    info: (id) => {
+      try {
+        return readVaultPaper(vaultRoot, id)
+      } catch {
+        return undefined
+      }
+    },
 
     async open(id) {
       const info = readVaultPaper(vaultRoot, id)
