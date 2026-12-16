@@ -4,7 +4,7 @@ DeepSeek Harness 插件（DSH Host + Client）：**导入论文 → 连续滚动
 
 > **当前状态（2026-12-16，v0.1.0 开发版）**：导入、三栏论文库、连续滚动阅读、整页中文对照/中文单页、离线词典与划词翻译、高亮（含中英锚点）、右侧流式问 AI、引用核验、结构化摘要、Obsidian vault 归档已落地并可用。本轮修通了流式问答的选区/历史透传，扩大了上下文预算并让覆盖范围透明，加入以 `QuoteBinder` 为底的引用核验、摘要证据核验、坏 YAML 拒写/自动备份/原子发布等数据安全加固，并重写了本 README 与使用手册。
 >
-> **测试基线（2026-12-16 收口）**：Vitest **44 个测试文件通过 / 1 个跳过，462 通过 / 2 跳过**；`npm run check`（tsc + biome lint + vitest）全通过；`npm run build` 通过（`lib/index.js` 225.8 KB、`lib/client.js` 611.1 KB、`lib/client.pdf.js` 2795.5 KB）。本轮证据以离线单测/类型检查/lint/构建为主；**真实 DeepSeek 模型的黄金集评测、E2E/CI 等尚未完成**，详见 [docs/16](docs/16-可信AI与数据安全改进.md)。
+> **测试基线（2026-12-16 收口）**：Vitest **45 个测试文件通过 / 1 个跳过，476 通过 / 2 跳过**；`npm run check`（tsc + biome lint + vitest）全通过；`npm run build` 通过（`lib/index.js` 225.8 KB、`lib/client.js` 622.0 KB、`lib/client.pdf.js` 2797.6 KB）。本轮证据以离线单测/类型检查/lint/构建为主；**真实 DeepSeek 模型的黄金集评测、E2E/CI 等尚未完成**，详见 [docs/16](docs/16-可信AI与数据安全改进.md)；快速滚动性能优化见 [docs/17](docs/17-连续滚动快速翻页性能优化.md)。
 >
 > **Obsidian vault 位置（已决策）**：自动探测 Obsidian 当前打开的库（读 `%APPDATA%/obsidian/obsidian.json`）；本机为 `<vault-path>`，可在设置/配置中改。插件只写 `<vault>/Research/` 命名空间，不碰你其他笔记；笔记与 PDF 副本是用户资产，删除插件不影响它们。
 
@@ -47,7 +47,7 @@ DeepSeek Harness 插件（DSH Host + Client）：**导入论文 → 连续滚动
 |---|---|---|
 | 论文库与导入 | ✅ | 三栏库、智能集合/标签/搜索/排序、详情与 Obsidian URI；拖拽、文件选择器多选（4MB 分块上传）、按路径、文件夹（不递归）；入库与发布串行化；重复不覆盖 note，但补缺 PDF/缺 note；vault 发布成功才报 `created` |
 | vault 数据层 | ✅ | 自动探测当前打开的库（本机 `<vault-path>`）；只写 `<vault>/Research/`；schema 2 frontmatter；`## 摘要` / `## 高亮` / `## AI 摘录` 区块；`## AI 摘录` 目前只保留模板区块（无问答一键写入 UI）；`npm run backup:vault` 整库手动备份；写前自动备份每篇最近 10 份（见下） |
-| 连续滚动阅读 | ✅ | 全部页纵向排列，可见页 ±1 懒渲染、离屏卸载；缩放 50%–300% + 适配；专注阅读全屏覆盖、吸顶标题栏、页脚翻页；当前页随滚动更新并防抖写 `last_page`，重开续读 |
+| 连续滚动阅读 | ✅ | 全部页纵向排列、离屏卸载；**单并发优先级渲染调度**：快速滚动只紧急画当前页/当前实际可见页并 Abort 旧页 RenderTask/TextLayer，停稳 120ms 才预取邻页；RPC 取页文本不占渲染槽；非翻译模式关闭 graphics 记录；单页 8M 像素上限；稳定页 ref 避免全量重绑；滚动条 mutation 合并 rAF；缩放 50%–300% + 适配；专注阅读吸顶、页脚翻页；当前页防抖写 `last_page`，重开续读（实现说明见 [docs/17](docs/17-连续滚动快速翻页性能优化.md)） |
 | 导航与搜索 | ✅ | 页码/缩略图侧栏（8 页一批渐进缩略图）；PDF 内置目录链接覆盖层跳页/外链；全文搜索跨页命中、逐处 `◀ n/N ▶` 跳转、当前命中橙色；右侧拖动滚动条；滚出顶栏后的「阅读工具」气泡含页码/中文对照/问 AI，可拖动并持久化位置 |
 | 整页中文对照 | ✅（可用，版式实验态） | 顶部「中文对照」：左原页右中文页；只翻当前停留约 500ms 的页，不预译/不整篇；页级缓存 `<vault>/Research/.research-desk/translations/<id>.json`（PDF mtime/parser/提示词/术语版本/页 hash 失效）；「中文单页」全宽；「包含参考文献」开关；「重新翻译本页」；公式/表格/作者区/图内标签/旋转页边保守保留英文；译文原位覆盖依赖文本层匹配与 fallback 几何，版式仍属实验态（详见 docs/14、docs/15） |
 | 划词翻译/离线词典 | ✅ | 1–3 词先查 ECDICT 离线词典（4 万词，MIT，构建时复制进 lib/resources），命中不调模型；整句/段落走模型并带术语一致性；译文可展开「完整译文」对话框（合并碎片、1.85 行高）；缓存按文本/上下文/提示词版本 |
@@ -98,6 +98,7 @@ DeepSeek Harness 插件（DSH Host + Client）：**导入论文 → 连续滚动
 | [`docs/14-连续滚动与按页对照翻译.md`](docs/14-连续滚动与按页对照翻译.md) | 连续滚动 + 按页实时中文对照、中英锚点、AI 停靠与自检入口的实现记录与缓存/token 口径 |
 | [`docs/15-中英对照原位排版与渐进翻译计划.md`](docs/15-中英对照原位排版与渐进翻译计划.md) | 截图驱动的原位排版计划、中文单页、中文论文式排版与未完成项 |
 | [`docs/16-可信AI与数据安全改进.md`](docs/16-可信AI与数据安全改进.md) | **2026-12-16 本轮收口**：优先级计划、每项架构/符号、验收与测试证据、已知限制与下一步 |
+| [`docs/17-连续滚动快速翻页性能优化.md`](docs/17-连续滚动快速翻页性能优化.md) | 快速滚动卡顿/白页的根因、渲染调度/取消/像素预算/React 提交优化、测试与手工验收项 |
 | [`docs/adr/`](docs/adr/) | 架构决策：0001 插件形态、0002 复用优先、0003 数据形态、0004 引用绑定器自研、0005 pdfjs-dist、0006 Host RPC 调试、0007 Obsidian 数据层、0008 全文预读、[0009 上下文预算与引用核验](docs/adr/0009-context-budget-and-evidence-verification.md)、[0010 vault 持久化安全](docs/adr/0010-vault-persistence-safety.md) |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更（2026-12-16 本轮在顶部 Unreleased） |
 
@@ -116,7 +117,7 @@ npm run build      # esbuild 构建 Host / Client / PDF chunk 到 packages/resea
 npm run backup:vault  # 把 <vault>/Research 整目录复制到 <dataRoot>/backups/research-<UTC时间戳>/
 ```
 
-- `npm run check` 在 2026-12-16 收口时全通过：**462 通过 / 2 跳过**（44 个测试文件通过、1 个跳过）；`npm run build` 通过。`docs/16 §4.2` 记录验收结果与按文件的新增/相关用例数。
+- `npm run check` 在 2026-12-16 收口时全通过：**476 通过 / 2 跳过**（45 个测试文件通过、1 个跳过）；`npm run build` 通过。`docs/16 §4.2` 记录上一轮可信 AI/安全验收，`docs/17 §3` 记录本轮快速滚动性能测试。
 - 离线单测不需要真实模型/网络；部分测试在缺少 PDF fixtures 时会自动跳过（`2 skipped`）。
 - `npm run backup:vault` 无第三方依赖，只复制不删除；可传显式 vault 路径：`node scripts/backup-vault.mjs "<vaultRoot>"`。默认 dataRoot 为 `%USERPROFILE%\Documents\ResearchDesk`（脚本可用 `RESEARCH_DESK_DATA_ROOT` 覆盖）；脚本优先读 `<dataRoot>/settings.json` 的 `vaultPath`，回退 `Documents/Obsidian Vault` 或本机已知库。目标已存在时会报错退出，不覆盖旧备份。
 

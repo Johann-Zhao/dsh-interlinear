@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### Changed（2026-12-16 晚 · 连续滚动快速翻页性能，`9a0d654`）
+- **单并发优先级渲染 + 取消旧页**：新增 `client/render-scheduler.ts`（`RenderScheduler<T>`、`shouldCancelActiveRender`）；`renderPageNow` 返回 `painted/cancelled/failed/skipped`。快速滚动每 rAF tick 只紧急请求当前页（priority 0）与当前实际可见页（1），停稳 120ms 才预取邻页（2）；离开可见窗口的旧页任务通过 `AbortSignal` 取消 pdf.js `RenderTask`/`TextLayer`，邻页紧急渲染仍在窗口内则允许完成避免边界抖动饥饿。
+- **页文本 RPC 移出渲染槽**：`loadPageData` 按页 in-flight 去重、`neededPagesRef` 守卫过期结果；搜索/引用跳转 await 后验证实际 painted，取消/失败给出重试提示，不再对空 overlay 假装高亮成功。
+- **降低每页渲染成本**：`pdf/renderPage` 仅在翻译模式传 `collectGraphics`（`recordOperations/recordImages/operationsFilter`），普通阅读关闭；新增 `canvasRenderRatio`，DPR 上限 3 且单页最多 8,000,000 像素（极端缩放 0.5x 下限）；取消半成品释放 staging/main canvas backing store。PDF 链接注解改为 `onLinks` 异步补齐，不阻塞 canvas/TextLayer 完成；取消时清理半成品 overlay。
+- **减少 React/布局抖动**：页面 wrapper/canvas/overlay/translated 的 ref 回调按页缓存稳定，不再每次 commit 全量解绑重绑；`updateVisiblePages` 合并 IO 到 scroll rAF，驱逐保护实际可见页、最多保留 5 页；`ReaderScrollRail` 的 scroll/ResizeObserver/MutationObserver 合并到单 rAF `paint`；当前页占位显示「正在载入…」。
+- **测试与文档**：新增 `tests/unit/render-scheduler.test.ts` 11 条、`reader-layout` 新增 canvas ratio 3 条；`npm run check` **45 files passed / 1 skipped，476 tests passed / 2 skipped**；`npm run build` 通过（`lib/client.js` 622.0 KB、`lib/client.pdf.js` 2797.6 KB）；新增 `docs/17-连续滚动快速翻页性能优化.md`。真实 79 页论文高频滚动的自动化帧时间采样仍为待手工验收项（见 docs/17 §3）。
+
 ### Added（2026-12-16 · 可信引用、上下文透明与结构化摘要，`b4b8453`、`2f181e3`）
 - **问 AI 上下文预算扩大并透明**：`CONTEXT_CHAR_BUDGET = 600_000`、`CONTEXT_TOKEN_BUDGET = 180_000`；`estimateTokens` 按 CJK≈1 token/字符、其余≈4 字符/token 估算；`buildContextSelection` 按整页顺序装入、任一预算放不下即停止（不发半页），返回 `ContextCoverage`（totalPages/includedPages/omittedPages/sentChars/totalChars/estimatedTokens/truncated）并在 prompt 末尾列出未附页提示。79 页约 324k 字符英文论文可整篇进入一次问答。`context.prepare` 的 `ContextSummary.coverage` 与 `ChatAnswer.context` 让 UI 区分「已读入全文」与「可随问题附上 …/省略 … 页」「附上 x/y 页（受限）」；回答完成状态显示实际附上页数与已/未核验计数。
 - **回答引用经 `QuoteBinder` 原文核验**：`CHAT_SYSTEM_PROMPT` 要求每条事实性结论后写 `[p.N]「原文逐字短引文」`（逐字连续、不改写/不概括/不拼接/不加省略号；原文没说须答「论文中没有提到」）；`verifyQuoteInPages` 用 exact → normalized → substring 三级匹配（最小 4 个归一化字符、含省略号拒绝、substring 须覆盖 ≥80%、大小写重试、跨页定位并保留 `claimedPage/pageMismatch`），覆盖真实页面文本。`finalizeChatAnswer` 返回 `EvidenceCitation[]`（verified/tier/quote/matchedText/claim/reason/claimedPage），正文中已核验标记改写为 `[p.真实页]`，未核验清成 `[未核验]` 并移除伪造引文；旧式无引文 `[p.N]` 一律未核验。
