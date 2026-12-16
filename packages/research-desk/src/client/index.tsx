@@ -20,6 +20,7 @@ import type {
   ChatAnswer,
   ChatJobStatus,
   ContextSummary,
+  EvidenceCitation,
   HighlightEntry,
   LibraryCollection,
   LibraryCounts,
@@ -30,6 +31,17 @@ import type {
   StoredSummary,
   VaultInfo,
 } from '../shared/vault.js'
+import {
+  buildCitationView,
+  citationSearchQueries,
+  collapseWhitespace,
+  flattenSearchHits,
+  formatAnswerStatus,
+  formatCitationCounts,
+  formatContextSummaryStatus,
+  formatGeneratedSummaryStatus,
+  pickCitationMatch,
+} from './chat-evidence.js'
 import { findMatchingHighlight } from './highlight-match.js'
 import { LibraryView } from './library-view.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
@@ -492,9 +504,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     Array<{
       role: 'user' | 'assistant'
       content: string
-      citations?: Array<{ page: number; label: string }>
+      citations?: EvidenceCitation[]
     }>
   >([])
+  /** Latest citation jump only: an older in-flight jump must not repaint. */
+  const citationJumpRef = React.useRef(0)
   const [globalError, setGlobalError] = React.useState('')
   const [debugLog, setDebugLog] = React.useState<string[]>([])
   const [selfTestRunning, setSelfTestRunning] = React.useState(false)
@@ -1071,8 +1085,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       if (stored !== undefined) {
         setSummary(stored)
         setSummaryEditing(false)
-        setSummaryStatus(`摘要已生成并写入笔记（${stored.markdown.length} 字符）`)
-        pushDebug('summary.generate ok')
+        setSummaryStatus(formatGeneratedSummaryStatus(stored))
+        pushDebug(
+          stored.notice === undefined
+            ? 'summary.generate ok'
+            : `summary.generate ok：${stored.notice}`,
+        )
       }
     } catch (error) {
       const message = `生成摘要失败：${error instanceof Error ? error.message : String(error)}`
@@ -1149,10 +1167,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         const summary = await rpc<ContextSummary>('context.prepare', { id: paperId })
         if (summary !== undefined) {
           setContextSummary(summary)
-          setChatStatus(
-            `已读入全文 ${summary.pageCount} 页 · ${Math.round(summary.chars / 1000)}k 字符 · 缓存${summary.cached ? '命中' : '新建'}`,
+          setChatStatus(formatContextSummaryStatus(summary))
+          pushDebug(
+            summary.coverage === undefined
+              ? `context.prepare ok：${summary.pageCount} 页`
+              : `context.prepare ok：${summary.pageCount} 页，附上 ${summary.coverage.includedPages.length} 页${summary.coverage.truncated ? '（受限）' : ''}`,
           )
-          pushDebug(`context.prepare ok：${summary.pageCount} 页`)
         }
       } catch (error) {
         const message = `预读失败：${error instanceof Error ? error.message : String(error)}`
@@ -1823,6 +1843,73 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [renderPageNow, scrollToPage, searchQuery],
   )
 
+  /**
+   * Jump to a verified citation and highlight its quote through the existing
+   * search-match painter. The page is scrolled/rendered first even when the
+   * highlight cannot be located; search or paint failures only degrade to
+   * "jumped without highlight" plus a chat status hint. Unverified citations
+   * never reach this path.
+   */
+  const jumpToCitation = React.useCallback(
+    async (citation: EvidenceCitation): Promise<void> => {
+      if (opened === undefined || citation.verified !== true) return
+      const paperId = opened.record.id
+      const page = citation.page
+      if (!Number.isInteger(page) || page < 1 || page > opened.pageCount) {
+        setChatStatus(`无法跳转：第 ${String(page)} 页不在本文范围内`)
+        return
+      }
+      const ticket = citationJumpRef.current + 1
+      citationJumpRef.current = ticket
+      const queries = citationSearchQueries(citation)
+      scrollToPage(page)
+      await renderPageNow(page)
+      if (ticket !== citationJumpRef.current || activePaperRef.current !== paperId) return
+      const overlay = pageOverlayRefs.current.get(page)
+      const chunk = chunkRef.current
+      if (overlay === undefined || chunk?.paintSearchMatch === undefined) {
+        setChatStatus(`已跳到第 ${page} 页，但当前无法在该页高亮原文`)
+        return
+      }
+      if (queries.length === 0) {
+        setChatStatus(`已跳到第 ${page} 页（该引用未附带可定位的原文短句）`)
+        return
+      }
+      for (const query of queries) {
+        let hits: SearchHit[] | undefined
+        try {
+          hits = await rpc<SearchHit[]>('paper.search', { id: paperId, query })
+        } catch (error) {
+          pushDebug(
+            `citation.search 失败：${error instanceof Error ? error.message : String(error)}`,
+          )
+          continue
+        }
+        if (ticket !== citationJumpRef.current || activePaperRef.current !== paperId) return
+        const match = pickCitationMatch(hits, page)
+        if (match === undefined) continue
+        // Paint immediately: React state updates are async and renderPageNow's
+        // closure still holds the previous search query. The state below makes
+        // later repaints (highlight edits, zoom, re-render) replay this same
+        // orange search highlight.
+        const painted = chunk.paintSearchMatch(overlay, query, match.ordinal)
+        if (painted <= 0) {
+          pushDebug(`citation.paint 0：page=${page} ordinal=${match.ordinal}`)
+          continue
+        }
+        setSearchQuery(query)
+        setSearchMatches(flattenSearchHits(hits ?? []))
+        setSearchIndex(match.index)
+        setSearchStatus(`引文定位 · 第 ${page} 页 · 已高亮原文`)
+        setChatStatus(`已跳到第 ${page} 页并高亮引文：${match.snippet.slice(0, 60)}`)
+        return
+      }
+      if (ticket !== citationJumpRef.current) return
+      setChatStatus(`已跳到第 ${page} 页，但未能在该页定位到引文原文，未高亮`)
+    },
+    [opened, pushDebug, renderPageNow, rpc, scrollToPage],
+  )
+
   const runSearch = React.useCallback(async () => {
     if (opened === undefined) return
     const query = searchQuery.trim()
@@ -2150,9 +2237,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           setChatStatus(status.error)
         } else if (status.answer !== undefined) {
           updateAssistant({ content: status.answer.answer, citations: status.answer.citations })
-          setChatStatus(
-            `回答完成 · 引用 ${status.answer.citations.length} 处 · 上下文 ${status.answer.contextChars} 字符`,
-          )
+          setChatStatus(formatAnswerStatus(status.answer))
           pushDebug(`chat.stream ok：${status.answer.citations.length} cites`)
         }
         break
@@ -3281,6 +3366,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 summaryStatus.length > 0
                   ? h('div', { style: { marginTop: 4, color: colors.muted } }, summaryStatus)
                   : null,
+                summary.notice !== undefined &&
+                  collapseWhitespace(summary.notice).length > 0 &&
+                  !summaryStatus.includes(collapseWhitespace(summary.notice))
+                  ? h(
+                      'div',
+                      { style: { marginTop: 4, color: colors.muted } },
+                      collapseWhitespace(summary.notice),
+                    )
+                  : null,
               )
             : null,
           toolsOpen && noteMeta !== undefined
@@ -4349,6 +4443,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               : null,
             ...chatMessages.map((message, index) => {
               const isAssistant = message.role === 'assistant'
+              const citations = message.citations ?? []
+              // Streaming placeholder (content === '') and error replies show no evidence area.
+              const showEvidence =
+                isAssistant && message.content.trim().length > 0 && citations.length > 0
+              const citationViews = showEvidence
+                ? citations.map((citation) => buildCitationView(citation))
+                : []
               return h(
                 'div',
                 {
@@ -4370,33 +4471,143 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, message.content),
                     )
                   : message.content,
-                message.citations !== undefined && message.citations.length > 0
+                showEvidence
                   ? h(
                       'div',
-                      { style: { marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap' } },
-                      ...message.citations.map((citation) =>
-                        h(
-                          'button',
-                          {
-                            key: citation.page,
-                            type: 'button',
-                            onClick: () => {
-                              scrollToPage(citation.page, true)
+                      {
+                        'data-rd-citations': '1',
+                        style: {
+                          marginTop: 8,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'flex-start',
+                          gap: 6,
+                          maxWidth: '100%',
+                        },
+                      },
+                      h(
+                        'div',
+                        { style: { fontSize: 11, color: colors.muted } },
+                        formatCitationCounts(citations),
+                      ),
+                      ...citationViews.map((view, citationIndex) => {
+                        const citation = view.citation
+                        const key = `${citation.id ?? 'cite'}-${citationIndex}`
+                        if (view.kind === 'verified') {
+                          return h(
+                            'button',
+                            {
+                              key,
+                              type: 'button',
+                              onClick: () => {
+                                void jumpToCitation(citation)
+                              },
+                              title: view.highlightable
+                                ? `跳到第 ${view.page} 页并高亮原文`
+                                : `跳到第 ${view.page} 页`,
+                              style: {
+                                display: 'flex',
+                                flexDirection: 'column',
+                                alignItems: 'flex-start',
+                                gap: 2,
+                                maxWidth: '100%',
+                                boxSizing: 'border-box',
+                                textAlign: 'left',
+                                whiteSpace: 'normal',
+                                wordBreak: 'break-word',
+                                padding: '4px 9px',
+                                borderRadius: 6,
+                                border: '1px solid rgba(26,127,55,0.35)',
+                                background: 'rgba(26,127,55,0.07)',
+                                color: '#1a7f37',
+                                cursor: 'pointer',
+                                fontSize: 11,
+                                fontFamily: 'inherit',
+                                lineHeight: 1.6,
+                              },
                             },
-                            title: '跳到该页',
+                            h('span', { style: { fontWeight: 600 } }, view.badgeText),
+                            view.relocatedNote === undefined
+                              ? null
+                              : h(
+                                  'span',
+                                  { style: { color: '#1a7f37', fontWeight: 400 } },
+                                  `模型标注为第 ${citation.claimedPage} 页，${view.relocatedNote}`,
+                                ),
+                            view.evidenceText.length === 0
+                              ? null
+                              : h(
+                                  'span',
+                                  { style: { color: colors.fg, fontWeight: 400 } },
+                                  `原文：“${view.evidenceText}”`,
+                                ),
+                          )
+                        }
+                        const claimedPage = view.page
+                        const pageLabel = view.pageLabel
+                        return h(
+                          'div',
+                          {
+                            key,
                             style: {
-                              padding: '1px 8px',
-                              borderRadius: 5,
-                              border: `1px solid ${colors.border}`,
-                              background: 'transparent',
-                              color: colors.accent,
-                              cursor: 'pointer',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'flex-start',
+                              gap: 2,
+                              maxWidth: '100%',
+                              boxSizing: 'border-box',
+                              whiteSpace: 'normal',
+                              wordBreak: 'break-word',
+                              padding: '4px 9px',
+                              borderRadius: 6,
+                              border: '1px solid rgba(180,83,9,0.40)',
+                              background: 'rgba(180,83,9,0.07)',
+                              color: '#9a4a00',
                               fontSize: 11,
+                              lineHeight: 1.6,
                             },
                           },
-                          citation.label,
-                        ),
-                      ),
+                          h('span', { style: { fontWeight: 600 } }, view.badgeText),
+                          h('span', null, view.reasonText),
+                          view.quoteText === undefined
+                            ? null
+                            : h(
+                                'span',
+                                { style: { color: colors.muted, fontWeight: 400 } },
+                                `模型声称的原文：“${view.quoteText}”`,
+                              ),
+                          claimedPage === undefined || pageLabel === undefined
+                            ? null
+                            : h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  title: '仅按模型标注跳转，该引文未在原文核验',
+                                  onClick: () => {
+                                    if (opened === undefined || claimedPage === undefined) return
+                                    if (claimedPage > opened.pageCount) {
+                                      setChatStatus(
+                                        `所标第 ${claimedPage} 页超出本文范围（共 ${opened.pageCount} 页）`,
+                                      )
+                                      return
+                                    }
+                                    scrollToPage(claimedPage, true)
+                                  },
+                                  style: {
+                                    border: 'none',
+                                    background: 'transparent',
+                                    padding: 0,
+                                    color: '#9a4a00',
+                                    textDecoration: 'underline',
+                                    cursor: 'pointer',
+                                    fontSize: 11,
+                                    fontFamily: 'inherit',
+                                  },
+                                },
+                                pageLabel,
+                              ),
+                        )
+                      }),
                     )
                   : null,
               )
