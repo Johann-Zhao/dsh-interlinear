@@ -5,6 +5,39 @@
 
 ## [Unreleased]
 
+### Added（2026-12-16 · 可信引用、上下文透明与结构化摘要，`b4b8453`、`2f181e3`）
+- **问 AI 上下文预算扩大并透明**：`CONTEXT_CHAR_BUDGET = 600_000`、`CONTEXT_TOKEN_BUDGET = 180_000`；`estimateTokens` 按 CJK≈1 token/字符、其余≈4 字符/token 估算；`buildContextSelection` 按整页顺序装入、任一预算放不下即停止（不发半页），返回 `ContextCoverage`（totalPages/includedPages/omittedPages/sentChars/totalChars/estimatedTokens/truncated）并在 prompt 末尾列出未附页提示。79 页约 324k 字符英文论文可整篇进入一次问答。`context.prepare` 的 `ContextSummary.coverage` 与 `ChatAnswer.context` 让 UI 区分「已读入全文」与「可随问题附上 …/省略 … 页」「附上 x/y 页（受限）」；回答完成状态显示实际附上页数与已/未核验计数。
+- **回答引用经 `QuoteBinder` 原文核验**：`CHAT_SYSTEM_PROMPT` 要求每条事实性结论后写 `[p.N]「原文逐字短引文」`（逐字连续、不改写/不概括/不拼接/不加省略号；原文没说须答「论文中没有提到」）；`verifyQuoteInPages` 用 exact → normalized → substring 三级匹配（最小 4 个归一化字符、含省略号拒绝、substring 须覆盖 ≥80%、大小写重试、跨页定位并保留 `claimedPage/pageMismatch`），覆盖真实页面文本。`finalizeChatAnswer` 返回 `EvidenceCitation[]`（verified/tier/quote/matchedText/claim/reason/claimedPage），正文中已核验标记改写为 `[p.真实页]`，未核验清成 `[未核验]` 并移除伪造引文；旧式无引文 `[p.N]` 一律未核验。
+- **结构化摘要带逐字段证据 + 长文 map-reduce**：六字段改为 `{text, evidence:[{quote,page}]}`；`renderStructuredSummaryFields` 先清除模型自写页码，仅给已核验 evidence 追加去重的 `[p.真实页]`；有实质结论但无 evidence 标注 `（未附原文引文）`，未通过核验标注 `（有 N 条引文未在原文核验）`；旧版扁平字符串兼容但标 `legacy` 且不冒充核验。摘要不再 `slice(0, 120k)`：整篇 prompt 超预算时按连续整页分块 map → 一次 reduce（超大单页按字符续切并标「续」、不丢页），最终 evidence 对全篇真实页复核；`generateSummary` 返回 `notice`（如「全文 N 页单次归纳；引文核验 X/Y 条通过」「全文 N 页分 K 段归纳，覆盖第 1–N 页；引文核验 X/Y 条通过」，含缺失字段/空块/legacy 说明），Host 随 `summary.generate` 返回、UI 展示，不持久化进笔记。
+- **AI 侧栏核验卡片与提示**：`client/chat-evidence.ts` 纯展示模型 + `client/index.tsx`；已核验显示绿色卡片「✓ 已核验 · 第 N 页」+ 原文短引文（错页时注「模型标注为第 M 页，原文实际在第 N 页」），点击跳真实页并高亮原文（搜索查询优先 `matchedText`、上限 120 字符）；未核验显示橙色卡片「⚠ 未在原文核验」+ 原因 + 模型声称引文预览，不呈现为正常引用、不触发原文高亮，仅可「查看所标第 N 页」纯跳页；证据栏头显示「已核验 X 条 · 未核验 Y 条」；摘要卡片/状态行展示 `notice`。
+- **测试与离线 golden**：新增 `tests/golden/citation-golden.test.ts`（30 条 `it.each` 离线引用 golden + 1 条「≥24 条不重复」守卫 + 3 条「论文中没有提到/禁止编造/未附页」prompt 契约 = 34 条）、`tests/unit/chat-pipeline.test.ts`（2 条真实 RPC→gateway→prompt→fake LLM→核验回答/两轮记忆）、`tests/unit/chat-evidence.test.ts`（38 条）；更新 `vault-context.test.ts`（22 条）、`vault-summary.test.ts`（16 条）、`rpc.test.ts`（19 条）等。
+
+### Changed（2026-12-16 · 流式问答真实链路与模型配置，`b4b8453`）
+- `host/rpc.ts: parseChatQuestion` 统一解析并透传 `question/quoteText/quotePage/history`：`chat.start` 不再只转发 `question`，选中文本（上限 12,000 字符）与最近 6 条历史（prompt 内每条最多 4,000 字符）真正进入 `buildChatPrompt`；空的可选字段不丢合法历史；`chat.ask` 共用同一解析。`chat.start`/`chat.ask` 使用 `requirePaperId` + 全局 id 白名单校验。
+- `host/index.ts: createGateway` 导出；LLM 从 `apply` 时一次性获取改为懒解析 `ctx.get('llm')`（晚就绪也可用），`startChat`/`askPaper`/`generateSummary` 使用 `config.model`（默认 `deepseek-flash`，变化时重建适配器），不再写死模型。
+- `host/vault/context.ts`：`summarizeContext` 附 `coverage`；`prepareContext` 合并同一论文并发预读（in-flight），缓存键纳入 `parserVersion/title/authors/pdfMtimeMs`，缓存临时文件 + rename 原子写。
+
+### Fixed（2026-12-16 · 高亮取消误删与近似中文锚点，`4a37c1c`）
+- `client/highlight-match.ts`：取消高亮阈值明确为 `HIGHLIGHT_TOGGLE_THRESHOLD = 0.9`；两边有字符区间时完全以区间为准，分数为双向覆盖率 `min(overlap/|highlight|, overlap/|selection|)`，只有双向覆盖 ≥0.9（或同一选区）才显示/执行「取消高亮」；有 offset 时不再按文本猜、非法 offset 不回退文本。无 offset 的旧高亮/中文选区走规范化等价或词多重集 Jaccard，并拒绝真子集/超集。**在已高亮句内选单词/短语/子串/部分重叠现在是新增一条独立高亮，不删除原高亮**；不同页/另一处重复句不匹配。`tests/unit/highlight-match.test.ts` 与 `translation-selection.test.ts` 合计 53 条。
+- `client/translation-selection.ts`：`mapSourceQuoteToChinese` 不再用字符比例猜测并持久化 `zhQuote`，只在英/中句数相同且英文选区是一个或多个完整英文句（空白规范化后）时按相同句索引取中文句；句数不等/非完整句/不匹配返回 `undefined`，只保存英文高亮与其 offsets。中文选区仍保存用户实际选中的 `zhQuote/zhBlockId`，供中文页精确高亮；中文→英文 source quote 的句索引启发式映射仍非严格语义对齐（真正句级 source span 留待下一步）。
+- `host/vault/highlight.ts`：`addHighlight`/`removeHighlight` 的列表计算移入 `updateNoteFile` 函数 patch，回调内基于最新磁盘内容重新解析/判重/渲染，避免陈旧列表覆盖并发新增或手改；幂等 add/无变化 remove 返回 `null` 不写不备份；删除旧条目前自动备份并返回最新列表。
+
+### Security（2026-12-16 · Vault 数据安全、原子发布与路径边界，`9531f12`、`a38dfc4`）
+- **坏/缺失 YAML 拒写**：`host/vault/note.ts: parseNote` 区分健康 / `missingFrontmatter` / `invalidFrontmatter`（YAML 损坏、未闭合、非对象映射）；`applyNotePatch` 对不健康笔记在任何写入前抛 `ERR_NOTE_CORRUPT`，原文件逐字节不动、不建备份/临时文件；只读扫描/读取仍容忍坏笔记。新增 `ERR_VAULT_PUBLISH`、`ERR_NOTE_CORRUPT` 错误码与中文提示（`shared/errors.ts`）。
+- **写前自动备份**：每次实际覆盖已有笔记前把旧字节保存到 `<vault>/Research/.research-desk/backups/notes/<id>/<时间戳>-<随机hex>.md`（非契约路径用同级 `.research-desk/backups/notes/<id>/`），每篇仅保留最近 `NOTE_BACKUP_RETENTION = 10` 份；备份失败则该次保存失败且原笔记不变；新建文件不备份，幂等/无变化保存不写不备份。
+- **原子写与并发保护**：`writeNoteAtomic` 临时文件 + `renameSync`（Windows `EPERM/EACCES/EBUSY` 短暂锁重试 5 次、失败清临时文件），支持 `expectedContent` CAS；`updateNoteFile` 最多 5 轮重新读最新内容/重算函数 patch/写前复核，持续被外部修改抛结构化 `ERR_INTERNAL`、不覆盖别人的修改；无变化直接返回。
+- **发布原子且有明确失败语义**：`host/vault/publish.ts` 要求真实存在的绝对源 PDF，否则抛 `ERR_FILE_MISSING` 且不写 note/PDF 半成品；PDF 目标目录临时文件 + rename 原子复制（同大小跳过、不同大小替换、失败清临时）；已有 note 永不覆盖但补缺失/不同大小 PDF（返回 `created:false` 与「笔记已存在，已补齐 PDF/跳过」）；新笔记原子写，若 PDF 已落盘而 note 写失败则重试自愈；I/O 错误包装 `ERR_VAULT_PUBLISH`；`ensureVaultPdf` 同样原子、要求绝对存在候选并校验 id。
+- **import 成功口径与自愈**：`host/index.ts: ingestAndPublish` 通过 `importChain` 串行化导入；仅 vault 发布成功后报 `created`，发布失败 `diag` + 抛 `ERR_VAULT_PUBLISH`（不再静默成功）；duplicate 仍尝试补发布，补写缺失 note 成功按 `status:'created'` 返回；`uploadFinish` 清理临时上传文件；`importFolder` 单文件失败记 error 不中断其他文件。`tests/unit/import-recovery.test.ts`（1 条）覆盖「发布失败报错非 created → 重试同一 PDF 补发布 → 重复导入不覆盖」全链路。
+- **路径边界**：`host/rpc.ts` 对字符串 `id` 全局白名单校验（`SAFE_PAPER_ID` 仅 ASCII 字母数字开头、后续字母数字 `_` `-`、≤160，`requirePaperId`）先于 gateway 拒绝路径形态；`host/vault/config.ts: isSafePaperId/assertSafePaperId/noteFilePath/pdfFilePath` 拒绝 `..`、分隔符、盘符、空白等；`host/vault/reader.ts: resolveVaultPdf` 把 `pdf_path` 限定在 `Research/` 严格子路径（相对/绝对均验证，realpath 再验防符号链接逃逸，必须普通文件，否则忽略回退约定 `<vault>/Research/Papers/<id>/<id>.pdf`），`pdfChunk` 不再读任意文件。
+- **失败注入/回归测试**：`vault-note.test.ts`、`vault-publish.test.ts`、`vault-highlight.test.ts`、`vault-reader.test.ts`（9 条）、`vault-safety.test.ts`（29 条）、`import-recovery.test.ts`（1 条）、`rpc.test.ts` 等；决策与已知限制见 `docs/adr/0010-vault-persistence-safety.md`。仍未完成：跨进程锁、vault 彻底单源迁移、后台重试队列、自动恢复 UI、同大小 PDF 内容 hash 校验（见 docs/16 §6）。
+
+### Docs（2026-12-16 · 文档归零）
+- 重写 `README.md` 为当前真实状态（已实现能力表、交互约定、范围更新、可信引用怎么读、当前局限、含 docs/16 与新 ADR 的文档地图、准确命令、desktop profile 安装/更新、目录结构、备份恢复摘要；删除旧「实现 vs v2 差距」表与「高亮/AI/摘要/vault 未做」等错误表述）。
+- 重写 `docs/07-使用手册.md` 为当前版本（安装→导入→三栏论文库→续读→连续滚动/专注/缩略图/搜索→选区高亮与取消规则→中英对照/中文单页/中文选区→问 AI 侧栏/chip/核验卡/附上页数/多轮→摘要/编辑/覆盖提示/notice→标签状态与 Obsidian 笔记结构→自动备份位置与 10 份保留策略/整库备份恢复→故障排查→开发自检 `Ctrl+Alt+Shift+D`；不再保留不存在的迁移按钮/5C/自动评分/清空对话按钮）。
+- 新增 `docs/16-可信AI与数据安全改进.md`（背景、优先级表、每项架构与关键符号、验收标准、实际测试证据/未运行项、已知限制与下一步）与 `docs/adr/0009-context-budget-and-evidence-verification.md`、`docs/adr/0010-vault-persistence-safety.md`（Status/Date/Context/Decision/Consequences，日期 2026-12-16）。
+- 定向更新 `docs/00-总规划.md`（顶部「范围更新（2026-12-16）」：整页中文对照/中文单页已取代旧「不做段落中英对照」；标注「我的判断」/AI 摘录/自动状态现状以 README/docs/16 为准）、`docs/05-路线图与WBS.md`（文末「2026-12-16 进展快照」）、`docs/11-论文库与导入重设计.md`（顶部状态改为已实施 M7，保留历史设计）；本文件清理多个重复 `## [Unreleased]`：仅顶部保留一个 `## [Unreleased]` 承载本轮与 2026-11 下旬条目，其余历史段改为带日期/轮次的历史未发布标注，未删历史条目。
+- **回归验证**：最终 `npm run check`（typecheck + biome lint + vitest）全通过；Vitest **44 个测试文件通过 / 1 个跳过，462 通过 / 2 跳过**（较本轮前 249 通过新增 213 条）；`npm run build` 通过：`lib/index.js` 225.8 KB、`lib/client.js` 611.1 KB、`lib/client.pdf.js` 2795.5 KB。测试数以最终 `npm run check` 为准（本轮最终提交 `b4b8453` 之后的工作区结果，详见 docs/16 §4.2）；未运行真实 DeepSeek 模型黄金集评测/E2E/CI，不在此冒充已验收。
+
 ### Fixed（长引用与 AI 开关跳页，2026-11-28 深夜）
 - 问 AI 的引用上限从 400/1200 字提高到 12000 字：用户消息、quote chip 和 Host prompt 都保留完整选区，输入框引用可滚动
 - 打开/关闭 AI 侧栏前记录当前页和页内偏移，宽度/缩放重排后恢复同一段位置；所有 AI 开关入口统一走 `updateChatDock`
@@ -202,7 +235,7 @@
 - **旧库迁移**：`Documents/ResearchDesk` → vault，保留旧笔记正文到 `## 旧笔记（迁移）`，状态映射（unread→待读、pass1_done→在读、internalized→已读），幂等跳过已迁移；真机迁移 **6 篇（新增 6、跳过 0、失败 0）**，6 个 PDF 一并复制
 - 测试 135 → **156 通过**（vault 配置/模板/写回/扫描/迁移）
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · v2/v2.1 计划定稿]
 
 ### Changed（计划 v2.1：交互与 vault 位置细化，2026-10-20）
 - **vault 决策**：不再新建 `Documents/ResearchVault`；自动探测 Obsidian 当前打开的库（`%APPDATA%/obsidian/obsidian.json` 的 `open` 项）。本机探测到 `<vault-path>`（已有 22 篇笔记），插件只写 `<vault>/Research/` 命名空间；探测失败回退 `Documents\Obsidian Vault`，可手动改
@@ -217,14 +250,14 @@
 - 数据层改为 **Obsidian vault（Markdown + YAML）**；已有 PDF 解析/元数据/分类/阅读器/离线词典/引用绑定器继续复用
 - 本节只改计划，不涉及代码；实施从 M1（vault 数据层）开始
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · 第 14 轮译文留白]
 
 ### Changed（第 14 轮：译文放进页面空白区）
 - 译文面板不再跟随鼠标浮动：解析时用文字行框计算**每页上/下/左/右留白**，选中后按「就近空白区」放置（左/右留白需 ≥120px，上/下留白需 ≥60px），四边都太窄才回退紧凑浮层
 - 面板内容**克制为「词性 + 翻译」**，仅保留一个 × 关闭；去掉「重译/查术语」按钮与原文摘要
 - 几何计算抽成纯函数 `pageMarginRegions` / `placePanelInMargin`，新增 3 条单测（135 测试全绿）
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · 第 13 轮阅读体验与查词成本]
 
 ### Fixed / Added（第 13 轮：阅读体验与查词成本）
 - **选区高亮不贴合原文**：Host 记录的 `y` 是文字基线，overlay 盒改按 ascent 0.8 换算（此前整体偏上），高亮现在紧贴字形
@@ -233,7 +266,7 @@
 - **M1 冒烟区残留**：删除示例 PDF 演示区块，页面只保留桥接状态、论文库与阅读器
 - 词典层接入顺序：个人 > 本文 > PHM 内容包 > 离线词典 > 模型；新增 4 条词典测试（132 全绿）
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · UI 反馈/专注阅读]
 
 ### Fixed（UI 反馈：滚动 / 阅读宽度 / 提交纪律）
 - **主界面无法上下滚动**：面板根容器改为自带滚动（`height:100%` + `overflowY:auto`，内容区 `maxWidth:1600`），wheel/触控板可正常滚动
@@ -241,7 +274,7 @@
 - **新增专注阅读**：阅读时一键隐藏论文库与冒烟区，PDF 占满窗口，可随时退出
 - **流程**：新增强制「小步提交」规范——每完成一个可验证环节立即 commit，便于精确回滚（`docs/04-开发流程与规范.md` §2.1）
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · 第 12 轮真实反馈与语料]
 
 ### Fixed（第 12 轮：真实使用反馈 + 5 篇真实语料自查）
 - **翻页**：阅读器新增「上一页 / 下一页 / 第 X / N 页」，任意页可读；PDF 字节改为 500KB 分块 RPC 拉取，修复大 PDF（10MB、14 页）打开无响应
@@ -255,13 +288,13 @@
 - 用户 5 篇语料（Elsevier / IEEE / 中文核心 / 中文期刊）：**解析质量全部 high、DOI 5/5 提取、4 篇新增入库（1 篇重复）**
 - 真机验证：14 页英文论文翻页、选中即译为通顺中文；库内共 6 篇
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · 第 10 轮绑定器黄金集]
 
 ### Added（第 10 轮：绑定器黄金集）
 - `tests/golden/binder-golden.test.ts`：真实论文上 **20 条逐字引用 + 5 条编造 + 3 条错页码** 的黄金集；结果 20/20 绑定、5/5 丢弃、3/3 标记页码不符，满足 SRS 的精确率/覆盖率门槛
 - 测试总数 125 → **126**
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · 第 8 轮划词翻译/查术语]
 
 ### Added（M4 划词翻译与查术语，第 8 轮）
 - 阅读器选区交互：拖选文本 → 画布上方出现「选中 / 划词翻译 / 查术语」操作条
@@ -269,7 +302,7 @@
 - 查术语：选中词 → 四级词典（个人 > 本文 > PHM 内容包 > 模型解释），显示来源层与一句话定义
 - `note.save` 新增 `pass` 记录（起点时间/模型/prompt 版本），并修复 5C 保存时 category/stats/promptVersion 未落盘的问题
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · 第 7 轮 M3 首条切片]
 
 ### Added（M3 精读闭环首条纵向切片，第 7 轮）
 - Host 服务层 `PaperService`：`paper.open`（缓存解析、PDF base64）、`fivec.prefill`、`note.save/get`、`translate.selection`、`lookup.term`、`library.update`
@@ -277,7 +310,7 @@
 - 页面「阅读」区块：打开 PDF → 预填 5C（调模型）→ 显示带页码可回链条目 → 人写 Correctness/Clarity/decision → 保存第一遍落盘并推进状态
 - **真机验证**：真实 DeepSeek 返回 8 条 5C 候选，引用回验 8/8 通过（0 丢弃）；保存后 `paper.md`、`claims.json`（8 verified）、`readingState: pass1_done` 全部正确
 
-## [Unreleased]
+## [历史未发布 · 2026-10-20 · 第 6 轮 M2 端到端]
 
 ### Added（M2 端到端，第 6 轮）
 - 页面「论文库」区块：本地 PDF 路径输入 + 导入按钮 + 刷新 + 列表（标题·年份·标签·阅读状态），导入后自动刷新
@@ -287,7 +320,7 @@
 ### Fixed（M2 端到端）
 - 修复仅按标题检索 Crossref 导致的**元数据误匹配**（"How to Read a Paper" 曾被写成另一篇 2016/2021 文章及其 DOI）；真实导入已产出 `Papers/nd-anon-how-read/{paper.md,paper.pdf}`，年份作者缺失时留空而不是编造
 
-## [Unreleased] 历史
+## [历史未发布 · 2026-10-20 · M0 立项基线]
 
 ### Added
 - M0 立项基线文档：总规划、需求规格（SRS）、架构设计、开源复用矩阵、开发流程与规范、路线图与 WBS、测试与质量计划
@@ -300,7 +333,7 @@
 - 客户端 PDF chunk：pdf.js 6.4.299 构建期内联、worker 以 Blob URL 注入、透明文本层按行定位、划选映射字符区间
 - ADR-0006：Host RPC 注册需静态 `inject = ['connection']`；Host 半更新必须重启 DSH；给出 405/401 通道探测法
 
-## [Unreleased] M2（第 2 轮）
+## [历史未发布 · 2026-10-20 · M2 第 2 轮]
 
 ### Added
 - 存储层 `LibraryStore`：frontmatter + zod 校验、原子写入、列表/详情/更新、DOI 与 sha1 去重、命名规则
@@ -310,7 +343,7 @@
 - Host RPC 端点：`library.list` / `library.get` / `library.import`（替换 M1 的 `debug.samplePdf` 调试端点）
 - 测试：78 个通过，新增 host 插件注册、存储、入库、元数据、分类、路径等 43 个用例
 
-## [Unreleased] M3/M4 后端（第 3 轮）
+## [历史未发布 · 2026-10-20 · M3/M4 后端第 3 轮]
 
 ### Added
 - LLM 端口 `LlmTextPort`：JSON 围栏/前后杂文本提取、括号平衡解析、格式错误自动重试一次
@@ -321,7 +354,7 @@
 - 划词翻译服务：术语一致性校验（不一致自动重试一次）、按句切块、缓存键（文本/上下文/术语表/提示词版本）
 - 测试：78 → **112 个**，新增 LLM 端口、5C、查词、翻译、术语包等 34 个用例
 
-## [Unreleased] M3 落盘与生产适配（第 4 轮）
+## [历史未发布 · 2026-10-20 · M3 落盘第 4 轮]
 
 ### Added
 - DSH LLM 生产适配器 `createDshLlmPort`：包装 `llm.stream`，合并 text-delta、忽略 reasoning、错误 finish 映射为 `ERR_MODEL_TIMEOUT`、空响应判失败
@@ -331,7 +364,7 @@
 ### Changed
 - 测试：112 → **122 个**，新增 LLM 适配器、笔记落盘/门禁等 10 个用例
 
-## [Unreleased] M1 收尾：Host RPC 打通（第 5 轮）
+## [历史未发布 · 2026-10-20 · M1 收尾第 5 轮]
 
 ### Fixed
 - **Host RPC 通道注册成功**：运行时注入 `['connection','webServer']` 后 `extend({ webServer })` 再 `rpc.handle`；外部探测 405 → 401，页面显示「插件桥接正常」（ADR-0006 重写）
