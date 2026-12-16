@@ -39,6 +39,12 @@ export interface SaveNotesResult extends SavedNotes {
 export interface PaperServiceDeps {
   store: LibraryStore
   llm?: LlmTextPort
+  /**
+   * Lazy model lookup for the legacy paper service (selection translation,
+   * lookup fallback, 5C prefill). The model service may be mounted after this
+   * plugin; resolving it on demand avoids permanently caching `undefined`.
+   */
+  getLlm?: () => LlmTextPort | undefined
   now?: () => Date
   /** Test seam: return a parsed paper without touching a PDF file. */
   loadParsedForTest?: (record: PaperRecord) => Promise<ParsedPaper>
@@ -84,6 +90,7 @@ export function createPaperService(deps: PaperServiceDeps): PaperService {
   const { store } = deps
   const now = deps.now ?? (() => new Date())
   const translationCache = deps.translationCache ?? createMemoryCache()
+  const currentLlm = (): LlmTextPort | undefined => deps.getLlm?.() ?? deps.llm
 
   async function loadParsed(record: PaperRecord): Promise<ParsedPaper> {
     if (deps.loadParsedForTest !== undefined) return deps.loadParsedForTest(record)
@@ -157,7 +164,7 @@ export function createPaperService(deps: PaperServiceDeps): PaperService {
     async prefillFiveC(id) {
       const record = await store.get(id)
       if (record === undefined) throw appError('ERR_NOT_FOUND', `论文不存在：${id}`)
-      const llm = requireLlm(deps.llm)
+      const llm = requireLlm(currentLlm())
       const parsed = await loadParsed(record)
       const pages: PageSource[] = parsed.pages.map((page) => ({
         page: page.page,
@@ -188,7 +195,7 @@ export function createPaperService(deps: PaperServiceDeps): PaperService {
     },
 
     async translate(input) {
-      const llm = requireLlm(deps.llm)
+      const llm = requireLlm(currentLlm())
       return translateSelection({ llm, cache: translationCache }, input)
     },
 
@@ -197,8 +204,9 @@ export function createPaperService(deps: PaperServiceDeps): PaperService {
         domain: DEFAULT_PHM_GLOSSARY,
         dictionary: (term) => lookupOfflineDictionary(term),
       }
-      if (deps.llm !== undefined) {
-        const llm = deps.llm
+      const activeLlm = currentLlm()
+      if (activeLlm !== undefined) {
+        const llm = activeLlm
         ports.model = async (term, context) => {
           const raw = await llm.complete({
             system: LOOKUP_SYSTEM,

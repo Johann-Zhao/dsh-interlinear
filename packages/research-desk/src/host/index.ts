@@ -125,7 +125,11 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     return llm
   }
   getLlmService()
-  const paper = createPaperService({ store, ...(llm === undefined ? {} : { llm }) })
+  // Selection translation / lookup fallback must resolve the model lazily too:
+  // previously this passed the not-yet-created `llm` variable (always undefined
+  // after the lazy adapter refactor), so even words the offline dictionary did
+  // not cover failed with "模型服务不可用".
+  const paper = createPaperService({ store, getLlm })
 
   // --- Obsidian vault (ADR-0007) -----------------------------------------
   // Initialisation must never stop the plugin from registering RPC: a broken
