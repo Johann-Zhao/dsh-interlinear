@@ -46,6 +46,18 @@ import { findMatchingHighlight } from './highlight-match.js'
 import { LibraryView } from './library-view.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
+import {
+  anchoredScrollPosition,
+  clampRenderScale,
+  clampZoom,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  nextZoomPreset,
+  normalizedZoomPoint,
+  ZOOM_SETTLE_MS,
+  type ZoomAnchor,
+  zoomFromWheel,
+} from './reader-zoom.js'
 import { RenderScheduler, shouldCancelActiveRender } from './render-scheduler.js'
 import { estimatePageTokens, type TranslationGeometry, unionRects } from './translation-layout.js'
 import {
@@ -196,6 +208,7 @@ interface OpenPaperResult {
   record: { id: string; title: string }
   pageCount: number
   page: ParsedPage
+  pageSizes?: Array<{ page: number; width: number; height: number }>
   pdfSize: number
 }
 
@@ -280,6 +293,18 @@ const CHAT_MD_CSS = `
 /* Page link annotations: visible only on hover/focus (less visual noise). */
 .rd-pdf-link { background: transparent; }
 .rd-pdf-link:hover, .rd-pdf-link:focus-visible { background: rgba(31,111,235,0.16); outline: none; }
+/* Reader pan/hand tool: override the text layer's I-beam while dragging. */
+.rd-reader-pane::-webkit-scrollbar { height: 10px; }
+.rd-reader-pane::-webkit-scrollbar-track { background: rgba(100,116,139,0.08); border-radius: 6px; }
+.rd-reader-pane::-webkit-scrollbar-thumb {
+  background: rgba(100,116,139,0.45);
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background-clip: padding-box;
+}
+.rd-reader-pane::-webkit-scrollbar-thumb:hover { background: rgba(71,85,105,0.68); background-clip: padding-box; }
+.rd-reader-pan, .rd-reader-pan * { cursor: grab !important; }
+.rd-reader-panning, .rd-reader-panning * { cursor: grabbing !important; user-select: none !important; }
 `
 
 let chatMdStyleInjected = false
@@ -714,6 +739,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const readerSectionRef = React.useRef<HTMLElement | null>(null)
   /** Continuous reader: per-page DOM, parse data and rendered-page bookkeeping. */
   const pageWrapperRefs = React.useRef(new Map<number, HTMLDivElement>())
+  const pageInnerRefs = React.useRef(new Map<number, HTMLDivElement>())
   const pageCanvasRefs = React.useRef(new Map<number, HTMLCanvasElement>())
   const pageOverlayRefs = React.useRef(new Map<number, HTMLDivElement>())
   const pageDataRefs = React.useRef(new Map<number, ParsedPage>())
@@ -730,18 +756,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   /** Stable per-page ref callbacks: inline refs would detach/rebind every page on each React commit. */
   const pageRefSettersRef = React.useRef(new Map<string, (element: HTMLElement | null) => void>())
   const pageRefSetter = React.useCallback(
-    (kind: 'wrapper' | 'canvas' | 'overlay' | 'translated', page: number) => {
+    (kind: 'wrapper' | 'inner' | 'canvas' | 'overlay' | 'translated', page: number) => {
       const key = `${kind}:${page}`
       const cached = pageRefSettersRef.current.get(key)
       if (cached !== undefined) return cached
       const store: Map<number, HTMLElement> =
         kind === 'wrapper'
           ? (pageWrapperRefs.current as unknown as Map<number, HTMLElement>)
-          : kind === 'canvas'
-            ? (pageCanvasRefs.current as unknown as Map<number, HTMLElement>)
-            : kind === 'overlay'
-              ? (pageOverlayRefs.current as unknown as Map<number, HTMLElement>)
-              : (translatedCanvasRefs.current as unknown as Map<number, HTMLElement>)
+          : kind === 'inner'
+            ? (pageInnerRefs.current as unknown as Map<number, HTMLElement>)
+            : kind === 'canvas'
+              ? (pageCanvasRefs.current as unknown as Map<number, HTMLElement>)
+              : kind === 'overlay'
+                ? (pageOverlayRefs.current as unknown as Map<number, HTMLElement>)
+                : (translatedCanvasRefs.current as unknown as Map<number, HTMLElement>)
       const setter = (element: HTMLElement | null): void => {
         if (element === null) store.delete(page)
         else store.set(page, element)
@@ -774,8 +802,35 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const activePaperRef = React.useRef<string | undefined>(undefined)
   /** Reader zoom multiplier on top of the fit-to-width scale. */
   const zoomRef = React.useRef(1)
+  /** Materialized pdf.js scale target (updated when a zoom gesture settles). */
   const readerScaleRef = React.useRef(1)
+  /** Visual layout scale; changes immediately during smooth zoom previews. */
+  const displayScaleRef = React.useRef(1)
+  /** Scale at which each page DOM/textLayer was last rasterized (old bitmaps stay sharp-ish while zooming). */
+  const pageRenderScaleRef = React.useRef(new Map<number, number>())
+  const zoomPreviewRef = React.useRef(false)
+  const zoomCommitTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const zoomAnchorRef = React.useRef<ZoomAnchor | undefined>(undefined)
+  const zoomRafRef = React.useRef(0)
+  const pendingZoomRef = React.useRef<
+    { zoom: number; anchor?: { clientX: number; clientY: number } } | undefined
+  >(undefined)
+  const lastReaderPointerRef = React.useRef<{ clientX: number; clientY: number } | undefined>(
+    undefined,
+  )
   const [zoomLabel, setZoomLabel] = React.useState(100)
+  const [panMode, setPanMode] = React.useState(false)
+  const [spacePan, setSpacePan] = React.useState(false)
+  const spacePanRef = React.useRef(false)
+  const [panning, setPanning] = React.useState(false)
+  const panDragRef = React.useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    scrollLeft: number
+    scrollTop: number
+  } | null>(null)
+  const panMovedRef = React.useRef(false)
   const [focusReading, setFocusReading] = React.useState(false)
   const pageRootRef = React.useRef<HTMLDivElement | null>(null)
   /** The page + fractional offset at the pane top before a layout transition. */
@@ -1006,20 +1061,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [loadLibrary, pdfPath, refreshVault, rpc, t])
 
-  /** Fit one page column to the available reader width, then apply the zoom factor. */
-  const computeScale = React.useCallback(() => {
+  /** Scale at which one page column exactly fits the available reader width. */
+  const computeFitScale = React.useCallback(() => {
     const width = readerPaneRef.current?.clientWidth ?? 0
     const fallback = opened?.page.width ?? 600
     const maxPageWidth = pageSizes.reduce((max, size) => Math.max(max, size.width), fallback)
-    if (width < 120) return Math.max(0.25, Math.min(5, 1.15 * zoomRef.current))
+    if (width < 120) return 1.15
     const pageWidthPx = fitPageWidth({
       availableWidth: width,
       maxPageWidth,
       pagesPerRow: translateMode && !translateSingle ? 2 : 1,
-      zoom: zoomRef.current,
+      zoom: 1,
     })
-    return Math.max(0.25, Math.min(5, pageWidthPx / maxPageWidth))
+    return clampRenderScale(pageWidthPx / maxPageWidth)
   }, [opened, pageSizes, translateMode, translateSingle])
+
+  /** Fit-to-width baseline multiplied by the reader's continuous relative zoom. */
+  const computeScale = React.useCallback(
+    (zoom = zoomRef.current) => clampRenderScale(computeFitScale() * zoom),
+    [computeFitScale],
+  )
 
   /**
    * Repaint character-precise highlights for a rendered page. Quotes are
@@ -1299,6 +1360,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pageDataRefs.current.clear()
         pageDataRefs.current.set(result.page.page, result.page)
         renderedPagesRef.current.clear()
+        pageRenderScaleRef.current.clear()
+        zoomPreviewRef.current = false
+        zoomAnchorRef.current = undefined
+        pendingZoomRef.current = undefined
+        if (zoomCommitTimerRef.current !== undefined) {
+          clearTimeout(zoomCommitTimerRef.current)
+          zoomCommitTimerRef.current = undefined
+        }
+        if (zoomRafRef.current !== 0) {
+          cancelAnimationFrame(zoomRafRef.current)
+          zoomRafRef.current = 0
+        }
+        lastReaderPointerRef.current = undefined
+        setPanMode(false)
+        spacePanRef.current = false
+        setSpacePan(false)
+        setPanning(false)
+        panDragRef.current = null
         translatedPagesRef.current = {}
         setTranslatedPages({})
         setTranslationBoxes({})
@@ -1307,11 +1386,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setPendingTranslationPages(new Set())
         setRenderedVersion((value) => value + 1)
         setPageSizes(
-          Array.from({ length: result.pageCount }, (_, index) => ({
-            page: index + 1,
-            width: result.page.width,
-            height: result.page.height,
-          })),
+          result.pageSizes !== undefined && result.pageSizes.length > 0
+            ? result.pageSizes
+            : Array.from({ length: result.pageCount }, (_, index) => ({
+                page: index + 1,
+                width: result.page.width,
+                height: result.page.height,
+              })),
         )
         setChunkReady(false)
         setThumbs({})
@@ -1336,7 +1417,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         if (activePaperRef.current !== result.record.id) return
         chunkRef.current = chunk
         setChunkReady(true)
-        if (chunk.pageSizes !== undefined) {
+        if (
+          (result.pageSizes === undefined || result.pageSizes.length === 0) &&
+          chunk.pageSizes !== undefined
+        ) {
+          // Compatibility fallback for an older Host that didn't return
+          // pageSizes from parsed metadata: measure them on the worker once.
           void chunk
             .pageSizes({ bytes })
             .then((sizes) => {
@@ -1382,6 +1468,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const updateReaderScale = React.useCallback(() => {
     const scale = computeScale()
     readerScaleRef.current = scale
+    displayScaleRef.current = scale
     setReaderScale(scale)
     return scale
   }, [computeScale])
@@ -1400,6 +1487,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       translated.width = 0
       translated.height = 0
     }
+    if (!keepBitmap) pageRenderScaleRef.current.delete(pageNumber)
     renderedPagesRef.current.delete(pageNumber)
     setRenderedVersion((value) => value + 1)
     setPageLinksByPage((current) => {
@@ -1546,10 +1634,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             // while pdf.js paints into a detached canvas.
             staging = canvas.dataset.painted ? document.createElement('canvas') : canvas
             const surface = staging
+            const targetScale = readerScaleRef.current
             const rendered = await chunk.renderPage({
               bytes,
               pageNumber,
-              scale: readerScaleRef.current,
+              scale: targetScale,
               canvas: surface,
               overlay,
               page,
@@ -1585,13 +1674,23 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             canvas.style.width = '100%'
             canvas.style.height = '100%'
             canvas.dataset.painted = '1'
+            // Commit the new DOM geometry before painting highlights/translation
+            // boxes so their client-rect measurements use the new scale even
+            // though React's next commit has not run yet.
+            pageRenderScaleRef.current.set(pageNumber, targetScale)
+            const inner = pageInnerRefs.current.get(pageNumber)
+            if (inner !== undefined) {
+              inner.style.width = `${Math.max(80, Math.round(page.width * targetScale))}px`
+              inner.style.height = `${Math.max(100, Math.round(page.height * targetScale))}px`
+              inner.style.transform = 'none'
+            }
             renderedPagesRef.current.add(pageNumber)
             setRenderedVersion((value) => value + 1)
             setPageLinksByPage((current) => ({ ...current, [pageNumber]: rendered.links ?? [] }))
             const report = paintPageHighlights(overlay, page)
             if (pageNumber === currentPageRef.current) {
               currentPageDataRef.current = page
-              pageLayoutRef.current = { regions: pageMarginRegions(page, readerScaleRef.current) }
+              pageLayoutRef.current = { regions: pageMarginRegions(page, targetScale) }
               const unresolved = report.ambiguous + report.missing
               if (unresolved > 0) {
                 setHighlightStatus(`${unresolved} 条高亮未定位（引文重复或页面已变化）`)
@@ -1689,6 +1788,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (opened === undefined) return
     const container = focusReading ? readerSectionRef.current : pageRootRef.current
     if (container === null) return
+    // Continuous zoom previews stretch the existing bitmaps/text layers with
+    // CSS and stay responsive by deferring raster work until the gesture settles.
+    if (zoomPreviewRef.current) return
     const containerRect = container.getBoundingClientRect()
     const top = focusReading ? containerRect.top : Math.max(containerRect.top, 0)
     const bottom = focusReading
@@ -1925,6 +2027,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         clearTimeout(renderIdleTimerRef.current)
         renderIdleTimerRef.current = undefined
       }
+      if (zoomCommitTimerRef.current !== undefined) clearTimeout(zoomCommitTimerRef.current)
+      if (zoomRafRef.current !== 0) cancelAnimationFrame(zoomRafRef.current)
     },
     [],
   )
@@ -1967,6 +2071,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         ? Math.max(0, Math.min(1, (pane.getBoundingClientRect().top - bounds.top) / bounds.height))
         : 0
     resumePageRef.current = null
+    // A structural layout change (open/resize/dock/translation toggle/focus)
+    // resets the scale immediately from the current fit width and zoom value.
+    if (zoomCommitTimerRef.current !== undefined) {
+      clearTimeout(zoomCommitTimerRef.current)
+      zoomCommitTimerRef.current = undefined
+    }
+    if (zoomRafRef.current !== 0) {
+      cancelAnimationFrame(zoomRafRef.current)
+      zoomRafRef.current = 0
+    }
+    pendingZoomRef.current = undefined
+    zoomPreviewRef.current = false
+    zoomAnchorRef.current = undefined
     // Layout/scale changed: abort every old render before starting new work.
     // Old bitmaps stay in place until the new scale is copied in.
     renderSchedulerRef.current?.cancelAll()
@@ -2003,15 +2120,339 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     translateMode,
     translateSingle,
     updateReaderScale,
-    zoomLabel,
   ])
 
-  /** Zoom in/out on top of fit-to-width; the scale effect re-renders visible pages. */
-  const applyZoom = React.useCallback((next: number) => {
-    const zoom = Math.max(0.5, Math.min(3, Math.round(next * 4) / 4))
-    zoomRef.current = zoom
-    setZoomLabel(Math.round(zoom * 100))
+  /**
+   * Remember the page/spread material point under the mouse (or viewport
+   * centre for keyboard/buttons without a page pointer). The preview updates
+   * layout immediately; this anchor lets us keep that exact spot still so
+   * zooming feels like Chrome/PDF.js/Word rather than snapping to the left edge.
+   */
+  const captureZoomAnchor = React.useCallback(
+    (point?: { clientX: number; clientY: number }): ZoomAnchor | undefined => {
+      if (opened === undefined) return undefined
+      const root = focusReading ? readerSectionRef.current : pageRootRef.current
+      const pane = readerPaneRef.current
+      if (root === null || pane === null) return undefined
+      const rootRect = root.getBoundingClientRect()
+      const paneRect = pane.getBoundingClientRect()
+      const insideViewport = (p: { clientX: number; clientY: number }): boolean =>
+        p.clientX >= Math.max(rootRect.left, paneRect.left) &&
+        p.clientX <= Math.min(rootRect.right, paneRect.right) &&
+        p.clientY >= rootRect.top &&
+        p.clientY <= rootRect.bottom
+      let chosen = point !== undefined && insideViewport(point) ? point : undefined
+      if (chosen === undefined) {
+        const last = lastReaderPointerRef.current
+        if (last !== undefined && insideViewport(last)) chosen = last
+      }
+      const cursor = chosen ?? {
+        clientX:
+          (Math.max(rootRect.left, paneRect.left) + Math.min(rootRect.right, paneRect.right)) / 2,
+        clientY: rootRect.top + rootRect.height * 0.43,
+      }
+      let targetPage = currentPageRef.current
+      let targetRect: DOMRect | undefined
+      let bestDistance = Number.POSITIVE_INFINITY
+      for (let page = 1; page <= opened.pageCount; page += 1) {
+        const row = pageWrapperRefs.current.get(page)?.firstElementChild
+        if (!(row instanceof HTMLElement)) continue
+        const rect = row.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) continue
+        const hit =
+          cursor.clientX >= rect.left &&
+          cursor.clientX <= rect.right &&
+          cursor.clientY >= rect.top &&
+          cursor.clientY <= rect.bottom
+        if (hit) {
+          targetPage = page
+          targetRect = rect
+          break
+        }
+        const dx = Math.max(rect.left - cursor.clientX, 0, cursor.clientX - rect.right)
+        const dy = Math.max(rect.top - cursor.clientY, 0, cursor.clientY - rect.bottom)
+        const distance = dx * dx + dy * dy
+        if (distance < bestDistance) {
+          bestDistance = distance
+          targetPage = page
+          targetRect = rect
+        }
+      }
+      if (targetRect === undefined) return undefined
+      const normalized = normalizedZoomPoint(targetRect, cursor)
+      if (normalized === undefined) return undefined
+      return {
+        page: targetPage,
+        fx: normalized.fx,
+        fy: normalized.fy,
+        offsetX: cursor.clientX - paneRect.left,
+        offsetY: cursor.clientY - rootRect.top,
+      }
+    },
+    [focusReading, opened],
+  )
+
+  /**
+   * Finish a smooth zoom preview: existing pages are CSS-stretched during the
+   * gesture. Once input is quiet, commit the new scale and re-rasterize only
+   * visible pages in the background; old bitmaps stay visible until replaced.
+   */
+  const commitZoom = React.useCallback(() => {
+    zoomCommitTimerRef.current = undefined
+    if (!zoomPreviewRef.current) return
+    zoomPreviewRef.current = false
+    const target = displayScaleRef.current
+    if (Math.abs(target - readerScaleRef.current) < 0.0001) return
+    readerScaleRef.current = target
+    renderSchedulerRef.current?.cancelAll()
+    if (renderIdleTimerRef.current !== undefined) {
+      clearTimeout(renderIdleTimerRef.current)
+      renderIdleTimerRef.current = undefined
+    }
+    idlePagesRef.current = []
+    neededPagesRef.current.clear()
+    const generation = ++renderEpochRef.current
+    // Keep the stretched bitmap on screen; it is replaced as soon as the
+    // higher/lower-resolution canvas is ready (no white flash, no blank page).
+    for (const page of [...renderedPagesRef.current]) clearPageDom(page, true)
+    setRenderedVersion((value) => value + 1)
+    window.requestAnimationFrame(() => {
+      if (generation !== renderEpochRef.current) return
+      updateVisiblePages()
+    })
+  }, [clearPageDom, updateVisiblePages])
+
+  const applyZoom = React.useCallback(
+    (next: number, anchorPoint?: { clientX: number; clientY: number }): void => {
+      if (opened === undefined) return
+      const zoom = clampZoom(next)
+      zoomRef.current = zoom
+      setZoomLabel(Math.round(zoom * 100))
+      const target = computeScale(zoom)
+      if (Math.abs(target - displayScaleRef.current) < 0.0005) return
+      zoomAnchorRef.current = captureZoomAnchor(anchorPoint)
+      zoomPreviewRef.current = true
+      displayScaleRef.current = target
+      setReaderScale(target)
+      // No stale raster work competes with the drag/wheel preview.
+      renderSchedulerRef.current?.cancelAll()
+      if (renderIdleTimerRef.current !== undefined) {
+        clearTimeout(renderIdleTimerRef.current)
+        renderIdleTimerRef.current = undefined
+      }
+      idlePagesRef.current = []
+      if (zoomCommitTimerRef.current !== undefined) clearTimeout(zoomCommitTimerRef.current)
+      zoomCommitTimerRef.current = setTimeout(() => commitZoom(), ZOOM_SETTLE_MS)
+    },
+    [captureZoomAnchor, commitZoom, computeScale, opened],
+  )
+
+  /** Coalesce continuous wheel/slider input to one visual preview per frame. */
+  const scheduleZoom = React.useCallback(
+    (zoom: number, anchor?: { clientX: number; clientY: number }): void => {
+      pendingZoomRef.current = { zoom, ...(anchor === undefined ? {} : { anchor }) }
+      if (zoomRafRef.current !== 0) return
+      zoomRafRef.current = window.requestAnimationFrame(() => {
+        zoomRafRef.current = 0
+        const pending = pendingZoomRef.current
+        pendingZoomRef.current = undefined
+        if (pending !== undefined) applyZoom(pending.zoom, pending.anchor)
+      })
+    },
+    [applyZoom],
+  )
+
+  /**
+   * Restore the material anchor after React has committed the new page widths.
+   * Runs before paint, so there is no visible jump from the left/top edge.
+   */
+  React.useLayoutEffect(() => {
+    const anchor = zoomAnchorRef.current
+    if (anchor === undefined) return
+    zoomAnchorRef.current = undefined
+    const pane = readerPaneRef.current
+    const root = focusReading ? readerSectionRef.current : pageRootRef.current
+    const row = pageWrapperRefs.current.get(anchor.page)?.firstElementChild
+    if (pane === null || root === null || !(row instanceof HTMLElement)) return
+    const paneRect = pane.getBoundingClientRect()
+    const rootRect = root.getBoundingClientRect()
+    const rect = row.getBoundingClientRect()
+    const target = anchoredScrollPosition({
+      scrollLeft: pane.scrollLeft,
+      scrollTop: root.scrollTop,
+      rect,
+      anchor,
+      viewportLeft: paneRect.left,
+      viewportTop: rootRect.top,
+      maxScrollLeft: pane.scrollWidth - pane.clientWidth,
+      maxScrollTop: root.scrollHeight - root.clientHeight,
+    })
+    pane.scrollLeft = target.scrollLeft
+    root.scrollTop = target.scrollTop
+  }, [focusReading, readerScale])
+
+  // Browser-like Ctrl/Cmd+wheel zoom anchored at the pointer, plus Shift+wheel
+  // horizontal scrolling when zoomed. Native non-passive listener is required
+  // to stop Electron's own page zoom.
+  React.useEffect(() => {
+    if (opened === undefined) return
+    const pane = readerPaneRef.current
+    if (pane === null) return
+    const onWheel = (event: WheelEvent): void => {
+      lastReaderPointerRef.current = { clientX: event.clientX, clientY: event.clientY }
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault()
+        const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 800 : 1
+        const next = zoomFromWheel(zoomRef.current, event.deltaY * unit)
+        if (Math.abs(next - zoomRef.current) > 0.0001) {
+          scheduleZoom(next, { clientX: event.clientX, clientY: event.clientY })
+        }
+        return
+      }
+      const horizontalOverflow = pane.scrollWidth - pane.clientWidth > 1
+      if (event.shiftKey && horizontalOverflow && event.deltaY !== 0) {
+        event.preventDefault()
+        const unit = event.deltaMode === 1 ? 24 : event.deltaMode === 2 ? pane.clientWidth : 1
+        pane.scrollLeft += event.deltaY * unit
+      }
+    }
+    pane.addEventListener('wheel', onWheel, { passive: false })
+    return () => pane.removeEventListener('wheel', onWheel)
+  }, [opened, scheduleZoom])
+
+  // Keyboard zoom shortcuts and temporary Space-to-pan (Word/PDF reader norm).
+  React.useEffect(() => {
+    if (opened === undefined) return
+    const isTypingTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false
+      return target.isContentEditable || target.closest('input, textarea, select') !== null
+    }
+    const isInteractive = (target: EventTarget | null): boolean =>
+      target instanceof HTMLElement &&
+      (isTypingTarget(target) ||
+        target.closest('button, a, [role="button"], [role="slider"]') !== null)
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.ctrlKey || event.metaKey) {
+        if (isTypingTarget(event.target)) return
+        if (event.key === '=' || event.key === '+') {
+          event.preventDefault()
+          applyZoom(nextZoomPreset(zoomRef.current, 1))
+        } else if (event.key === '-') {
+          event.preventDefault()
+          applyZoom(nextZoomPreset(zoomRef.current, -1))
+        } else if (event.key === '0') {
+          event.preventDefault()
+          applyZoom(1)
+        }
+        return
+      }
+      if (event.code === 'Space') {
+        if (isInteractive(event.target)) return
+        event.preventDefault()
+        if (!spacePanRef.current) {
+          spacePanRef.current = true
+          setSpacePan(true)
+        }
+      }
+    }
+    const onKeyUp = (event: KeyboardEvent): void => {
+      if (event.code !== 'Space' || !spacePanRef.current) return
+      event.preventDefault()
+      spacePanRef.current = false
+      setSpacePan(false)
+    }
+    const resetSpace = (): void => {
+      if (!spacePanRef.current) return
+      spacePanRef.current = false
+      setSpacePan(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', resetSpace)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', resetSpace)
+    }
+  }, [applyZoom, opened])
+
+  /** Hand-tool / Space / middle-button panning with pointer capture. */
+  const onReaderPointerDown = React.useCallback(
+    (event: React.PointerEvent<HTMLDivElement>): void => {
+      if (opened === undefined) return
+      const middle = event.button === 1
+      const leftPan = event.button === 0 && (panMode || spacePan)
+      if (!middle && !leftPan) return
+      const pane = readerPaneRef.current
+      const root = focusReading ? readerSectionRef.current : pageRootRef.current
+      if (pane === null || root === null) return
+      lastReaderPointerRef.current = { clientX: event.clientX, clientY: event.clientY }
+      if (event.pointerType === 'mouse') event.preventDefault()
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId)
+      } catch {
+        // Synthetic pointers may not support capture; drag still works while over the pane.
+      }
+      panDragRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        scrollLeft: pane.scrollLeft,
+        scrollTop: root.scrollTop,
+      }
+      panMovedRef.current = false
+      setPanning(true)
+    },
+    [focusReading, opened, panMode, spacePan],
+  )
+
+  const onReaderPointerMove = React.useCallback(
+    (event: React.PointerEvent<HTMLDivElement>): void => {
+      lastReaderPointerRef.current = { clientX: event.clientX, clientY: event.clientY }
+      const drag = panDragRef.current
+      if (drag === null || drag.pointerId !== event.pointerId) return
+      const dx = event.clientX - drag.startX
+      const dy = event.clientY - drag.startY
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) panMovedRef.current = true
+      if (panMovedRef.current) event.preventDefault()
+      const pane = readerPaneRef.current
+      if (pane === null) return
+      const root = focusReading ? readerSectionRef.current : pageRootRef.current
+      pane.scrollLeft = drag.scrollLeft - dx
+      if (root !== null) root.scrollTop = drag.scrollTop - dy
+    },
+    [focusReading],
+  )
+
+  const finishReaderPan = React.useCallback((event?: React.PointerEvent<HTMLDivElement>): void => {
+    const drag = panDragRef.current
+    if (drag === null) return
+    if (event !== undefined && event.pointerId !== drag.pointerId) return
+    if (event !== undefined) {
+      try {
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId)
+        }
+      } catch {
+        // capture may already be released by the browser
+      }
+    }
+    panDragRef.current = null
+    setPanning(false)
+    window.setTimeout(() => {
+      panMovedRef.current = false
+    }, 0)
   }, [])
+
+  const onReaderClickCapture = React.useCallback(
+    (event: React.MouseEvent<HTMLDivElement>): void => {
+      if (!panMovedRef.current) return
+      event.preventDefault()
+      event.stopPropagation()
+      panMovedRef.current = false
+    },
+    [],
+  )
 
   const jumpToSearchMatch = React.useCallback(
     async (matches: Array<{ page: number; ordinal: number; snippet: string }>, index: number) => {
@@ -3013,6 +3454,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         renderIdleTimerRef.current = undefined
                       }
                       idlePagesRef.current = []
+                      pageRenderScaleRef.current.clear()
+                      zoomPreviewRef.current = false
+                      zoomAnchorRef.current = undefined
+                      pendingZoomRef.current = undefined
+                      if (zoomCommitTimerRef.current !== undefined) {
+                        clearTimeout(zoomCommitTimerRef.current)
+                        zoomCommitTimerRef.current = undefined
+                      }
+                      if (zoomRafRef.current !== 0) {
+                        cancelAnimationFrame(zoomRafRef.current)
+                        zoomRafRef.current = 0
+                      }
+                      lastReaderPointerRef.current = undefined
+                      setPanMode(false)
+                      spacePanRef.current = false
+                      setSpacePan(false)
+                      setPanning(false)
+                      panDragRef.current = null
                       neededPagesRef.current.clear()
                       pageRequestTasksRef.current.clear()
                       for (const page of [...renderedPagesRef.current]) clearPageDom(page)
@@ -3253,6 +3712,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 marginBottom: 8,
                 flexWrap: 'wrap',
                 rowGap: 6,
+                // Zoom/navigation chrome stays reachable while the document
+                // scrolls (and while anchored zoom-in shifts content upward).
+                position: 'sticky',
+                top: 0,
+                zIndex: 6,
+                padding: '6px 2px',
+                background: 'var(--dsw-alias-bg-base, #fff)',
               },
             },
             h(
@@ -3277,8 +3743,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               'button',
               {
                 type: 'button',
-                onClick: () => applyZoom(zoomRef.current - 0.25),
-                title: '缩小',
+                onClick: () => applyZoom(nextZoomPreset(zoomRef.current, -1)),
+                title: '缩小（Ctrl+-）',
                 style: {
                   padding: '3px 10px',
                   borderRadius: 6,
@@ -3292,15 +3758,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             ),
             h(
               'span',
-              { style: { fontSize: 12, color: colors.muted, minWidth: 40 } },
+              {
+                title: '缩放比例（相对适配宽度）；Ctrl+滚轮或拖动右侧滑块可连续缩放',
+                style: { fontSize: 12, color: colors.muted, minWidth: 44, textAlign: 'center' },
+              },
               `${zoomLabel}%`,
             ),
             h(
               'button',
               {
                 type: 'button',
-                onClick: () => applyZoom(zoomRef.current + 0.25),
-                title: '放大',
+                onClick: () => applyZoom(nextZoomPreset(zoomRef.current, 1)),
+                title: '放大（Ctrl++）',
                 style: {
                   padding: '3px 10px',
                   borderRadius: 6,
@@ -3317,7 +3786,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               {
                 type: 'button',
                 onClick: () => applyZoom(1),
-                title: '适配宽度',
+                title: '适配宽度并居中（Ctrl+0）',
                 style: {
                   padding: '3px 10px',
                   borderRadius: 6,
@@ -3330,7 +3799,48 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               '适配',
             ),
-            h('span', { style: { fontSize: 12, color: colors.muted } }, '选中文字 → 高亮 / 翻译'),
+            h('input', {
+              type: 'range',
+              min: Math.round(MIN_ZOOM * 100),
+              max: Math.round(MAX_ZOOM * 100),
+              step: 1,
+              value: zoomLabel,
+              'aria-label': '缩放比例（拖动调整）',
+              title: '拖动滑块缩放（50%–300%）',
+              onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+                scheduleZoom(Number(event.target.value) / 100)
+              },
+              style: {
+                width: 92,
+                margin: 0,
+                cursor: 'pointer',
+                accentColor: colors.accent,
+              },
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                'aria-pressed': panMode,
+                onClick: () => setPanMode((value) => !value),
+                title: '抓手拖动模式：开启后按住页面左键拖动；也可随时按住空格或用鼠标中键临时拖动',
+                style: {
+                  padding: '3px 9px',
+                  borderRadius: 6,
+                  border: `1px solid ${panMode ? colors.accent : colors.border}`,
+                  background: panMode ? colors.accent : 'transparent',
+                  color: panMode ? '#fff' : colors.fg,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                },
+              },
+              '✋ 抓手',
+            ),
+            h(
+              'span',
+              { style: { fontSize: 12, color: colors.muted } },
+              'Ctrl+滚轮缩放 · 空格/中键拖动 · 选中文字→高亮/翻译',
+            ),
             h('span', { style: { flex: 1 } }),
             h('input', {
               value: searchQuery,
@@ -3736,7 +4246,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             'div',
             {
               ref: readerPaneRef,
+              className: `rd-reader-pane${panning ? ' rd-reader-panning' : panMode || spacePan ? ' rd-reader-pan' : ''}`,
               onScroll: handleReaderScroll,
+              onPointerDown: onReaderPointerDown,
+              onPointerMove: onReaderPointerMove,
+              onPointerUp: finishReaderPan,
+              onPointerCancel: finishReaderPan,
+              onClickCapture: onReaderClickCapture,
               style: {
                 position: 'relative',
                 width: '100%',
@@ -3746,6 +4262,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 12,
+                overflowX: 'auto',
+                overflowY: 'hidden',
+                overscrollBehaviorX: 'contain',
+                cursor: panning ? 'grabbing' : panMode || spacePan ? 'grab' : undefined,
+                userSelect: panning ? 'none' : undefined,
               },
             },
             translateMode
@@ -3830,6 +4351,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               const size = pageSizeOf(page)
               const width = Math.max(80, Math.round(size.width * readerScale))
               const height = Math.max(100, Math.round(size.height * readerScale))
+              // Keep rendered DOM at the last rasterized scale and CSS-scale
+              // the whole page (canvas + text layer + translation ink) during
+              // an interactive zoom preview. This is what makes dragging the
+              // slider/wheel instant while crisp rasterization is debounced.
+              const renderedScale = pageRenderScaleRef.current.get(page) ?? readerScale
+              const contentWidth = Math.max(80, Math.round(size.width * renderedScale))
+              const contentHeight = Math.max(100, Math.round(size.height * renderedScale))
+              const previewRatio = width / Math.max(1, contentWidth)
+              const previewTransform =
+                Math.abs(previewRatio - 1) < 0.0001 ? undefined : `scale(${previewRatio})`
+              const sideBySide = translateMode && !translateSingle
+              const pairWidth = sideBySide ? width * 2 + 12 : width
               const rendered =
                 renderedPagesRef.current.has(page) ||
                 Boolean(pageCanvasRefs.current.get(page)?.dataset.painted)
@@ -3842,13 +4375,17 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 'div',
                 {
                   style: {
-                    position: 'relative',
-                    flex: '0 0 auto',
-                    width,
-                    height,
+                    position: 'absolute',
+                    left: 0,
+                    top: 0,
+                    width: contentWidth,
+                    height: contentHeight,
+                    transform: previewTransform,
+                    transformOrigin: 'top left',
                     background: '#fff',
                     boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
                   },
+                  ref: pageRefSetter('inner', page),
                 },
                 h('canvas', {
                   'data-rd-canvas': page,
@@ -3956,16 +4493,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                               : offPageCount > 0
                                 ? `${offPageCount} 段译文可在旁注阅读`
                                 : '本页翻译完成'
-              const sideBySide = translateMode && !translateSingle
               const translatedInner = sideBySide
                 ? h(
                     'div',
                     {
                       style: {
-                        position: 'relative',
-                        flex: '0 0 auto',
-                        width,
-                        height,
+                        position: 'absolute',
+                        left: width + 12,
+                        top: 0,
+                        width: contentWidth,
+                        height: contentHeight,
+                        transform: previewTransform,
+                        transformOrigin: 'top left',
                         background: '#fff',
                         boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
                         overflow: 'hidden',
@@ -4035,9 +4574,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   key: page,
                   'data-rd-page': page,
                   ref: pageRefSetter('wrapper', page),
-                  style: { margin: '0 auto', width: sideBySide ? width * 2 + 12 : width },
+                  style: { margin: '0 auto', width: pairWidth, flex: '0 0 auto' },
                 },
-                h('div', { style: { display: 'flex', gap: 12 } }, pageInner, translatedInner),
+                h(
+                  'div',
+                  { style: { position: 'relative', width: pairWidth, height, flex: '0 0 auto' } },
+                  pageInner,
+                  translatedInner,
+                ),
                 footer,
               )
             }),

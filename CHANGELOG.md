@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+### Changed（2026-12-16 晚 · PDF 缩放/平移交互与首屏尺寸，`reader-zoom`）
+- **缩放不再每格清层重排**：`readerScale`（即时视觉）、`readerScaleRef`（停稳后提交给 pdf.js）与 `pageRenderScaleRef`（每页上次光栅尺度）分离。拖动滑块/滚轮时旧 canvas + 文字层 + 高亮 + 链接 + 译文列整页按比例 CSS 预览，rAF 合并连续输入；停稳 160ms 后只让原有 `RenderScheduler` 重绘当前/可见页，旧 bitmap 保留至新图就绪，不再每点一次 `±` 白闪/占位。新图成功时先同步新页 DOM 尺寸再量文字层高亮与译文本框。
+- **正确居中并可二维平移**：新增 `src/client/reader-zoom.ts` 纯几何：`normalizedZoomPoint` + `anchoredScrollPosition` 在 `useLayoutEffect` 里保持鼠标/视口中心下的页面材料点（横纵都锚定，双页对照按整跨页映射，记最近阅读区指针）。`readerPane` 改真实横向滚动容器（原生细滚动条、trackpad 横滑、`Shift+滚轮`）；页面 wrapper 保持窄时居中，两列译文用独立缩放槽不再被挤出；实际 render scale 上限由 5 提到 8，300% 不再假到顶。
+- **成熟阅读手势/控件**：`−`/`+` 按 50–300% 档位、连续百分比滑块（1% 步进）、`适配` 回居中完整宽度；`Ctrl/Cmd+=`/`-`/`0`、`Ctrl/Cmd+滚轮` 指针锚定缩放（Chromium touchpad pinch 同路径，原生 non-passive 监听防 Electron 页面缩放）；新增 `✋ 抓手` 模式，左键拖；空格/中键随时临时二维拖动（指针捕获，拖动不误触链接/选区）；普通拖拽保留选字。普通阅读缩放工具条吸顶，缩放把内容上移后仍随手可操作。
+- **首屏加载**：`paper.open` 的两个 Host 实现（`paper-service`、`vault/reader`）直接随返回下发已经解析缓存的 `pageSizes`，客户端一次设全所有页真实几何；移除 worker 二次全篇量尺寸与随后 `setPageSizes` 的二次重排/光栅化，旧 Host 保留 `chunk.pageSizes` 回退。沿用 `pdfjs-dist` 官方文档/文字层渲染，无新依赖。
+- **测试/真机**：新增 `tests/unit/reader-zoom.test.ts` 7 条（档位/wheel/clamp/纵横锚点几何）、`vault-reader.test.ts` 真实 fixture 断言 `pageSizes`；`npm run check` **47 files passed / 1 skipped，485 passed / 2 skipped**，`npm run build`（`lib/index.js 226.2 KB`、`lib/client.js 642.8 KB`、`lib/client.pdf.js 2797.6 KB`）。CUA 真机走查 Fast-RUA：125% 居中、滑块拖到 264%、抓手拖动、适配回 100%、`Ctrl+=`、缩放后划词均通过；真实 Ctrl+滚轮/触控板捏合无法由 CUA 注入 ctrlKey wheel，仅单测与代码路径覆盖（见 `docs/18`）。
+
 ### Fixed（2026-12-16 晚 · 单词翻译/查词回退报模型不可用，`72d8228`）
 - **现象**：点击某个单词翻译时显示「翻译失败：模型服务不可用…」。不是离线词典文件缺失，而是本轮为延迟模型就绪做的适配器懒加载重构中，`createGateway` 创建旧 `paper` 服务时仍传入尚未初始化的 `llm` 变量（恒为 `undefined`）。离线词典命中的常见词正常；**词典子集未覆盖的词/Technical term** 查词走模型回退或直接划词翻译时，`paper.translate` / `paper.lookup` 永久拿不到 LLM，报 `ERR_MODEL_TIMEOUT`。
 - **修复**：`PaperServiceDeps` 新增可选 `getLlm?: () => LlmTextPort | undefined`；`createGateway` 改为 `createPaperService({ store, getLlm })`，`translate`、`lookup` 的 model 回退、旧 5C prefill 每次调用按需获取模型，模型晚挂载也可用，并使用 `config.model`。直接注入 `deps.llm` 的既有调用/测试保持兼容。

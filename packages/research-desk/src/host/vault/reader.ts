@@ -24,6 +24,8 @@ export interface VaultOpenResult {
   record: { id: string; title: string }
   pageCount: number
   page: ParsedPage
+  /** Cheap geometry for every page, already available from the parsed paper. */
+  pageSizes?: Array<{ page: number; width: number; height: number }>
   pdfSize: number
 }
 
@@ -172,6 +174,11 @@ export function createVaultReader(vaultRoot: string): VaultReader {
         record: { id: info.id, title: info.title },
         pageCount: parsed.pageCount,
         page,
+        pageSizes: parsed.pages.map((item) => ({
+          page: item.page,
+          width: item.width,
+          height: item.height,
+        })),
         pdfSize: statSync(pdf).size,
       }
     },

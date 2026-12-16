@@ -1,7 +1,16 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { noteFilePath, pdfFilePath } from '../../src/host/vault/config'
 import { renderNote } from '../../src/host/vault/note'
@@ -219,5 +228,28 @@ describe('vault reader id and path safety', () => {
     expect(await chunkText(id)).toBe('CORRUPT-NOTE-PDF')
     // Read-only probes never rewrite the damaged note.
     expect(await readFile(noteFilePath(vault, id), 'utf8')).toBe(corrupt)
+  })
+})
+
+const keshavFixture = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../fixtures/keshav-2007-how-to-read-a-paper.pdf',
+)
+
+describe.skipIf(!existsSync(keshavFixture))('vault reader page geometry', () => {
+  it('returns every parsed page size with paper.open so the reader needs no second PDF metadata pass', async () => {
+    const id = '2007-keshav-how-to-read'
+    await writeNote(id, renderNote({ id, title: 'How to Read a Paper', authors: ['S. Keshav'] }))
+    copyFileSync(keshavFixture, pdfFilePath(vault, id))
+
+    const opened = await reader.open(id)
+    expect(opened.pageCount).toBeGreaterThan(1)
+    expect(opened.pageSizes).toHaveLength(opened.pageCount)
+    expect(opened.pageSizes?.[0]).toEqual({
+      page: 1,
+      width: opened.page.width,
+      height: opened.page.height,
+    })
+    expect(opened.pageSizes?.every((size) => size.width > 0 && size.height > 0)).toBe(true)
   })
 })

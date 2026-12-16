@@ -28,6 +28,8 @@ export interface OpenPaperResult {
   record: PaperRecord
   pageCount: number
   page: ParsedPage
+  /** Cheap geometry for all pages, already known from the parsed paper. */
+  pageSizes?: Array<{ page: number; width: number; height: number }>
   /** Total PDF bytes; the client pulls them via paper.pdfChunk. */
   pdfSize: number
 }
@@ -131,7 +133,17 @@ export function createPaperService(deps: PaperServiceDeps): PaperService {
       const absolute = record.pdfPath === undefined ? undefined : store.absolute(record.pdfPath)
       // Large PDFs are streamed through paper.pdfChunk instead of one huge RPC payload.
       const pdfSize = absolute === undefined ? 0 : (await fs.stat(absolute)).size
-      return { record, pageCount: parsed.pageCount, page, pdfSize }
+      return {
+        record,
+        pageCount: parsed.pageCount,
+        page,
+        pageSizes: parsed.pages.map((item) => ({
+          page: item.page,
+          width: item.width,
+          height: item.height,
+        })),
+        pdfSize,
+      }
     },
 
     async pdfChunk(id, offset, length) {
