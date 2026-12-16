@@ -13,6 +13,7 @@ import { toScreenRect } from '../../shared/selection.js'
 import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
+import { canvasRenderRatio } from '../reader-layout.js'
 import {
   type LocalBoxes,
   matchTranslationText,
@@ -167,6 +168,24 @@ export interface RenderOptions {
   overlay: HTMLElement
   /** Parsed page from the Host (kept for translate context and fallbacks). */
   page?: ParsedPage
+  /**
+   * Abort signal owned by the reader's render scheduler. Aborting cancels the
+   * active pdf.js RenderTask / TextLayer so pages scrolled past stop competing
+   * with the page the reader is looking at.
+   */
+  signal?: AbortSignal
+  /**
+   * Record drawing bounds for translation protection. This makes pdf.js track
+   * images/operations for every page, so it is only enabled while translation
+   * is on; ordinary reading does not pay that cost.
+   */
+  collectGraphics?: boolean
+  /**
+   * Deferred PDF link annotations. When supplied, canvas + text layer resolve
+   * first and link boxes arrive asynchronously, keeping visible-page paint off
+   * the annotation/destination lookup path.
+   */
+  onLinks?: (links: PageLink[]) => void
 }
 
 export interface RenderResult {
@@ -234,13 +253,23 @@ function prepareOverlay(overlay: HTMLElement): {
 
 /** Render one page into `canvas` and mount the pdf.js text layer. */
 export async function renderPage(options: RenderOptions): Promise<RenderResult> {
+  const signal = options.signal
+  const throwIfAborted = (): void => {
+    if (signal?.aborted !== true) return
+    const error = new Error('PDF page render cancelled')
+    error.name = 'AbortError'
+    throw error
+  }
+  throwIfAborted()
   ensureWorker()
   ensureTextLayerStyle()
   // T3: reuse the cached document (one parse per opened paper).
   const doc = await acquireDocument(options.bytes)
+  throwIfAborted()
   const page = await doc.getPage(options.pageNumber)
+  throwIfAborted()
   const viewport = page.getViewport({ scale: options.scale })
-  const ratio = Math.max(1, Math.min(3, window.devicePixelRatio || 1))
+  const ratio = canvasRenderRatio(viewport.width, viewport.height, window.devicePixelRatio || 1)
   const canvas = options.canvas
   canvas.width = Math.round(viewport.width * ratio)
   canvas.height = Math.round(viewport.height * ratio)
@@ -249,15 +278,22 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
   const context = canvas.getContext('2d')
   if (context === null) throw new Error('无法创建 canvas 上下文')
   pageRenderCount += 1
-  const drawingOperations = new Set<number>()
-  await page.render({
+  let drawingOperations: Set<number> | undefined
+  const baseRenderOptions: Parameters<typeof page.render>[0] = {
     canvas,
     canvasContext: context,
     viewport,
     transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
-    recordImages: true,
-    recordOperations: true,
-    operationsFilter(index, { fnArray, argsArray }) {
+  }
+  if (options.collectGraphics === true) {
+    drawingOperations = new Set<number>()
+    const collected = drawingOperations
+    baseRenderOptions.recordImages = true
+    baseRenderOptions.recordOperations = true
+    baseRenderOptions.operationsFilter = (
+      index: number,
+      { fnArray, argsArray }: { fnArray: number[]; argsArray: unknown[][] },
+    ): boolean => {
       const op = fnArray[index]
       const path = op === OPS.constructPath && argsArray[index]?.[0] !== OPS.endPath
       if (
@@ -266,25 +302,71 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
         op === OPS.rawFillPath ||
         GROUPED_IMAGES.has(op ?? -1)
       ) {
-        drawingOperations.add(index)
+        collected.add(index)
       }
       return true
-    },
-  }).promise
+    }
+  }
+  const renderTask = page.render(baseRenderOptions)
+  const cancelRender = (): void => {
+    renderTask.cancel()
+  }
+  signal?.addEventListener('abort', cancelRender, { once: true })
+  try {
+    await renderTask.promise
+  } finally {
+    signal?.removeEventListener('abort', cancelRender)
+  }
+  throwIfAborted()
+  // Let pending scroll/input events run between the canvas and text layers.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  throwIfAborted()
 
   const { textLayer } = prepareOverlay(options.overlay)
-  graphicsByLayer.set(textLayer, collectGraphics(page, drawingOperations))
-  textLayer.style.setProperty('--total-scale-factor', String(options.scale))
-  textLayer.style.setProperty('--min-font-size', '1')
-  const textContent = await page.getTextContent()
-  const layer = new TextLayer({
-    textContentSource: textContent,
-    container: textLayer,
-    viewport,
-  })
-  await layer.render()
-  const links = await collectPageLinks(doc, page, viewport)
-  return { pageCount: doc.numPages, width: viewport.width, height: viewport.height, links }
+  try {
+    if (drawingOperations !== undefined) {
+      graphicsByLayer.set(textLayer, collectGraphics(page, drawingOperations))
+    } else {
+      graphicsByLayer.delete(textLayer)
+    }
+    textLayer.style.setProperty('--total-scale-factor', String(options.scale))
+    textLayer.style.setProperty('--min-font-size', '1')
+    const textContent = await page.getTextContent()
+    throwIfAborted()
+    const layer = new TextLayer({
+      textContentSource: textContent,
+      container: textLayer,
+      viewport,
+    })
+    const cancelTextLayer = (): void => {
+      layer.cancel()
+    }
+    signal?.addEventListener('abort', cancelTextLayer, { once: true })
+    try {
+      await layer.render()
+    } finally {
+      signal?.removeEventListener('abort', cancelTextLayer)
+    }
+    throwIfAborted()
+    if (options.onLinks === undefined) {
+      const links = await collectPageLinks(doc, page, viewport)
+      throwIfAborted()
+      return { pageCount: doc.numPages, width: viewport.width, height: viewport.height, links }
+    }
+    void collectPageLinks(doc, page, viewport)
+      .then((links) => {
+        if (signal?.aborted !== true) options.onLinks?.(links)
+      })
+      .catch(() => undefined)
+    return { pageCount: doc.numPages, width: viewport.width, height: viewport.height, links: [] }
+  } catch (error) {
+    // An aborted/cancelled attempt may have semi-populated the overlay; the
+    // next attempt rebuilds it from scratch, and a still-needed old bitmap
+    // must not show half a text layer in the meantime.
+    options.overlay.replaceChildren()
+    if (signal?.aborted === true) throwIfAborted()
+    throw error
+  }
 }
 
 const GROUPED_IMAGES = new Set([

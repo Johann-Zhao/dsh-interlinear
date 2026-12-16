@@ -66,3 +66,22 @@ export function visiblePageNumbers(
     })
   return [...new Set(ordered)].sort((a, b) => a - b)
 }
+
+/** Browsers can allocate big canvases, but multi-megapixel pages at high zoom slow every paint. */
+export const MAX_CANVAS_PIXELS = 8_000_000
+
+/**
+ * Pixel density for a page canvas: honour the display DPR up to 3x, but never
+ * allocate more than `maxPixels` backing-store pixels for one page. Extreme
+ * zoom/DPR combinations are downscaled instead of freezing the main thread.
+ */
+export function canvasRenderRatio(
+  viewportWidth: number,
+  viewportHeight: number,
+  devicePixelRatio: number,
+  maxPixels = MAX_CANVAS_PIXELS,
+): number {
+  const base = Math.max(1, Math.min(3, Number.isFinite(devicePixelRatio) ? devicePixelRatio : 1))
+  const area = Math.max(1, viewportWidth * viewportHeight)
+  return Math.max(0.5, Math.min(base, Math.sqrt(Math.max(1, maxPixels) / area)))
+}

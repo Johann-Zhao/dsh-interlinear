@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  canvasRenderRatio,
   fitPageWidth,
   type PageViewportBox,
   pageAtViewportY,
@@ -70,6 +71,30 @@ describe('visiblePageNumbers', () => {
   it('returns visible pages plus one neighbour', () => {
     expect(visiblePageNumbers(boxes, 1000, 1200, 1)).toEqual([1, 2, 3])
     expect(visiblePageNumbers(boxes, 0, 600, 1)).toEqual([1, 2])
+  })
+})
+
+describe('canvasRenderRatio', () => {
+  it('keeps the display DPR within the 1–3 range for ordinary pages', () => {
+    expect(canvasRenderRatio(900, 1200, 2)).toBe(2)
+    expect(canvasRenderRatio(900, 1200, 0.8)).toBe(1)
+    // Higher DPR is capped at 3x, and the 8M-pixel budget trims it further.
+    const highDpr = canvasRenderRatio(900, 1200, 4)
+    expect(highDpr).toBeGreaterThan(2.7)
+    expect(highDpr).toBeLessThanOrEqual(3)
+  })
+
+  it('caps the backing store at ~8M pixels for very large zoomed pages', () => {
+    const width = 5100
+    const height = 6500
+    const ratio = canvasRenderRatio(width, height, 2)
+    expect(ratio).toBeLessThan(1)
+    expect(ratio).toBeGreaterThanOrEqual(0.5)
+    expect(Math.round(width * ratio) * Math.round(height * ratio)).toBeLessThanOrEqual(9_000_000)
+  })
+
+  it('never drops below a readable 0.5x floor', () => {
+    expect(canvasRenderRatio(30_000, 30_000, 2)).toBe(0.5)
   })
 })
 

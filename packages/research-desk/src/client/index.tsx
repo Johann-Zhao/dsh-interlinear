@@ -46,6 +46,7 @@ import { findMatchingHighlight } from './highlight-match.js'
 import { LibraryView } from './library-view.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
+import { RenderScheduler, shouldCancelActiveRender } from './render-scheduler.js'
 import { estimatePageTokens, type TranslationGeometry, unionRects } from './translation-layout.js'
 import {
   PageTranslationDialog,
@@ -66,6 +67,11 @@ const NS = 'research-desk'
 const PANEL_ID = 'research-desk'
 const CHAT_DOCK_WIDTH = 420
 const MAX_QUOTE_CHARS = 12000
+/** Wait until scrolling has settled before eagerly painting neighbouring pages. */
+const RENDER_IDLE_DELAY_MS = 120
+/** Keep at most this many painted pages; the nearest to the current page win. */
+const RENDERED_PAGE_LIMIT = 5
+type RenderOutcome = 'painted' | 'cancelled' | 'failed' | 'skipped'
 
 /** Services this Client half asks for before activation (verified against DSH shell). */
 export const inject = ['slots', 'locale', 'connection'] as const
@@ -129,6 +135,9 @@ interface PdfChunk {
     canvas: HTMLCanvasElement
     overlay: HTMLElement
     page?: ParsedPage
+    signal?: AbortSignal
+    collectGraphics?: boolean
+    onLinks?: (links: PageLinkBox[]) => void
   }): Promise<{ pageCount: number; width: number; height: number; links: PageLinkBox[] }>
   renderThumbnails(options: {
     bytes: Uint8Array
@@ -708,9 +717,39 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const pageCanvasRefs = React.useRef(new Map<number, HTMLCanvasElement>())
   const pageOverlayRefs = React.useRef(new Map<number, HTMLDivElement>())
   const pageDataRefs = React.useRef(new Map<number, ParsedPage>())
+  const pageRequestTasksRef = React.useRef(new Map<number, Promise<ParsedPage | undefined>>())
   const renderedPagesRef = React.useRef(new Set<number>())
-  const renderingPagesRef = React.useRef(
-    new Map<number, { epoch: number; canvas: HTMLCanvasElement; done: Promise<void> }>(),
+  const renderSchedulerRef = React.useRef<RenderScheduler<RenderOutcome> | null>(null)
+  if (renderSchedulerRef.current === null) {
+    renderSchedulerRef.current = new RenderScheduler<RenderOutcome>()
+  }
+  const renderIdleTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const idlePagesRef = React.useRef<number[]>([])
+  /** Pages the current viewport/explicit jump still wants painted. */
+  const neededPagesRef = React.useRef<Set<number>>(new Set())
+  /** Stable per-page ref callbacks: inline refs would detach/rebind every page on each React commit. */
+  const pageRefSettersRef = React.useRef(new Map<string, (element: HTMLElement | null) => void>())
+  const pageRefSetter = React.useCallback(
+    (kind: 'wrapper' | 'canvas' | 'overlay' | 'translated', page: number) => {
+      const key = `${kind}:${page}`
+      const cached = pageRefSettersRef.current.get(key)
+      if (cached !== undefined) return cached
+      const store: Map<number, HTMLElement> =
+        kind === 'wrapper'
+          ? (pageWrapperRefs.current as unknown as Map<number, HTMLElement>)
+          : kind === 'canvas'
+            ? (pageCanvasRefs.current as unknown as Map<number, HTMLElement>)
+            : kind === 'overlay'
+              ? (pageOverlayRefs.current as unknown as Map<number, HTMLElement>)
+              : (translatedCanvasRefs.current as unknown as Map<number, HTMLElement>)
+      const setter = (element: HTMLElement | null): void => {
+        if (element === null) store.delete(page)
+        else store.set(page, element)
+      }
+      pageRefSettersRef.current.set(key, setter)
+      return setter
+    },
+    [],
   )
   const renderEpochRef = React.useRef(0)
   const scrollRafRef = React.useRef(0)
@@ -1244,6 +1283,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         setOpened(result)
         activePaperRef.current = result.record.id
+        renderEpochRef.current += 1
+        renderSchedulerRef.current?.cancelAll()
+        if (renderIdleTimerRef.current !== undefined) {
+          clearTimeout(renderIdleTimerRef.current)
+          renderIdleTimerRef.current = undefined
+        }
+        idlePagesRef.current = []
+        neededPagesRef.current.clear()
+        pageRequestTasksRef.current.clear()
         currentPageDataRef.current = result.page
         setCurrentPage(result.page.page)
         currentPageRef.current = result.page.page
@@ -1251,7 +1299,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pageDataRefs.current.clear()
         pageDataRefs.current.set(result.page.page, result.page)
         renderedPagesRef.current.clear()
-        renderingPagesRef.current.clear()
         translatedPagesRef.current = {}
         setTranslatedPages({})
         setTranslationBoxes({})
@@ -1340,6 +1387,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [computeScale])
 
   const clearPageDom = React.useCallback((pageNumber: number, keepBitmap = false) => {
+    renderSchedulerRef.current?.cancel(String(pageNumber))
     const canvas = pageCanvasRefs.current.get(pageNumber)
     if (canvas !== undefined && !keepBitmap) {
       delete canvas.dataset.painted
@@ -1412,114 +1460,184 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     setTranslationBoxes((current) => ({ ...current, [pageNumber]: boxes }))
   }, [])
 
-  /** Render one page into its own canvas/textLayer; pages render lazily while scrolling. */
-  const renderPageNow = React.useCallback(
-    (pageNumber: number): Promise<void> => {
-      if (opened === undefined) return Promise.resolve()
-      if (renderedPagesRef.current.has(pageNumber)) return Promise.resolve()
-      const bytes = pdfBytesRef.current
-      const chunk = chunkRef.current
-      const canvas = pageCanvasRefs.current.get(pageNumber)
-      const overlay = pageOverlayRefs.current.get(pageNumber)
-      if (
-        bytes === undefined ||
-        chunk === undefined ||
-        canvas === undefined ||
-        overlay === undefined
-      ) {
-        return Promise.resolve()
+  /**
+   * Fetch parsed page text once per page. RPC waits stay OUTSIDE the render
+   * slot: cancelling a page render must never wait for another page's RPC,
+   * and concurrent requests for the same page share one in-flight call.
+   */
+  const loadPageData = React.useCallback(
+    (paperId: string, pageNumber: number): Promise<ParsedPage | undefined> => {
+      const cached = pageDataRefs.current.get(pageNumber)
+      if (cached !== undefined) return Promise.resolve(cached)
+      if (opened?.record.id === paperId && opened.page.page === pageNumber) {
+        pageDataRefs.current.set(pageNumber, opened.page)
+        return Promise.resolve(opened.page)
       }
+      const running = pageRequestTasksRef.current.get(pageNumber)
+      if (running !== undefined) return running
+      const task = rpc<{ page: ParsedPage }>('paper.page', { id: paperId, page: pageNumber })
+        .then((response) => {
+          const page = response?.page
+          if (page !== undefined && activePaperRef.current === paperId) {
+            pageDataRefs.current.set(pageNumber, page)
+          }
+          return page
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (pageRequestTasksRef.current.get(pageNumber) === task) {
+            pageRequestTasksRef.current.delete(pageNumber)
+          }
+        })
+      pageRequestTasksRef.current.set(pageNumber, task)
+      return task
+    },
+    [opened, rpc],
+  )
+
+  /**
+   * Render one page into its own canvas/textLayer. Work goes through the
+   * priority scheduler: only one pdf.js page render runs at a time, and
+   * scrolling away aborts stale work instead of letting it pile up.
+   */
+  const renderPageNow = React.useCallback(
+    (pageNumber: number, priority: 0 | 1 | 2 = 0): Promise<RenderOutcome> => {
+      if (opened === undefined) return Promise.resolve('skipped')
+      if (renderedPagesRef.current.has(pageNumber)) return Promise.resolve('painted')
+      const scheduler = renderSchedulerRef.current
+      if (scheduler === null) return Promise.resolve('skipped')
       const epoch = renderEpochRef.current
       const paperId = opened.record.id
-      const existing = renderingPagesRef.current.get(pageNumber)
-      if (existing?.epoch === epoch && existing.canvas === canvas) return existing.done
-      const relevant = () =>
+      // Explicit jumps (search/citation) ask for a page before the scroll
+      // event's viewport update runs; remember it as needed for that window.
+      neededPagesRef.current.add(pageNumber)
+      const stillWanted = (): boolean =>
         epoch === renderEpochRef.current &&
         activePaperRef.current === paperId &&
-        pageCanvasRefs.current.get(pageNumber) === canvas &&
-        pageOverlayRefs.current.get(pageNumber) === overlay
-      const task = (async () => {
-        try {
-          // pdf.js allows one active render per canvas. A newer layout queues
-          // behind the stale paint instead of mistaking it for a completed page.
-          await existing?.done
-          if (!relevant()) return
-          const page =
-            pageDataRefs.current.get(pageNumber) ??
-            (pageNumber === opened.page.page
-              ? opened.page
-              : (
-                  await rpc<{ page: ParsedPage }>('paper.page', {
-                    id: paperId,
-                    page: pageNumber,
-                  })
-                )?.page)
-          if (page === undefined || !relevant()) return
-          pageDataRefs.current.set(pageNumber, page)
-          const surface = canvas.dataset.painted ? document.createElement('canvas') : canvas
-          const rendered = await chunk.renderPage({
-            bytes,
-            pageNumber,
-            scale: readerScaleRef.current,
-            canvas: surface,
-            overlay,
-            page,
-          })
-          if (!relevant()) return
-          if (surface !== canvas) {
-            canvas.width = surface.width
-            canvas.height = surface.height
-            canvas.getContext('2d')?.drawImage(surface, 0, 0)
-            surface.width = 0
-          }
-          canvas.style.width = '100%'
-          canvas.style.height = '100%'
-          canvas.dataset.painted = '1'
-          renderedPagesRef.current.add(pageNumber)
-          setRenderedVersion((value) => value + 1)
-          setPageLinksByPage((current) => ({ ...current, [pageNumber]: rendered.links ?? [] }))
-          const report = paintPageHighlights(overlay, page)
-          if (pageNumber === currentPageRef.current) {
-            currentPageDataRef.current = page
-            pageLayoutRef.current = { regions: pageMarginRegions(page, readerScaleRef.current) }
-            const unresolved = report.ambiguous + report.missing
-            if (unresolved > 0) {
-              setHighlightStatus(`${unresolved} 条高亮未定位（引文重复或页面已变化）`)
-            }
-          }
-          const match = searchMatches[searchIndex]
-          if (
-            match !== undefined &&
-            match.page === pageNumber &&
-            chunk.paintSearchMatch !== undefined &&
-            searchQuery.trim().length > 0
-          ) {
-            chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
-          }
-          if (translateModeRef.current) {
-            copyCanvasToTranslated(pageNumber)
-            computeTranslationBoxes(pageNumber)
-          }
-        } catch (error) {
-          if (epoch === renderEpochRef.current) {
-            setReaderStatus(
-              `第 ${pageNumber} 页渲染失败：${error instanceof Error ? error.message : String(error)}`,
-            )
-          }
-        } finally {
-          const current = renderingPagesRef.current.get(pageNumber)
-          if (current?.epoch === epoch && current.canvas === canvas) {
-            renderingPagesRef.current.delete(pageNumber)
-          }
+        neededPagesRef.current.has(pageNumber) &&
+        !renderedPagesRef.current.has(pageNumber)
+
+      return loadPageData(paperId, pageNumber).then(async (page) => {
+        if (page === undefined || !stillWanted()) {
+          return renderedPagesRef.current.has(pageNumber) ? 'painted' : 'skipped'
         }
-      })()
-      renderingPagesRef.current.set(pageNumber, { epoch, canvas, done: task })
-      return task
+        const bytes = pdfBytesRef.current
+        const chunk = chunkRef.current
+        const canvas = pageCanvasRefs.current.get(pageNumber)
+        const overlay = pageOverlayRefs.current.get(pageNumber)
+        if (
+          bytes === undefined ||
+          chunk === undefined ||
+          canvas === undefined ||
+          overlay === undefined
+        ) {
+          return 'skipped'
+        }
+        const task = scheduler.request(String(pageNumber), priority, async (signal) => {
+          const relevant = (): boolean =>
+            !signal.aborted &&
+            epoch === renderEpochRef.current &&
+            activePaperRef.current === paperId &&
+            pageCanvasRefs.current.get(pageNumber) === canvas &&
+            pageOverlayRefs.current.get(pageNumber) === overlay
+          let staging: HTMLCanvasElement | undefined
+          try {
+            // Re-rendering after a scale change keeps the old bitmap on screen
+            // while pdf.js paints into a detached canvas.
+            staging = canvas.dataset.painted ? document.createElement('canvas') : canvas
+            const surface = staging
+            const rendered = await chunk.renderPage({
+              bytes,
+              pageNumber,
+              scale: readerScaleRef.current,
+              canvas: surface,
+              overlay,
+              page,
+              signal,
+              collectGraphics: translateModeRef.current,
+              onLinks: (links) => {
+                if (
+                  signal.aborted ||
+                  epoch !== renderEpochRef.current ||
+                  activePaperRef.current !== paperId ||
+                  !renderedPagesRef.current.has(pageNumber)
+                ) {
+                  return
+                }
+                setPageLinksByPage((current) => ({ ...current, [pageNumber]: links }))
+              },
+            })
+            if (!relevant()) {
+              if (staging !== canvas) {
+                staging.width = 0
+                staging.height = 0
+              }
+              return 'skipped'
+            }
+            if (surface !== canvas) {
+              canvas.width = surface.width
+              canvas.height = surface.height
+              canvas.getContext('2d')?.drawImage(surface, 0, 0)
+              surface.width = 0
+              surface.height = 0
+              staging = undefined
+            }
+            canvas.style.width = '100%'
+            canvas.style.height = '100%'
+            canvas.dataset.painted = '1'
+            renderedPagesRef.current.add(pageNumber)
+            setRenderedVersion((value) => value + 1)
+            setPageLinksByPage((current) => ({ ...current, [pageNumber]: rendered.links ?? [] }))
+            const report = paintPageHighlights(overlay, page)
+            if (pageNumber === currentPageRef.current) {
+              currentPageDataRef.current = page
+              pageLayoutRef.current = { regions: pageMarginRegions(page, readerScaleRef.current) }
+              const unresolved = report.ambiguous + report.missing
+              if (unresolved > 0) {
+                setHighlightStatus(`${unresolved} 条高亮未定位（引文重复或页面已变化）`)
+              }
+            }
+            const match = searchMatches[searchIndex]
+            if (
+              match !== undefined &&
+              match.page === pageNumber &&
+              chunk.paintSearchMatch !== undefined &&
+              searchQuery.trim().length > 0
+            ) {
+              chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
+            }
+            if (translateModeRef.current) {
+              copyCanvasToTranslated(pageNumber)
+              computeTranslationBoxes(pageNumber)
+            }
+            return 'painted'
+          } catch (error) {
+            // Aborted renders are expected during fast scrolling. Return their
+            // backing store immediately instead of waiting for GC pressure.
+            if (staging !== undefined && staging !== canvas) {
+              staging.width = 0
+              staging.height = 0
+            } else if (!canvas.dataset.painted) {
+              canvas.width = 0
+              canvas.height = 0
+            }
+            if (signal.aborted) return 'cancelled'
+            if (error instanceof Error && error.name === 'AbortError') return 'cancelled'
+            if (epoch === renderEpochRef.current && activePaperRef.current === paperId) {
+              setReaderStatus(
+                `第 ${pageNumber} 页渲染失败：${error instanceof Error ? error.message : String(error)}`,
+              )
+            }
+            return 'failed'
+          }
+        })
+        return (await task) ?? 'cancelled'
+      })
     },
     [
       opened,
+      loadPageData,
       paintPageHighlights,
-      rpc,
       searchIndex,
       searchMatches,
       searchQuery,
@@ -1530,11 +1648,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   /** Keep memory bounded: unload pages that are far from the viewport. */
   const unloadFarPages = React.useCallback(
-    (pageNumber: number) => {
+    (pageNumber: number, protect: readonly number[]) => {
       const rendered = [...renderedPagesRef.current]
-      if (rendered.length <= 6) return
-      rendered.sort((a, b) => Math.abs(a - pageNumber) - Math.abs(b - pageNumber))
-      for (const page of rendered.slice(5)) clearPageDom(page)
+      if (rendered.length <= RENDERED_PAGE_LIMIT) return
+      const protectedPages = new Set([pageNumber, ...protect])
+      rendered.sort((a, b) => {
+        const priority = Number(protectedPages.has(a)) - Number(protectedPages.has(b))
+        if (priority !== 0) return -priority
+        return Math.abs(a - pageNumber) - Math.abs(b - pageNumber)
+      })
+      // Never evict a page that is still visible just because several pages
+      // share the viewport at a high zoom-out.
+      const protectedRendered = rendered.filter((page) => protectedPages.has(page)).length
+      const keep = Math.max(RENDERED_PAGE_LIMIT, protectedRendered)
+      for (const page of rendered.slice(keep)) clearPageDom(page)
     },
     [clearPageDom],
   )
@@ -1591,19 +1718,52 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         void rpc('paper.lastPage.set', { id: opened.record.id, page }).catch(() => undefined)
       }, 600)
     }
-    const pages = visiblePageNumbers(boxes, top, bottom, 1)
-    for (const pageNumber of pages) void renderPageNow(pageNumber)
-    if (page !== undefined) void renderPageNow(page)
-    unloadFarPages(page ?? currentPageRef.current)
+    const visiblePages = visiblePageNumbers(boxes, top, bottom, 0)
+    const pagesWithNeighbors = visiblePageNumbers(boxes, top, bottom, 1)
+    const scheduler = renderSchedulerRef.current
+    if (page !== undefined && scheduler !== null) {
+      // The wanted window is visible pages plus one neighbour on each side.
+      // Stale work outside it is aborted; an adjacent page already in flight
+      // may finish so crossing a page boundary back and forth cannot starve
+      // both pages by aborting each new render every frame.
+      neededPagesRef.current = new Set(pagesWithNeighbors)
+      scheduler.cancelQueued((job) => job.priority > 0)
+      const currentKey = String(page)
+      const currentMissing = !renderedPagesRef.current.has(page)
+      const neededKeys = new Set(pagesWithNeighbors.map(String))
+      scheduler.cancelActive((job) =>
+        shouldCancelActiveRender(job, { currentKey, neededKeys, currentMissing }),
+      )
+      if (currentMissing) {
+        void renderPageNow(page, 0)
+      }
+      // Other pages actually intersecting the viewport go next (priority 1);
+      // a queued lower-priority entry from the previous tick was cleared above.
+      for (const pageNumber of visiblePages) {
+        if (pageNumber === page || renderedPagesRef.current.has(pageNumber)) continue
+        void renderPageNow(pageNumber, 1)
+      }
+      idlePagesRef.current = pagesWithNeighbors.filter(
+        (pageNumber) => pageNumber !== page && !visiblePages.includes(pageNumber),
+      )
+      if (renderIdleTimerRef.current !== undefined) clearTimeout(renderIdleTimerRef.current)
+      const paperAtSchedule = opened.record.id
+      const epochAtSchedule = renderEpochRef.current
+      renderIdleTimerRef.current = setTimeout(() => {
+        renderIdleTimerRef.current = undefined
+        if (activePaperRef.current !== paperAtSchedule) return
+        if (renderEpochRef.current !== epochAtSchedule) return
+        const activeScheduler = renderSchedulerRef.current
+        if (activeScheduler === null) return
+        // Scrolling has settled: sequentially warm nearby pages in the
+        // background at the lowest priority. A new scroll tick cancels these.
+        for (const pageNumber of idlePagesRef.current) {
+          if (!renderedPagesRef.current.has(pageNumber)) void renderPageNow(pageNumber, 2)
+        }
+      }, RENDER_IDLE_DELAY_MS)
+    }
+    unloadFarPages(page ?? currentPageRef.current, visiblePages)
   }, [focusReading, opened, renderPageNow, rpc, unloadFarPages])
-
-  React.useEffect(() => {
-    if (opened === undefined || !chunkReady || readerPaneWidth === 0) return
-    // The host can scroll ancestors outside the plugin.
-    const observer = new IntersectionObserver(() => updateVisiblePages())
-    for (const wrapper of pageWrapperRefs.current.values()) observer.observe(wrapper)
-    return () => observer.disconnect()
-  }, [chunkReady, opened, readerPaneWidth, readerScale, renderPageNow, updateVisiblePages])
 
   const requestPageTranslation = React.useCallback(
     (page: number, force = false) => {
@@ -1750,6 +1910,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [focusReading, updateVisiblePages])
 
   React.useEffect(() => {
+    if (opened === undefined || !chunkReady || readerPaneWidth === 0) return
+    // The host can scroll ancestors outside the plugin. Coalesce observer
+    // bursts through the same rAF path as real scroll events.
+    const observer = new IntersectionObserver(() => handleReaderScroll())
+    for (const wrapper of pageWrapperRefs.current.values()) observer.observe(wrapper)
+    return () => observer.disconnect()
+  }, [chunkReady, opened, readerPaneWidth, readerScale, handleReaderScroll])
+
+  React.useEffect(
+    () => () => {
+      renderSchedulerRef.current?.cancelAll()
+      if (renderIdleTimerRef.current !== undefined) {
+        clearTimeout(renderIdleTimerRef.current)
+        renderIdleTimerRef.current = undefined
+      }
+    },
+    [],
+  )
+
+  React.useEffect(() => {
     if (opened === undefined) {
       setScrollPane(undefined)
       readerToolsVisibleRef.current = false
@@ -1787,6 +1967,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         ? Math.max(0, Math.min(1, (pane.getBoundingClientRect().top - bounds.top) / bounds.height))
         : 0
     resumePageRef.current = null
+    // Layout/scale changed: abort every old render before starting new work.
+    // Old bitmaps stay in place until the new scale is copied in.
+    renderSchedulerRef.current?.cancelAll()
+    if (renderIdleTimerRef.current !== undefined) {
+      clearTimeout(renderIdleTimerRef.current)
+      renderIdleTimerRef.current = undefined
+    }
+    idlePagesRef.current = []
+    neededPagesRef.current.clear()
     const generation = ++renderEpochRef.current
     // Keep the old bitmap on screen while the new scale renders: clearing all
     // canvases here caused a white flash when the AI dock opened/closed.
@@ -1833,7 +2022,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         `第 ${index + 1}/${matches.length} 处 · 第 ${match.page} 页：${match.snippet.slice(0, 60)}`,
       )
       scrollToPage(match.page)
-      await renderPageNow(match.page)
+      const outcome = await renderPageNow(match.page)
+      if (outcome !== 'painted' || !renderedPagesRef.current.has(match.page)) {
+        setSearchStatus(`第 ${match.page} 页仍在渲染或已切换页面，请再点一次跳转`)
+        return
+      }
       const overlay = pageOverlayRefs.current.get(match.page)
       const chunk = chunkRef.current
       if (overlay !== undefined && chunk?.paintSearchMatch !== undefined) {
@@ -1863,8 +2056,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       citationJumpRef.current = ticket
       const queries = citationSearchQueries(citation)
       scrollToPage(page)
-      await renderPageNow(page)
+      const outcome = await renderPageNow(page)
       if (ticket !== citationJumpRef.current || activePaperRef.current !== paperId) return
+      if (outcome !== 'painted' || !renderedPagesRef.current.has(page)) {
+        setChatStatus(`已跳到第 ${page} 页，但该页尚未渲染完成；请稍候再点一次引用`)
+        return
+      }
       const overlay = pageOverlayRefs.current.get(page)
       const chunk = chunkRef.current
       if (overlay === undefined || chunk?.paintSearchMatch === undefined) {
@@ -2810,9 +3007,16 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       currentPageDataRef.current = undefined
                       resumePageRef.current = null
                       renderEpochRef.current += 1
+                      renderSchedulerRef.current?.cancelAll()
+                      if (renderIdleTimerRef.current !== undefined) {
+                        clearTimeout(renderIdleTimerRef.current)
+                        renderIdleTimerRef.current = undefined
+                      }
+                      idlePagesRef.current = []
+                      neededPagesRef.current.clear()
+                      pageRequestTasksRef.current.clear()
                       for (const page of [...renderedPagesRef.current]) clearPageDom(page)
                       renderedPagesRef.current.clear()
-                      renderingPagesRef.current.clear()
                       setRenderedVersion((value) => value + 1)
                       setPageLinksByPage({})
                       setChunkReady(false)
@@ -3648,18 +3852,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 },
                 h('canvas', {
                   'data-rd-canvas': page,
-                  ref: (element: HTMLCanvasElement | null): void => {
-                    if (element === null) pageCanvasRefs.current.delete(page)
-                    else pageCanvasRefs.current.set(page, element)
-                  },
+                  ref: pageRefSetter('canvas', page),
                   style: { display: 'block', width: '100%', height: '100%' },
                 }),
                 h('div', {
                   'data-rd-overlay': page,
-                  ref: (element: HTMLDivElement | null): void => {
-                    if (element === null) pageOverlayRefs.current.delete(page)
-                    else pageOverlayRefs.current.set(page, element)
-                  },
+                  ref: pageRefSetter('overlay', page),
                   style: {
                     position: 'absolute',
                     inset: 0,
@@ -3687,7 +3885,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                           pointerEvents: 'none',
                         },
                       },
-                      `第 ${page} 页`,
+                      page === currentPage ? `第 ${page} 页 · 正在载入…` : `第 ${page} 页`,
                     ),
                 links.length > 0
                   ? h(
@@ -3776,10 +3974,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     h('canvas', {
                       'data-rd-translated': page,
                       'aria-label': `第 ${page} 页译文底图`,
-                      ref: (element: HTMLCanvasElement | null): void => {
-                        if (element === null) translatedCanvasRefs.current.delete(page)
-                        else translatedCanvasRefs.current.set(page, element)
-                      },
+                      ref: pageRefSetter('translated', page),
                       style: { display: 'block', width: '100%', height: '100%' },
                     }),
                     rendered ? h(TranslationInk, { boxes, page, highlights }) : null,
@@ -3839,10 +4034,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 {
                   key: page,
                   'data-rd-page': page,
-                  ref: (element: HTMLDivElement | null): void => {
-                    if (element === null) pageWrapperRefs.current.delete(page)
-                    else pageWrapperRefs.current.set(page, element)
-                  },
+                  ref: pageRefSetter('wrapper', page),
                   style: { margin: '0 auto', width: sideBySide ? width * 2 + 12 : width },
                 },
                 h('div', { style: { display: 'flex', gap: 12 } }, pageInner, translatedInner),

@@ -52,8 +52,10 @@ export function ReaderScrollRail(props: ReaderScrollRailProps): React.ReactEleme
   const [hover, setHover] = React.useState(false)
   const draggingRef = React.useRef(false)
   const dragOffsetRef = React.useRef(0)
+  const syncFrameRef = React.useRef(0)
 
-  const update = React.useCallback(() => {
+  const paint = React.useCallback(() => {
+    syncFrameRef.current = 0
     const track = trackRef.current
     const thumb = thumbRef.current
     const activePane = paneRef.current
@@ -72,11 +74,21 @@ export function ReaderScrollRail(props: ReaderScrollRailProps): React.ReactEleme
     track.setAttribute('aria-valuetext', `${Math.round(metrics.progress * 100)}%`)
   }, [])
 
+  /**
+   * Scroll events, ResizeObserver and MutationObserver can all fire in one
+   * frame. Coalesce them into one layout read/write so page painting does not
+   * trigger a scrollbar layout thrash per canvas mutation.
+   */
+  const update = React.useCallback(() => {
+    if (syncFrameRef.current !== 0) return
+    syncFrameRef.current = window.requestAnimationFrame(paint)
+  }, [paint])
+
   React.useEffect(() => {
     const activePane = resolveScrollPane(pane, props.focus === true)
     paneRef.current = activePane
     if (activePane === undefined) return
-    update()
+    paint()
     activePane.addEventListener('scroll', update, { passive: true })
     window.addEventListener('scroll', update, { passive: true })
     const observer = new ResizeObserver(update)
@@ -97,8 +109,12 @@ export function ReaderScrollRail(props: ReaderScrollRailProps): React.ReactEleme
       observer.disconnect()
       mutation.disconnect()
       window.removeEventListener('resize', update)
+      if (syncFrameRef.current !== 0) {
+        window.cancelAnimationFrame(syncFrameRef.current)
+        syncFrameRef.current = 0
+      }
     }
-  }, [pane, props.focus, update, rightOffset, top, bottom])
+  }, [pane, props.focus, paint, update, rightOffset, top, bottom])
 
   const scrollToPointer = React.useCallback(
     (clientY: number, useOffset: boolean) => {
