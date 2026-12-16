@@ -107,6 +107,35 @@ describe('translation selection mapping', () => {
     const mapped = mapSourceQuoteToChinese(value, 'It improves over time.')
     expect(mapped).toBeDefined()
     expect(mapped?.zhBlockId).toBe(value.id)
+    expect(mapped?.zhQuote).toBe('它随时间改进。')
     expect(value.lines.join('')).toContain(mapped?.zhQuote ?? '')
+  })
+
+  it('maps a full multi-sentence English quote to the same-index Chinese sentences', () => {
+    const value = box()
+    const mapped = mapSourceQuoteToChinese(value, value.source)
+    expect(mapped).toEqual({ zhQuote: '机器人从经验中学习。它随时间改进。', zhBlockId: value.id })
+  })
+
+  it('does not persist a ratio guess for a partial English phrase', () => {
+    const value = box()
+    expect(mapSourceQuoteToChinese(value, 'It improves over time')).toBeUndefined()
+    expect(mapSourceQuoteToChinese(value, 'improves over time')).toBeUndefined()
+    expect(mapSourceQuoteToChinese(value, 'The robot learns')).toBeUndefined()
+  })
+
+  it('does not persist a guess when Chinese and English sentence counts differ', () => {
+    const value = box({
+      lines: ['机器人从经验中学习它随时间改进'],
+      source: 'The robot learns from experience. It improves over time.',
+    })
+    expect(mapSourceQuoteToChinese(value, 'It improves over time.')).toBeUndefined()
+  })
+
+  it('rejects empty or unrelated English quotes', () => {
+    const value = box()
+    expect(mapSourceQuoteToChinese(value, '')).toBeUndefined()
+    expect(mapSourceQuoteToChinese(value, '   ')).toBeUndefined()
+    expect(mapSourceQuoteToChinese(value, 'Not in this paragraph.')).toBeUndefined()
   })
 })
