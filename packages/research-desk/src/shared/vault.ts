@@ -116,6 +116,8 @@ export interface PaperContext {
   keywords: string[]
   preparedAt: string
   pdfMtimeMs: number
+  /** Parser generation used to extract these pages; older caches are refreshed. */
+  parserVersion?: string
 }
 
 export interface ContextSummary {
@@ -125,6 +127,8 @@ export interface ContextSummary {
   chars: number
   keywords: string[]
   cached: boolean
+  /** Which pages fit in one chat prompt under the current context budget. */
+  coverage?: ContextCoverage
 }
 
 export interface ChatQuestion {
@@ -135,17 +139,61 @@ export interface ChatQuestion {
   history?: Array<{ role: 'user' | 'assistant'; content: string }>
 }
 
+/** How much of a paper's extracted text actually fits in a model prompt. */
+export interface ContextCoverage {
+  totalPages: number
+  includedPages: number[]
+  omittedPages: number[]
+  /** Characters sent (paper body only, excluding prompt boilerplate). */
+  sentChars: number
+  /** Total characters extracted from the PDF. */
+  totalChars: number
+  /** Cheap model-agnostic estimate; CJK ≈ 1 token/char, Latin ≈ 4 chars/token. */
+  estimatedTokens: number
+  truncated: boolean
+}
+
+/**
+ * One citation returned with an AI answer.
+ *
+ * `verified` is deliberately optional for backwards compatibility: only an
+ * explicit `true` means the quote was found in the real page text.
+ */
+export interface EvidenceCitation {
+  id?: string
+  /** Verified page when the quote matched; otherwise the model-claimed page. */
+  page: number
+  label: string
+  /** The page the model claimed (differs from `page` when the quote was found elsewhere). */
+  claimedPage?: number
+  verified?: boolean
+  /** Short verbatim quote supplied by the model. */
+  quote?: string
+  /** The claim sentence this evidence supports. */
+  claim?: string
+  /** How the quote was matched against the page text. */
+  tier?: 'exact' | 'normalized' | 'substring'
+  /** The exact text located on the page. */
+  matchedText?: string
+  /** Why the citation could not be verified. */
+  reason?: string
+}
+
 export interface ChatAnswer {
   answer: string
-  citations: Array<{ page: number; label: string }>
+  citations: EvidenceCitation[]
   contextChars: number
   keywords: string[]
+  /** Coverage of the paper text actually included in this question's prompt. */
+  context?: ContextCoverage
 }
 
 /** Summary stored in the note's `## 摘要` section. */
 export interface StoredSummary {
   markdown: string
   state: SummaryState
+  /** Optional one-line provenance shown after generation (coverage, mapping). */
+  notice?: string
 }
 
 /** Streaming chat: `chat.start` returns a job after warming the context. */

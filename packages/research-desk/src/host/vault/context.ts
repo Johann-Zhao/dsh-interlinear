@@ -10,6 +10,8 @@ import path from 'node:path'
 import type { ParsedPaper } from '../../shared/documents.js'
 import { appError } from '../../shared/errors.js'
 import type { ContextSummary, PaperContext } from '../../shared/vault.js'
+import { PARSER_VERSION } from '../ingest/parse.js'
+import { buildContextSelection } from './chat.js'
 import { noteFilePath, pdfFilePath, vaultPaths } from './config.js'
 import { parseNote } from './note.js'
 import type { VaultReader } from './reader.js'
@@ -103,6 +105,7 @@ export function buildPaperContext(input: {
     keywords: extractKeywords(pages.map((page) => page.text).join('\n')),
     preparedAt: new Date().toISOString(),
     pdfMtimeMs: input.pdfMtimeMs,
+    parserVersion: PARSER_VERSION,
   }
 }
 
@@ -127,11 +130,32 @@ export interface PrepareResult {
   cached: boolean
 }
 
+/** In-flight parse/cache jobs so opening a paper and preheating it do not parse twice. */
+const prepareTasks = new Map<string, Promise<PrepareResult>>()
+
 /**
  * Load the cached context, or parse the PDF and cache it. The cache is keyed by
- * PDF mtime, so replacing the PDF refreshes the context automatically.
+ * PDF mtime, parser generation, title and authors, so replacing the PDF or
+ * upgrading the parser refreshes the context automatically.
  */
 export async function prepareContext(
+  vaultRoot: string,
+  id: string,
+  reader: VaultReader,
+): Promise<PrepareResult> {
+  const key = `${path.resolve(vaultRoot)}\u0000${id}`
+  const running = prepareTasks.get(key)
+  if (running !== undefined) return running
+  const task = prepareContextNow(vaultRoot, id, reader)
+  prepareTasks.set(key, task)
+  try {
+    return await task
+  } finally {
+    prepareTasks.delete(key)
+  }
+}
+
+async function prepareContextNow(
   vaultRoot: string,
   id: string,
   reader: VaultReader,
@@ -142,7 +166,13 @@ export async function prepareContext(
   const file = contextFile(vaultRoot, id)
   try {
     const cached = JSON.parse(await fs.readFile(file, 'utf8')) as PaperContext
-    if (cached.pages?.length > 0 && cached.pdfMtimeMs === pdfMtimeMs) {
+    if (
+      cached.pages?.length > 0 &&
+      cached.pdfMtimeMs === pdfMtimeMs &&
+      cached.parserVersion === PARSER_VERSION &&
+      cached.title === info.title &&
+      cached.authors.join('\u0000') === info.authors.join('\u0000')
+    ) {
       return { context: cached, cached: true }
     }
   } catch {
@@ -163,7 +193,14 @@ export async function prepareContext(
     pdfMtimeMs,
   })
   await fs.mkdir(path.dirname(file), { recursive: true })
-  await fs.writeFile(file, JSON.stringify(context), 'utf8')
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    await fs.writeFile(tmp, JSON.stringify(context), 'utf8')
+    await fs.rename(tmp, file)
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined)
+    throw error
+  }
   return { context, cached: false }
 }
 
@@ -175,5 +212,6 @@ export function summarizeContext(context: PaperContext, cached: boolean): Contex
     chars: context.chars,
     keywords: context.keywords,
     cached,
+    coverage: buildContextSelection(context).coverage,
   }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { resolveHostConfig } from '../../src/host/config'
-import { createRpcHandler, type LibraryGateway } from '../../src/host/rpc'
+import { createRpcHandler, type LibraryGateway, parseChatQuestion } from '../../src/host/rpc'
 import type { PaperRecord, PaperSummary } from '../../src/shared/library'
 import { summarize } from '../../src/shared/library'
 
@@ -273,5 +273,84 @@ describe('vault endpoints', () => {
     const result = await handler()('vault.get', {}, signal)
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.error.code).toBe('ERR_NOT_FOUND')
+  })
+})
+
+describe('chat question forwarding', () => {
+  it('forwards quote and history through chat.start to the gateway', async () => {
+    let received: unknown
+    const result = await handler({
+      library: {
+        ...gateway,
+        startChat: async (_id, question) => {
+          received = question
+          return { jobId: 'job-forwarded' }
+        },
+      },
+    })(
+      'chat.start',
+      {
+        id: record.id,
+        question: '解释一下这个过程',
+        quoteText: 'A long selected passage. '.repeat(80),
+        quotePage: 3,
+        history: [
+          { role: 'user', content: '上一问' },
+          { role: 'assistant', content: '上一答' },
+          { role: 'system', content: 'must be dropped' },
+          { role: 'assistant', content: 42 },
+        ],
+      },
+      signal,
+    )
+    expect(result.ok).toBe(true)
+    expect(received).toEqual({
+      question: '解释一下这个过程',
+      quoteText: 'A long selected passage. '.repeat(80),
+      quotePage: 3,
+      history: [
+        { role: 'user', content: '上一问' },
+        { role: 'assistant', content: '上一答' },
+      ],
+    })
+  })
+
+  it('keeps a 12,000-character quote complete (not truncated to 1,200)', () => {
+    const quote = '科研工作台'.repeat(2400)
+    expect(quote.length).toBe(12_000)
+    const parsed = parseChatQuestion({ question: 'q', quoteText: quote, quotePage: 2 })
+    expect(parsed.quoteText).toBe(quote)
+    expect(parsed.quoteText?.length).toBe(12_000)
+    expect(parsed.quotePage).toBe(2)
+  })
+
+  it('does not drop history when chat.start is given empty optional fields', async () => {
+    let received: unknown
+    await handler({
+      library: {
+        ...gateway,
+        startChat: async (_id, question) => {
+          received = question
+          return { jobId: 'job-2' }
+        },
+      },
+    })('chat.start', { id: record.id, question: '继续', quoteText: '  ', history: [] }, signal)
+    expect(received).toEqual({ question: '继续' })
+  })
+
+  it('rejects path-like paper ids before reaching the gateway', async () => {
+    let called = false
+    const result = await handler({
+      library: {
+        ...gateway,
+        startChat: async () => {
+          called = true
+          return { jobId: 'never' }
+        },
+      },
+    })('chat.start', { id: '../outside', question: 'q' }, signal)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.code).toBe('ERR_VALIDATION')
+    expect(called).toBe(false)
   })
 })

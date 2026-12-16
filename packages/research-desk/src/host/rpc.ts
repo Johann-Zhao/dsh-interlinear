@@ -148,6 +148,58 @@ function requireString(params: Record<string, unknown>, field: string): string {
   return value
 }
 
+/** Paper ids become directory names under the vault; never trust them as paths. */
+const SAFE_PAPER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/
+
+function requirePaperId(params: Record<string, unknown>, field = 'id'): string {
+  const id = requireString(params, field)
+  if (!SAFE_PAPER_ID.test(id)) {
+    throw appError('ERR_VALIDATION', `${field} 参数不合法`)
+  }
+  return id
+}
+
+/**
+ * Parse the full chat question accepted by both `chat.ask` and `chat.start`.
+ * The streaming endpoint used to forward only `question`, silently dropping the
+ * selected quote and conversation history before the prompt was built.
+ */
+export function parseChatQuestion(
+  params: Record<string, unknown>,
+  id?: string,
+): ChatQuestion & { id?: string } {
+  const question = requireString(params, 'question')
+  const quoteText =
+    typeof params.quoteText === 'string' && params.quoteText.trim().length > 0
+      ? params.quoteText.slice(0, 12_000)
+      : undefined
+  const quotePage =
+    typeof params.quotePage === 'number' &&
+    Number.isInteger(params.quotePage) &&
+    params.quotePage >= 1
+      ? params.quotePage
+      : undefined
+  const history = Array.isArray(params.history)
+    ? (params.history as unknown[])
+        .filter(
+          (turn): turn is { role: 'user' | 'assistant'; content: string } =>
+            typeof turn === 'object' &&
+            turn !== null &&
+            ((turn as { role?: unknown }).role === 'user' ||
+              (turn as { role?: unknown }).role === 'assistant') &&
+            typeof (turn as { content?: unknown }).content === 'string',
+        )
+        .slice(-6)
+    : undefined
+  return {
+    ...(id === undefined ? {} : { id }),
+    question,
+    ...(quoteText === undefined ? {} : { quoteText }),
+    ...(quotePage === undefined ? {} : { quotePage }),
+    ...(history === undefined || history.length === 0 ? {} : { history }),
+  }
+}
+
 export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
   const now = deps.now ?? (() => new Date())
   return async (endpoint, payload, _signal) => {
@@ -156,6 +208,9 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
     }
     const params = asRecord(payload)
     try {
+      if (typeof params.id === 'string' && !SAFE_PAPER_ID.test(params.id)) {
+        throw appError('ERR_VALIDATION', 'id 参数不合法')
+      }
       switch (endpoint) {
         case 'ping':
           return {
@@ -388,36 +443,11 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             value: await requireLibrary(deps).prepareContext(requireString(params, 'id')),
           }
         case 'chat.ask': {
-          const id = requireString(params, 'id')
-          const question = requireString(params, 'question')
-          const quoteText =
-            typeof params.quoteText === 'string' && params.quoteText.trim().length > 0
-              ? params.quoteText
-              : undefined
-          const quotePage =
-            typeof params.quotePage === 'number' && Number.isInteger(params.quotePage)
-              ? params.quotePage
-              : undefined
-          const history = Array.isArray(params.history)
-            ? (params.history as unknown[])
-                .filter(
-                  (turn): turn is { role: 'user' | 'assistant'; content: string } =>
-                    typeof turn === 'object' &&
-                    turn !== null &&
-                    ((turn as { role?: unknown }).role === 'user' ||
-                      (turn as { role?: unknown }).role === 'assistant') &&
-                    typeof (turn as { content?: unknown }).content === 'string',
-                )
-                .slice(-6)
-            : undefined
+          const id = requirePaperId(params)
+          const { id: _ignored, ...question } = parseChatQuestion(params, id)
           return {
             ok: true,
-            value: await requireLibrary(deps).askPaper(id, {
-              question,
-              ...(quoteText === undefined ? {} : { quoteText }),
-              ...(quotePage === undefined ? {} : { quotePage }),
-              ...(history === undefined || history.length === 0 ? {} : { history }),
-            }),
+            value: await requireLibrary(deps).askPaper(id, question),
           }
         }
         case 'paper.lastPage.get':
@@ -434,11 +464,11 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return { ok: true, value: await requireLibrary(deps).setLastPage(id, page) }
         }
         case 'chat.start': {
-          const id = requireString(params, 'id')
-          const question = requireString(params, 'question')
+          const id = requirePaperId(params)
+          const { id: _ignored, ...question } = parseChatQuestion(params, id)
           return {
             ok: true,
-            value: await requireLibrary(deps).startChat(id, { question }),
+            value: await requireLibrary(deps).startChat(id, question),
           }
         }
         case 'chat.poll':
