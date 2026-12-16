@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### Fixed（2026-12-16 晚 · 单词翻译/查词回退报模型不可用，`72d8228`）
+- **现象**：点击某个单词翻译时显示「翻译失败：模型服务不可用…」。不是离线词典文件缺失，而是本轮为延迟模型就绪做的适配器懒加载重构中，`createGateway` 创建旧 `paper` 服务时仍传入尚未初始化的 `llm` 变量（恒为 `undefined`）。离线词典命中的常见词正常；**词典子集未覆盖的词/Technical term** 查词走模型回退或直接划词翻译时，`paper.translate` / `paper.lookup` 永久拿不到 LLM，报 `ERR_MODEL_TIMEOUT`。
+- **修复**：`PaperServiceDeps` 新增可选 `getLlm?: () => LlmTextPort | undefined`；`createGateway` 改为 `createPaperService({ store, getLlm })`，`translate`、`lookup` 的 model 回退、旧 5C prefill 每次调用按需获取模型，模型晚挂载也可用，并使用 `config.model`。直接注入 `deps.llm` 的既有调用/测试保持兼容。
+- **回归测试**：新增 `tests/unit/gateway-lazy-llm.test.ts` — 模型服务未就绪时 `translate.selection` 返回结构化 `ERR_MODEL_TIMEOUT`；随后注入 fake LLM，经真实 `createGateway → RPC → translateSelection` 返回译文且收到 `config.model`。`npm run check` **46 files passed / 1 skipped，477 passed / 2 skipped**；`npm run build` 通过（`lib/index.js` 225.9 KB、`lib/client.js` 622.0 KB、`lib/client.pdf.js` 2797.6 KB）。
+
 ### Changed（2026-12-16 晚 · 连续滚动快速翻页性能，`9a0d654`）
 - **单并发优先级渲染 + 取消旧页**：新增 `client/render-scheduler.ts`（`RenderScheduler<T>`、`shouldCancelActiveRender`）；`renderPageNow` 返回 `painted/cancelled/failed/skipped`。快速滚动每 rAF tick 只紧急请求当前页（priority 0）与当前实际可见页（1），停稳 120ms 才预取邻页（2）；离开可见窗口的旧页任务通过 `AbortSignal` 取消 pdf.js `RenderTask`/`TextLayer`，邻页紧急渲染仍在窗口内则允许完成避免边界抖动饥饿。
 - **页文本 RPC 移出渲染槽**：`loadPageData` 按页 in-flight 去重、`neededPagesRef` 守卫过期结果；搜索/引用跳转 await 后验证实际 painted，取消/失败给出重试提示，不再对空 overlay 假装高亮成功。

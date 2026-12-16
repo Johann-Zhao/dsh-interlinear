@@ -4,7 +4,7 @@ DeepSeek Harness 插件（DSH Host + Client）：**导入论文 → 连续滚动
 
 > **当前状态（2026-12-16，v0.1.0 开发版）**：导入、三栏论文库、连续滚动阅读、整页中文对照/中文单页、离线词典与划词翻译、高亮（含中英锚点）、右侧流式问 AI、引用核验、结构化摘要、Obsidian vault 归档已落地并可用。本轮修通了流式问答的选区/历史透传，扩大了上下文预算并让覆盖范围透明，加入以 `QuoteBinder` 为底的引用核验、摘要证据核验、坏 YAML 拒写/自动备份/原子发布等数据安全加固，并重写了本 README 与使用手册。
 >
-> **测试基线（2026-12-16 收口）**：Vitest **45 个测试文件通过 / 1 个跳过，476 通过 / 2 跳过**；`npm run check`（tsc + biome lint + vitest）全通过；`npm run build` 通过（`lib/index.js` 225.8 KB、`lib/client.js` 622.0 KB、`lib/client.pdf.js` 2797.6 KB）。本轮证据以离线单测/类型检查/lint/构建为主；**真实 DeepSeek 模型的黄金集评测、E2E/CI 等尚未完成**，详见 [docs/16](docs/16-可信AI与数据安全改进.md)；快速滚动性能优化见 [docs/17](docs/17-连续滚动快速翻页性能优化.md)。
+> **测试基线（2026-12-16 收口）**：Vitest **46 个测试文件通过 / 1 个跳过，477 通过 / 2 跳过**；`npm run check`（tsc + biome lint + vitest）全通过；`npm run build` 通过（`lib/index.js` 225.9 KB、`lib/client.js` 622.0 KB、`lib/client.pdf.js` 2797.6 KB）。本轮证据以离线单测/类型检查/lint/构建为主；**真实 DeepSeek 模型的黄金集评测、E2E/CI 等尚未完成**，详见 [docs/16](docs/16-可信AI与数据安全改进.md)；快速滚动性能优化见 [docs/17](docs/17-连续滚动快速翻页性能优化.md)。
 >
 > **Obsidian vault 位置（已决策）**：自动探测 Obsidian 当前打开的库（读 `%APPDATA%/obsidian/obsidian.json`）；本机为 `<vault-path>`，可在设置/配置中改。插件只写 `<vault>/Research/` 命名空间，不碰你其他笔记；笔记与 PDF 副本是用户资产，删除插件不影响它们。
 
@@ -117,7 +117,7 @@ npm run build      # esbuild 构建 Host / Client / PDF chunk 到 packages/resea
 npm run backup:vault  # 把 <vault>/Research 整目录复制到 <dataRoot>/backups/research-<UTC时间戳>/
 ```
 
-- `npm run check` 在 2026-12-16 收口时全通过：**476 通过 / 2 跳过**（45 个测试文件通过、1 个跳过）；`npm run build` 通过。`docs/16 §4.2` 记录上一轮可信 AI/安全验收，`docs/17 §3` 记录本轮快速滚动性能测试。
+- `npm run check` 在 2026-12-16 收口时全通过：**477 通过 / 2 跳过**（46 个测试文件通过、1 个跳过）；`npm run build` 通过。`docs/16 §4.2` 记录上一轮可信 AI/安全验收，`docs/17 §3` 记录快速滚动性能测试（当时 476 条；后续新增 1 条查词回退回归测试）。
 - 离线单测不需要真实模型/网络；部分测试在缺少 PDF fixtures 时会自动跳过（`2 skipped`）。
 - `npm run backup:vault` 无第三方依赖，只复制不删除；可传显式 vault 路径：`node scripts/backup-vault.mjs "<vaultRoot>"`。默认 dataRoot 为 `%USERPROFILE%\Documents\ResearchDesk`（脚本可用 `RESEARCH_DESK_DATA_ROOT` 覆盖）；脚本优先读 `<dataRoot>/settings.json` 的 `vaultPath`，回退 `Documents/Obsidian Vault` 或本机已知库。目标已存在时会报错退出，不覆盖旧备份。
 
