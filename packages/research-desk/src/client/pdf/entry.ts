@@ -14,6 +14,7 @@ import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
 import { canvasRenderRatio } from '../reader-layout.js'
+import { pacedTextContentStream } from '../text-layer-pacing.js'
 import {
   type LocalBoxes,
   matchTranslationText,
@@ -186,6 +187,12 @@ export interface RenderOptions {
    * the annotation/destination lookup path.
    */
   onLinks?: (links: PageLink[]) => void
+  /**
+   * Called as soon as the canvas has been painted (possibly seconds before the
+   * transparent text layer is complete on dense pages). Lets the reader reveal
+   * the visible bitmap immediately and keep building selection text behind it.
+   */
+  onCanvasPainted?: () => void
 }
 
 export interface RenderResult {
@@ -314,6 +321,7 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
   signal?.addEventListener('abort', cancelRender, { once: true })
   try {
     await renderTask.promise
+    if (signal?.aborted !== true) options.onCanvasPainted?.()
   } finally {
     signal?.removeEventListener('abort', cancelRender)
   }
@@ -334,7 +342,9 @@ export async function renderPage(options: RenderOptions): Promise<RenderResult> 
     const textContent = await page.getTextContent()
     throwIfAborted()
     const layer = new TextLayer({
-      textContentSource: textContent,
+      // Feed the official TextLayer incrementally: dense pages otherwise block
+      // the main thread for seconds in one synchronous item-processing task.
+      textContentSource: pacedTextContentStream(textContent, signal),
       container: textLayer,
       viewport,
     })

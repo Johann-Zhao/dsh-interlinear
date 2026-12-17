@@ -153,6 +153,7 @@ interface PdfChunk {
     page?: ParsedPage
     signal?: AbortSignal
     collectGraphics?: boolean
+    onCanvasPainted?: () => void
     onLinks?: (links: PageLinkBox[]) => void
   }): Promise<{ pageCount: number; width: number; height: number; links: PageLinkBox[] }>
   renderThumbnails(options: {
@@ -464,6 +465,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [])
   const bridge = useBridge(props.connection, t)
   const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
+  /** Shared one-shot PDF module load: reused by idle warm-up and the open path. */
+  const pdfChunkPromiseRef = React.useRef<Promise<PdfChunk> | undefined>(undefined)
   const [libraryStatus, setLibraryStatus] = React.useState<string>('')
   // --- Library view (M7: Zotero-style three-pane) ------------------------
   const [libraryItems, setLibraryItems] = React.useState<LibraryItem[]>([])
@@ -1328,7 +1331,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const loadPdfBytes = React.useCallback(
     async (id: string, size: number): Promise<Uint8Array> => {
-      const chunkSize = 512 * 1024
+      // Host caps one pdfChunk response at 1 MiB; larger requests roughly
+      // halve RPC round-trips for typical 6–12 MB papers.
+      const chunkSize = 1024 * 1024
       const bytes = new Uint8Array(size)
       let offset = 0
       while (offset < size) {
@@ -1345,6 +1350,54 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     },
     [rpc],
   )
+
+  /**
+   * Load the lazy PDF renderer module once. Shared by the idle warm-up and
+   * openPaper so concurrent callers await the same import instead of compiling
+   * the 2.8 MB chunk twice. The module itself stays cached for later papers.
+   */
+  const ensurePdfChunk = React.useCallback((): Promise<PdfChunk> => {
+    if (chunkRef.current !== undefined) return Promise.resolve(chunkRef.current)
+    if (pdfChunkPromiseRef.current !== undefined) return pdfChunkPromiseRef.current
+    const loadChunk = globalThis.__RD_LOAD_CHUNK__
+    if (typeof loadChunk !== 'function') {
+      return Promise.reject(new Error('PDF 渲染模块加载器不可用'))
+    }
+    const pending = loadChunk('./client.pdf.js')
+      .then((chunk) => {
+        chunkRef.current = chunk
+        return chunk
+      })
+      .catch((error: unknown) => {
+        pdfChunkPromiseRef.current = undefined
+        throw error
+      })
+    pdfChunkPromiseRef.current = pending
+    return pending
+  }, [])
+
+  // Warm the heavy, lazy PDF renderer while the user is idle in the library.
+  // The first "打开阅读" then skips the ~1 s module fetch/compile wait; if the
+  // user clicks first, openPaper simply awaits the same in-flight promise.
+  React.useEffect(() => {
+    if (
+      opened !== undefined ||
+      libraryItems.length === 0 ||
+      chunkRef.current !== undefined ||
+      pdfChunkPromiseRef.current !== undefined
+    ) {
+      return
+    }
+    const warm = (): void => {
+      if (activePaperRef.current === undefined) void ensurePdfChunk().catch(() => undefined)
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      const idleId = window.requestIdleCallback(warm, { timeout: 1200 })
+      return () => window.cancelIdleCallback(idleId)
+    }
+    const timer = window.setTimeout(warm, 300)
+    return () => window.clearTimeout(timer)
+  }, [ensurePdfChunk, libraryItems.length, opened])
 
   const importFolder = React.useCallback(async () => {
     setLibraryStatus('正在扫描文件夹并批量导入（每篇会联网查元数据，请稍候）…')
@@ -1447,18 +1500,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           resumePageRef.current = null
         }
         setLibraryStatus(`正在读取 PDF 字节（${Math.round(result.pdfSize / 1024)} KB）…`)
-        const bytes = await loadPdfBytes(result.record.id, result.pdfSize)
+        // Bytes transfer and lazy renderer import are independent: overlap
+        // them instead of paying the ~0.6 s transfer + ~1 s module load serially.
+        const [bytes, chunk] = await Promise.all([
+          loadPdfBytes(result.record.id, result.pdfSize),
+          ensurePdfChunk(),
+        ])
         pushDebug(`PDF 字节读取完成：${bytes.length}`)
         if (activePaperRef.current !== result.record.id) return
         pdfBytesRef.current = bytes
-        const loadChunk = globalThis.__RD_LOAD_CHUNK__
-        if (typeof loadChunk !== 'function') {
-          setReaderStatus('PDF chunk 加载器不可用')
-          return
-        }
-        const chunk = await loadChunk('./client.pdf.js')
-        if (activePaperRef.current !== result.record.id) return
-        chunkRef.current = chunk
         setChunkReady(true)
         if (
           (result.pageSizes === undefined || result.pageSizes.length === 0) &&
@@ -1497,7 +1547,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         pushDebug(message)
       }
     },
-    [loadPdfBytes, paintPageHighlights, prepareChatContext, pushDebug, refreshHighlights, rpc],
+    [
+      ensurePdfChunk,
+      loadPdfBytes,
+      paintPageHighlights,
+      prepareChatContext,
+      pushDebug,
+      refreshHighlights,
+      rpc,
+    ],
   )
 
   const pageSizeOf = React.useCallback(
@@ -1687,6 +1745,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               page,
               signal,
               collectGraphics: translateModeRef.current,
+              onCanvasPainted: () => {
+                // First paint: reveal the visible bitmap as soon as pdf.js has
+                // rendered its canvas, without waiting for the (paced) text
+                // layer. Re-renders keep the previous bitmap until the staged
+                // canvas is copied below. Text-dependent features still wait
+                // for the full renderPage promise / renderedPagesRef.
+                if (!relevant() || surface !== canvas || canvas.dataset.painted) return
+                if (targetScale !== readerScaleRef.current) return
+                canvas.style.width = '100%'
+                canvas.style.height = '100%'
+                canvas.dataset.painted = '1'
+                pageRenderScaleRef.current.set(pageNumber, targetScale)
+                const inner = pageInnerRefs.current.get(pageNumber)
+                if (inner !== undefined) {
+                  inner.style.width = `${Math.max(80, Math.round(page.width * targetScale))}px`
+                  inner.style.height = `${Math.max(100, Math.round(page.height * targetScale))}px`
+                  inner.style.transform = 'none'
+                }
+                setRenderedVersion((value) => value + 1)
+              },
               onLinks: (links) => {
                 if (
                   signal.aborted ||
