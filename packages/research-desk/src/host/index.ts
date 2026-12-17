@@ -12,6 +12,7 @@ import type {
   NoteMeta,
   ReadingStatus,
 } from '../shared/vault.js'
+import { effectiveReadingStatus } from '../shared/vault.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from './config.js'
 import { configureDiagnostics, diag } from './diagnostics.js'
@@ -191,7 +192,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     const file = noteFilePath(vaultState.vaultRoot, id)
     const parsed = parseNote(readFileSync(file, 'utf8'))
     const fm = parsed.frontmatter
-    const status = fm['status']
+    const lastPage = fm['last_page']
     const tags = Array.isArray(fm['tags'])
       ? fm['tags'].filter((tag): tag is string => typeof tag === 'string')
       : []
@@ -202,7 +203,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         ? fm['authors'].filter((item): item is string => typeof item === 'string')
         : [],
       tags,
-      status: status === '在读' || status === '已读' ? status : '待读',
+      status: effectiveReadingStatus(
+        fm['status'],
+        typeof lastPage === 'number' ? lastPage : undefined,
+      ),
       ...(typeof fm['year'] === 'number' ? { year: fm['year'] } : {}),
       ...(typeof fm['venue'] === 'string' ? { venue: fm['venue'] } : {}),
     }
@@ -516,8 +520,16 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     },
     setLastPage: async (id: string, page: number) => {
       if (!vaultReader().has(id)) return page
-      updateNoteFile(noteFilePath(vaultState.vaultRoot, id), {
-        frontmatter: { last_page: page },
+      const file = noteFilePath(vaultState.vaultRoot, id)
+      const current = parseNote(readFileSync(file, 'utf8'))
+      // Reading beyond the first page marks an unstarted paper as in progress.
+      // Never overwrite an explicit `已读`, and leave other pages untouched.
+      const promote =
+        page > 1 &&
+        current.frontmatter['status'] !== '已读' &&
+        current.frontmatter['status'] !== '在读'
+      updateNoteFile(file, {
+        frontmatter: promote ? { last_page: page, status: '在读' } : { last_page: page },
       })
       return page
     },

@@ -79,6 +79,10 @@ const NS = 'research-desk'
 const PANEL_ID = 'research-desk'
 const CHAT_DOCK_WIDTH = 420
 const MAX_QUOTE_CHARS = 12000
+/** Opt-in developer diagnostics; normal users never see logs, bridge internals or UI self-test. */
+const DEVELOPER_MODE_STORAGE_KEY = 'research-desk.developerMode'
+/** Typing in the library search should narrow the list without requiring Enter. */
+const LIBRARY_SEARCH_DEBOUNCE_MS = 220
 /** Wait until scrolling has settled before eagerly painting neighbouring pages. */
 const RENDER_IDLE_DELAY_MS = 120
 /** Keep at most this many painted pages; the nearest to the current page win. */
@@ -481,6 +485,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [importProgress, setImportProgress] = React.useState('')
   const [dragging, setDragging] = React.useState(false)
   const fileInputRef = React.useRef<HTMLInputElement | null>(null)
+  // Type-to-filter, with Enter / the Search button still applying immediately.
+  React.useEffect(() => {
+    const timer = window.setTimeout(
+      () => setLibraryQueryText(librarySearch),
+      LIBRARY_SEARCH_DEBOUNCE_MS,
+    )
+    return () => window.clearTimeout(timer)
+  }, [librarySearch])
   const [vault, setVault] = React.useState<VaultInfo | undefined>(undefined)
   const [vaultStatus, setVaultStatus] = React.useState('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
@@ -525,6 +537,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [readerToolsVisible, setReaderToolsVisible] = React.useState(false)
   const [readerToolsOpen, setReaderToolsOpen] = React.useState(false)
   const readerToolsVisibleRef = React.useRef(false)
+  /** Developer-only diagnostics. Enable with localStorage[DEVELOPER_MODE_STORAGE_KEY] = '1'. */
+  const [developerMode, setDeveloperMode] = React.useState(false)
+  /** Responsive reader header overflow menu (Notes & summary / read-only Markdown preview). */
+  const [readerMenuOpen, setReaderMenuOpen] = React.useState(false)
+  const readerMenuRef = React.useRef<HTMLDivElement | null>(null)
   /** Right-hand notes area (summary / tags / highlights), collapsed by default (T6). */
   const [toolsOpen, setToolsOpen] = React.useState(false)
   const [chatPending, setChatPending] = React.useState(false)
@@ -548,6 +565,33 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [selfTestRunning, setSelfTestRunning] = React.useState(false)
   const [selfTestResults, setSelfTestResults] = React.useState<string[]>([])
   const [readerToolsResetKey, setReaderToolsResetKey] = React.useState(0)
+
+  React.useEffect(() => {
+    try {
+      setDeveloperMode(window.localStorage.getItem(DEVELOPER_MODE_STORAGE_KEY) === '1')
+    } catch {
+      setDeveloperMode(false)
+    }
+  }, [])
+
+  React.useEffect(() => {
+    if (!readerMenuOpen) return
+    const onPointerDown = (event: PointerEvent): void => {
+      const menu = readerMenuRef.current
+      if (menu !== null && event.target instanceof Node && !menu.contains(event.target)) {
+        setReaderMenuOpen(false)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setReaderMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [readerMenuOpen])
 
   const pushDebug = React.useCallback((message: string) => {
     setDebugLog((current) => [
@@ -688,6 +732,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [globalError, pushDebug, selfTestRunning])
 
   React.useEffect(() => {
+    if (!developerMode) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.ctrlKey && event.altKey && event.shiftKey && event.key.toLowerCase() === 'd') {
         event.preventDefault()
@@ -696,7 +741,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [runReaderSelfTest])
+  }, [developerMode, runReaderSelfTest])
 
   // Surface silent failures: React swallows exceptions thrown inside event handlers.
   React.useEffect(() => {
@@ -915,9 +960,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [thumbs, setThumbs] = React.useState<Record<number, string>>({})
   const [thumbsLoading, setThumbsLoading] = React.useState(false)
   const thumbsLoadedRef = React.useRef<Set<number>>(new Set())
-  const [pdfPath, setPdfPath] = React.useState(
-    '<local-path>',
-  )
+  const [pdfPath, setPdfPath] = React.useState('')
   const rpc = React.useCallback(
     async <T,>(endpoint: string, payload: Record<string, unknown> = {}): Promise<T | undefined> => {
       const connection = props.connection
@@ -1172,7 +1215,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (opened === undefined) return
     if (
       summary?.state === 'edited' &&
-      !window.confirm('当前摘要是你手动编辑过的（summary: edited），重新生成会覆盖，继续？')
+      !window.confirm('当前摘要你手动修改过，重新生成会覆盖你的修改，继续？')
     ) {
       return
     }
@@ -1234,7 +1277,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       if (meta !== undefined) {
         setNoteMeta(meta)
         setTagsInput(meta.tags.join(', '))
-        setMetaStatus('已写入笔记（frontmatter tags/status）')
+        setMetaStatus('已保存标签和状态')
         await refreshVault()
       }
     } catch (error) {
@@ -1252,7 +1295,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       if (stored !== undefined) {
         setSummary(stored)
         setSummaryEditing(false)
-        setSummaryStatus('已保存你的修改（summary: edited）')
+        setSummaryStatus('已保存你的修改')
       }
     } catch (error) {
       setSummaryStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
@@ -2548,10 +2591,31 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [opened, pushDebug, renderPageNow, rpc, scrollToPage],
   )
 
+  /** Clear both the search input state and any orange match painted on rendered pages. */
+  const clearSearch = React.useCallback(() => {
+    citationJumpRef.current += 1
+    setSearchQuery('')
+    setSearchMatches([])
+    setSearchIndex(0)
+    setSearchStatus('')
+    for (const pageNumber of [...renderedPagesRef.current]) {
+      const overlay = pageOverlayRefs.current.get(pageNumber)
+      const page = pageDataRefs.current.get(pageNumber)
+      if (overlay !== undefined && page !== undefined) paintPageHighlights(overlay, page)
+    }
+  }, [paintPageHighlights])
+
+  React.useEffect(() => {
+    if (opened !== undefined && searchQuery.length === 0) clearSearch()
+  }, [clearSearch, opened, searchQuery])
+
   const runSearch = React.useCallback(async () => {
     if (opened === undefined) return
     const query = searchQuery.trim()
-    if (query.length === 0) return
+    if (query.length === 0) {
+      clearSearch()
+      return
+    }
     setSearchStatus('搜索中…')
     try {
       const hits = await rpc<SearchHit[]>('paper.search', { id: opened.record.id, query })
@@ -2572,7 +2636,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     } catch (error) {
       setSearchStatus(`搜索失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [jumpToSearchMatch, opened, rpc, searchQuery])
+  }, [clearSearch, jumpToSearchMatch, opened, rpc, searchQuery])
 
   const stepSearch = React.useCallback(
     (delta: number) => {
@@ -2595,12 +2659,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     return () => observer.disconnect()
   }, [opened])
 
-  // Focus mode is a full-panel overlay: measure the workbench panel so the
-  // app sidebar stays visible while everything else in the page is hidden.
+  // Measure the workbench panel while a paper is open. Focus mode uses it as a
+  // full-panel overlay (keeping the DSH sidebar visible); the AI dock uses its
+  // top edge so it starts below the desktop window chrome instead of at y=0.
   // The sidebar can be collapsed/expanded without a window resize, so observe
   // the panel itself instead of relying on `window.resize`.
   React.useLayoutEffect(() => {
-    if (!(focusReading && opened !== undefined)) {
+    if (opened === undefined) {
       setFocusRect(undefined)
       return
     }
@@ -2618,7 +2683,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       observer.disconnect()
       window.removeEventListener('resize', update)
     }
-  }, [focusReading, opened])
+  }, [opened])
 
   // Progressive page thumbnails for the page-list sidebar (8 pages per batch).
   React.useEffect(() => {
@@ -3239,7 +3304,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ),
         )
       : null,
-    debugLog.length > 0 && !inReading
+    developerMode && debugLog.length > 0 && !inReading
       ? h(
           'details',
           {
@@ -3257,12 +3322,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     inReading ? null : h('h1', { style: { fontSize: 24, margin: '0 0 8px' } }, t('page.title')),
     inReading
       ? null
-      : h('p', { style: { margin: '0 0 24px', color: colors.muted } }, t('page.subtitle')),
+      : h('p', { style: { margin: '0 0 16px', color: colors.muted } }, t('page.subtitle')),
     h(
       'section',
       {
         style: {
-          display: inReading ? 'none' : 'block',
+          // Normal users only see a visible message when the connection actually failed.
+          // Healthy bridge internals are developer diagnostics, not library content.
+          display: inReading || (!developerMode && bridge.status !== 'error') ? 'none' : 'block',
           border: `1px solid ${colors.border}`,
           borderRadius: 10,
           padding: '16px 20px',
@@ -3420,7 +3487,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     alignItems: 'center',
                     gap: 12,
                     marginBottom: 8,
-                    flexWrap: 'nowrap',
+                    flexWrap: 'wrap',
                     // Keep title / exit / ask-AI reachable while scrolling a long page.
                     position: 'sticky',
                     top: 0,
@@ -3433,7 +3500,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     alignItems: 'center',
                     gap: 12,
                     marginBottom: 8,
-                    flexWrap: 'nowrap',
+                    flexWrap: 'wrap',
                   },
             },
             inFocus
@@ -3505,25 +3572,25 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       color: colors.muted,
                       cursor: 'pointer',
                       fontSize: 12,
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
                     },
                   },
                   '← 论文库',
                 ),
             h(
               'h2',
-              inFocus
-                ? {
-                    style: {
-                      fontSize: 15,
-                      margin: 0,
-                      flex: 1,
-                      minWidth: 0,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    },
-                  }
-                : { style: { fontSize: 16, margin: 0 } },
+              {
+                style: {
+                  fontSize: inFocus ? 15 : 16,
+                  margin: 0,
+                  flex: '1 1 180px',
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                },
+              },
               `阅读：${opened.record.title}`,
             ),
             inFocus
@@ -3541,6 +3608,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       color: focusReading ? '#fff' : colors.muted,
                       cursor: 'pointer',
                       fontSize: 12,
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
                     },
                   },
                   focusReading ? '退出专注' : '专注阅读',
@@ -3560,6 +3629,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       cursor: 'pointer',
                       fontSize: 12,
                       flexShrink: 0,
+                      whiteSpace: 'nowrap',
                     },
                   },
                   '退出专注阅读',
@@ -3580,9 +3650,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   cursor: 'pointer',
                   fontSize: 12,
                   fontWeight: translateMode ? 600 : 400,
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
                 },
               },
-              translateMode ? '退出中文对照' : '中文对照',
+              translateMode ? '退出中文翻译' : '中文对照',
             ),
             h(
               'button',
@@ -3604,6 +3676,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   cursor: 'pointer',
                   fontSize: 12,
                   fontWeight: 600,
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
                 },
               },
               chatOpen ? '关闭 AI' : '问 AI',
@@ -3611,75 +3685,108 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             inFocus
               ? null
               : h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => setToolsOpen((value) => !value),
-                    title: '展开/收起摘要、标签与高亮列表',
-                    style: {
-                      padding: '3px 12px',
-                      borderRadius: 6,
-                      border: `1px solid ${colors.border}`,
-                      background: toolsOpen ? colors.surface : 'transparent',
-                      color: colors.fg,
-                      cursor: 'pointer',
-                      fontSize: 12,
+                  'div',
+                  { ref: readerMenuRef, style: { position: 'relative', flexShrink: 0 } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => setReaderMenuOpen((value) => !value),
+                      'aria-haspopup': 'menu',
+                      'aria-expanded': readerMenuOpen,
+                      title: '笔记与摘要、只读笔记预览',
+                      style: {
+                        padding: '3px 12px',
+                        borderRadius: 6,
+                        border: `1px solid ${colors.border}`,
+                        background: readerMenuOpen ? colors.surface : 'transparent',
+                        color: colors.fg,
+                        cursor: 'pointer',
+                        fontSize: 12,
+                        whiteSpace: 'nowrap',
+                      },
                     },
-                  },
-                  `笔记 ${toolsOpen ? '▴' : '▾'}`,
-                ),
-            inFocus
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => {
-                      void generateSummaryForPaper()
-                    },
-                    disabled: summaryPending,
-                    style: {
-                      padding: '3px 12px',
-                      borderRadius: 6,
-                      border: `1px solid ${colors.border}`,
-                      background: 'transparent',
-                      color: colors.fg,
-                      cursor: summaryPending ? 'default' : 'pointer',
-                      fontSize: 12,
-                      opacity: summaryPending ? 0.6 : 1,
-                    },
-                  },
-                  summaryPending ? '摘要生成中…' : '生成摘要',
-                ),
-            inFocus
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => {
-                      if (opened === undefined) return
-                      void rpc<string>('note.preview', { id: opened.record.id })
-                        .then((markdown) => {
-                          if (markdown !== undefined) setNotePreview(markdown)
-                        })
-                        .catch((error: unknown) => {
-                          setMetaStatus(
-                            `预览笔记失败：${error instanceof Error ? error.message : String(error)}`,
-                          )
-                        })
-                    },
-                    style: {
-                      padding: '3px 12px',
-                      borderRadius: 6,
-                      border: `1px solid ${colors.border}`,
-                      background: 'transparent',
-                      color: colors.muted,
-                      cursor: 'pointer',
-                      fontSize: 12,
-                    },
-                  },
-                  '笔记预览',
+                    `笔记与摘要 ${readerMenuOpen ? '▴' : '▾'}`,
+                  ),
+                  readerMenuOpen
+                    ? h(
+                        'div',
+                        {
+                          role: 'menu',
+                          'aria-label': '笔记与摘要',
+                          style: {
+                            position: 'absolute',
+                            right: 0,
+                            top: 'calc(100% + 4px)',
+                            zIndex: 50,
+                            minWidth: 188,
+                            padding: 6,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 4,
+                            background: '#fff',
+                            border: `1px solid ${colors.border}`,
+                            borderRadius: 8,
+                            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.14)',
+                          },
+                        },
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            role: 'menuitem',
+                            onClick: () => {
+                              setToolsOpen((value) => !value)
+                              setReaderMenuOpen(false)
+                            },
+                            style: {
+                              padding: '7px 10px',
+                              borderRadius: 6,
+                              border: 'none',
+                              background: toolsOpen ? colors.surface : 'transparent',
+                              color: colors.fg,
+                              cursor: 'pointer',
+                              fontSize: 12,
+                              textAlign: 'left',
+                              whiteSpace: 'nowrap',
+                            },
+                          },
+                          toolsOpen ? '收起笔记与摘要' : '展开笔记与摘要',
+                        ),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            role: 'menuitem',
+                            onClick: () => {
+                              setReaderMenuOpen(false)
+                              if (opened === undefined) return
+                              void rpc<string>('note.preview', { id: opened.record.id })
+                                .then((markdown) => {
+                                  if (markdown !== undefined) setNotePreview(markdown)
+                                })
+                                .catch((error: unknown) => {
+                                  setGlobalError(
+                                    `预览笔记失败：${error instanceof Error ? error.message : String(error)}`,
+                                  )
+                                })
+                            },
+                            style: {
+                              padding: '7px 10px',
+                              borderRadius: 6,
+                              border: 'none',
+                              background: 'transparent',
+                              color: colors.fg,
+                              cursor: 'pointer',
+                              fontSize: 12,
+                              textAlign: 'left',
+                              whiteSpace: 'nowrap',
+                            },
+                          },
+                          '预览笔记（只读 Markdown）',
+                        ),
+                      )
+                    : null,
                 ),
           ),
           readerStatus.length > 0
@@ -3882,6 +3989,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               '搜索',
             ),
+            searchQuery.length > 0 || searchMatches.length > 0 || searchStatus.length > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: clearSearch,
+                    title: '清除搜索词、结果与页面上的橙色定位高亮',
+                    style: {
+                      padding: '3px 9px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.muted,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  '清除',
+                )
+              : null,
             searchMatches.length > 0
               ? h(
                   'span',
@@ -3944,9 +4071,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 )
               : null,
           ),
-          toolsOpen &&
-            summary !== undefined &&
-            (summary.markdown.length > 0 || summaryStatus.length > 0)
+          toolsOpen && summary !== undefined
             ? h(
                 'div',
                 {
@@ -3967,50 +4092,64 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   h(
                     'span',
                     { style: { color: colors.muted } },
-                    `状态：${summary.state}${summary.state === 'ai' ? '（AI 草稿）' : ''}`,
+                    summary.state === 'ai'
+                      ? 'AI 草稿'
+                      : summary.state === 'edited'
+                        ? '你已修改'
+                        : '还没有摘要',
                   ),
                   h('span', { style: { flex: 1 } }),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      onClick: () => {
-                        setSummaryDraft(summary.markdown)
-                        setSummaryEditing((value) => !value)
-                      },
-                      style: {
-                        padding: '2px 10px',
-                        borderRadius: 6,
-                        border: `1px solid ${colors.border}`,
-                        background: 'transparent',
-                        color: colors.fg,
-                        cursor: 'pointer',
-                        fontSize: 12,
-                      },
-                    },
-                    summaryEditing ? '取消编辑' : '编辑',
-                  ),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      onClick: () => {
-                        void generateSummaryForPaper()
-                      },
-                      disabled: summaryPending,
-                      style: {
-                        padding: '2px 10px',
-                        borderRadius: 6,
-                        border: `1px solid ${colors.border}`,
-                        background: 'transparent',
-                        color: colors.fg,
-                        cursor: summaryPending ? 'default' : 'pointer',
-                        fontSize: 12,
-                        opacity: summaryPending ? 0.6 : 1,
-                      },
-                    },
-                    summaryPending ? '生成中…' : '重新生成',
-                  ),
+                  summaryEditing
+                    ? null
+                    : h(
+                        'button',
+                        {
+                          type: 'button',
+                          onClick: () => {
+                            // For an empty summary the note body holds a helper placeholder, not user text.
+                            setSummaryDraft(summary.state === 'none' ? '' : summary.markdown)
+                            setSummaryEditing(true)
+                            setSummaryStatus('')
+                          },
+                          style: {
+                            padding: '2px 10px',
+                            borderRadius: 6,
+                            border: `1px solid ${colors.border}`,
+                            background: 'transparent',
+                            color: colors.fg,
+                            cursor: 'pointer',
+                            fontSize: 12,
+                          },
+                        },
+                        '编辑',
+                      ),
+                  summaryEditing
+                    ? null
+                    : h(
+                        'button',
+                        {
+                          type: 'button',
+                          onClick: () => {
+                            void generateSummaryForPaper()
+                          },
+                          disabled: summaryPending,
+                          style: {
+                            padding: '2px 10px',
+                            borderRadius: 6,
+                            border: `1px solid ${colors.border}`,
+                            background: 'transparent',
+                            color: colors.fg,
+                            cursor: summaryPending ? 'default' : 'pointer',
+                            fontSize: 12,
+                            opacity: summaryPending ? 0.6 : 1,
+                          },
+                        },
+                        summaryPending
+                          ? '生成中…'
+                          : summary.state === 'none'
+                            ? '生成摘要'
+                            : '重新生成',
+                      ),
                 ),
                 summaryEditing
                   ? h(
@@ -4158,7 +4297,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       fontSize: 12,
                     },
                   },
-                  '保存元数据',
+                  '保存标签和状态',
                 ),
                 metaStatus.length > 0
                   ? h('span', { style: { color: colors.muted } }, metaStatus)
@@ -4714,69 +4853,75 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               '下一页 ▶',
             ),
           ),
-          h(
-            'details',
-            {
-              style: {
-                marginTop: 6,
-                fontSize: 11,
-                color: colors.muted,
-                fontFamily: 'Consolas, monospace',
-              },
-            },
-            h('summary', { style: { cursor: 'pointer' } }, '诊断'),
-            h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0' } },
-              h(
-                'button',
+          developerMode
+            ? h(
+                'details',
                 {
-                  type: 'button',
-                  disabled: selfTestRunning,
-                  onClick: () => {
-                    void runReaderSelfTest()
-                  },
                   style: {
-                    padding: '3px 10px',
-                    borderRadius: 6,
-                    border: `1px solid ${colors.border}`,
-                    background: '#fff',
-                    color: colors.fg,
-                    cursor: selfTestRunning ? 'default' : 'pointer',
+                    marginTop: 6,
                     fontSize: 11,
+                    color: colors.muted,
+                    fontFamily: 'Consolas, monospace',
                   },
                 },
-                selfTestRunning ? '界面自检中…' : '运行界面自检',
-              ),
-              h(
-                'span',
-                null,
-                selfTestResults.length > 0
-                  ? `${selfTestResults.filter((line) => line.startsWith('✅')).length}/${selfTestResults.length} 通过`
-                  : '不操作系统鼠标键盘，只触发页面内控件',
-              ),
-            ),
-            ...selfTestResults.map((line, index) =>
-              h(
-                'div',
-                {
-                  key: `self-test-${index}-${line}`,
-                  style: { color: line.startsWith('❌') ? '#b91c1c' : colors.muted },
-                },
-                line,
-              ),
-            ),
-            h('div', null, `数据目录：${bridgePing?.dataRoot ?? '(未连接)'}`),
-            h('div', null, `插件 ${bridgePing?.version ?? '?'} · Host ${bridgePing?.time ?? '?'}`),
-            h(
-              'div',
-              null,
-              `PDF pageRender=${chunkRef.current?.pdfStats?.().pageRenders ?? '?'} · documentLoad=${chunkRef.current?.pdfStats?.().documentLoads ?? '?'}`,
-            ),
-            readerStatus.length > 0 ? h('div', null, `阅读器：${readerStatus}`) : null,
-            libraryStatus.length > 0 ? h('div', null, `论文库：${libraryStatus}`) : null,
-            ...debugLog.map((line, index) => h('div', { key: `${index}-${line}` }, line)),
-          ),
+                h('summary', { style: { cursor: 'pointer' } }, '诊断'),
+                h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0' } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      disabled: selfTestRunning,
+                      onClick: () => {
+                        void runReaderSelfTest()
+                      },
+                      style: {
+                        padding: '3px 10px',
+                        borderRadius: 6,
+                        border: `1px solid ${colors.border}`,
+                        background: '#fff',
+                        color: colors.fg,
+                        cursor: selfTestRunning ? 'default' : 'pointer',
+                        fontSize: 11,
+                      },
+                    },
+                    selfTestRunning ? '界面自检中…' : '运行界面自检',
+                  ),
+                  h(
+                    'span',
+                    null,
+                    selfTestResults.length > 0
+                      ? `${selfTestResults.filter((line) => line.startsWith('✅')).length}/${selfTestResults.length} 通过`
+                      : '不操作系统鼠标键盘，只触发页面内控件',
+                  ),
+                ),
+                ...selfTestResults.map((line, index) =>
+                  h(
+                    'div',
+                    {
+                      key: `self-test-${index}-${line}`,
+                      style: { color: line.startsWith('❌') ? '#b91c1c' : colors.muted },
+                    },
+                    line,
+                  ),
+                ),
+                h('div', null, `数据目录：${bridgePing?.dataRoot ?? '(未连接)'}`),
+                h(
+                  'div',
+                  null,
+                  `插件 ${bridgePing?.version ?? '?'} · Host ${bridgePing?.time ?? '?'}`,
+                ),
+                h(
+                  'div',
+                  null,
+                  `PDF pageRender=${chunkRef.current?.pdfStats?.().pageRenders ?? '?'} · documentLoad=${chunkRef.current?.pdfStats?.().documentLoads ?? '?'}`,
+                ),
+                readerStatus.length > 0 ? h('div', null, `阅读器：${readerStatus}`) : null,
+                libraryStatus.length > 0 ? h('div', null, `论文库：${libraryStatus}`) : null,
+                ...debugLog.map((line, index) => h('div', { key: `${index}-${line}` }, line)),
+              )
+            : null,
         )
       : null,
     thumbsOpen && opened !== undefined
@@ -4982,7 +5127,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ),
         )
       : null,
-    selfTestResults.length > 0
+    developerMode && selfTestResults.length > 0
       ? h(
           'div',
           {
@@ -5051,7 +5196,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           rightOffset: chatOpen ? CHAT_DOCK_WIDTH + 24 : thumbsOpen ? 228 : 30,
         })
       : null,
-    opened !== undefined
+    // Legacy floating bubble is kept only inside opt-in developer mode for the UI
+    // self-test harness. Normal reading relies on the sticky toolbar / focus header.
+    developerMode && opened !== undefined
       ? h(FloatingReaderTools, {
           visible: readerToolsVisible,
           open: readerToolsOpen,
@@ -5082,7 +5229,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             style: {
               position: 'fixed',
               right: 0,
-              top: 0,
+              top: focusRect?.top ?? 0,
               bottom: 0,
               width: CHAT_DOCK_WIDTH,
               maxWidth: '45vw',
@@ -5318,7 +5465,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                                 'button',
                                 {
                                   type: 'button',
-                                  title: '仅按模型标注跳转，该引文未在原文核验',
+                                  title: '仅按模型标注跳转，该引文未在原文定位',
                                   onClick: () => {
                                     if (opened === undefined || claimedPage === undefined) return
                                     if (claimedPage > opened.pageCount) {

@@ -105,7 +105,7 @@ describe('buildCitationView – verified', () => {
     expect(view.kind).toBe('verified')
     if (view.kind !== 'verified') return
     expect(view.page).toBe(4)
-    expect(view.badgeText).toBe('✓ 已核验 · 第 4 页')
+    expect(view.badgeText).toBe('✓ 原文已定位 · 第 4 页')
     expect(view.evidenceText).toBe('the actual sentence from page four')
     expect(view.relocatedNote).toBe('原文实际在第 4 页')
     expect(view.highlightable).toBe(true)
@@ -179,7 +179,7 @@ describe('buildCitationView – unverified', () => {
     })
     expect(view.kind).toBe('unverified')
     if (view.kind !== 'unverified') return
-    expect(view.badgeText).toBe('⚠ 未在原文核验')
+    expect(view.badgeText).toBe('⚠ 未在原文定位')
     expect(view.reasonText).toBe('quote not found on candidate pages')
     expect(view.quoteText).toBe('The model claimed this sentence')
     expect(view.page).toBe(9)
@@ -190,7 +190,7 @@ describe('buildCitationView – unverified', () => {
     const view = buildCitationView({ page: 3, label: '第 3 页' })
     expect(view.kind).toBe('unverified')
     if (view.kind !== 'unverified') return
-    expect(view.badgeText).toBe('⚠ 未在原文核验')
+    expect(view.badgeText).toBe('⚠ 未在原文定位')
     expect(view.reasonText).toBe('未提供原文引文')
     expect(view.quoteText).toBeUndefined()
     expect(view.page).toBe(3)
@@ -250,8 +250,8 @@ describe('countCitations / formatCitationCounts', () => {
       { page: 4, label: '第 4 页' },
     ]
     expect(countCitations(citations)).toEqual({ total: 4, verified: 2, unverified: 2 })
-    expect(formatCitationCounts(citations)).toBe('已核验 2 条 · 未核验 2 条')
-    expect(formatCitationCounts([])).toBe('已核验 0 条 · 未核验 0 条')
+    expect(formatCitationCounts(citations)).toBe('已定位引文 2 条 · 未定位 2 条')
+    expect(formatCitationCounts([])).toBe('已定位引文 0 条 · 未定位 0 条')
   })
 })
 
@@ -487,7 +487,7 @@ describe('formatContextUsage / formatAnswerStatus', () => {
     ).toBe('附上 8/10 页（受限）')
   })
 
-  it('shows attached pages plus verification counts when context coverage exists', () => {
+  it('shows attached pages plus citation location counts when context coverage exists', () => {
     const status = formatAnswerStatus({
       citations,
       contextChars: 12_345,
@@ -498,13 +498,13 @@ describe('formatContextUsage / formatAnswerStatus', () => {
         truncated: true,
       }),
     })
-    expect(status).toBe('回答完成 · 附上 60/79 页（受限） · 已核验 1 条 · 未核验 1 条')
+    expect(status).toBe('回答完成 · 附上 60/79 页（受限） · 已定位引文 1 条 · 未定位 1 条')
     expect(status).not.toContain('引用 2 处')
   })
 
-  it('keeps the legacy context-chars wording but still reports verification counts', () => {
+  it('keeps the legacy context-chars wording but still reports citation location counts', () => {
     const status = formatAnswerStatus({ citations, contextChars: 12_345 })
-    expect(status).toBe('回答完成 · 上下文 12345 字符 · 已核验 1 条 · 未核验 1 条')
+    expect(status).toBe('回答完成 · 上下文 12345 字符 · 已定位引文 1 条 · 未定位 1 条')
   })
 })
 
@@ -515,9 +515,9 @@ describe('formatGeneratedSummaryStatus', () => {
     expect(
       formatGeneratedSummaryStatus({
         ...stored,
-        notice: '覆盖全文 12 页 / 分 3 段 · 3 条证据已核验',
+        notice: '覆盖全文 12 页 / 分 3 段 · 3 条引文已定位',
       }),
-    ).toBe('摘要已生成并写入笔记（11 字符） · 覆盖全文 12 页 / 分 3 段 · 3 条证据已核验')
+    ).toBe('摘要已生成并写入笔记（11 字符） · 覆盖全文 12 页 / 分 3 段 · 3 条引文已定位')
   })
 
   it('keeps the original message when notice is missing or blank', () => {

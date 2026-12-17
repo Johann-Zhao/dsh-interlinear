@@ -258,7 +258,7 @@ const cases: CitationCase[] = [
       '作者声称量子优化器无需训练 [p.2]「The proposed quantum optimizer achieves 99.9% accuracy without any training data.」',
     expected: {
       citations: [{ page: 2, verified: false, reasonIncludes: '未在' }],
-      answerExact: '作者声称量子优化器无需训练 [未核验]',
+      answerExact: '作者声称量子优化器无需训练 [未在原文定位]',
       answerExcludes: ['[p.2]', 'quantum optimizer', '99.9%'],
     },
   },
@@ -269,7 +269,7 @@ const cases: CitationCase[] = [
       '训练时间降低了38% [p.1]「Our approach cuts training time by 38% on benchmark datasets.」',
     expected: {
       citations: [{ page: 1, verified: false, reasonIncludes: '仅部分重合' }],
-      answerExact: '训练时间降低了38% [未核验]',
+      answerExact: '训练时间降低了38% [未在原文定位]',
       answerExcludes: ['benchmark datasets', '[p.1]'],
     },
   },
@@ -279,7 +279,7 @@ const cases: CitationCase[] = [
     answer: '先采样再训练 [p.1]「we collect 120 samples … we train a small classifier」',
     expected: {
       citations: [{ page: 1, verified: false, reasonIncludes: '省略号' }],
-      answerExact: '先采样再训练 [未核验]',
+      answerExact: '先采样再训练 [未在原文定位]',
       answerExcludes: ['…', '120 samples'],
     },
   },
@@ -289,7 +289,7 @@ const cases: CitationCase[] = [
     answer: '先采样再训练 [p.1]「we collect 120 samples ... we train a small classifier」',
     expected: {
       citations: [{ page: 1, verified: false, reasonIncludes: '省略号' }],
-      answerExact: '先采样再训练 [未核验]',
+      answerExact: '先采样再训练 [未在原文定位]',
       answerExcludes: ['...', '120 samples'],
     },
   },
@@ -299,7 +299,7 @@ const cases: CitationCase[] = [
     answer: '短引文 [p.1]「ab」',
     expected: {
       citations: [{ page: 1, verified: false, reasonIncludes: '过短' }],
-      answerExact: '短引文 [未核验]',
+      answerExact: '短引文 [未在原文定位]',
       answerExcludes: ['「ab」'],
     },
   },
@@ -309,18 +309,18 @@ const cases: CitationCase[] = [
     answer: '编造 [p.99]「This sentence was never written anywhere in the paper.」',
     expected: {
       citations: [],
-      answerExact: '编造 [未核验]',
+      answerExact: '编造 [未在原文定位]',
       answerExcludes: ['[p.99]', 'never written'],
     },
   },
   // --- legacy markers / no quote --------------------------------------------
   {
-    name: 'legacy [p.N] without quote -> unverified citation kept for legal page, answer [未核验]',
+    name: 'legacy [p.N] without quote -> unverified citation kept for legal page, answer [未在原文定位]',
     pages: [[1, 'Pass one gives a bird view.']],
     answer: '结论 [p.1]。',
     expected: {
       citations: [{ page: 1, verified: false, claimedPage: 1, reasonIncludes: '未提供原文引文' }],
-      answerExact: '结论 [未核验]。',
+      answerExact: '结论 [未在原文定位]。',
       answerExcludes: ['[p.1]'],
     },
   },
@@ -330,16 +330,16 @@ const cases: CitationCase[] = [
     answer: '结论 [p.1]「」',
     expected: {
       citations: [{ page: 1, verified: false, reasonIncludes: '未提供原文引文' }],
-      answerExact: '结论 [未核验]',
+      answerExact: '结论 [未在原文定位]',
     },
   },
   {
-    name: 'legacy out-of-range [p.99] without quote is dropped, answer marked [未核验]',
+    name: 'legacy out-of-range [p.99] without quote is dropped, answer marked [未在原文定位]',
     pages: [[1, 'Pass one gives a bird view.']],
     answer: '结论 [p.99]。',
     expected: {
       citations: [],
-      answerExact: '结论 [未核验]。',
+      answerExact: '结论 [未在原文定位]。',
       answerExcludes: ['[p.99]'],
     },
   },
@@ -363,7 +363,7 @@ const cases: CitationCase[] = [
     },
   },
   {
-    name: 'mixed answer keeps verified [p.N] but marks fabricated evidence [未核验]',
+    name: 'mixed answer keeps verified [p.N] but marks fabricated evidence [未在原文定位]',
     pages: [[1, 'Pass one gives a bird view.']],
     answer:
       '鸟瞰全文 [p.1]「Pass one gives a bird view.」；但其准确率超过99% [p.1]「Its accuracy exceeds 99% on every benchmark.」',
@@ -372,7 +372,7 @@ const cases: CitationCase[] = [
         { page: 1, verified: true, tier: 'exact' },
         { page: 1, verified: false, reasonIncludes: '未在' },
       ],
-      answerExact: '鸟瞰全文 [p.1]；但其准确率超过99% [未核验]',
+      answerExact: '鸟瞰全文 [p.1]；但其准确率超过99% [未在原文定位]',
       answerExcludes: ['exceeds 99%', 'Its accuracy'],
     },
   },
@@ -390,7 +390,7 @@ const cases: CitationCase[] = [
         { page: 2, verified: false, reasonIncludes: '仅部分重合' },
         { page: 2, verified: true, tier: 'exact' },
       ],
-      answerExact: '鸟瞰 [p.1]；编造 [未核验]；要点 [p.2]',
+      answerExact: '鸟瞰 [p.1]；编造 [未在原文定位]；要点 [p.2]',
       answerExcludes: ['Fabricated evidence'],
     },
   },
@@ -417,7 +417,7 @@ const cases: CitationCase[] = [
     answer: '论文使用量子神经网络 [p.1]「本文使用量子神经网络实现零样本诊断」',
     expected: {
       citations: [{ page: 1, verified: false, reasonIncludes: '未在' }],
-      answerExact: '论文使用量子神经网络 [未核验]',
+      answerExact: '论文使用量子神经网络 [未在原文定位]',
       answerExcludes: ['量子神经网络实现零样本诊断', '[p.1]'],
     },
   },
@@ -451,7 +451,7 @@ const cases: CitationCase[] = [
     answer: '准确率升到91.8% [p.3]「Accuracy rose from 87.3% to 91.8% on the test set.」',
     expected: {
       citations: [{ page: 3, verified: false, reasonIncludes: '仅部分重合' }],
-      answerExact: '准确率升到91.8% [未核验]',
+      answerExact: '准确率升到91.8% [未在原文定位]',
       answerExcludes: ['91.8% on the test set', '[p.3]'],
     },
   },
@@ -482,6 +482,12 @@ describe('prompt contract for questions the paper does not answer', () => {
     expect(CHAT_SYSTEM_PROMPT).toContain('不改写')
     expect(CHAT_SYSTEM_PROMPT).toContain('不加省略号')
     expect(CHAT_SYSTEM_PROMPT).toContain('未附上的页面')
+    // Every substantive claim needs its own verbatim quote; no page-only
+    // assertions when no verbatim support can be found.
+    expect(CHAT_SYSTEM_PROMPT).toContain('每条事实性结论都必须紧跟属于自己的原文引用')
+    expect(CHAT_SYSTEM_PROMPT).toContain('每个分点、每项技术细节都要各自附逐字短引文')
+    expect(CHAT_SYSTEM_PROMPT).toContain('不能用一句笼统的话支撑多条没有引文的技术细节')
+    expect(CHAT_SYSTEM_PROMPT).toContain('不要用只标页码、没有逐字引文的断言来回答')
   })
 
   it('renders an unanswerable question with the real paper context and no network call', () => {
@@ -504,7 +510,7 @@ describe('prompt contract for questions the paper does not answer', () => {
       paper,
       '论文提到在火星上采集了数据 [p.2]「We collected bearing data on Mars with a rover.」',
     )
-    expect(result.answer).toBe('论文提到在火星上采集了数据 [未核验]')
+    expect(result.answer).toBe('论文提到在火星上采集了数据 [未在原文定位]')
     expect(result.citations).toHaveLength(1)
     expect(result.citations[0]?.verified).toBe(false)
   })

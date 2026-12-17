@@ -1,9 +1,14 @@
 /**
  * Pure presentation model for AI chat evidence and context coverage.
  *
- * Kept free of React and DOM APIs so every rule (verified vs unverified
- * citations, counts, citation search matching, coverage wording) is
- * unit-testable in the node test environment.
+ * Kept free of React and DOM APIs so every rule (whether a citation's quote
+ * was located in the real page text, counts, citation search matching,
+ * coverage wording) is unit-testable in the node test environment.
+ *
+ * `verified` is kept as the internal data flag: it means only that the
+ * model's verbatim quote was located in the PDF page text, not that the
+ * claim is semantically supported by it. User-facing wording therefore says
+ * 已定位/未定位.
  */
 import type {
   ChatAnswer,
@@ -42,14 +47,14 @@ export function truncatePreview(text: string, maxChars = CITATION_PREVIEW_CHARS)
     .trimEnd()}…`
 }
 
-/** A citation proven against the real page text. */
+/** A citation whose verbatim quote was located in the real page text. */
 export interface VerifiedCitationView {
   kind: 'verified'
   citation: EvidenceCitation
-  /** Verified page: where the quote was actually found. */
+  /** Located page: where the quote was actually found. */
   page: number
   claimedPage?: number
-  /** e.g. "✓ 已核验 · 第 3 页". */
+  /** e.g. "✓ 原文已定位 · 第 3 页". */
   badgeText: string
   /** Short original sentence (`matchedText`, falling back to `quote`), ≤ 100 chars. */
   evidenceText: string
@@ -59,7 +64,7 @@ export interface VerifiedCitationView {
   highlightable: boolean
 }
 
-/** A citation that could not be proven (includes legacy data without `verified`). */
+/** A citation whose quote could not be located verbatim (includes legacy data without `verified`). */
 export interface UnverifiedCitationView {
   kind: 'unverified'
   citation: EvidenceCitation
@@ -67,7 +72,7 @@ export interface UnverifiedCitationView {
   reasonText: string
   /** The model's claimed quote, truncated for display. */
   quoteText?: string
-  /** Valid positive page the model claimed; never a verified location. */
+  /** Valid positive page the model claimed; never a located page. */
   page?: number
   pageLabel?: string
 }
@@ -77,9 +82,9 @@ export type CitationView = VerifiedCitationView | UnverifiedCitationView
 /**
  * Build the display model for one citation.
  *
- * Only `verified === true` with a valid positive page counts as verified.
+ * Only `verified === true` with a valid positive page counts as located.
  * Everything else — including old citations that have no `verified` field —
- * is rendered as unverified.
+ * is rendered as not located (`未在原文定位`).
  */
 export function buildCitationView(citation: EvidenceCitation): CitationView {
   const claimed = citation.claimedPage
@@ -96,7 +101,7 @@ export function buildCitationView(citation: EvidenceCitation): CitationView {
       citation,
       page,
       ...(isPositivePageNumber(claimed) ? { claimedPage: claimed } : {}),
-      badgeText: `✓ 已核验 · 第 ${page} 页`,
+      badgeText: `✓ 原文已定位 · 第 ${page} 页`,
       evidenceText: truncatePreview(rawText),
       ...(relocatedNote === undefined ? {} : { relocatedNote }),
       highlightable: citationSearchQueries(citation).length > 0,
@@ -115,7 +120,7 @@ export function buildCitationView(citation: EvidenceCitation): CitationView {
   return {
     kind: 'unverified',
     citation,
-    badgeText: '⚠ 未在原文核验',
+    badgeText: '⚠ 未在原文定位',
     reasonText,
     ...(quoteText === undefined ? {} : { quoteText }),
     ...(page === undefined ? {} : { page, pageLabel: `查看所标第 ${page} 页` }),
@@ -128,7 +133,7 @@ export interface CitationCounts {
   unverified: number
 }
 
-/** Count citations exactly as they are rendered (verified only when provable). */
+/** Count citations exactly as they are rendered (located only when the quote was found). */
 export function countCitations(citations: readonly EvidenceCitation[]): CitationCounts {
   let verified = 0
   for (const citation of citations) {
@@ -139,7 +144,7 @@ export function countCitations(citations: readonly EvidenceCitation[]): Citation
 
 export function formatCitationCounts(citations: readonly EvidenceCitation[]): string {
   const counts = countCitations(citations)
-  return `已核验 ${counts.verified} 条 · 未核验 ${counts.unverified} 条`
+  return `已定位引文 ${counts.verified} 条 · 未定位 ${counts.unverified} 条`
 }
 
 export interface FlattenedSearchMatch {
@@ -165,7 +170,7 @@ export function flattenSearchHits(hits: readonly SearchHit[]): FlattenedSearchMa
 }
 
 /**
- * Pick the occurrence to paint for a citation: the first hit on the verified
+ * Pick the occurrence to paint for a citation: the first hit on the located
  * page. Hits on other pages are ignored; `index` addresses the flattened list
  * that `searchMatches` state receives.
  */
@@ -187,7 +192,7 @@ export function pickCitationMatch(
 }
 
 /**
- * Candidate `paper.search` queries for a verified citation, in preference order.
+ * Candidate `paper.search` queries for a located citation, in preference order.
  *
  * `matchedText` is an original slice of the real page text, so it is tried
  * verbatim first (the host search is literal, keeping newlines is fine);
@@ -216,7 +221,7 @@ export function citationSearchQueries(
   return queries
 }
 
-/** Preferred query for highlighting a verified citation, if any text exists. */
+/** Preferred query for highlighting a located citation, if any text exists. */
 export function citationSearchQuery(
   citation: Pick<EvidenceCitation, 'matchedText' | 'quote'>,
 ): string | undefined {
@@ -327,7 +332,7 @@ export function formatContextUsage(coverage: ContextCoverage): string {
   return `附上 ${stats.includedCount}/${stats.totalPages} 页${restricted ? '（受限）' : ''}`
 }
 
-/** Final chat status: actual attached pages (when reported) + verification counts. */
+/** Final chat status: actual attached pages (when reported) + citation location counts. */
 export function formatAnswerStatus(
   answer: Pick<ChatAnswer, 'citations' | 'context' | 'contextChars'>,
 ): string {

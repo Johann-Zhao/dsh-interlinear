@@ -188,7 +188,7 @@ describe('summary prompt and rendering', () => {
     expect(result.legacy).toBe(true)
     expect(result.mode).toBe('single')
     expect(result.notice).toContain('旧版扁平字符串')
-    expect(result.notice).toContain('引文未结构化核验')
+    expect(result.notice).toContain('引文未做结构化定位')
   })
 })
 
@@ -205,7 +205,7 @@ describe('structured evidence verification and rendering', () => {
     expect(() => parseStructuredSummaryFields({ tldr: { text: 'x', evidence: [] } })).toThrow()
   })
 
-  it('renders only verified real pages, cleans model citations, and labels unverified/missing evidence', () => {
+  it('renders only located real pages, cleans model citations, and labels unlocated/missing evidence', () => {
     const structured = parseStructuredSummaryFields({
       tldr: {
         text: '论文研究少标签轴承故障诊断 [p.1]',
@@ -252,7 +252,7 @@ describe('structured evidence verification and rendering', () => {
     const rendered = renderStructuredSummaryFields(structured, evidenceContext.pages)
     expect(rendered.fields.tldr).toBe('论文研究少标签轴承故障诊断 [p.1]')
     expect(rendered.fields.problem).toBe('问题：少标签故障诊断 [p.2]')
-    expect(rendered.fields.method).toBe('模型写的方法结论（有 1 条引文未在原文核验）')
+    expect(rendered.fields.method).toBe('模型写的方法结论（有 1 条引文未在原文定位）')
     expect(rendered.fields.experiment).toBe('实验结论没有附引文（未附原文引文）')
     // “论文未明确说明” is not a factual claim -> no noise added.
     expect(rendered.fields.contribution).toBe('论文未明确说明贡献。')
@@ -262,7 +262,7 @@ describe('structured evidence verification and rendering', () => {
     const markdown = renderSummaryMarkdown(rendered.fields, evidenceContext.pageCount, '2026-10-21')
     expect(markdown).toContain('**一句话**：论文研究少标签轴承故障诊断 [p.1]')
     expect(markdown).toContain('**问题**：问题：少标签故障诊断 [p.2]')
-    expect(markdown).toContain('（有 1 条引文未在原文核验）')
+    expect(markdown).toContain('（有 1 条引文未在原文定位）')
     expect(markdown).toContain('（未附原文引文）')
     expect(markdown).not.toContain('completely fabricated')
     expect(markdown).not.toContain('[p.99]')
@@ -340,7 +340,7 @@ describe('structured evidence verification and rendering', () => {
     expect(result.markdown).toContain('**实验**：实验结论 [p.3]')
     expect(result.verification).toEqual({ total: 5, verified: 5, unverified: 0 })
     expect(result.notice).toContain('全文 4 页单次归纳')
-    expect(result.notice).toContain('引文核验 5/5 条通过')
+    expect(result.notice).toContain('引文原文定位 5/5 条成功')
   })
 
   it('sends a 79-page ~324k-character paper in one structured call', async () => {
@@ -395,7 +395,7 @@ describe('structured evidence verification and rendering', () => {
           limitation: { text: '局限 [p.4]', evidence: [] },
         }),
     })
-    expect(result.fields.tldr).toBe('结论一（有 1 条引文未在原文核验）')
+    expect(result.fields.tldr).toBe('结论一（有 1 条引文未在原文定位）')
     expect(result.fields.problem).toBe('问题没有引文（未附原文引文）')
     expect(result.fields.method).toBe('方法 [p.2]')
     expect(result.fields.experiment).toBe('实验（未附原文引文）')
@@ -404,8 +404,8 @@ describe('structured evidence verification and rendering', () => {
     expect(result.markdown).not.toContain('[p.1]')
     expect(result.markdown).not.toContain('fabricated by the model')
     expect(result.verification).toEqual({ total: 2, verified: 1, unverified: 1 })
-    expect(result.notice).toContain('引文核验 1/2 条通过')
-    expect(result.notice).toContain('1 条未核验')
+    expect(result.notice).toContain('引文原文定位 1/2 条成功')
+    expect(result.notice).toContain('1 条未定位')
   })
 })
 
@@ -550,7 +550,7 @@ describe('long-paper map-reduce summary', () => {
     expect(result.legacy).toBe(false)
     expect(result.notice).toContain(`全文 ${LONG_PAGE_COUNT} 页分 ${mapRequests.length} 段归纳`)
     expect(result.notice).toContain('覆盖第 1–9 页')
-    expect(result.notice).toContain('引文核验')
+    expect(result.notice).toContain('引文原文定位')
     expect(result.verification.verified).toBe(result.verification.total)
     expect(result.verification.total).toBeGreaterThan(0)
   })

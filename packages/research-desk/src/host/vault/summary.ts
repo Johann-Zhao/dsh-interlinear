@@ -1,6 +1,7 @@
 /**
  * AI summary (M4, FR-SUM-01/02): generate a structured six-field summary with
- * verified verbatim evidence and write it into the note's `## 摘要` section.
+ * verbatim evidence located in the real page text and write it into the note's
+ * `## 摘要` section.
  *
  * The note stores plain Markdown, so Obsidian renders it directly and the user
  * can edit it by hand; `summary:` frontmatter records `ai` vs `edited`.
@@ -10,8 +11,9 @@
  * - otherwise the paper is split into consecutive whole-page chunks (never
  *   silently dropping a page) -> map each chunk to evidence-bearing points ->
  *   one reduce call -> final six-field structured summary;
- * - every final evidence quote is verified against the real page text with the
- *   QuoteBinder before any `[p.N]` is rendered.
+ * - every final evidence quote is checked for verbatim existence in the real
+ *   page text with the QuoteBinder before any `[p.N]` is rendered; this
+ *   guarantees only that the quote was located, not that it supports the claim.
  */
 import { readFileSync } from 'node:fs'
 import { appError } from '../../shared/errors.js'
@@ -95,7 +97,7 @@ export const SUMMARY_SYSTEM_PROMPT = `你是一位严谨的科研助教，要为
 只输出一个 JSON 对象，不要 markdown 代码围栏或解释文字。字段固定为 tldr、problem、method、experiment、contribution、limitation；每个字段的值必须是 {"text":"中文结论","evidence":[{"quote":"原文逐字短引文","page":2}]}。
 要求：
 1. evidence.quote 必须与原文逐字连续一致（不改写、不概括、不拼接、不加省略号），evidence.page 必须是该引文所在的真实页码（取自 [第 N 页] 标记）。
-2. 每个字段 1–3 句中文。不要自己写 [p.N] 页码，页码只填在 evidence.page；程序会根据核验通过的 evidence 自动追加页码。
+2. 每个字段 1–3 句中文。不要自己写 [p.N] 页码，页码只填在 evidence.page；程序会检查引文能否在原文中逐字定位，并为定位成功的 evidence 自动追加页码。
 3. 没有原文依据的字段写“论文未明确说明”，evidence 为空数组 []；禁止编造引文、页码或结论。`
 
 export const SUMMARY_MAP_SYSTEM_PROMPT = `你是严谨的科研阅读助教。只依据给定的论文原文片段抽取要点，用中文写；每条要点必须附原文逐字短引文 quote（与原文连续一致，不改写、不概括、不加省略号）和真实页码 page（取自 [第 N 页] 标记）；原文没有写到的不写，禁止编造。只输出一个 JSON 对象，不要 markdown 代码围栏或解释：{"points":[{"field":"tldr|problem|method|experiment|contribution|limitation|other","text":"中文要点","evidence":[{"quote":"原文逐字短引文","page":2}]}]}`
@@ -240,9 +242,10 @@ export interface StructuredRenderResult {
 }
 
 /**
- * Clean model-written citations from structured field texts, verify each
- * evidence quote against the full page texts, then append only verified
- * `[p.realPage]` markers. Unverified / missing evidence is stated explicitly.
+ * Clean model-written citations from structured field texts, locate each
+ * evidence quote in the full page texts (existence only, not semantic
+ * support), then append `[p.realPage]` markers only for located quotes.
+ * Quotes that cannot be located / are missing are stated explicitly.
  */
 export function renderStructuredSummaryFields(
   structured: StructuredSummaryFields,
@@ -283,7 +286,7 @@ export function renderStructuredSummaryFields(
       body += '（未附原文引文）'
     }
     if (unverifiedHere > 0) {
-      body += `（有 ${unverifiedHere} 条引文未在原文核验）`
+      body += `（有 ${unverifiedHere} 条引文未在原文定位）`
     }
     rendered[key] = body
   }
@@ -587,9 +590,9 @@ async function completeValidated<T>(
 }
 
 function verificationNotice(stats: SummaryVerificationStats): string {
-  if (stats.total === 0) return '模型未提供结构化原文引文（核验 0/0 条）'
-  const unverified = stats.verified < stats.total ? `，${stats.unverified} 条未核验` : ''
-  return `引文核验 ${stats.verified}/${stats.total} 条通过${unverified}`
+  if (stats.total === 0) return '模型未提供结构化原文引文（已定位 0/0 条）'
+  const unverified = stats.verified < stats.total ? `，${stats.unverified} 条未定位` : ''
+  return `引文原文定位 ${stats.verified}/${stats.total} 条成功${unverified}`
 }
 
 function missingFieldsNotice(fields: SummaryFields): string {
@@ -650,7 +653,7 @@ export async function generateSummary(
       return {
         markdown: renderSummaryMarkdown(payload.fields, context.pageCount, generatedAt),
         fields: payload.fields,
-        notice: `全文 ${totalPages} 页单次归纳；模型返回旧版扁平字符串，引文未结构化核验`,
+        notice: `全文 ${totalPages} 页单次归纳；模型返回旧版扁平字符串，引文未做结构化定位`,
         verification: { total: 0, verified: 0, unverified: 0 },
         mode: 'single',
         legacy: true,
@@ -704,7 +707,7 @@ export async function generateSummary(
     return {
       markdown: renderSummaryMarkdown(payload.fields, context.pageCount, generatedAt),
       fields: payload.fields,
-      notice: `全文 ${totalPages} 页分 ${chunks.length} 段归纳，覆盖第 ${covered} 页${warningNotice}；模型返回旧版扁平字符串，引文未结构化核验`,
+      notice: `全文 ${totalPages} 页分 ${chunks.length} 段归纳，覆盖第 ${covered} 页${warningNotice}；模型返回旧版扁平字符串，引文未做结构化定位`,
       verification: { total: 0, verified: 0, unverified: 0 },
       mode: 'map-reduce',
       legacy: true,

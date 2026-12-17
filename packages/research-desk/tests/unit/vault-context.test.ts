@@ -386,7 +386,7 @@ describe('verified chat citations', () => {
     expect(result.citations).toHaveLength(1)
     expect(result.citations[0]).toMatchObject({ verified: false, page: 2 })
     expect(result.citations[0]?.reason).toContain('未在')
-    expect(result.answer).toBe('作者声称准确率提升到 99% [未核验]。')
+    expect(result.answer).toBe('作者声称准确率提升到 99% [未在原文定位]。')
     expect(result.answer).not.toContain('99% accuracy on every dataset')
     expect(result.answer).not.toContain('[p.2]')
   })
@@ -415,7 +415,9 @@ describe('verified chat citations', () => {
     expect(result.citations.map((item) => item.page)).toEqual([1, 2])
     expect(result.citations.every((item) => item.verified === false)).toBe(true)
     expect(result.citations[0]?.reason).toContain('未提供原文引文')
-    expect(result.answer).toBe('三遍阅读法 [未核验]，第二遍抓内容 [未核验]，无效 [未核验]。')
+    expect(result.answer).toBe(
+      '三遍阅读法 [未在原文定位]，第二遍抓内容 [未在原文定位]，无效 [未在原文定位]。',
+    )
   })
 
   it('drops an unverified out-of-range citation but cleans the marker', () => {
@@ -424,7 +426,7 @@ describe('verified chat citations', () => {
       '编造的内容 [p.99]「This text does not exist anywhere.」',
     )
     expect(result.citations).toEqual([])
-    expect(result.answer).toBe('编造的内容 [未核验]')
+    expect(result.answer).toBe('编造的内容 [未在原文定位]')
   })
 
   it('locates a real quote on its actual page even when the claimed page is out of range', () => {
@@ -440,7 +442,7 @@ describe('verified chat citations', () => {
     const result = finalizeChatAnswer(context, '太短 [p.1]「ab」')
     expect(result.citations[0]).toMatchObject({ verified: false, page: 1 })
     expect(result.citations[0]?.reason).toContain('过短')
-    expect(result.answer).toBe('太短 [未核验]')
+    expect(result.answer).toBe('太短 [未在原文定位]')
   })
 
   it('supports curly and straight double-quoted evidence and multiple citations', () => {
@@ -453,7 +455,7 @@ describe('verified chat citations', () => {
     expect(result.citations.map((item) => item.page)).toEqual([1, 2, 2])
     expect(result.answer).toContain('[p.1]')
     expect(result.answer).toContain('[p.2]')
-    expect(result.answer).not.toContain('[未核验]')
+    expect(result.answer).not.toContain('[未在原文定位]')
   })
 
   it('answers through the llm port with coverage and verification results', async () => {
@@ -468,7 +470,7 @@ describe('verified chat citations', () => {
       },
     )
     expect(answer.answer).toContain('三遍阅读法帮助初学者 [p.1]')
-    expect(answer.answer).toContain('第二遍抓内容 [未核验]')
+    expect(answer.answer).toContain('第二遍抓内容 [未在原文定位]')
     expect(answer.citations.map((item) => item.page)).toEqual([1, 2])
     expect(answer.citations[0]?.verified).toBe(true)
     expect(answer.citations[1]?.verified).toBe(false)

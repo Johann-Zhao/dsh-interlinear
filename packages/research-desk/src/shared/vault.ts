@@ -4,6 +4,17 @@ export type VaultSource = 'config' | 'setting' | 'obsidian-open' | 'obsidian-fir
 export type ReadingStatus = '待读' | '在读' | '已读'
 export type SummaryState = 'none' | 'ai' | 'edited'
 
+/**
+ * User-visible reading status derived from both stored metadata and real progress.
+ * `已读` is always an explicit user decision; otherwise reading beyond page 1
+ * means the paper is in progress even if an older note still stores `待读`.
+ */
+export function effectiveReadingStatus(stored: unknown, lastPage?: number): ReadingStatus {
+  if (stored === '已读') return '已读'
+  if (stored === '在读') return '在读'
+  return typeof lastPage === 'number' && Number.isFinite(lastPage) && lastPage > 1 ? '在读' : '待读'
+}
+
 /** One highlight entry stored in the note's `## 高亮` section. */
 export interface HighlightEntry {
   /** Block id, e.g. `hl-01`. */

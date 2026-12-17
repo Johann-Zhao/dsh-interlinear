@@ -5,7 +5,9 @@ import type {
   LibraryCounts,
   LibraryItem,
   LibrarySort,
+  SummaryState,
   VaultInfo,
+  VaultSource,
 } from '../shared/vault.js'
 
 const h = React.createElement
@@ -19,6 +21,59 @@ const COLORS = {
 }
 
 const TABLE_COLUMNS = 'minmax(170px, 1fr) 78px 48px 52px'
+
+/** Number of authors shown in the detail pane before the list is collapsed. */
+export const AUTHOR_PREVIEW_COUNT = 3
+
+const VAULT_SOURCE_LABELS: Record<VaultSource, string> = {
+  config: '已从配置找到 Obsidian 库',
+  setting: '已从设置找到 Obsidian 库',
+  'obsidian-open': '已连接 Obsidian 库',
+  'obsidian-first': '已发现 Obsidian 库',
+  fallback: '本地归档库（未连接 Obsidian）',
+}
+
+export interface LibraryScopeCounts {
+  total: number
+  withSummary: number
+  withHighlights: number
+}
+
+/**
+ * Footer counts for the rows currently rendered in the table. They are
+ * deliberately derived from `items` (the filtered result), never from the
+ * global `counts` used by the smart-collection navigation.
+ */
+export function countVisibleLibraryItems(
+  items: readonly Pick<LibraryItem, 'hasSummary' | 'highlightCount'>[],
+): LibraryScopeCounts {
+  let withSummary = 0
+  let withHighlights = 0
+  for (const item of items) {
+    if (item.hasSummary) withSummary += 1
+    if (item.highlightCount > 0) withHighlights += 1
+  }
+  return { total: items.length, withSummary, withHighlights }
+}
+
+/** User-facing summary state label; never exposes the raw `none/ai/edited` enum. */
+export function formatSummaryState(summary: SummaryState | undefined, hasSummary = true): string {
+  if (!hasSummary || summary === undefined || summary === 'none') return '还没有摘要'
+  if (summary === 'ai') return 'AI 草稿'
+  if (summary === 'edited') return '你已修改'
+  return '还没有摘要'
+}
+
+/** User-facing vault source label; technical source values stay out of the UI. */
+export function formatVaultSource(source: VaultSource): string {
+  return VAULT_SOURCE_LABELS[source] ?? '本地归档库（未连接 Obsidian）'
+}
+
+/** Detail-pane author list: first three names by default, all authors when expanded. */
+export function formatAuthorList(authors: readonly string[], expanded = false): string {
+  const visible = expanded ? authors : authors.slice(0, AUTHOR_PREVIEW_COUNT)
+  return visible.join(', ')
+}
 
 const buttonStyle = (muted = false): React.CSSProperties => ({
   padding: '4px 10px',
@@ -37,6 +92,28 @@ const inputStyle: React.CSSProperties = {
   background: 'transparent',
   color: COLORS.fg,
   fontSize: 12,
+}
+
+/** Solid dark primary action; a fixed color so it reads as black in either theme. */
+const primaryActionStyle: React.CSSProperties = {
+  padding: '5px 12px',
+  borderRadius: 6,
+  border: '1px solid #1f2328',
+  background: '#1f2328',
+  color: '#fff',
+  cursor: 'pointer',
+  fontSize: 12,
+  fontWeight: 600,
+}
+
+const linkButtonStyle: React.CSSProperties = {
+  padding: 0,
+  border: 'none',
+  background: 'transparent',
+  color: COLORS.accent,
+  cursor: 'pointer',
+  fontSize: 12,
+  fontFamily: 'inherit',
 }
 
 export interface LibraryViewProps {
@@ -92,8 +169,15 @@ export function LibraryView(props: LibraryViewProps): React.ReactElement {
     vault,
     vaultStatus,
   } = props
+  // Keyed by paper id so switching the selection always starts collapsed.
+  const [expandedAuthorsFor, setExpandedAuthorsFor] = React.useState<string | undefined>(undefined)
   const selected =
     selectedId === undefined ? undefined : items.find((item) => item.id === selectedId)
+  const authorsExpanded = selected !== undefined && expandedAuthorsFor === selected.id
+  const scopeCounts = countVisibleLibraryItems(items)
+  const toggleAuthors = (id: string): void => {
+    setExpandedAuthorsFor((current) => (current === id ? undefined : id))
+  }
 
   const collections: Array<{ key: LibraryCollection; label: string; count: number }> = [
     { key: 'all', label: '全部文献', count: counts.all },
@@ -209,38 +293,68 @@ export function LibraryView(props: LibraryViewProps): React.ReactElement {
           event.target.value = ''
         },
       }),
-      h('button', { type: 'button', onClick: props.onRefresh, style: buttonStyle(true) }, '刷新'),
+      h(
+        'details',
+        { style: { fontSize: 12, color: COLORS.muted } },
+        h(
+          'summary',
+          { style: { cursor: 'pointer', padding: '4px 2px', userSelect: 'none' } },
+          '更多',
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 6, marginTop: 4, justifyContent: 'flex-end' } },
+          h(
+            'button',
+            { type: 'button', onClick: props.onRefresh, style: buttonStyle(true) },
+            '刷新',
+          ),
+        ),
+      ),
     ),
-    // Path fallback row
+    // Secondary path / folder import: kept available, but de-emphasized behind a disclosure.
     h(
-      'div',
+      'details',
       {
-        style: {
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-          flexWrap: 'wrap',
-          marginBottom: 10,
-        },
+        style: { fontSize: 12, color: COLORS.muted, marginBottom: 10 },
       },
-      h('span', { style: { fontSize: 12, color: COLORS.muted } }, '路径兜底'),
-      h('input', {
-        value: pdfPath,
-        onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-          props.onPdfPathChange(event.target.value),
-        style: { ...inputStyle, flex: '1 1 380px' },
-      }),
       h(
-        'button',
-        { type: 'button', onClick: props.onImportPath, style: buttonStyle() },
-        '按路径导入',
+        'summary',
+        {
+          style: { cursor: 'pointer', padding: '2px 0', width: 'fit-content', userSelect: 'none' },
+        },
+        '按路径 / 文件夹导入',
       ),
       h(
-        'button',
-        { type: 'button', onClick: props.onImportFolder, style: buttonStyle() },
-        '导入文件夹',
+        'div',
+        {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+            marginTop: 8,
+          },
+        },
+        h('input', {
+          value: pdfPath,
+          placeholder: '粘贴 PDF 或文件夹路径',
+          'aria-label': 'PDF 或文件夹路径',
+          onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+            props.onPdfPathChange(event.target.value),
+          style: { ...inputStyle, flex: '1 1 320px', maxWidth: 560 },
+        }),
+        h(
+          'button',
+          { type: 'button', onClick: props.onImportPath, style: buttonStyle() },
+          '按路径导入',
+        ),
+        h(
+          'button',
+          { type: 'button', onClick: props.onImportFolder, style: buttonStyle() },
+          '导入文件夹',
+        ),
       ),
-      h('span', { style: { fontSize: 12, color: COLORS.muted } }, '也可以直接把 PDF 拖进这里'),
     ),
     // Three panes
     h(
@@ -319,7 +433,9 @@ export function LibraryView(props: LibraryViewProps): React.ReactElement {
         h(
           'div',
           { style: { marginTop: 10, color: COLORS.muted, lineHeight: 1.5 } },
-          vault === undefined ? '正在探测 vault…' : `${vault.source} · ${vault.papers.length} 篇`,
+          vault === undefined
+            ? '正在探测 vault…'
+            : `${formatVaultSource(vault.source)} · ${vault.papers.length} 篇`,
         ),
         vaultStatus.length > 0 ? h('div', { style: { color: COLORS.muted } }, vaultStatus) : null,
       ),
@@ -417,9 +533,9 @@ export function LibraryView(props: LibraryViewProps): React.ReactElement {
               flexWrap: 'wrap',
             },
           },
-          h('span', null, `共 ${items.length} 篇`),
-          h('span', null, `有摘要 ${counts.withSummary}`),
-          h('span', null, `有高亮 ${counts.withHighlights}`),
+          h('span', null, `共 ${scopeCounts.total} 篇`),
+          h('span', null, `有摘要 ${scopeCounts.withSummary}`),
+          h('span', null, `有高亮 ${scopeCounts.withHighlights}`),
           activeTag === undefined ? null : h('span', null, `标签：${activeTag}`),
         ),
       ),
@@ -448,44 +564,20 @@ export function LibraryView(props: LibraryViewProps): React.ReactElement {
               null,
               h(
                 'div',
-                { style: { fontWeight: 600, fontSize: 13, marginBottom: 4 } },
+                { style: { fontWeight: 600, fontSize: 13, marginBottom: 4, lineHeight: 1.5 } },
                 selected.title,
               ),
-              h('div', null, `作者：${selected.authors.join(', ') || '未知'}`),
-              h('div', null, `年份：${selected.year ?? 'n.d.'}`),
-              h('div', null, `标签：${selected.tags.join(' / ') || '未分类'}`),
+              // Primary actions sit directly under the title so a long author list
+              // can never push them out of the first screen.
               h(
                 'div',
-                null,
-                `状态：${selected.status} · 摘要：${selected.hasSummary ? selected.summary : 'none'}`,
-              ),
-              h(
-                'div',
-                null,
-                `高亮 ${selected.highlightCount} 条 · 进度 ${
-                  selected.pageCount === undefined
-                    ? '未知'
-                    : `${selected.lastPage ?? 1}/${selected.pageCount}`
-                }`,
-              ),
-              h('div', { style: { color: COLORS.muted } }, selected.file),
-              h(
-                'div',
-                { style: { display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' } },
+                { style: { display: 'flex', gap: 8, margin: '4px 0 6px', flexWrap: 'wrap' } },
                 h(
                   'button',
                   {
                     type: 'button',
                     onClick: () => props.onOpen(selected.id),
-                    style: {
-                      padding: '4px 12px',
-                      borderRadius: 6,
-                      border: 'none',
-                      background: COLORS.accent,
-                      color: '#fff',
-                      cursor: 'pointer',
-                      fontSize: 12,
-                    },
+                    style: primaryActionStyle,
                   },
                   '打开阅读',
                 ),
@@ -498,6 +590,56 @@ export function LibraryView(props: LibraryViewProps): React.ReactElement {
                   },
                   '在 Obsidian 打开',
                 ),
+              ),
+              h(
+                'div',
+                null,
+                h(
+                  'span',
+                  null,
+                  `作者：${formatAuthorList(selected.authors, authorsExpanded) || '未知'}`,
+                ),
+                selected.authors.length > AUTHOR_PREVIEW_COUNT
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        onClick: () => toggleAuthors(selected.id),
+                        'aria-expanded': authorsExpanded,
+                        style: { ...linkButtonStyle, marginLeft: 6 },
+                      },
+                      authorsExpanded ? '收起作者' : `等 ${selected.authors.length} 位 · 展开全部`,
+                    )
+                  : null,
+              ),
+              h('div', null, `年份：${selected.year ?? 'n.d.'}`),
+              h('div', null, `标签：${selected.tags.join(' / ') || '未分类'}`),
+              h(
+                'div',
+                null,
+                `状态：${selected.status} · ${formatSummaryState(selected.summary, selected.hasSummary)}`,
+              ),
+              h(
+                'div',
+                null,
+                `高亮 ${selected.highlightCount} 条 · 进度 ${
+                  selected.pageCount === undefined
+                    ? '未知'
+                    : `${selected.lastPage ?? 1}/${selected.pageCount}`
+                }`,
+              ),
+              h(
+                'details',
+                {
+                  style: {
+                    marginTop: 8,
+                    fontSize: 11,
+                    lineHeight: 1.6,
+                    color: COLORS.muted,
+                  },
+                },
+                h('summary', { style: { cursor: 'pointer', width: 'fit-content' } }, '文件位置'),
+                h('div', { style: { marginTop: 4, wordBreak: 'break-all' } }, selected.file),
               ),
             ),
       ),

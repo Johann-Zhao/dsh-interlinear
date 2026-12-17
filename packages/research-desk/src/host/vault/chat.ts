@@ -2,8 +2,10 @@
  * Paper Q&A over the preheated whole-paper context (FR-CHAT-02/03/04).
  *
  * The prompt asks the model to cite pages as `[p.N]「原文逐字短引文」`. Every
- * quoted passage is verified against the real page text with the QuoteBinder
- * before it is shown; unverified markers are rendered as `[未核验]` and never
+ * quoted passage is checked for verbatim existence in the real page text with
+ * the QuoteBinder before it is shown. That guarantee is only that the quote
+ * was located in the PDF text, not that it semantically supports the claim.
+ * Markers that cannot be located are rendered as `[未在原文定位]` and never
  * appear as trustworthy page citations.
  */
 import { appError } from '../../shared/errors.js'
@@ -32,9 +34,9 @@ export const CHAT_SYSTEM_PROMPT = `你是一位耐心、严谨的科研助教，
 
 要求：
 1. 用中文回答；英文术语首次出现时给出中文译名。
-2. 每条事实性结论后面必须紧跟可核验的引用，格式固定为 [p.N]「原文逐字短引文」（如 [p.3]「we propose a …」）。N 必须是引文所在的真实页码，引号内必须是论文原文中连续出现的逐字短句：不改写、不概括、不拼接、不加省略号，长度约 4–30 个英文词或 8–80 个汉字。
-3. 只依据我给你的论文原文回答；原文没写的内容必须明确说“论文中没有提到”，禁止编造、猜测或凭常识补充，也不要给出没有原文依据的页码。
-4. 学生追问细节时，先给结论，再给一两句解释；解释中的事实同样需要逐字引文。
+2. 每条事实性结论都必须紧跟属于自己的原文引用，格式固定为 [p.N]「原文逐字短引文」（如 [p.3]「we propose a …」）。每个分点、每项技术细节都要各自附逐字短引文，不能用一句笼统的话支撑多条没有引文的技术细节。N 必须是引文所在的真实页码，引号内必须是论文原文中连续出现的逐字短句：不改写、不概括、不拼接、不加省略号，长度约 4–30 个英文词或 8–80 个汉字。
+3. 只依据我给你的论文原文回答；原文没写的内容必须明确说“论文中没有提到”，禁止编造、猜测或凭常识补充。找不到能逐字对应的原文依据时，直接说明原文中没有找到相关表述，不要用只标页码、没有逐字引文的断言来回答，也不要给出没有原文依据的页码。
+4. 学生追问细节时，先给结论，再给一两句解释；解释中的每条事实同样要各自附上逐字引文。
 5. 回答简洁，控制在 400 字以内；除非学生要求展开。
 6. 如果原文只附上了部分页面，只能依据已附上的页面回答；问题涉及未附上的页面时，明确说明“论文已附上的部分没有提到”。`
 
@@ -258,8 +260,10 @@ function recoverOriginalMatchedText(
 }
 
 /**
- * Verify a model-supplied quote against real page texts.
+ * Locate a model-supplied verbatim quote in the real page texts.
  *
+ * This checks only existence and location of the quoted text in the PDF, not
+ * whether the quote semantically supports the surrounding claim.
  * - exact / normalized (whitespace, ligatures, hyphen line breaks, smart quotes)
  *   matches are accepted, including a case-insensitive retry;
  * - substring-tier matches are accepted only when they cover ≥ 80% of the quote
@@ -281,7 +285,7 @@ export function verifyQuoteInPages(
   }
   const quoteNorm = normalizeText(trimmed)
   if (quoteNorm.length < MIN_QUOTE_CHARS) {
-    return { verified: false, reason: '引文过短，无法与原文逐字核验' }
+    return { verified: false, reason: '引文过短，无法在原文中逐字定位' }
   }
   const minimum = Math.max(MIN_QUOTE_CHARS, minChars)
   const sources = pages.map((page) => ({ page: page.page, text: page.text }))
@@ -336,9 +340,9 @@ export function verifyQuoteInPages(
     return { verified: false, reason: '引文与原文仅部分重合，不是逐字连续的原文' }
   }
   if (first.raw.reason === 'quote too short') {
-    return { verified: false, reason: '引文过短，无法与原文逐字核验' }
+    return { verified: false, reason: '引文过短，无法在原文中逐字定位' }
   }
-  return { verified: false, reason: '引文未在原论文中找到（可能被改写或编造）' }
+  return { verified: false, reason: '引文未在原文中定位（可能被改写或编造）' }
 }
 
 const CITATION_PATTERN = /\[p\.?\s*(\d{1,4})\](?:\s*(?:「([^」]*)」|“([^”]*)”|"([^"]*)"))?/gi
@@ -365,14 +369,16 @@ export interface AskPaperDeps {
 }
 
 /**
- * Verify and normalize all citation markers in a model answer.
+ * Locate and normalize all citation markers in a model answer. `verified`
+ * here means only that the verbatim quote was found in the real page text,
+ * not that it semantically supports the claim.
  *
- * - verified quote -> answer marker becomes `[p.actualPage]` and a citation
+ * - located quote -> answer marker becomes `[p.actualPage]` and a citation
  *   with `verified: true` is returned (claimedPage kept when the model mislabeled it);
- * - quote missing / fabricated / too short -> answer marker becomes `[未核验]`
+ * - quote missing / fabricated / too short -> answer marker becomes `[未在原文定位]`
  *   (the fabricated quote is removed), and a citation with `verified: false` is
  *   returned only when the claimed page is a real page;
- * - legacy `[p.N]` without a quote -> `[未核验]`, plus an unverified citation
+ * - legacy `[p.N]` without a quote -> `[未在原文定位]`, plus an unlocated citation
  *   for a legal page (keeps old page-set expectations working).
  */
 export function finalizeChatAnswer(
@@ -414,7 +420,7 @@ export function finalizeChatAnswer(
         })
         rendered.push(`[p.${actualPage}]`)
       } else {
-        const reason = check.reason ?? '引文未在原文中核验'
+        const reason = check.reason ?? '引文未在原文中定位'
         if (legalClaimed) {
           citations.push({
             id: `c-${citations.length + 1}`,
@@ -427,7 +433,7 @@ export function finalizeChatAnswer(
             reason,
           })
         }
-        rendered.push('[未核验]')
+        rendered.push('[未在原文定位]')
       }
     } else {
       if (legalClaimed) {
@@ -438,10 +444,10 @@ export function finalizeChatAnswer(
           claimedPage,
           verified: false,
           ...(claim !== undefined ? { claim } : {}),
-          reason: '未提供原文引文，无法核验',
+          reason: '未提供原文引文，无法定位原文',
         })
       }
-      rendered.push('[未核验]')
+      rendered.push('[未在原文定位]')
     }
     match = pattern.exec(answer)
   }

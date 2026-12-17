@@ -13,6 +13,7 @@ import type {
   LibraryQuery,
   LibrarySort,
 } from '../../shared/vault.js'
+import { effectiveReadingStatus } from '../../shared/vault.js'
 import { ensureVaultLayout, isSafePaperId, pdfFilePath, vaultPaths } from './config.js'
 import { parseHighlights } from './highlight.js'
 import { parseNote } from './note.js'
@@ -28,6 +29,20 @@ function asString(value: unknown): string | undefined {
 
 function asNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/**
+ * Clean a title for display only (the note and its id stay untouched):
+ * drop private-use glyphs (PDF-extraction residue such as U+F020), invisible
+ * format characters, lone surrogates and control characters, then collapse
+ * all whitespace. Legitimate punctuation and CJK text are preserved.
+ */
+export function sanitizeDisplayTitle(raw: string): string {
+  return raw
+    .replace(/[\p{Co}\p{Cf}\p{Cs}]/gu, '')
+    .replace(/\p{Cc}/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
 }
 
 function readCachedPageCount(vaultRoot: string, id: string): number | undefined {
@@ -66,8 +81,9 @@ export function collectLibraryItems(vaultRoot: string): LibraryItem[] {
     if (parsed.missingFrontmatter) continue
     const fm = parsed.frontmatter
     const id = asString(fm['id'])
-    const title = asString(fm['title'])
-    if (id === undefined || title === undefined || !isSafePaperId(id)) continue
+    const rawTitle = asString(fm['title'])
+    if (id === undefined || rawTitle === undefined || !isSafePaperId(id)) continue
+    const cleanTitle = sanitizeDisplayTitle(rawTitle)
     const pdf = pdfFilePath(vaultRoot, id)
     let fileSize: number | undefined
     try {
@@ -82,11 +98,12 @@ export function collectLibraryItems(vaultRoot: string): LibraryItem[] {
     const lastPage = asNumber(fm['last_page'])
     items.push({
       id,
-      title,
+      // Display-only cleanup; never written back to the note.
+      title: cleanTitle.length > 0 ? cleanTitle : id,
       authors: asStringArray(fm['authors']),
       ...(asNumber(fm['year']) === undefined ? {} : { year: asNumber(fm['year']) }),
       tags: asStringArray(fm['tags']),
-      status: fm['status'] === '在读' || fm['status'] === '已读' ? fm['status'] : '待读',
+      status: effectiveReadingStatus(fm['status'], lastPage),
       summary: summaryState,
       file: noteFile,
       ...(added === undefined ? {} : { added }),

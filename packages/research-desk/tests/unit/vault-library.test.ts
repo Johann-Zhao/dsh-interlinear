@@ -1,12 +1,17 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import { renderHighlights } from '../../src/host/vault/highlight'
-import { buildCounts, collectLibraryItems, queryLibrary } from '../../src/host/vault/library'
+import {
+  buildCounts,
+  collectLibraryItems,
+  queryLibrary,
+  sanitizeDisplayTitle,
+} from '../../src/host/vault/library'
 import { renderNote, updateNoteFile } from '../../src/host/vault/note'
-import type { LibraryItem } from '../../src/shared/vault'
+import type { LibraryItem, ReadingStatus } from '../../src/shared/vault'
 
 function item(overrides: Partial<LibraryItem> & Pick<LibraryItem, 'id' | 'title'>): LibraryItem {
   return {
@@ -106,6 +111,28 @@ describe('queryLibrary', () => {
   })
 })
 
+describe('sanitizeDisplayTitle', () => {
+  it('strips Unicode private-use glyphs, including U+F020 around a CJK title', () => {
+    expect(sanitizeDisplayTitle('\uF020虚实共生驱动的锻造压力机健康管理研究与应用\uF020')).toBe(
+      '虚实共生驱动的锻造压力机健康管理研究与应用',
+    )
+    // Other BMP private-use code points and the supplementary private-use planes.
+    expect(sanitizeDisplayTitle('A\uE123B\uF8FFC\u{F0001}D')).toBe('ABCD')
+  })
+
+  it('removes invisible format/control chars and collapses whitespace', () => {
+    expect(
+      sanitizeDisplayTitle('\uFEFF  Hello\u200B   world\u00AD \n\t from\u0007\u0000 PDF  '),
+    ).toBe('Hello world from PDF')
+    expect(sanitizeDisplayTitle('第一行\n第二行\t第三部分')).toBe('第一行 第二行 第三部分')
+  })
+
+  it('keeps legitimate punctuation, accents, math symbols and Chinese', () => {
+    const title = '虚实共生：驱动的“锻造”压力机（研究）—A/B & C, 2024 [p.1] — α ≤ β'
+    expect(sanitizeDisplayTitle(title)).toBe(title)
+  })
+})
+
 describe('collectLibraryItems', () => {
   let root: string
   let vault: string
@@ -146,7 +173,8 @@ describe('collectLibraryItems', () => {
       authors: ['Ada'],
       year: 2024,
       tags: ['phm'],
-      status: '待读',
+      // last_page: 2 on a legacy note stored as 待读 now derives 在读.
+      status: '在读',
       summary: 'ai',
       hasSummary: true,
       highlightCount: 2,
@@ -159,5 +187,91 @@ describe('collectLibraryItems', () => {
   it('returns an empty list for a fresh vault', async () => {
     await mkdir(vault, { recursive: true })
     expect(collectLibraryItems(vault)).toEqual([])
+  })
+
+  it('derives 在读 from reading progress for legacy notes in rows, counts and filters', async () => {
+    const cases: Array<{
+      id: string
+      stored: ReadingStatus
+      lastPage?: number
+      expected: ReadingStatus
+    }> = [
+      { id: 'legacy-progress', stored: '待读', lastPage: 3, expected: '在读' },
+      { id: 'fresh', stored: '待读', expected: '待读' },
+      { id: 'first-page', stored: '待读', lastPage: 1, expected: '待读' },
+      { id: 'explicit-reading', stored: '在读', expected: '在读' },
+      { id: 'finished', stored: '已读', lastPage: 9, expected: '已读' },
+    ]
+    for (const entry of cases) {
+      const dir = path.join(vaultPaths(vault).papersDir, entry.id)
+      await mkdir(dir, { recursive: true })
+      const noteFile = noteFilePath(vault, entry.id)
+      await writeFile(
+        noteFile,
+        renderNote({ id: entry.id, title: entry.id, authors: ['Ada'], tags: ['legacy'] }),
+        'utf8',
+      )
+      updateNoteFile(noteFile, {
+        frontmatter: {
+          status: entry.stored,
+          ...(entry.lastPage === undefined ? {} : { last_page: entry.lastPage }),
+        },
+      })
+    }
+
+    const items = collectLibraryItems(vault)
+    expect(new Map(items.map((row) => [row.id, row.status]))).toEqual(
+      new Map(cases.map((entry) => [entry.id, entry.expected])),
+    )
+    expect(items.find((row) => row.id === 'legacy-progress')).toMatchObject({
+      status: '在读',
+      lastPage: 3,
+    })
+    // Counts, collection filters and status sorting all consume the derived status.
+    expect(buildCounts(items)).toEqual({
+      all: 5,
+      pending: 2,
+      reading: 2,
+      read: 1,
+      withSummary: 0,
+      withHighlights: 0,
+    })
+    expect(
+      queryLibrary(items, { collection: 'pending' })
+        .items.map((row) => row.id)
+        .sort(),
+    ).toEqual(['first-page', 'fresh'])
+    expect(
+      queryLibrary(items, { collection: 'reading' })
+        .items.map((row) => row.id)
+        .sort(),
+    ).toEqual(['explicit-reading', 'legacy-progress'])
+    expect(queryLibrary(items, { collection: 'read' }).items.map((row) => row.id)).toEqual([
+      'finished',
+    ])
+    expect(
+      queryLibrary(items, { sort: 'status', order: 'desc' }).items.map((row) => row.status),
+    ).toEqual(['已读', '在读', '在读', '待读', '待读'])
+  })
+
+  it('sanitizes the display title (U+F020) without touching the note or paper id', async () => {
+    const id = '2026-gap'
+    const dir = path.join(vaultPaths(vault).papersDir, id)
+    await mkdir(dir, { recursive: true })
+    const rawTitle = '\uF020虚实共生驱动的锻造压力机健康管理研究与应用\uF020'
+    const noteFile = noteFilePath(vault, id)
+    await writeFile(
+      noteFile,
+      renderNote({ id, title: rawTitle, authors: ['张三'], year: 2026, tags: ['phm'] }),
+      'utf8',
+    )
+
+    const items = collectLibraryItems(vault)
+    expect(items).toHaveLength(1)
+    expect(items[0]?.title).toBe('虚实共生驱动的锻造压力机健康管理研究与应用')
+    expect(items[0]?.id).toBe(id)
+    expect(items[0]?.file).toBe(noteFile)
+    // The raw note (and therefore the Markdown heading) still keeps its original glyphs.
+    expect(await readFile(noteFile, 'utf8')).toContain(`# ${rawTitle}`)
   })
 })
