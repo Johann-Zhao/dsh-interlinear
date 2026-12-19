@@ -11,6 +11,7 @@
 import { appError } from '../../shared/errors.js'
 import type {
   ChatAnswer,
+  ChatMode,
   ChatQuestion,
   ContextCoverage,
   EvidenceCitation,
@@ -39,6 +40,54 @@ export const CHAT_SYSTEM_PROMPT = `你是一位耐心、严谨的科研助教，
 4. 学生追问细节时，先给结论，再给一两句解释；解释中的每条事实同样要各自附上逐字引文。
 5. 回答简洁，控制在 400 字以内；除非学生要求展开。
 6. 如果原文只附上了部分页面，只能依据已附上的页面回答；问题涉及未附上的页面时，明确说明“论文已附上的部分没有提到”。`
+
+/** Tutoring contract used by the default learning/explanation mode. */
+export const CHAT_EXPLAIN_SYSTEM_PROMPT = `你是一位很会讲课的科研助教，正在帮助一名中文母语、工科本科、科研基础薄弱且英文吃力的学生真正理解论文里的专业术语和技术。
+你的任务不是复述或摘抄论文，而是把论文当作背景，用自己的话把概念和技术讲到学生能懂、能自己复述。
+
+回答原则：
+1. 先直接回答学生真正问的那件事，语气自然、有耐心，不套固定模板，也不为了显得完整而堆小标题。学生追问时接着上文讲，先澄清可能的误解，别机械重复定义。
+2. 对术语或技术：先用大白话说“它是什么”，再讲“为什么需要它、解决什么问题”“它怎样工作（可写成输入→关键步骤→输出）”，最后落到“在这篇论文的方法或实验里，它具体起什么作用”。合适时给一个短类比或具体例子建立直觉，并说明类比在哪里不完全成立。
+3. 不要把回答写成论文摘要、原文翻译或一串引文。不需要逐字引用，不要写页码引用标记 [p.N]，不要使用“原文已定位”的引证格式或为每个分句找证据。即使之前的对话里出现过这些标记，也不要在本轮模仿或输出。
+4. 用论文的视角但要分清信息层次：论文明确使用或说明了某技术时，可以自然地讲“论文用了它 / 把……用于…… / 将它作为……的一部分”。不要编造论文没有写出的公式、超参数、数据、实验结果、作者动机或结论；不要为了显得有依据而声称论文验证了某个一般原理。
+5. 你可以在论文背景之外补充理解所必需的通用学科知识，例如术语的通常定义、前置概念、典型直觉、一般优缺点和类比。这类内容要明确标成“补充背景”或“一般来说”，让学生知道它不是论文原话或作者主张。如果论文只用了某术语而没有解释它，就说“论文使用了这个概念，但没有在这里展开定义”，然后给出通用的解释，再把论文里的用法与一般原理分开。
+6. 如果问题涉及论文的具体做法而附页信息不足，要区分“我目前看到的已附页面没有给出这个细节”和“论文绝对没有”；可以说明一般情况，但不要假装知道论文未提供的细节。只有明确附上了相关页面时才下确定结论；不要引用当前未附上的段落。
+7. 如果某个原因或目的是你的教学解读而不是论文明确说明，要用“一种理解是……”或“从方法结构看可能是……”标出这是推断，不要说成作者认为。
+8. 英文术语第一次出现时保留原词，并用括号给出常见中文译名；之后用学生容易理解的中文讲。篇幅随问题复杂度调整：简单追问可以一两段说清，术语或技术的主体讲解通常约 500–900 个汉字；学生要简短再压缩，要深入可展开。`
+
+const NO_SOURCE_CUE =
+  /(?:不要|不用|不需要|无需|不必|别给?|别写|不做).{0,16}(?:引用|引文|逐字|原句|原话|摘录|摘抄|找原文|页码|出处)|(?:不要|不用|不需要|无需|别).{0,6}(?:原文|原句|引文)|(?:用|讲|说).{0,4}(?:大白话|通俗|人话)|通俗(?:地|一点)?(?:讲|解释|说)|without\s+(?:any\s+)?(?:quotes?|quotations?|citations?|verbatim)|in\s+(?:your|plain|simple)\s+(?:own\s+)?words/i
+const SOURCE_CUE =
+  /原文|原句|原话|逐字|引文|引述|出处|页码|第\s*(?:\d+|[一二三四五六七八九十百]+)\s*页|第几页|哪一?页|\b(?:quote|quotes|quotation|verbatim|citation|cite|exact wording|which page|what page)\b|(?:引用|摘录|摘抄|贴出|摘出).{0,10}(?:原文|原句|段落|句子|出处)|(?:where|find).{0,24}(?:the paper|authors?|text).{0,24}(?:say|state|write|mention|report|claim)/i
+const CHINESE_PAPER_SUBJECT = /论文|文章|作者|本文|该研究|这项研究|摘要|引言|实验结果|正文/
+const CHINESE_VERIFY =
+  /(?:有没有|是否|真的).{0,26}(?:提到|提及|说到|说过|报告|报道|做过|进行|使用|用过|提出|证明|定义|发现|给出|包含|出现|采用)|(?:在哪|哪里|何处).{0,8}(?:提到|提及|说|写|定义|报告)/
+const CHINESE_REPORTING =
+  /报告|报道|指出|发现|提出|声称|认为|证明|得出|总结|贡献|创新点?|局限|实验结果|实验设置|数据集|评价指标|准确率|精度|结论/
+const CHINESE_REPORT_ASK =
+  /(?:主要|核心|关键|论文|文章的).{0,8}(?:贡献|创新点?|结论|局限(?:性)?|不足|实验结果|实验设置|数据集|评价指标|性能结果|研究问题|工作)|(?:贡献|创新点?|主要结论|实验(?:的)?结果|实验设置|数据集|评价指标|准确率|精度|分数|指标|局限(?:性)?|未来工作|作者是谁).{0,12}(?:是什么|有哪些|是多少|多少|为多少|怎么样|如何|分别)|(?:作者|论文|本文|作者们).{0,8}(?:为什么|为何|凭什么).{0,16}(?:选择|选用|采用|使用|用)/
+const ENGLISH_REPORT_ASK =
+  /\b(?:what\s+(?:are|were|is|was)\s+(?:the\s+)?(?:paper'?s\s+)?(?:contributions?|limitations?|findings?|results?|conclusions?|main idea)|(?:main|key)\s+(?:contributions?|findings?|results?|conclusions?)|what\s+(?:results?|accuracy|dataset|metric)\b|did\s+the\s+(?:paper|authors?)\s+(?:report|achieve|use|prove|mention|define|claim)|does\s+the\s+(?:paper|authors?)\s+(?:report|use|prove|mention|define|claim|show)|why\s+did\s+the\s+(?:paper|authors?)\s+(?:choose|use|adopt|select))\b/
+
+/**
+ * Resolve the answer contract. Explanation is the learning-first default;
+ * source/evidence mode is selected only for explicit quotation, page,
+ * verification or paper-reporting requests (or an explicit mode override).
+ */
+export function resolveChatMode(question: Pick<ChatQuestion, 'question' | 'mode'>): ChatMode {
+  if (question.mode === 'explain' || question.mode === 'evidence') return question.mode
+  const text = question.question.normalize('NFKC').trim().toLowerCase()
+  if (NO_SOURCE_CUE.test(text)) return 'explain'
+  if (SOURCE_CUE.test(text) || ENGLISH_REPORT_ASK.test(text)) return 'evidence'
+  if (
+    CHINESE_PAPER_SUBJECT.test(text) &&
+    (CHINESE_VERIFY.test(text) || CHINESE_REPORTING.test(text) || CHINESE_REPORT_ASK.test(text))
+  ) {
+    return 'evidence'
+  }
+  if (CHINESE_REPORT_ASK.test(text)) return 'evidence'
+  return 'explain'
+}
 
 function isCjkCodePoint(codePoint: number): boolean {
   return (
@@ -179,6 +228,7 @@ export function buildContextText(
 export interface ChatPrompt {
   system: string
   user: string
+  mode: ChatMode
 }
 
 export const CHAT_QUOTE_MAX_CHARS = 12_000
@@ -190,6 +240,7 @@ export function buildChatPrompt(
   question: ChatQuestion,
   options: ContextBudgetOptions = {},
 ): ChatPrompt {
+  const mode = resolveChatMode(question)
   const sections: string[] = [buildContextSelection(context, options).text]
   if (question.quoteText !== undefined && question.quoteText.trim().length > 0) {
     const page = question.quotePage === undefined ? '' : `（p.${question.quotePage}）`
@@ -209,7 +260,11 @@ export function buildChatPrompt(
     )
   }
   sections.push(`\n学生的问题：${question.question.trim()}`)
-  return { system: CHAT_SYSTEM_PROMPT, user: sections.join('') }
+  return {
+    system: mode === 'explain' ? CHAT_EXPLAIN_SYSTEM_PROMPT : CHAT_SYSTEM_PROMPT,
+    user: sections.join(''),
+    mode,
+  }
 }
 
 /** Extract `[p.N]` citations, keeping only real pages in first-seen order. */
@@ -459,6 +514,31 @@ export function finalizeChatAnswer(
     citations,
     contextChars: selection.text.length,
     keywords: context.keywords,
+    mode: 'evidence',
+    context: coverage ?? selection.coverage,
+  }
+}
+
+const EXPLAIN_CITATION_HYGIENE =
+  /(?:\[p\.?\s*\d{1,4}\]|［p\.?\s*\d{1,4}］)(?:\s*(?:「[^」]*」|“[^”]*”|"[^"]*"))?/gi
+
+/**
+ * Finalize a tutoring answer. Explanations deliberately have no quotation
+ * contract: prose stays intact and no evidence cards are produced. Only stray
+ * project citation syntax is stripped defensively (e.g. imitated from history).
+ */
+export function finalizeExplainAnswer(
+  context: PaperContext,
+  answer: string,
+  coverage?: ContextCoverage,
+): ChatAnswer {
+  const selection = buildContextSelection(context)
+  return {
+    answer: answer.replace(EXPLAIN_CITATION_HYGIENE, '').trim(),
+    citations: [],
+    contextChars: selection.text.length,
+    keywords: context.keywords,
+    mode: 'explain',
     context: coverage ?? selection.coverage,
   }
 }
@@ -468,6 +548,7 @@ export async function collectStreamAnswer(
   stream: AsyncIterable<Record<string, unknown>>,
   context: PaperContext,
   coverage?: ContextCoverage,
+  mode: ChatMode = 'evidence',
 ): Promise<ChatAnswer> {
   let text = ''
   for await (const chunk of stream) {
@@ -488,7 +569,9 @@ export async function collectStreamAnswer(
   }
   if (text.trim().length === 0) throw appError('ERR_MODEL_RESPONSE_INVALID', '模型返回为空')
   const effective = coverage ?? buildContextSelection(context).coverage
-  return finalizeChatAnswer(context, text, effective)
+  return mode === 'explain'
+    ? finalizeExplainAnswer(context, text, effective)
+    : finalizeChatAnswer(context, text, effective)
 }
 
 export async function askPaper(
@@ -503,8 +586,14 @@ export async function askPaper(
   const selection = buildContextSelection(context)
   const prompt = buildChatPrompt(context, question)
   const answer = await deps.llm.complete(
-    { system: prompt.system, user: prompt.user, temperature: 0.3 },
+    {
+      system: prompt.system,
+      user: prompt.user,
+      temperature: prompt.mode === 'explain' ? 0.5 : 0.3,
+    },
     undefined,
   )
-  return finalizeChatAnswer(context, answer, coverage ?? selection.coverage)
+  return prompt.mode === 'explain'
+    ? finalizeExplainAnswer(context, answer, coverage ?? selection.coverage)
+    : finalizeChatAnswer(context, answer, coverage ?? selection.coverage)
 }

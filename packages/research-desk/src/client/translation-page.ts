@@ -80,6 +80,35 @@ export interface PositionedTranslation extends TranslationGeometry {
   /** Figure/table caption: centered, serif, no first-line indent. */
   caption: boolean
   fontFamily: string
+  /**
+   * Joined Chinese input that produced `lines`. Used to carry an accepted
+   * layout across zoom re-rasterization without measuring/wrapping it again.
+   */
+  translated?: string
+}
+
+/**
+ * Scale a previously accepted wrap/font decision to new page geometry without
+ * measuring again. Pure so regression tests can verify line breaks survive
+ * arbitrary zoom ratios.
+ */
+export function reuseTranslationLayout(
+  prior: PositionedTranslation | undefined,
+  bounds: LocalBoxes,
+): { fontSize: number; lines: string[] } | undefined {
+  if (
+    prior === undefined ||
+    prior.bounds.width <= 0 ||
+    prior.bounds.height <= 0 ||
+    prior.fontSize <= 0 ||
+    bounds.width <= 0 ||
+    bounds.height <= 0
+  ) {
+    return undefined
+  }
+  const ratio = Math.min(bounds.width / prior.bounds.width, bounds.height / prior.bounds.height)
+  if (!Number.isFinite(ratio) || ratio <= 0.05 || ratio >= 20) return undefined
+  return { fontSize: prior.fontSize * ratio, lines: prior.lines }
 }
 
 /** Join title fragments without inventing a space between Chinese characters. */
@@ -124,6 +153,7 @@ export function positionTranslations(
   locate: (text: string) => TranslationGeometry | undefined,
   abstractTop: number | undefined,
   validateGeometry?: (geometry: TranslationGeometry) => boolean,
+  previous: readonly PositionedTranslation[] = [],
 ): PositionedTranslation[] {
   const pageHeight = overlay.clientHeight
   const context = overlay.ownerDocument.createElement('canvas').getContext('2d')
@@ -247,43 +277,64 @@ export function positionTranslations(
       first.title,
     )
     let accepted: { fontSize: number; lines: string[] } | undefined
-    for (const attempt of [
-      { indent: wantsIndent, scale: 1 },
-      { indent: false, scale: 1 },
-      { indent: false, scale: 0.85 },
-      { indent: false, scale: 0.7 },
-    ]) {
-      const text = `${attempt.indent ? '\u3000\u3000' : ''}${joined}`
-      const preferred = lineHeight * (heading ? 1.03 : 0.98) * attempt.scale
-      const layout = layoutTranslationText(
-        text,
-        { width: bounds.width - 0.5, height: bounds.height - 0.1 },
-        preferred,
-        (value, size) => {
-          context.font = `${fontWeight} ${size}px ${roleFont}`
-          return context.measureText(value).width
-        },
-        first.title,
-      )
-      if (layout === undefined) continue
-      probe.style.width = `${bounds.width}px`
-      probe.style.fontSize = `${layout.fontSize}px`
-      probe.style.fontWeight = String(fontWeight)
-      probe.style.fontFamily = roleFont
-      probeText.textContent = layout.lines.join('\n')
-      const range = probe.ownerDocument.createRange()
-      range.selectNodeContents(probeText)
-      const probeBounds = probeText.getBoundingClientRect()
-      const textBounds = range.getBoundingClientRect()
-      if (
-        probeBounds.height > bounds.height + Math.max(2, lineHeight * 0.45) ||
-        textBounds.right > probeBounds.right + 2 ||
-        result.some((other) => intersects(other.bounds, bounds))
-      ) {
-        continue
+    // Zooming changes the pixel size of the measured font, not the intended
+    // Chinese line breaks. If this exact group was laid out before, reuse its
+    // accepted lines and scale the font with the source geometry. Positions
+    // still come from the new overlay; only the fragile wrap/fit decision is
+    // preserved. Newly translated blocks (no matching prior) are measured once.
+    const prior = previous.find(
+      (candidate) =>
+        candidate.translated === joined &&
+        candidate.source === sourceText &&
+        candidate.heading === heading &&
+        candidate.title === first.title &&
+        candidate.caption === caption &&
+        candidate.fontFamily === roleFont &&
+        candidate.sourceIds.length === items.length &&
+        candidate.sourceIds.every((id, index) => id === items[index]?.block.id),
+    )
+    if (prior !== undefined && !result.some((other) => intersects(other.bounds, bounds))) {
+      accepted = reuseTranslationLayout(prior, bounds)
+    }
+    if (accepted === undefined) {
+      for (const attempt of [
+        { indent: wantsIndent, scale: 1 },
+        { indent: false, scale: 1 },
+        { indent: false, scale: 0.85 },
+        { indent: false, scale: 0.7 },
+      ]) {
+        const text = `${attempt.indent ? '\u3000\u3000' : ''}${joined}`
+        const preferred = lineHeight * (heading ? 1.03 : 0.98) * attempt.scale
+        const layout = layoutTranslationText(
+          text,
+          { width: bounds.width - 0.5, height: bounds.height - 0.1 },
+          preferred,
+          (value, size) => {
+            context.font = `${fontWeight} ${size}px ${roleFont}`
+            return context.measureText(value).width
+          },
+          first.title,
+        )
+        if (layout === undefined) continue
+        probe.style.width = `${bounds.width}px`
+        probe.style.fontSize = `${layout.fontSize}px`
+        probe.style.fontWeight = String(fontWeight)
+        probe.style.fontFamily = roleFont
+        probeText.textContent = layout.lines.join('\n')
+        const range = probe.ownerDocument.createRange()
+        range.selectNodeContents(probeText)
+        const probeBounds = probeText.getBoundingClientRect()
+        const textBounds = range.getBoundingClientRect()
+        if (
+          probeBounds.height > bounds.height + Math.max(2, lineHeight * 0.45) ||
+          textBounds.right > probeBounds.right + 2 ||
+          result.some((other) => intersects(other.bounds, bounds))
+        ) {
+          continue
+        }
+        accepted = layout
+        break
       }
-      accepted = layout
-      break
     }
     if (accepted === undefined) return false
     result.push({
@@ -296,6 +347,7 @@ export function positionTranslations(
       title: first.title,
       caption,
       fontFamily: roleFont,
+      translated: joined,
     })
     return true
   }

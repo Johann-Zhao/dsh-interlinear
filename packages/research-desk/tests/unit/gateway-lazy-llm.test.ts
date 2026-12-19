@@ -1,10 +1,12 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createGateway } from '../../src/host/index'
 import type { DshLlmService } from '../../src/host/llm/dsh-adapter'
 import { createRpcHandler } from '../../src/host/rpc'
+import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
+import { renderNote } from '../../src/host/vault/note'
 
 let root: string
 const signal = new AbortController().signal
@@ -63,5 +65,82 @@ describe('legacy paper service resolves the model lazily', () => {
       expect((after.value as { translation: string }).translation).toBe('该方法有效。')
     }
     expect(seenModel).toBe('late-model')
+  })
+
+  it('translates a cold page through the same lazily-mounted llm without any prior chat or summary call', async () => {
+    const vault = path.join(root, 'vault')
+    const paperId = 'keshav-lazy-page-test'
+    const paperDir = path.join(vaultPaths(vault).papersDir, paperId)
+    await mkdir(paperDir, { recursive: true })
+    await writeFile(
+      noteFilePath(vault, paperId),
+      renderNote({
+        id: paperId,
+        title: 'How to Read a Paper',
+        authors: ['S. Keshav'],
+        pdfPath: `Research/Papers/${paperId}/${paperId}.pdf`,
+      }),
+      'utf8',
+    )
+    await copyFile(
+      path.resolve('tests/fixtures/keshav-2007-how-to-read-a-paper.pdf'),
+      pdfFilePath(vault, paperId),
+    )
+    let service: DshLlmService | undefined
+    let seenModel: unknown
+    let seenProvider: unknown
+    let calls = 0
+    const ctx = {
+      get(name: string): unknown {
+        if (name !== 'llm') return undefined
+        return service
+      },
+      inject() {},
+    }
+    const dataRoot = path.join(root, 'data-lazy-page')
+    const gateway = createGateway(ctx, {
+      dataRoot,
+      vaultPath: vault,
+      model: 'deepseek-flash',
+    })
+    const rpc = createRpcHandler({
+      version: 'test',
+      dataRoot,
+      model: 'deepseek-flash',
+      library: gateway,
+      vault: gateway.vault,
+    })
+    const before = await rpc('translate.page', { id: paperId, page: 1 }, signal)
+    expect(before.ok).toBe(false)
+    if (!before.ok) expect(before.error.code).toBe('ERR_MODEL_TIMEOUT')
+
+    service = {
+      stream(options: Record<string, unknown>) {
+        calls += 1
+        seenModel = options.model
+        seenProvider = options.provider
+        const messages = options.messages as Array<{ content?: Array<{ text?: string }> }>
+        const prompt = messages[0]?.content?.[0]?.text ?? ''
+        const ids = [...prompt.matchAll(/\[\[(b\d+)\]\]/g)].map((match) => match[1])
+        const result = Object.fromEntries(ids.map((id) => [id, `译文 ${id}`]))
+        return (async function* () {
+          yield { type: 'text-delta', text: JSON.stringify(result) }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+    // No chat/ask/summary preceded this call: the page path itself must resolve llm.
+    const after = await rpc('translate.page', { id: paperId, page: 1 }, signal)
+    expect(after.ok).toBe(true)
+    if (after.ok) {
+      const page = after.value as { blocks: Array<{ zh: string }> }
+      expect(page.blocks.length).toBeGreaterThan(0)
+      expect(page.blocks.every((block) => block.zh.startsWith('译文 '))).toBe(true)
+    } else {
+      throw new Error(after.error.message)
+    }
+    expect(calls).toBeGreaterThan(0)
+    expect(seenModel).toBe('deepseek-flash')
+    expect(seenProvider).toBe('deepseek-account')
   })
 })

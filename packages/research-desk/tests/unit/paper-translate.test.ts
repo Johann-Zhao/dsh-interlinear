@@ -243,6 +243,34 @@ describe('translatePaperPage', () => {
     expect(llm.calls).toHaveLength(2)
   })
 
+  it('stops a stalled model call at the timeout, keeps partial progress and does not poison the page', async () => {
+    let sawAbort = false
+    const stalled = {
+      async complete(_request: LlmTextRequest, signal?: AbortSignal): Promise<string> {
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              sawAbort = true
+              reject(signal.reason)
+            },
+            { once: true },
+          )
+        })
+      },
+    }
+    await expect(
+      translatePaperPage(vaultRoot, context, page, { llm: stalled, timeoutMs: 15 }),
+    ).rejects.toThrow('翻译模型超过')
+    expect(sawAbort).toBe(true)
+
+    const healthy = fakeLlm()
+    const recovered = await translatePaperPage(vaultRoot, context, page, { llm: healthy })
+    expect(recovered.blocks).toHaveLength(2)
+    expect(healthy.calls).toHaveLength(1)
+    expect(getTranslationSummary(vaultRoot, context).cachedPages).toEqual([2])
+  })
+
   it('skips reference pages without calling the model', async () => {
     const llm = fakeLlm()
     const referenceBlocks = Array.from({ length: 10 }, (_, index) => ({

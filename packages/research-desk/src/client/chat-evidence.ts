@@ -334,14 +334,14 @@ export function formatContextUsage(coverage: ContextCoverage): string {
 
 /** Final chat status: actual attached pages (when reported) + citation location counts. */
 export function formatAnswerStatus(
-  answer: Pick<ChatAnswer, 'citations' | 'context' | 'contextChars'>,
+  answer: Pick<ChatAnswer, 'citations' | 'context' | 'contextChars' | 'mode'>,
 ): string {
-  const counts = formatCitationCounts(answer.citations)
   const contextText =
     answer.context === undefined
       ? `上下文 ${answer.contextChars} 字符`
       : formatContextUsage(answer.context)
-  return `回答完成 · ${contextText} · ${counts}`
+  if (answer.mode === 'explain') return `讲解完成 · ${contextText}`
+  return `回答完成 · ${contextText} · ${formatCitationCounts(answer.citations)}`
 }
 
 /** Status after `summary.generate`, appending the host notice when present. */

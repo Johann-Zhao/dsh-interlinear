@@ -7,6 +7,7 @@ import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
 import type {
   ChatAnswer,
   ChatJobStatus,
+  ChatMode,
   ChatQuestion,
   LibraryQuery,
   NoteMeta,
@@ -27,7 +28,12 @@ import {
   type TranslatePageOptions,
   translatePaperPage,
 } from './translate/paper.js'
-import { askPaper, buildChatPrompt, finalizeChatAnswer } from './vault/chat.js'
+import {
+  askPaper,
+  buildChatPrompt,
+  finalizeChatAnswer,
+  finalizeExplainAnswer,
+} from './vault/chat.js'
 import {
   ensureVaultLayout,
   noteFilePath,
@@ -180,7 +186,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   // Streaming chat jobs (polled by the client; removed once finished).
   const chatJobs = new Map<
     string,
-    { text: string; done: boolean; answer?: ChatAnswer; error?: string }
+    { text: string; done: boolean; mode: ChatMode; answer?: ChatAnswer; error?: string }
   >()
   /** Deduplicate concurrent per-page translation requests for the same page. */
   const translationTasks = new Map<
@@ -416,9 +422,16 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       const prompt = buildChatPrompt(prepared.context, question)
       const jobId = randomUUID()
-      const job: { text: string; done: boolean; answer?: ChatAnswer; error?: string } = {
+      const job: {
+        text: string
+        done: boolean
+        mode: ChatMode
+        answer?: ChatAnswer
+        error?: string
+      } = {
         text: '',
         done: false,
+        mode: prompt.mode,
       }
       chatJobs.set(jobId, job)
       void (async () => {
@@ -428,7 +441,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
             model,
             messages: [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }],
             system: prompt.system,
-            temperature: 0.3,
+            temperature: prompt.mode === 'explain' ? 0.5 : 0.3,
           })
           if (stream === undefined) throw new Error('llm.stream 不可用')
           let text = ''
@@ -447,7 +460,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
               }
             }
           }
-          job.answer = finalizeChatAnswer(prepared.context, text)
+          job.answer =
+            prompt.mode === 'explain'
+              ? finalizeExplainAnswer(prepared.context, text)
+              : finalizeChatAnswer(prepared.context, text)
           diag('chat-stream-done', {
             id,
             chars: text.length,
@@ -468,6 +484,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const status: ChatJobStatus = {
         text: job.text,
         done: job.done,
+        mode: job.mode,
         ...(job.answer === undefined ? {} : { answer: job.answer }),
         ...(job.error === undefined ? {} : { error: job.error }),
       }
@@ -555,6 +572,11 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const root = vaultState.vaultRoot
       const reader = vaultReader()
       if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
+      // Page translation must resolve the model on demand like selection
+      // translation/chat/summary. Reading the adapter closure here used to stay
+      // undefined until some unrelated chat/summary call happened to create it,
+      // so cold pages failed while cached pages still worked.
+      const activeLlm = getLlm()
       const key = JSON.stringify([root, id, page, options])
       const running = translationTasks.get(key)
       if (running !== undefined) return running
@@ -567,7 +589,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           root,
           { id, title: info?.title ?? id, pdfMtimeMs },
           pageResult.page,
-          { ...options, ...(llm === undefined ? {} : { llm }) },
+          { ...options, ...(activeLlm === undefined ? {} : { llm: activeLlm }) },
         )
         diag('paper-translated', {
           id,

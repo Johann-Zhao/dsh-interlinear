@@ -14,6 +14,7 @@ import type {
   ChatJob,
   ChatJobStatus,
   ChatQuestion,
+  ChatRequestMode,
   ContextSummary,
   HighlightEntry,
   LibraryPageResult,
@@ -191,12 +192,20 @@ export function parseChatQuestion(
         )
         .slice(-6)
     : undefined
+  let mode: ChatRequestMode | undefined
+  if (params.mode !== undefined) {
+    if (params.mode !== 'auto' && params.mode !== 'explain' && params.mode !== 'evidence') {
+      throw appError('ERR_VALIDATION', 'mode 只能是 auto、explain 或 evidence')
+    }
+    mode = params.mode
+  }
   return {
     ...(id === undefined ? {} : { id }),
     question,
     ...(quoteText === undefined ? {} : { quoteText }),
     ...(quotePage === undefined ? {} : { quotePage }),
     ...(history === undefined || history.length === 0 ? {} : { history }),
+    ...(mode === undefined ? {} : { mode }),
   }
 }
 

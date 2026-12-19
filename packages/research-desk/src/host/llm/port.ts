@@ -16,6 +16,8 @@ export interface LlmTextPort {
 export interface JsonCompletionOptions {
   /** Extra attempts after a malformed response (default 1). */
   retries?: number
+  /** Optional cancellation/timeout forwarded to the provider stream. */
+  signal?: AbortSignal
 }
 
 /** Remove ```json fences and surrounding prose before brace matching. */
@@ -83,7 +85,7 @@ export async function completeJson(
   const retries = options.retries ?? 1
   let lastError: unknown
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const text = await port.complete(request)
+    const text = await port.complete(request, options.signal)
     try {
       return parseJsonObject(text)
     } catch (error) {

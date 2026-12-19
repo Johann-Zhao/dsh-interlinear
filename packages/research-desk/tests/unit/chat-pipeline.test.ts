@@ -111,6 +111,7 @@ describe('production chat.start → gateway → prompt → verified answer', () 
       {
         id: PAPER_ID,
         question: '请解释我选中的这段',
+        mode: 'evidence',
         quoteText: selected,
         quotePage: 1,
         history: [
@@ -124,6 +125,8 @@ describe('production chat.start → gateway → prompt → verified answer', () 
     if (!started.ok) return
     const status = await waitForJob(rpc, (started.value as { jobId: string }).jobId)
     expect(status.error).toBeUndefined()
+    expect(status.mode).toBe('evidence')
+    expect(status.answer?.mode).toBe('evidence')
     expect(status.answer?.citations.some((item) => item.verified === true)).toBe(true)
 
     expect(requests).toHaveLength(1)
@@ -172,7 +175,11 @@ describe('production chat.start → gateway → prompt → verified answer', () 
       vault: gateway.vault,
     })
     reply = '第一轮答案：关键是三遍阅读法。 [p.1]'
-    const first = await rpc('chat.start', { id: PAPER_ID, question: '核心方法是什么？' }, signal)
+    const first = await rpc(
+      'chat.start',
+      { id: PAPER_ID, question: '核心方法是什么？', mode: 'evidence' },
+      signal,
+    )
     if (!first.ok) throw new Error(first.error.message)
     const firstStatus = await waitForJob(rpc, (first.value as { jobId: string }).jobId)
     expect(firstStatus.answer?.answer).toContain('关键是三遍阅读法')
@@ -183,6 +190,7 @@ describe('production chat.start → gateway → prompt → verified answer', () 
       {
         id: PAPER_ID,
         question: '那第一轮说的重点是什么？',
+        mode: 'evidence',
         history: [
           { role: 'user', content: '核心方法是什么？' },
           { role: 'assistant', content: firstStatus.answer?.answer ?? '' },
@@ -195,5 +203,72 @@ describe('production chat.start → gateway → prompt → verified answer', () 
     expect(secondStatus.error).toBeUndefined()
     expect(prompts).toHaveLength(2)
     expect(prompts[1]).toContain('第一轮答案：关键是三遍阅读法')
+  })
+
+  it('teaches in its own words with no quotations or evidence cards in the default explain mode', async () => {
+    const requests: Array<Record<string, unknown>> = []
+    const ctx = {
+      get(name: string): unknown {
+        if (name !== 'llm') return undefined
+        return {
+          stream(options: Record<string, unknown>) {
+            requests.push(options)
+            return (async function* () {
+              yield {
+                type: 'text-delta',
+                text: '对比学习是一种表示学习方法。它把同一事物的不同视图拉近，把无关样本推远，从而学出更有区分度的特征。[p.1]「contrastive learning」',
+              }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            })()
+          },
+        }
+      },
+      inject() {},
+    }
+    const gateway = createGateway(ctx, {
+      dataRoot: path.join(root, 'data'),
+      vaultPath: vault,
+      model: 'deepseek-flash',
+    })
+    const rpc = createRpcHandler({
+      version: 'test',
+      dataRoot: path.join(root, 'data'),
+      model: 'deepseek-flash',
+      library: gateway,
+      vault: gateway.vault,
+    })
+    const selected = 'The three-pass approach helps beginners read papers efficiently.'
+    const started = await rpc(
+      'chat.start',
+      {
+        id: PAPER_ID,
+        question: '什么是三遍阅读法？为什么有效？',
+        quoteText: selected,
+        quotePage: 1,
+        history: [
+          { role: 'user', content: '这篇论文讲什么？' },
+          { role: 'assistant', content: '之前的回答 [p.1]「a previous quotation」' },
+        ],
+      },
+      signal,
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    const status = await waitForJob(rpc, (started.value as { jobId: string }).jobId)
+    expect(status.error).toBeUndefined()
+    expect(status.mode).toBe('explain')
+    expect(status.answer?.mode).toBe('explain')
+    expect(status.answer?.citations).toEqual([])
+    expect(status.answer?.answer).toContain('对比学习是一种表示学习方法')
+    expect(status.answer?.answer).not.toContain('[p.1]')
+    expect(status.answer?.answer).not.toContain('contrastive learning')
+    expect(status.answer?.context?.includedPages).toEqual([1, 2, 3])
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.model).toBe('deepseek-flash')
+    expect(requests[0]?.provider).toBe('deepseek-account')
+    expect(requests[0]?.system).toContain('不需要逐字引用')
+    expect(requests[0]?.system).not.toContain('[p.N]「原文逐字短引文」')
+    expect(promptText(requests[0] ?? {})).toContain(selected)
+    expect(promptText(requests[0] ?? {})).toContain('之前的回答')
   })
 })

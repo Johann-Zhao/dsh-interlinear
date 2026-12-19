@@ -42,6 +42,8 @@ export interface TranslatePageDeps {
   model?: string
   /** Max source characters sent in one model call (default 3000). */
   maxChars?: number
+  /** Per-provider-call timeout; a stalled model must not poison the page forever. */
+  timeoutMs?: number
 }
 
 export interface TranslatePageOptions {
@@ -62,6 +64,7 @@ interface TranslationFile {
 }
 
 const MAX_PAGE_CHARS = 3000
+export const TRANSLATION_CALL_TIMEOUT_MS = 60_000
 const LEGACY_PROMPT_VERSION = 'paper-translate-v1'
 const CJK_ALL = /[\u3400-\u9fff]/g
 const MATH = /[=≈≤≥∑∫√±×÷∞∂∇+-]/g
@@ -392,7 +395,9 @@ async function translateBlocks(
 
   const translated = new Map<string, string>()
   let error: unknown
+  const timeoutMs = Math.max(1, deps.timeoutMs ?? TRANSLATION_CALL_TIMEOUT_MS)
   for (const group of groups) {
+    let timedOut = false
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const missing = group.filter((item) => !translated.has(item.block.id))
       if (missing.length === 0) break
@@ -402,6 +407,7 @@ async function translateBlocks(
         glossary: input.glossary.map((entry) => ({ term: entry.term, zh: entry.zh })),
         blocks: missing.map((item) => ({ id: item.promptId, text: item.block.text })),
       })
+      const timeoutSignal = AbortSignal.timeout(timeoutMs)
       try {
         const parsed = parseTranslatedBlocks(
           await completeJson(
@@ -411,7 +417,7 @@ async function translateBlocks(
               ...(deps.model === undefined ? {} : { model: deps.model }),
               temperature: 0.2,
             },
-            { retries: 0 },
+            { retries: 0, signal: timeoutSignal },
           ),
         )
         for (const item of missing) {
@@ -419,9 +425,18 @@ async function translateBlocks(
           if (zh !== undefined) translated.set(item.block.id, zh)
         }
       } catch (failure) {
+        if (timeoutSignal.aborted) {
+          error = appError(
+            'ERR_MODEL_TIMEOUT',
+            `翻译模型超过 ${Math.round(timeoutMs / 1000)} 秒没有完成，本批已停止；已译部分会保留，可稍后重试`,
+          )
+          timedOut = true
+          break
+        }
         error = failure
       }
     }
+    if (timedOut) break
   }
   return { translated, error }
 }

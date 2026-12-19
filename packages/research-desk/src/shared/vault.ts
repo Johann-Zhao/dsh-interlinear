@@ -142,12 +142,19 @@ export interface ContextSummary {
   coverage?: ContextCoverage
 }
 
+/** Requested answer style; `auto` routes learning questions to `explain`. */
+export type ChatRequestMode = 'auto' | 'explain' | 'evidence'
+/** Resolved style recorded on every new answer. */
+export type ChatMode = Exclude<ChatRequestMode, 'auto'>
+
 export interface ChatQuestion {
   question: string
   /** Selected text attached as a quote chip. */
   quoteText?: string
   quotePage?: number
   history?: Array<{ role: 'user' | 'assistant'; content: string }>
+  /** Omitted by older clients → auto. */
+  mode?: ChatRequestMode
 }
 
 /** How much of a paper's extracted text actually fits in a model prompt. */
@@ -195,6 +202,8 @@ export interface ChatAnswer {
   citations: EvidenceCitation[]
   contextChars: number
   keywords: string[]
+  /** `explain`: own-words tutoring, no quotation contract; missing = legacy evidence answer. */
+  mode?: ChatMode
   /** Coverage of the paper text actually included in this question's prompt. */
   context?: ContextCoverage
 }
@@ -216,6 +225,8 @@ export interface ChatJobStatus {
   /** Answer text collected so far (grows while streaming). */
   text: string
   done: boolean
+  /** Resolved answer style, available while text is still streaming. */
+  mode?: ChatMode
   answer?: ChatAnswer
   error?: string
 }

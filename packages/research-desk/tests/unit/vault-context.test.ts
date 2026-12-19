@@ -269,8 +269,8 @@ describe('chat prompt and citations', () => {
     pdfMtimeMs: 1,
   })
 
-  it('injects title, page markers, system citation contract and the question', () => {
-    const prompt = buildChatPrompt(context, { question: '这篇论文讲什么？' })
+  it('injects title, page markers, explicit evidence citation contract and the question', () => {
+    const prompt = buildChatPrompt(context, { question: '这篇论文讲什么？', mode: 'evidence' })
     expect(prompt.user).toContain('How to Read a Paper')
     expect(prompt.user).toContain('[第 1 页]')
     expect(prompt.user).toContain('Pass one gives a bird view.')
@@ -461,7 +461,7 @@ describe('verified chat citations', () => {
   it('answers through the llm port with coverage and verification results', async () => {
     const answer = await askPaper(
       context,
-      { question: '核心方法？' },
+      { question: '核心方法？', mode: 'evidence' },
       {
         llm: {
           complete: async () =>

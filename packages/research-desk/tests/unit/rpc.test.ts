@@ -292,6 +292,7 @@ describe('chat question forwarding', () => {
       {
         id: record.id,
         question: '解释一下这个过程',
+        mode: 'evidence',
         quoteText: 'A long selected passage. '.repeat(80),
         quotePage: 3,
         history: [
@@ -308,6 +309,7 @@ describe('chat question forwarding', () => {
       question: '解释一下这个过程',
       quoteText: 'A long selected passage. '.repeat(80),
       quotePage: 3,
+      mode: 'evidence',
       history: [
         { role: 'user', content: '上一问' },
         { role: 'assistant', content: '上一答' },
@@ -336,6 +338,24 @@ describe('chat question forwarding', () => {
       },
     })('chat.start', { id: record.id, question: '继续', quoteText: '  ', history: [] }, signal)
     expect(received).toEqual({ question: '继续' })
+  })
+
+  it('forwards every declared answer mode and rejects unknown modes before the gateway', async () => {
+    expect(parseChatQuestion({ question: 'q', mode: 'auto' }).mode).toBe('auto')
+    expect(parseChatQuestion({ question: 'q', mode: 'explain' }).mode).toBe('explain')
+    let called = false
+    const result = await handler({
+      library: {
+        ...gateway,
+        startChat: async () => {
+          called = true
+          return { jobId: 'never' }
+        },
+      },
+    })('chat.start', { id: record.id, question: 'q', mode: 'quote-everything' }, signal)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.code).toBe('ERR_VALIDATION')
+    expect(called).toBe(false)
   })
 
   it('rejects path-like paper ids before reaching the gateway', async () => {

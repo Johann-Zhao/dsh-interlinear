@@ -19,6 +19,8 @@ import type { TranslatedPage } from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJobStatus,
+  ChatMode,
+  ChatRequestMode,
   ContextSummary,
   EvidenceCitation,
   HighlightEntry,
@@ -59,6 +61,11 @@ import {
   zoomFromWheel,
 } from './reader-zoom.js'
 import { RenderScheduler, shouldCancelActiveRender } from './render-scheduler.js'
+import {
+  type BackgroundTranslationStatus,
+  formatBackgroundTranslationStatus,
+  warmPaperTranslations,
+} from './translation-background.js'
 import { estimatePageTokens, type TranslationGeometry, unionRects } from './translation-layout.js'
 import {
   PageTranslationDialog,
@@ -519,6 +526,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [translatedPages, setTranslatedPages] = React.useState<Record<number, TranslatedPage>>({})
   const translatedPagesRef = React.useRef<Record<number, TranslatedPage>>({})
   const translatedCanvasRefs = React.useRef(new Map<number, HTMLCanvasElement>())
+  /** Last accepted Chinese wrap/layout per page; zoom reuses lines instead of reflowing. */
+  const translationLayoutsRef = React.useRef<Record<number, PositionedTranslation[]>>({})
   const [translationBoxes, setTranslationBoxes] = React.useState<
     Record<number, PositionedTranslation[]>
   >({})
@@ -533,6 +542,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }>()
   const consumedTicket = React.useRef(0)
   const [translationErrors, setTranslationErrors] = React.useState<Record<number, string>>({})
+  /** Idle whole-paper warm-up progress; independent of the bilingual view toggle. */
+  const [backgroundTranslation, setBackgroundTranslation] = React.useState<
+    BackgroundTranslationStatus | undefined
+  >(undefined)
+  const [backgroundTranslationRetry, setBackgroundTranslationRetry] = React.useState(0)
   const [includeReferences, setIncludeReferences] = React.useState(false)
   const [translateStatus, setTranslateStatus] = React.useState('')
   // --- Reader chrome: custom rail + scrolled-away toolbar bubble -----------
@@ -549,6 +563,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [toolsOpen, setToolsOpen] = React.useState(false)
   const [chatPending, setChatPending] = React.useState(false)
   const [chatInput, setChatInput] = React.useState('')
+  const [chatMode, setChatMode] = React.useState<ChatRequestMode>('explain')
   const [chatStatus, setChatStatus] = React.useState('')
   const [contextSummary, setContextSummary] = React.useState<ContextSummary | undefined>(undefined)
   const [quoteChip, setQuoteChip] = React.useState<
@@ -559,6 +574,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       role: 'user' | 'assistant'
       content: string
       citations?: EvidenceCitation[]
+      mode?: ChatMode
     }>
   >([])
   /** Latest citation jump only: an older in-flight jump must not repaint. */
@@ -1476,6 +1492,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         panDragRef.current = null
         translatedPagesRef.current = {}
         setTranslatedPages({})
+        translationLayoutsRef.current = {}
         setTranslationBoxes({})
         setTranslationDialogPage(undefined)
         setTranslationErrors({})
@@ -1532,6 +1549,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         setHighlightStatus(saved.length > 0 ? `已恢复 ${saved.length} 条高亮` : '')
         setChatMessages([])
+        setChatMode('explain')
         setQuoteChip(undefined)
         setContextSummary(undefined)
         void prepareChatContext(result.record.id)
@@ -1597,12 +1615,17 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       delete next[pageNumber]
       return next
     })
-    setTranslationBoxes((current) => {
-      if (!(pageNumber in current)) return current
-      const next = { ...current }
-      delete next[pageNumber]
-      return next
-    })
+    // During a zoom commit keepBitmap=true keeps the old bitmap on screen.
+    // Keep its Chinese ink boxes too: they are CSS-scaled with the page until
+    // the new raster/text layer is ready, so the page never flashes English.
+    if (!keepBitmap) {
+      setTranslationBoxes((current) => {
+        if (!(pageNumber in current)) return current
+        const next = { ...current }
+        delete next[pageNumber]
+        return next
+      })
+    }
   }, [])
 
   const copyCanvasToTranslated = React.useCallback((pageNumber: number) => {
@@ -1617,6 +1640,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   /** Place translated blocks only when the current PDF text layer is ready. */
   const computeTranslationBoxes = React.useCallback((pageNumber: number) => {
+    // During the CSS-stretched preview getBoundingClientRect includes the
+    // preview transform while canvas font measurement/clientHeight do not.
+    // Mixing those spaces drops or misplaces ink. Wait for the committed
+    // untransformed layout; a commit re-runs this for every rendered page.
+    if (zoomPreviewRef.current) return
     const overlay = pageOverlayRefs.current.get(pageNumber)
     const page = pageDataRefs.current.get(pageNumber)
     const translated = translatedPagesRef.current[pageNumber]
@@ -1645,7 +1673,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       chunk.isTranslationAreaSafe === undefined
         ? undefined
         : (geometry) => chunk.isTranslationAreaSafe?.(overlay, geometry) ?? false,
+      translationLayoutsRef.current[pageNumber] ?? [],
     )
+    translationLayoutsRef.current = { ...translationLayoutsRef.current, [pageNumber]: boxes }
     setTranslationBoxes((current) => ({ ...current, [pageNumber]: boxes }))
   }, [])
 
@@ -2117,6 +2147,46 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     rpc,
   ])
 
+  // Use reading time to translate the rest of the open paper in one low-priority
+  // stream, without requiring the bilingual view. Each Host RPC writes progress
+  // to the vault cache. Bilingual mode/manual translation and an in-flight AI
+  // answer take priority: this warm-up yields while either is active, then
+  // resumes from the Host's cache summary (never from page zero).
+  React.useEffect(() => {
+    const paper = opened
+    if (paper === undefined) {
+      setBackgroundTranslation(undefined)
+      return
+    }
+    const id = paper.record.id
+    if (translateMode || chatPending) {
+      setBackgroundTranslation((current) =>
+        current?.paperId === id ? { ...current, phase: 'paused', currentPage: undefined } : current,
+      )
+      return
+    }
+    const controller = new AbortController()
+    let disposed = false
+    const report = (status: BackgroundTranslationStatus): void => {
+      if (!disposed) setBackgroundTranslation(status)
+    }
+    void warmPaperTranslations({
+      id,
+      pageCount: paper.pageCount,
+      rpc,
+      signal: controller.signal,
+      onProgress: report,
+      orderFrom: currentPageRef.current,
+      includeReferences,
+      blockBudget: 8,
+      initialDelayMs: 1200,
+    }).catch(() => undefined)
+    return () => {
+      disposed = true
+      controller.abort()
+    }
+  }, [opened, translateMode, chatPending, includeReferences, backgroundTranslationRetry, rpc])
+
   const handleReaderScroll = React.useCallback(() => {
     if (scrollRafRef.current !== 0) return
     scrollRafRef.current = window.requestAnimationFrame(() => {
@@ -2323,7 +2393,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (!zoomPreviewRef.current) return
     zoomPreviewRef.current = false
     const target = displayScaleRef.current
-    if (Math.abs(target - readerScaleRef.current) < 0.0001) return
+    if (Math.abs(target - readerScaleRef.current) < 0.0001) {
+      // Zoom returned to the already materialized scale: no re-rasterization
+      // happens, but a translation that arrived mid-preview still needs ink.
+      for (const page of renderedPagesRef.current) computeTranslationBoxes(page)
+      return
+    }
     readerScaleRef.current = target
     renderSchedulerRef.current?.cancelAll()
     if (renderIdleTimerRef.current !== undefined) {
@@ -2341,7 +2416,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       if (generation !== renderEpochRef.current) return
       updateVisiblePages()
     })
-  }, [clearPageDom, updateVisiblePages])
+  }, [clearPageDom, computeTranslationBoxes, updateVisiblePages])
 
   const applyZoom = React.useCallback(
     (next: number, anchorPoint?: { clientX: number; clientY: number }): void => {
@@ -2981,7 +3056,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     setQuoteChip(undefined)
     setChatPending(true)
     setChatStatus('助教思考中…')
-    const updateAssistant = (patch: { content: string; citations?: ChatAnswer['citations'] }) => {
+    const updateAssistant = (patch: {
+      content: string
+      citations?: ChatAnswer['citations']
+      mode?: ChatMode
+    }) => {
       setChatMessages((current) =>
         current.map((message, index) =>
           index === assistantIndex ? { role: 'assistant', ...patch } : message,
@@ -2996,6 +3075,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       const job = await rpc<{ jobId: string }>('chat.start', {
         id: opened.record.id,
         question,
+        mode: chatMode,
         ...(quote === undefined
           ? {}
           : { quoteText: quote.quoteText ?? quote.text, quotePage: quote.page }),
@@ -3009,15 +3089,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         if (status === undefined) break
         if (status.text !== streamed) {
           streamed = status.text
-          updateAssistant({ content: streamed })
-          setChatStatus(`正在生成…（${streamed.length} 字符）`)
+          updateAssistant({
+            content: streamed,
+            ...(status.mode === undefined ? {} : { mode: status.mode }),
+          })
+          setChatStatus(
+            `${status.mode === 'explain' ? '正在讲解' : '正在生成'}…（${streamed.length} 字符）`,
+          )
         }
         if (!status.done) continue
         if (status.error !== undefined) {
           updateAssistant({ content: `出错了：${status.error}` })
           setChatStatus(status.error)
         } else if (status.answer !== undefined) {
-          updateAssistant({ content: status.answer.answer, citations: status.answer.citations })
+          updateAssistant({
+            content: status.answer.answer,
+            citations: status.answer.citations,
+            ...(status.answer.mode === undefined ? {} : { mode: status.answer.mode }),
+          })
           setChatStatus(formatAnswerStatus(status.answer))
           pushDebug(`chat.stream ok：${status.answer.citations.length} cites`)
         }
@@ -3031,7 +3120,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     } finally {
       setChatPending(false)
     }
-  }, [chatInput, chatMessages, chatPending, opened, pushDebug, quoteChip, rpc])
+  }, [chatInput, chatMessages, chatMode, chatPending, opened, pushDebug, quoteChip, rpc])
 
   const selectionTranslate = React.useCallback(() => {
     if (selectionMenu === undefined || selectionMenu.source === 'translation') return
@@ -3629,6 +3718,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       translateModeRef.current = false
                       translatedPagesRef.current = {}
                       setTranslatedPages({})
+                      translationLayoutsRef.current = {}
                       setTranslationBoxes({})
                       setTranslationDialogPage(undefined)
                       setTranslationErrors({})
@@ -3924,6 +4014,58 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               `第 ${currentPage} / ${opened.pageCount} 页 ${thumbsOpen ? '▴' : '▾'}`,
             ),
+            !translateMode &&
+              backgroundTranslation !== undefined &&
+              backgroundTranslation.paperId === opened?.record.id
+              ? backgroundTranslation.phase === 'error'
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      'data-rd-translation-warm': 'error',
+                      title: `后台翻译已暂停：${backgroundTranslation.error ?? '请稍后重试'}。点击重试未完成的页面，已完成部分不会重译。`,
+                      onClick: () => setBackgroundTranslationRetry((value) => value + 1),
+                      style: {
+                        padding: '3px 8px',
+                        borderRadius: 6,
+                        border: '1px solid rgba(180,83,9,0.45)',
+                        background: 'rgba(180,83,9,0.06)',
+                        color: '#9a4a00',
+                        cursor: 'pointer',
+                        fontSize: 11,
+                        whiteSpace: 'nowrap',
+                        flexShrink: 0,
+                      },
+                    },
+                    `${formatBackgroundTranslationStatus(backgroundTranslation)} · 重试`,
+                  )
+                : h(
+                    'span',
+                    {
+                      'data-rd-translation-warm': backgroundTranslation.phase,
+                      'aria-live': 'polite',
+                      title:
+                        backgroundTranslation.phase === 'done'
+                          ? '后台翻译已完成并写入译文缓存；下次打开同一篇可直接复用，不会重新调用模型翻译这些页。'
+                          : backgroundTranslation.phase === 'paused'
+                            ? '暂时让位给中文对照或 AI 回答，稍后自动从已保存的进度续译。'
+                            : '正在利用阅读时间逐页翻译并保存到本地译文缓存，已完成的部分不会重译。',
+                      style: {
+                        padding: '3px 8px',
+                        borderRadius: 6,
+                        border: `1px solid ${colors.border}`,
+                        color: colors.muted,
+                        fontSize: 11,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        maxWidth: 260,
+                        flexShrink: 1,
+                      },
+                    },
+                    formatBackgroundTranslationStatus(backgroundTranslation),
+                  )
+              : null,
             h(
               'button',
               {
@@ -5399,7 +5541,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   { style: { color: colors.muted, lineHeight: 1.8 } },
                   contextSummary === undefined
                     ? '正在预读全文…'
-                    : '问任何关于这篇论文的问题。回答会标注页码 [p.N]，点页码可跳回原文。',
+                    : '可以问你读不懂的术语、方法和技术，例如「什么是 X」「这篇论文用了哪些技术」「为什么这样做有效」。讲解会结合这篇论文帮你理解，不要求引文；需要逐字原句或核对页码时，请切到「原文依据」。',
                 )
               : null,
             ...chatMessages.map((message, index) => {
@@ -5407,7 +5549,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               const citations = message.citations ?? []
               // Streaming placeholder (content === '') and error replies show no evidence area.
               const showEvidence =
-                isAssistant && message.content.trim().length > 0 && citations.length > 0
+                isAssistant &&
+                message.mode !== 'explain' &&
+                message.content.trim().length > 0 &&
+                citations.length > 0
               const citationViews = showEvidence
                 ? citations.map((citation) => buildCitationView(citation))
                 : []
@@ -5427,9 +5572,30 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 },
                 isAssistant
                   ? h(
-                      'div',
-                      { className: 'rd-chat-md' },
-                      h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, message.content),
+                      React.Fragment,
+                      null,
+                      message.mode === undefined
+                        ? null
+                        : h(
+                            'div',
+                            {
+                              'data-rd-answer-mode': message.mode,
+                              style: {
+                                fontSize: 11,
+                                color: colors.muted,
+                                marginBottom: 4,
+                                letterSpacing: '0.02em',
+                              },
+                            },
+                            message.mode === 'explain'
+                              ? '讲解 · 用自己的话帮你理解'
+                              : '原文依据 · 逐字定位',
+                          ),
+                      h(
+                        'div',
+                        { className: 'rd-chat-md' },
+                        h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, message.content),
+                      ),
                     )
                   : message.content,
                 showEvidence
@@ -5621,6 +5787,73 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           h(
             'div',
             {
+              'data-rd-chat-modes': '1',
+              role: 'group',
+              'aria-label': '回答方式',
+              style: {
+                padding: '6px 12px',
+                borderTop: `1px solid ${colors.border}`,
+                display: 'flex',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 5,
+                fontSize: 11,
+                color: colors.muted,
+              },
+            },
+            h('span', { style: { marginRight: 2 } }, '回答方式'),
+            ...[
+              {
+                value: 'explain' as const,
+                label: '讲解',
+                title: '默认：结合论文把术语、方法和技术讲懂，用自己的话解释，不需要引文',
+              },
+              {
+                value: 'evidence' as const,
+                label: '原文依据',
+                title: '查原句、页码或核对论文具体表述时用；保留逐字引文和原文定位',
+              },
+              {
+                value: 'auto' as const,
+                label: '自动',
+                title: '概念、技术等学习问题用讲解；明确要原句、页码或核对论文表述时用原文依据',
+              },
+            ].map((option) =>
+              h(
+                'button',
+                {
+                  key: option.value,
+                  type: 'button',
+                  'aria-pressed': chatMode === option.value,
+                  title: option.title,
+                  onClick: () => setChatMode(option.value),
+                  style: {
+                    padding: '2px 8px',
+                    borderRadius: 5,
+                    border: `1px solid ${chatMode === option.value ? colors.accent : colors.border}`,
+                    background: chatMode === option.value ? colors.accent : 'transparent',
+                    color: chatMode === option.value ? '#fff' : colors.muted,
+                    cursor: 'pointer',
+                    fontSize: 11,
+                    fontFamily: 'inherit',
+                  },
+                },
+                option.label,
+              ),
+            ),
+            h(
+              'span',
+              { style: { marginLeft: 'auto', color: colors.muted, textAlign: 'right' } },
+              chatMode === 'explain'
+                ? '用自己的话讲懂，不要求引文'
+                : chatMode === 'evidence'
+                  ? '逐字引文 · 原文定位'
+                  : '学习问题讲解，出处问题核对原文',
+            ),
+          ),
+          h(
+            'div',
+            {
               style: {
                 padding: '8px 12px',
                 borderTop: `1px solid ${colors.border}`,
@@ -5639,7 +5872,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   void sendChatQuestion()
                 }
               },
-              placeholder: chatPending ? '等待回答…' : '问点什么，例如：这篇论文解决什么问题？',
+              placeholder: chatPending
+                ? '等待回答…'
+                : chatMode === 'evidence'
+                  ? '问论文的具体表述，例如：把提到对比学习的原句贴出来并注明页码'
+                  : '问你不懂的词、方法或技术，例如：什么是自注意力？这篇论文用了哪些技术？',
               rows: 2,
               style: {
                 flex: 1,
