@@ -188,6 +188,134 @@ describe('page-level translation decision', () => {
     expect(analysis.units.map((unit) => unit.state)).toEqual(['translated', 'translated'])
   })
 
+  it('原版对照 keeps passing blocks in place and turns only conflicts into aside notes', () => {
+    const analysis = analyzeTranslationPage({
+      page: page(),
+      translated: translatedPage(),
+      report: layoutReport([
+        { id: 'p2-b0', role: 'heading', outcome: 'placed' },
+        {
+          id: 'p2-b1',
+          outcome: 'failed',
+          reason: 'graphics-overlap',
+          reasons: { primary: 'graphics-overlap' },
+        },
+      ]),
+      pending: false,
+      partialInPlace: true,
+    })
+    expect(analysis.mode).toBe('partial')
+    expect(analysis.degraded).toBe(true)
+    expect(analysis.placedIds).toEqual(['p2-b0'])
+    expect(analysis.failedIds).toEqual(['p2-b1'])
+    expect(analysis.detail).toBe('与图形冲突 ×1')
+    expect(analysis.badge).toBe('部分原位 · 1 条旁注')
+    expect(analysis.status).toContain('原位显示 1 块')
+    expect(analysis.status).toContain('1 处冲突以旁注展示')
+    expect(analysis.status).toContain('与图形冲突 ×1')
+    expect(analysis.units.map((unit) => [unit.id, unit.destination])).toEqual([
+      ['p2-b0', 'in-place'],
+      ['p2-b1', 'aside'],
+    ])
+    // Without the opt-in flag the historical whole-page fallback is unchanged.
+    const original = analyzeTranslationPage({
+      page: page(),
+      translated: translatedPage(),
+      report: layoutReport([
+        { id: 'p2-b0', role: 'heading', outcome: 'placed' },
+        { id: 'p2-b1', outcome: 'failed', reason: 'graphics-overlap' },
+      ]),
+      pending: false,
+    })
+    expect(original.mode).toBe('continuous')
+  })
+
+  it('partial in-place falls back to continuous when nothing was placed or a paragraph straddles a conflict', () => {
+    const nonePlaced = analyzeTranslationPage({
+      page: page(),
+      translated: translatedPage(),
+      report: layoutReport([
+        { id: 'p2-b0', role: 'heading', outcome: 'failed', reason: 'graphics-overlap' },
+        { id: 'p2-b1', outcome: 'failed', reason: 'graphics-overlap' },
+      ]),
+      pending: false,
+      partialInPlace: true,
+    })
+    expect(nonePlaced.mode).toBe('continuous')
+    expect(nonePlaced.badge).toBe('已切换为连续译文')
+
+    const allPlaced = analyzeTranslationPage({
+      page: page(),
+      translated: translatedPage({
+        blocks: [
+          { id: 'p2-b0', zh: '标题' },
+          { id: 'p2-b1', zh: '第一段。' },
+          { id: 'p2-b2', zh: '第二段。' },
+        ],
+      }),
+      report: layoutReport([
+        { id: 'p2-b0', role: 'heading', outcome: 'placed' },
+        { id: 'p2-b1', outcome: 'placed' },
+        { id: 'p2-b2', outcome: 'placed' },
+      ]),
+      pending: false,
+      partialInPlace: true,
+    })
+    expect(allPlaced.mode).toBe('in-place')
+
+    // Legacy single-line fragments merge into one reading paragraph: if only
+    // one of the merged source blocks failed, showing it in place would drop
+    // or duplicate text, so the whole page stays continuous.
+    let text = ''
+    const texts = ['First paragraph line without an ending,', 'second line finishes it.']
+    const lines = texts.map((value, index) => {
+      const start = index === 0 ? 0 : texts[0]!.length + 1
+      return {
+        page: 2,
+        text: value,
+        start,
+        end: start + value.length,
+        rect: { x: 60, y: 700 - index * 14, width: 300, height: 12 },
+        fontSize: 10,
+      }
+    })
+    text = texts.join('\n')
+    const straddlePage: ParsedPage = {
+      page: 2,
+      width: 600,
+      height: 800,
+      text,
+      lines,
+      blocks: lines.map((line, index) => ({
+        id: `p2-b${index}`,
+        page: 2,
+        start: line.start,
+        end: line.end,
+        text: line.text,
+        rect: line.rect,
+      })),
+    }
+    const stuck = analyzeTranslationPage({
+      page: straddlePage,
+      translated: {
+        page: 2,
+        sourceHash: 'hash',
+        updatedAt: '2026-12-20T00:00:00.000Z',
+        blocks: [
+          { id: 'p2-b0', zh: '第一行没有句号，' },
+          { id: 'p2-b1', zh: '第二行把它写完。' },
+        ],
+      },
+      report: layoutReport([
+        { id: 'p2-b0', outcome: 'placed' },
+        { id: 'p2-b1', outcome: 'failed', reason: 'line-spacing' },
+      ]),
+      pending: false,
+      partialInPlace: true,
+    })
+    expect(stuck.mode).toBe('continuous')
+  })
+
   it('counts pending and stale ids once each and marks old text as to-update', () => {
     const partial = analyzeTranslationPage({
       page: page(),

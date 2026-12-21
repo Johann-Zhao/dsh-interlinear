@@ -83,8 +83,10 @@ import {
   ContinuousTranslation,
   PageTranslationDialog,
   TranslatedRightPage,
+  TranslationAsideNotes,
 } from './translation-reading.js'
 import {
+  blockRectOf,
   buildReflowContent,
   type ReflowContent,
   reflowSelectionBoxes,
@@ -612,6 +614,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const reflowContentRef = React.useRef<Record<number, ReflowContent>>({})
   /** Measured natural heights (layout px at the rendered scale) of reflow faces. */
   const [reflowHeights, setReflowHeights] = React.useState<Record<number, number>>({})
+  /** Measured heights of 原版对照 aside-note lists placed under a page. */
+  const [partialNoteHeights, setPartialNoteHeights] = React.useState<Record<number, number>>({})
   /** "定位原文" return bookmark: scroll position before jumping to the left source. */
   const locateReturnRef = React.useRef<{ paperId: string; scrollTop: number } | undefined>(
     undefined,
@@ -1762,6 +1766,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setTranslationGraphicsByPage({})
         reflowContentRef.current = {}
         setReflowHeights({})
+        setPartialNoteHeights({})
         locateReturnRef.current = undefined
         setLocatedOriginal(undefined)
         setContinuousPinnedPages(new Set())
@@ -2381,6 +2386,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const reportReflowHeight = React.useCallback((pageNumber: number, measured: number) => {
     const height = Math.round(measured)
     setReflowHeights((current) =>
+      current[pageNumber] === height ? current : { ...current, [pageNumber]: height },
+    )
+  }, [])
+  const reportPartialNoteHeight = React.useCallback((pageNumber: number, measured: number) => {
+    const height = Math.round(measured)
+    setPartialNoteHeights((current) =>
       current[pageNumber] === height ? current : { ...current, [pageNumber]: height },
     )
   }, [])
@@ -3957,6 +3968,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           pinnedContinuous: continuousPinnedPages.has(currentPage),
           showOriginal: translateSingle && originalPreviewPages.has(currentPage),
           tokenEstimate: `约 ${estimatePageTokens(currentAnalysisPage.text.length || Math.round(currentPageSize.width * currentPageSize.height * 0.5))} tokens`,
+          partialInPlace: translateMode && translationLayout === 'original',
         })
 
   /**
@@ -5596,7 +5608,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               const previewTransform =
                 Math.abs(previewRatio - 1) < 0.0001 ? undefined : `scale(${previewRatio})`
               const sideBySide = translateMode && !translateSingle
-              const pairWidth = sideBySide ? width * 2 + 12 : width
+              let pairWidth = sideBySide ? width * 2 + 12 : width
               const rendered =
                 renderedPagesRef.current.has(page) ||
                 Boolean(pageCanvasRefs.current.get(page)?.dataset.painted)
@@ -5634,8 +5646,92 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 pinnedContinuous: reflowLayout ? false : continuousPinnedPages.has(page),
                 showOriginal: translateSingle && originalPreviewPages.has(page),
                 tokenEstimate,
+                partialInPlace: translateMode && translationLayout === 'original',
               })
               const mode = analysis.mode
+              // 原版对照 local conflicts: blocks that passed stay in place, the
+              // rest become numbered aside notes (expanded by default).
+              const asideUnits =
+                mode === 'partial'
+                  ? analysis.units.filter(
+                      (unit) => unit.destination === 'aside' && (unit.zh ?? '').trim() !== '',
+                    )
+                  : []
+              const partialMarkers =
+                asideUnits.length === 0
+                  ? null
+                  : asideUnits.map((unit, index) => {
+                      const blockId = unit.sourceIds?.[0] ?? unit.parentId ?? unit.id
+                      const block =
+                        pageForAnalysis.blocks.find((candidate) => candidate.id === blockId) ??
+                        pageForAnalysis.blocks.find(
+                          (candidate) => unit.sourceIds?.includes(candidate.id) === true,
+                        )
+                      if (block === undefined) return null
+                      const rect = blockRectOf(pageForAnalysis, block)
+                      return h(
+                        'button',
+                        {
+                          key: `marker-${unit.id}`,
+                          type: 'button',
+                          'data-rd-note-marker': unit.id,
+                          title: `旁注 ${index + 1}：点击查看中文`,
+                          onClick: () => {
+                            document
+                              .querySelector(`[data-rd-note-id="${unit.id}"]`)
+                              ?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+                          },
+                          style: {
+                            position: 'absolute',
+                            left: Math.max(0, Math.round(rect.x * contentWidth) - 9),
+                            top: Math.max(0, Math.round(rect.y * contentHeight) - 9),
+                            width: 20,
+                            height: 20,
+                            borderRadius: 999,
+                            border: '1px solid #d97706',
+                            background: '#fff7e6',
+                            color: '#9a4a00',
+                            fontSize: 11,
+                            fontWeight: 700,
+                            lineHeight: '18px',
+                            padding: 0,
+                            cursor: 'pointer',
+                            zIndex: 8,
+                            boxShadow: '0 1px 3px rgba(0, 0, 0, 0.25)',
+                            pointerEvents: 'auto',
+                          },
+                        },
+                        String(index + 1),
+                      )
+                    })
+              const NOTES_WIDTH = 224
+              const notesInMargin =
+                mode === 'partial' &&
+                sideBySide &&
+                readerPaneWidth >= width * 2 + 12 + NOTES_WIDTH + 12
+              if (notesInMargin) pairWidth += NOTES_WIDTH + 8
+              const asideNotes =
+                asideUnits.length === 0
+                  ? null
+                  : h(TranslationAsideNotes, {
+                      page,
+                      notes: asideUnits.map((unit, index) => ({
+                        id: unit.id,
+                        index: index + 1,
+                        role: unit.role,
+                        zh: (unit.zh ?? '').trim(),
+                        sourceText: unit.sourceText,
+                        ...(unit.parentId === undefined ? {} : { parentId: unit.parentId }),
+                        ...(unit.stale ? { stale: true } : {}),
+                      })),
+                      highlights,
+                      margin: notesInMargin,
+                      top: notesInMargin ? 0 : height + 10,
+                      left: notesInMargin ? width * 2 + 22 : singleView ? 0 : width + 12,
+                      width: notesInMargin ? NOTES_WIDTH : width,
+                      ...(notesInMargin ? { maxHeight: height } : {}),
+                      onHeight: (measured: number) => reportPartialNoteHeight(page, measured),
+                    })
               let reflowContent: ReflowContent | undefined
               const reflowReading =
                 reflowLayout &&
@@ -5654,7 +5750,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               }
               const reflowWaiting =
                 reflowLayout && translated === undefined && (mode === 'loading' || mode === 'error')
-              const baseHidden = singleView && mode !== 'original' && mode !== 'in-place'
+              const baseHidden =
+                singleView && mode !== 'original' && mode !== 'in-place' && mode !== 'partial'
               const placeholder = (message: string, retry?: () => void) =>
                 h(
                   'div',
@@ -5828,9 +5925,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     visibility: singleView ? 'hidden' : undefined,
                   },
                 }),
-                singleView && mode === 'in-place' && rendered
+                singleView && (mode === 'in-place' || mode === 'partial') && rendered
                   ? h(TranslationInk, { boxes, page, highlights })
                   : null,
+                singleView && mode === 'partial' ? partialMarkers : null,
                 rendered
                   ? null
                   : h(
@@ -5931,16 +6029,25 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     ? rendered
                       ? h(TranslationInk, { boxes, page, highlights })
                       : placeholder(`正在载入第 ${page} 页…`)
-                    : mode === 'continuous'
-                      ? readingPanel
-                      : mode === 'original'
-                        ? rendered
-                          ? noticeOverlay(noticeChip(originalNoticeText ?? analysis.status))
-                          : placeholder(`正在载入第 ${page} 页…`)
-                        : placeholder(
-                            analysis.status,
-                            mode === 'error' || error !== undefined ? retryMissing : undefined,
+                    : mode === 'partial'
+                      ? rendered
+                        ? h(
+                            React.Fragment,
+                            null,
+                            h(TranslationInk, { boxes, page, highlights }),
+                            partialMarkers,
                           )
+                        : placeholder(`正在载入第 ${page} 页…`)
+                      : mode === 'continuous'
+                        ? readingPanel
+                        : mode === 'original'
+                          ? rendered
+                            ? noticeOverlay(noticeChip(originalNoticeText ?? analysis.status))
+                            : placeholder(`正在载入第 ${page} 页…`)
+                          : placeholder(
+                              analysis.status,
+                              mode === 'error' || error !== undefined ? retryMissing : undefined,
+                            )
               // 图文阅读: the right face grows with its Chinese column; the
               // bitmap copy stays mounted (hidden) for canvas reuse only.
               // 等待首批译文时先展示原页副本（Edge 式先看原文，译文到达即重排）。
@@ -6008,7 +6115,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               // English page face entirely; in-place keeps the canvas + ink.
               const singleReflow = singleView && reflowReading
               const singleFace =
-                singleView && (reflowReading || (mode !== 'in-place' && mode !== 'original'))
+                singleView &&
+                (reflowReading ||
+                  (mode !== 'in-place' && mode !== 'original' && mode !== 'partial'))
                   ? h(
                       'div',
                       {
@@ -6135,12 +6244,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               // page and the reflowed Chinese column; Chinese single-page view
               // grows naturally with its content.
               const measuredReflow = reflowReading ? reflowHeights[page] : undefined
-              const rowHeight =
+              const baseRowHeight =
                 measuredReflow === undefined
                   ? height
                   : singleView
                     ? Math.max(120, Math.ceil(measuredReflow * previewRatio))
                     : Math.max(height, Math.ceil(measuredReflow * previewRatio))
+              // Partial in-place notes placed under the page grow the row.
+              const notesBelowHeight =
+                mode === 'partial' && !notesInMargin && asideNotes !== null
+                  ? (partialNoteHeights[page] ?? 0) > 0
+                    ? 10 + (partialNoteHeights[page] ?? 0) + 8
+                    : 0
+                  : 0
+              const rowHeight = baseRowHeight + notesBelowHeight
               return h(
                 'div',
                 {
@@ -6164,6 +6281,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   singleFace,
                   singleNotice,
                   translatedInner,
+                  asideNotes,
                 ),
                 footer,
               )

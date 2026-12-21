@@ -639,3 +639,196 @@ export function PageTranslationDialog({
     ),
   )
 }
+
+export interface TranslationAsideNote {
+  id: string
+  index: number
+  role: TranslationReadingUnit['role']
+  zh: string
+  sourceText: string
+  parentId?: string
+  stale?: boolean
+}
+
+/**
+ * 原版对照 conflicts (docs/25): a numbered, expanded-by-default list of the
+ * Chinese translations for blocks that failed the strict in-place check. The
+ * page keeps its original pixels at those spots; a numbered marker on the page
+ * and the matching note scroll to each other. Rendered either beside the page
+ * (wide panes) or directly under it (narrow panes).
+ */
+export function TranslationAsideNotes({
+  page,
+  notes,
+  highlights = [],
+  margin,
+  top,
+  left,
+  width,
+  maxHeight,
+  onHeight,
+}: {
+  page: number
+  notes: readonly TranslationAsideNote[]
+  highlights?: readonly HighlightEntry[]
+  margin: boolean
+  top: number
+  left: number
+  width: number
+  maxHeight?: number
+  onHeight?: (height: number) => void
+}) {
+  const innerRef = React.useRef<HTMLDivElement | null>(null)
+  React.useLayoutEffect(() => {
+    const element = innerRef.current
+    if (element === null || onHeight === undefined) return
+    const report = (): void => {
+      const height = element.offsetHeight
+      if (height > 0) onHeight(height)
+    }
+    report()
+    const observer = new ResizeObserver(() => report())
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [onHeight, notes])
+  const pageHighlights = React.useMemo(
+    () => highlights.filter((highlight) => highlight.page === page),
+    [highlights, page],
+  )
+  const roleLabel: Record<string, string> = {
+    title: '标题',
+    heading: '小标题',
+    caption: '图注',
+    list: '列表',
+    body: '正文',
+    abstract: '摘要',
+    keywords: '关键词',
+  }
+  return h(
+    'aside',
+    {
+      'data-rd-aside-notes': page,
+      'aria-label': `第 ${page} 页冲突区旁注`,
+      style: {
+        position: 'absolute',
+        left,
+        top,
+        width,
+        maxHeight: margin ? maxHeight : undefined,
+        overflowY: margin ? 'auto' : 'visible',
+        overflowX: 'hidden',
+        zIndex: 7,
+        boxSizing: 'border-box',
+      },
+    },
+    h(
+      'div',
+      { ref: innerRef, style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+      h(
+        'div',
+        {
+          style: {
+            fontSize: 11,
+            color: '#8a4b08',
+            fontWeight: 600,
+            padding: '2px 2px 0',
+            userSelect: 'none',
+          },
+        },
+        `冲突区译文 · ${notes.length} 条（默认展开）`,
+      ),
+      ...notes.map((note) => {
+        const unit: TranslationReadingUnit = {
+          id: note.id,
+          ...(note.parentId === undefined ? {} : { parentId: note.parentId }),
+          role: note.role,
+          zh: note.zh,
+          sourceText: note.sourceText,
+          state: note.stale === true ? 'stale' : 'translated',
+          stale: note.stale === true,
+        }
+        return h(
+          'div',
+          {
+            key: note.id,
+            'data-rd-note-id': note.id,
+            style: {
+              border: '1px solid #e0b47a',
+              borderRadius: 8,
+              padding: '7px 9px',
+              background: '#fffaf2',
+              boxSizing: 'border-box',
+              minWidth: 0,
+            },
+          },
+          h(
+            'div',
+            {
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                marginBottom: 4,
+                fontSize: 11,
+                color: '#8a4b08',
+                userSelect: 'none',
+              },
+            },
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-rd-note-locate': note.id,
+                title: '在页面上定位对应的冲突区域',
+                onClick: () => {
+                  document
+                    .querySelector(`[data-rd-note-marker="${note.id}"]`)
+                    ?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+                },
+                style: {
+                  width: 20,
+                  height: 20,
+                  borderRadius: 999,
+                  border: '1px solid #d97706',
+                  background: '#fff7e6',
+                  color: '#9a4a00',
+                  cursor: 'pointer',
+                  fontWeight: 700,
+                  fontSize: 11,
+                  padding: 0,
+                  lineHeight: '18px',
+                  flexShrink: 0,
+                },
+              },
+              String(note.index),
+            ),
+            h('span', null, roleLabel[note.role] ?? '原文'),
+            note.stale === true ? h('span', { style: { marginLeft: 'auto' } }, '沿用旧译') : null,
+          ),
+          h(
+            'div',
+            {
+              'data-rd-ink': '1',
+              'data-rd-ink-id': note.id,
+              'data-rd-ink-page': page,
+              'data-rd-role': note.role,
+              lang: 'zh-CN',
+              title: note.sourceText,
+              style: {
+                fontFamily: bodyFont,
+                fontSize: 14,
+                lineHeight: 1.68,
+                color: '#24292f',
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                lineBreak: 'strict',
+                userSelect: 'text',
+              },
+            },
+            h(HighlightedText, { unit, text: note.zh, highlights: pageHighlights }),
+          ),
+        )
+      }),
+    ),
+  )
+}

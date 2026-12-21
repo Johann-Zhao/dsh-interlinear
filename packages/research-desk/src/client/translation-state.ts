@@ -25,12 +25,12 @@ export interface TranslationReadingUnit {
   /** Internal source ids when several legacy single-line fragments form one reading paragraph. */
   sourceIds?: string[]
   /** Final destination after the page-level decision. */
-  destination?: 'in-place' | 'continuous' | 'pending' | 'retained' | 'original'
+  destination?: 'in-place' | 'continuous' | 'pending' | 'retained' | 'original' | 'aside'
 }
 
 export interface TranslationPageAnalysis {
   page: number
-  mode: 'loading' | 'error' | 'original' | 'continuous' | 'in-place'
+  mode: 'loading' | 'error' | 'original' | 'continuous' | 'in-place' | 'partial'
   /** Why the original page is shown instead of a translation. */
   originalReason?: 'references' | 'chinese' | 'empty' | 'preview'
   error?: string
@@ -66,6 +66,12 @@ export interface TranslationPageAnalysisInput {
   showOriginal?: boolean
   /** Average source chars per token estimate shown while translating. */
   tokenEstimate?: string
+  /**
+   * 原版对照 (docs/25): keep every block that passed the strict in-place check
+   * in place and show only the conflicting blocks as numbered aside notes
+   * instead of pushing the whole page into continuous text.
+   */
+  partialInPlace?: boolean
 }
 
 const REASON_LABEL: Record<string, string> = {
@@ -561,6 +567,54 @@ export function analyzeTranslationPage(
       status: `第 ${page.page} 页 · 译文已缓存 · 原位显示${retainedNote}`,
     }
   }
+  // 原版对照局部冲突：通过的区块继续原位，冲突区保留原像素并以编号旁注
+  // 展示中文（默认展开）。只有当某条阅读单元同时横跨原位成功与失败的源块时
+  // 才放弃局部模式，避免同一段译文在两处出现。
+  if (
+    input.partialInPlace === true &&
+    pendingCount === 0 &&
+    degraded &&
+    placedIds.length > 0 &&
+    !pinnedContinuous
+  ) {
+    const destinationOf = (unit: TranslationReadingUnit): 'in-place' | 'aside' | 'pending' => {
+      if (unit.state === 'pending') return 'pending'
+      const internal = unit.sourceIds ?? [unit.id]
+      const placedInside = internal.some((id) => placedSet.has(id))
+      const failedInside = internal.some((id) => failedSet.has(id)) || failedSet.has(unit.id)
+      if (failedInside && !placedInside) return 'aside'
+      if (failedInside && placedInside) return 'pending'
+      return 'in-place'
+    }
+    const unitsWithDestination = readingUnits.map((unit) => ({
+      ...unit,
+      destination: destinationOf(unit),
+    }))
+    const mixed = readingUnits.some(
+      (unit) => unit.state !== 'pending' && destinationOf(unit) === 'pending',
+    )
+    const asideCount = unitsWithDestination.filter((unit) => unit.destination === 'aside').length
+    if (!mixed && asideCount > 0) {
+      return {
+        ...empty,
+        units: unitsWithDestination,
+        pendingIds,
+        staleIds,
+        failedIds,
+        placedIds,
+        retainedIds,
+        mode: 'partial',
+        pinned: false,
+        degraded: true,
+        retainedOriginalCount,
+        ...(detail === undefined ? {} : { detail }),
+        badge: `部分原位 · ${asideCount} 条旁注`,
+        status: `第 ${page.page} 页 · 原位显示 ${placedIds.length} 块，${asideCount} 处冲突以旁注展示${
+          detail === undefined ? '' : `（${detail}）`
+        }${retainedNote}`,
+      }
+    }
+  }
   const failedPending = pendingCount > 0
   let badge: string
   if (failedPending) badge = `还有 ${pendingCount} 段待译`
@@ -613,6 +667,7 @@ export function translationToolbarState(
       : { label: '翻译失败', tone: 'warn' }
   }
   if (analysis.mode === 'original') return { label: analysis.badge, tone: 'ok' }
+  if (analysis.mode === 'partial') return { label: analysis.badge, tone: 'warn' }
   const pending = analysis.pendingIds.length
   if (pending > 0) {
     if (waiting) return { label: `正在翻译 · 还剩 ${pending} 段`, tone: 'busy' }
