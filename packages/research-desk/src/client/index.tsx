@@ -84,6 +84,12 @@ import {
   TranslatedRightPage,
 } from './translation-reading.js'
 import {
+  buildReflowContent,
+  type ReflowContent,
+  reflowSelectionBoxes,
+} from './translation-reflow.js'
+import { ReflowTranslation } from './translation-reflow-view.js'
+import {
   mapSourceQuoteToChinese,
   mapTranslatedSelection,
   textOffsetWithin,
@@ -93,6 +99,7 @@ import {
   continuousSelectionBoxes,
   isTranslationLayoutComplete,
   type TranslationPageAnalysis,
+  translationToolbarState,
 } from './translation-state.js'
 
 const h = React.createElement
@@ -111,6 +118,23 @@ const RENDER_IDLE_DELAY_MS = 120
 /** Keep at most this many painted pages; the nearest to the current page win. */
 const RENDERED_PAGE_LIMIT = 5
 type RenderOutcome = 'painted' | 'cancelled' | 'failed' | 'skipped'
+/**
+ * Translation presentation (docs/25): `reflow` is the default "图文阅读"
+ * (figures + translated text typeset together); `original` keeps the strict
+ * in-place check with continuous fallback for exact page-coordinate checking.
+ */
+type TranslationLayoutMode = 'reflow' | 'original'
+const TRANSLATION_LAYOUT_KEY = 'research-desk.translationLayout'
+const REFLOW_FONT_KEY = 'research-desk.reflowFontScale'
+const TRANSLATE_SINGLE_KEY = 'research-desk.translateSingle'
+const REFLOW_FONT_STEPS = [0.9, 1, 1.15, 1.3] as const
+const EMPTY_GRAPHICS: Array<{ x: number; y: number; width: number; height: number }> = []
+const REFLOW_FONT_LABELS: Record<number, string> = {
+  0.9: '小',
+  1: '标准',
+  1.15: '大',
+  1.3: '特大',
+}
 
 /** Services this Client half asks for before activation (verified against DSH shell). */
 export const inject = ['slots', 'locale', 'connection'] as const
@@ -212,6 +236,13 @@ interface PdfChunk {
   ): TranslationLocateResult
   /** Whether this overlay was rendered with translation graphics bounds. */
   hasTranslationGraphics?(overlay: HTMLElement): boolean
+  /** Drawing/image bounds as page fractions (origin top-left), for reflow figure crops. */
+  translationGraphics?(overlay: HTMLElement): Array<{
+    x: number
+    y: number
+    width: number
+    height: number
+  }>
   isTranslationAreaSafe?(
     overlay: HTMLElement,
     geometry: Pick<TranslationGeometry, 'bounds' | 'eraseRects'>,
@@ -546,7 +577,45 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [translateMode, setTranslateMode] = React.useState(false)
   const translateModeRef = React.useRef(false)
   /** `true`: show only the translated page at full width (readable Chinese). */
-  const [translateSingle, setTranslateSingle] = React.useState(false)
+  const [translateSingle, setTranslateSingle] = React.useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(TRANSLATE_SINGLE_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+  /** Presentation layout, independent from the side-by-side / single-page view. */
+  const [translationLayout, setTranslationLayout] = React.useState<TranslationLayoutMode>(() => {
+    try {
+      return window.localStorage.getItem(TRANSLATION_LAYOUT_KEY) === 'original'
+        ? 'original'
+        : 'reflow'
+    } catch {
+      return 'reflow'
+    }
+  })
+  const translationLayoutRef = React.useRef<TranslationLayoutMode>(translationLayout)
+  const [reflowFontScale, setReflowFontScale] = React.useState<number>(() => {
+    try {
+      const stored = Number(window.localStorage.getItem(REFLOW_FONT_KEY))
+      return (REFLOW_FONT_STEPS as readonly number[]).includes(stored) ? stored : 1
+    } catch {
+      return 1
+    }
+  })
+  /** Recorded PDF drawing bounds (page fractions) per rendered page. */
+  const [translationGraphicsByPage, setTranslationGraphicsByPage] = React.useState<
+    Record<number, Array<{ x: number; y: number; width: number; height: number }>>
+  >({})
+  /** Latest reflow content per rendered page, read by selection/highlight mapping. */
+  const reflowContentRef = React.useRef<Record<number, ReflowContent>>({})
+  /** Measured natural heights (layout px at the rendered scale) of reflow faces. */
+  const [reflowHeights, setReflowHeights] = React.useState<Record<number, number>>({})
+  /** "定位原文" return bookmark: scroll position before jumping to the left source. */
+  const locateReturnRef = React.useRef<{ paperId: string; scrollTop: number } | undefined>(
+    undefined,
+  )
+  const [locatedOriginal, setLocatedOriginal] = React.useState<string | undefined>(undefined)
   const [translatedPages, setTranslatedPages] = React.useState<Record<number, TranslatedPage>>({})
   const translatedPagesRef = React.useRef<Record<number, TranslatedPage>>({})
   const translatedCanvasRefs = React.useRef(new Map<number, HTMLCanvasElement>())
@@ -577,6 +646,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     page: number
     force: boolean
     ticket: number
+    /** Units the reader asked for (a missing paragraph, or visible-first order). */
+    priorityIds?: string[]
+    /** Stop after the prioritized batch instead of continuing the whole page. */
+    onlyPriority?: boolean
   }>()
   const consumedTicket = React.useRef(0)
   const [translationErrors, setTranslationErrors] = React.useState<Record<number, string>>({})
@@ -602,6 +675,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
    * the document selection listener always sees the latest cache.
    */
   const continuousBoxesOfPage = React.useCallback((pageNumber: number): PositionedTranslation[] => {
+    // In "图文阅读" the visible units may merge legacy fragments (caption
+    // continuations, cross-column paragraphs). Their mapping must use the very
+    // same text that is on screen, otherwise highlights would drift.
+    const reflow = reflowContentRef.current[pageNumber]
+    if (reflow !== undefined) return reflowSelectionBoxes(reflow) as PositionedTranslation[]
     const pageData = pageDataRefs.current.get(pageNumber)
     const translated = translatedPagesRef.current[pageNumber]
     if (pageData === undefined || translated === undefined) return []
@@ -619,6 +697,24 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       setOriginalPreviewPages((current) => (current.size === 0 ? current : new Set()))
     }
   }, [translateSingle])
+  // Remember view + layout + Chinese font size across sessions. Arriving in
+  // translation mode lands on the last view the reader chose.
+  React.useEffect(() => {
+    translationLayoutRef.current = translationLayout
+    try {
+      window.localStorage.setItem(TRANSLATION_LAYOUT_KEY, translationLayout)
+    } catch {
+      // Private mode / storage disabled: the in-memory choice still applies.
+    }
+  }, [translationLayout])
+  React.useEffect(() => {
+    try {
+      window.localStorage.setItem(TRANSLATE_SINGLE_KEY, translateSingle ? '1' : '0')
+      window.localStorage.setItem(REFLOW_FONT_KEY, String(reflowFontScale))
+    } catch {
+      // Ignore unavailable storage.
+    }
+  }, [translateSingle, reflowFontScale])
   // --- Reader chrome: custom rail + scrolled-away toolbar bubble -----------
   const [scrollPane, setScrollPane] = React.useState<HTMLElement>()
   const [readerToolsVisible, setReaderToolsVisible] = React.useState(false)
@@ -920,7 +1016,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const openTargetRef = React.useRef<{ page: number; highlightId?: string } | undefined>(undefined)
   const [pageSizes, setPageSizes] = React.useState<PageSize[]>([])
   const [pageLinksByPage, setPageLinksByPage] = React.useState<Record<number, PageLinkBox[]>>({})
-  const [, setRenderedVersion] = React.useState(0)
+  const [renderedVersion, setRenderedVersion] = React.useState(0)
   const [readerScale, setReaderScale] = React.useState(1)
   const [chunkReady, setChunkReady] = React.useState(false)
   /** Page to resume at when the note remembers `last_page`. */
@@ -1662,6 +1758,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setTranslationBoxes({})
         translationReportsRef.current = {}
         setTranslationReports({})
+        setTranslationGraphicsByPage({})
+        reflowContentRef.current = {}
+        setReflowHeights({})
+        locateReturnRef.current = undefined
+        setLocatedOriginal(undefined)
         setContinuousPinnedPages(new Set())
         setOriginalPreviewPages(new Set())
         setTranslationDialogPage(undefined)
@@ -2075,7 +2176,29 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             }
             if (translateModeRef.current) {
               copyCanvasToTranslated(pageNumber)
-              computeTranslationBoxes(pageNumber)
+              if (chunk.translationGraphics !== undefined) {
+                const graphics = chunk.translationGraphics(overlay)
+                setTranslationGraphicsByPage((current) => {
+                  const previous = current[pageNumber]
+                  if (
+                    previous !== undefined &&
+                    previous.length === graphics.length &&
+                    previous.every(
+                      (box, index) =>
+                        box.x === graphics[index]?.x &&
+                        box.y === graphics[index]?.y &&
+                        box.width === graphics[index]?.width &&
+                        box.height === graphics[index]?.height,
+                    )
+                  ) {
+                    return current
+                  }
+                  return { ...current, [pageNumber]: graphics }
+                })
+              }
+              // 图文阅读 does not wait for (or need) the strict in-place
+              // validation; only 原版对照 measures boxes here.
+              if (translationLayoutRef.current === 'original') computeTranslationBoxes(pageNumber)
             }
             return 'painted'
           } catch (error) {
@@ -2236,12 +2359,86 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [focusReading, opened, renderPageNow, rpc, unloadFarPages])
 
   const requestPageTranslation = React.useCallback(
-    (page: number, force = false) => {
+    (page: number, force = false, priorityIds?: string[], onlyPriority = false) => {
       if (page !== currentPageRef.current) scrollToPage(page)
-      setManualTranslation((last) => ({ page, force, ticket: (last?.ticket ?? 0) + 1 }))
+      setManualTranslation((last) => ({
+        page,
+        force,
+        ticket: (last?.ticket ?? 0) + 1,
+        ...(priorityIds === undefined ? {} : { priorityIds }),
+        ...(onlyPriority ? { onlyPriority: true } : {}),
+      }))
     },
     [scrollToPage],
   )
+
+  /** Stable accessors for the reflow surface (figure crops + natural height). */
+  const getPageCanvas = React.useCallback(
+    (pageNumber: number) => pageCanvasRefs.current.get(pageNumber),
+    [],
+  )
+  const reportReflowHeight = React.useCallback((pageNumber: number, measured: number) => {
+    const height = Math.round(measured)
+    setReflowHeights((current) =>
+      current[pageNumber] === height ? current : { ...current, [pageNumber]: height },
+    )
+  }, [])
+  /** Per-paragraph retry: translate only this missing unit, never the page. */
+  const retryReflowUnit = React.useCallback(
+    (pageNumber: number, unitId: string) => {
+      requestPageTranslation(pageNumber, false, [unitId], true)
+    },
+    [requestPageTranslation],
+  )
+  /**
+   * "定位原文": scroll the outer reader to the source block on the left page and
+   * remember the reading position so "返回阅读位置" restores it exactly.
+   */
+  const locateOriginalBlock = React.useCallback(
+    (pageNumber: number, unitId: string) => {
+      if (opened === undefined) return
+      const container = focusReading ? readerSectionRef.current : pageRootRef.current
+      const wrapper = pageWrapperRefs.current.get(pageNumber)
+      const page = pageDataRefs.current.get(pageNumber)
+      if (container === null || wrapper === undefined || page === undefined) return
+      const content = reflowContentRef.current[pageNumber]
+      const entry = content?.entries.find((candidate) =>
+        candidate.kind === 'text' ? candidate.unit.id === unitId : candidate.caption?.id === unitId,
+      )
+      const unit =
+        entry === undefined ? undefined : entry.kind === 'text' ? entry.unit : entry.caption
+      const firstId = unit?.sourceIds?.[0] ?? unit?.parentId ?? unit?.id ?? unitId
+      const block =
+        page.blocks.find((candidate) => candidate.id === firstId) ??
+        page.blocks.find((candidate) => unit?.sourceIds?.includes(candidate.id) === true)
+      if (locateReturnRef.current === undefined) {
+        locateReturnRef.current = { paperId: opened.record.id, scrollTop: container.scrollTop }
+      }
+      const topFraction =
+        block === undefined
+          ? 0
+          : 1 - Math.max(block.rect.y, block.rect.y + block.rect.height) / Math.max(1, page.height)
+      const containerTop = container.getBoundingClientRect().top
+      const wrapperTop = wrapper.getBoundingClientRect().top - containerTop + container.scrollTop
+      const inner = pageInnerRefs.current.get(pageNumber)
+      const leftHeight =
+        inner?.getBoundingClientRect().height ?? wrapper.getBoundingClientRect().height
+      container.scrollTo({
+        top: Math.max(0, wrapperTop + Math.max(0, Math.min(1, topFraction)) * leftHeight - 72),
+        behavior: 'smooth',
+      })
+      setLocatedOriginal(unitId)
+    },
+    [focusReading, opened],
+  )
+  const returnToReadingPosition = React.useCallback(() => {
+    const saved = locateReturnRef.current
+    locateReturnRef.current = undefined
+    setLocatedOriginal(undefined)
+    if (saved === undefined) return
+    const container = focusReading ? readerSectionRef.current : pageRootRef.current
+    container?.scrollTo({ top: saved.scrollTop, behavior: 'auto' })
+  }, [focusReading])
 
   const toggleTranslateMode = React.useCallback(() => {
     const next = !translateModeRef.current
@@ -2262,7 +2459,11 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         overlay !== undefined && chunkRef.current?.hasTranslationGraphics?.(overlay) === true
       if (hasGraphics) {
         copyCanvasToTranslated(page)
-        computeTranslationBoxes(page)
+        if (overlay !== undefined && chunkRef.current?.translationGraphics !== undefined) {
+          const graphics = chunkRef.current.translationGraphics(overlay)
+          setTranslationGraphicsByPage((current) => ({ ...current, [page]: graphics }))
+        }
+        if (translationLayoutRef.current === 'original') computeTranslationBoxes(page)
         continue
       }
       // Ordinary reading renders pages without recording drawing bounds. On
@@ -2292,6 +2493,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     renderPageNow,
   ])
 
+  // Switching to 原版对照 needs the measured layout that 图文阅读 skipped.
+  React.useEffect(() => {
+    if (!translateMode || opened === undefined || translationLayout !== 'original') return
+    for (const page of [...renderedPagesRef.current]) computeTranslationBoxes(page)
+  }, [translationLayout, translateMode, opened, computeTranslationBoxes])
+
   const toggleReferences = React.useCallback(() => {
     setIncludeReferences((current) => !current)
   }, [])
@@ -2302,6 +2509,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     const id = opened.record.id
     const manual =
       manualTranslation?.page === pageNumber && manualTranslation.ticket !== consumedTicket.current
+    /** The manual request (priority ids / single-paragraph mode) when this run was requested by the reader. */
+    const manualRequest = manual ? manualTranslation : undefined
     let force = manual && manualTranslation.force
     const previous = translatedPagesRef.current[pageNumber]
     if (
@@ -2334,8 +2543,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             page: pageNumber,
             includeReferences,
             cacheOnly,
-            blockBudget: before < 0 ? 2 : 6,
+            blockBudget: before < 0 ? (manualRequest?.onlyPriority === true ? 1 : 2) : 6,
             force,
+            ...(manualRequest?.priorityIds === undefined
+              ? {}
+              : { priorityIds: manualRequest.priorityIds }),
+            ...(before < 0 && manualRequest?.onlyPriority !== true ? { maxSourceChars: 680 } : {}),
           })
           if (!active()) return
           if (!result) throw new Error('RPC 无响应')
@@ -2350,7 +2563,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ) {
             translatedPagesRef.current = { ...translatedPagesRef.current, [pageNumber]: result }
             setTranslatedPages(translatedPagesRef.current)
-            computeTranslationBoxes(pageNumber)
+            if (translationLayoutRef.current === 'original') computeTranslationBoxes(pageNumber)
           }
           setTranslationErrors((current) => {
             if (!(pageNumber in current)) return current
@@ -2360,6 +2573,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           })
           if (remaining === 0) {
             setTranslateStatus(`第 ${pageNumber} 页已处理（${result.blocks.length} 块）`)
+            return
+          }
+          // Per-paragraph "补译本段": one prioritized batch only. The rest of
+          // the page keeps its pending placeholders until the reader asks.
+          if (manualRequest?.onlyPriority === true) {
+            setTranslateStatus(`第 ${pageNumber} 页 · 还有 ${remaining} 段待译`)
             return
           }
           if (cacheOnly) {
@@ -2652,7 +2871,9 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (Math.abs(target - readerScaleRef.current) < 0.0001) {
       // Zoom returned to the already materialized scale: no re-rasterization
       // happens, but a translation that arrived mid-preview still needs ink.
-      for (const page of renderedPagesRef.current) computeTranslationBoxes(page)
+      if (translationLayoutRef.current === 'original') {
+        for (const page of renderedPagesRef.current) computeTranslationBoxes(page)
+      }
       return
     }
     readerScaleRef.current = target
@@ -3705,6 +3926,370 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           tokenEstimate: `约 ${estimatePageTokens(currentAnalysisPage.text.length || Math.round(currentPageSize.width * currentPageSize.height * 0.5))} tokens`,
         })
 
+  /**
+   * One translation toolbar: view (原文 / 左右对照 / 中文单页) is separate from
+   * layout (图文阅读 / 原版对照); one compact status sentence; failure reasons
+   * and page-level actions live in "更多". Replaces the old duplicated badge,
+   * status line and per-page retry buttons.
+   */
+  const viewButton = (
+    key: 'original' | 'pair' | 'single',
+    label: string,
+    active: boolean,
+    title: string,
+    onClick: () => void,
+    extra?: Record<string, unknown>,
+  ) =>
+    h(
+      'button',
+      {
+        type: 'button',
+        'data-rd-view': key,
+        'aria-pressed': active,
+        title,
+        onClick,
+        ...extra,
+        style: {
+          padding: '3px 10px',
+          borderRadius: 6,
+          border: 'none',
+          background: active ? colors.accent : 'transparent',
+          color: active ? '#fff' : '#24292f',
+          cursor: 'pointer',
+          fontSize: 12,
+          fontWeight: active ? 600 : 400,
+          whiteSpace: 'nowrap',
+        },
+      },
+      label,
+    )
+  const compact = translationToolbarState(
+    currentPageAnalysis,
+    pendingTranslationPages.has(currentPage),
+    translationErrors[currentPage],
+    translationLayout,
+  )
+  const selectStyle: React.CSSProperties = {
+    padding: '2px 6px',
+    borderRadius: 6,
+    border: `1px solid ${colors.border}`,
+    background: '#fff',
+    color: '#24292f',
+    fontSize: 12,
+  }
+  const moreButtonStyle: React.CSSProperties = {
+    padding: '3px 8px',
+    borderRadius: 5,
+    border: 'none',
+    background: 'transparent',
+    color: '#24292f',
+    cursor: 'pointer',
+    fontSize: 12,
+    textAlign: 'left',
+    whiteSpace: 'nowrap',
+  }
+  const closeMoreMenu = (event: React.MouseEvent): void => {
+    const details = (event.currentTarget as HTMLElement).closest('details')
+    details?.removeAttribute('open')
+  }
+  const reflowRegionCount = reflowContentRef.current[currentPage]?.regions.length ?? 0
+  const renderTranslationToolbar = (inFocus: boolean) =>
+    translateMode
+      ? h(
+          'div',
+          {
+            'data-rd-translate-toolbar': inFocus ? 'focus' : 'reader',
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '4px 8px',
+              fontSize: 12,
+              color: colors.muted,
+              // In focus reading this is the persistent current-page
+              // translation toolbar; otherwise it sits above the pages.
+              ...(inFocus
+                ? {
+                    position: 'sticky',
+                    top: 0,
+                    zIndex: 12,
+                    padding: '8px 12px',
+                    background: 'var(--dsw-alias-bg-base, #fff)',
+                    borderBottom: `1px solid ${colors.border}`,
+                  }
+                : {}),
+            },
+          },
+          h(
+            'div',
+            {
+              role: 'group',
+              'aria-label': '翻译视图',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: 2,
+                padding: 2,
+                border: `1px solid ${colors.border}`,
+                borderRadius: 8,
+                background: '#f6f8fa',
+              },
+            },
+            viewButton('original', '原文', false, '只看原始 PDF，退出翻译视图', () =>
+              toggleTranslateMode(),
+            ),
+            viewButton('pair', '左右对照', !translateSingle, '左侧原始 PDF，右侧中文', () =>
+              setTranslateSingle(false),
+            ),
+            viewButton('single', '中文单页', translateSingle, '只显示中文，字更大', () =>
+              setTranslateSingle(true),
+            ),
+          ),
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' } },
+            '版式',
+            h(
+              'select',
+              {
+                'data-rd-translation-layout': translationLayout,
+                'aria-label': '翻译版式',
+                title:
+                  translationLayout === 'reflow'
+                    ? '图文阅读：按阅读顺序重排中文，图表以原页裁图保留，译文变长时自然增高'
+                    : '原版对照：沿用严格原位检查，适合核对页内坐标',
+                value: translationLayout,
+                onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
+                  setTranslationLayout(event.target.value === 'original' ? 'original' : 'reflow'),
+                style: selectStyle,
+              },
+              h('option', { value: 'reflow' }, '图文阅读'),
+              h('option', { value: 'original' }, '原版对照'),
+            ),
+          ),
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' } },
+            '字号',
+            h(
+              'select',
+              {
+                'data-rd-reflow-font': String(reflowFontScale),
+                'aria-label': '中文字号',
+                title: '图文阅读的正文基准字号（标准 16px，行高 1.72）',
+                value: String(reflowFontScale),
+                onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
+                  setReflowFontScale(Number(event.target.value) || 1),
+                style: selectStyle,
+              },
+              ...REFLOW_FONT_STEPS.map((step) =>
+                h(
+                  'option',
+                  { key: step, value: String(step) },
+                  REFLOW_FONT_LABELS[step] ?? String(step),
+                ),
+              ),
+            ),
+          ),
+          h(
+            'span',
+            {
+              'data-rd-translation-status': compact.tone,
+              'data-rd-translation-label': compact.label,
+              title: currentPageAnalysis?.status ?? translateStatus,
+              'aria-live': 'polite',
+              style: {
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                minWidth: 0,
+                flex: '1 1 120px',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                color:
+                  compact.tone === 'warn'
+                    ? '#9a4a00'
+                    : compact.tone === 'busy'
+                      ? '#1f4f99'
+                      : '#1a7f37',
+                fontWeight: 600,
+              },
+            },
+            h('span', {
+              'aria-hidden': true,
+              style: {
+                width: 7,
+                height: 7,
+                borderRadius: 999,
+                background:
+                  compact.tone === 'warn'
+                    ? '#d97706'
+                    : compact.tone === 'busy'
+                      ? '#2563eb'
+                      : '#2da44e',
+                flexShrink: 0,
+              },
+            }),
+            compact.label,
+          ),
+          h(
+            'details',
+            {
+              'data-rd-translation-more-menu': '1',
+              style: { position: 'relative', flexShrink: 0 },
+            },
+            h(
+              'summary',
+              {
+                'aria-label': '更多翻译操作与排版详情',
+                style: {
+                  cursor: 'pointer',
+                  padding: '3px 9px',
+                  borderRadius: 6,
+                  border: `1px solid ${colors.border}`,
+                  background: '#fff',
+                  color: '#24292f',
+                  whiteSpace: 'nowrap',
+                  listStyle: 'none',
+                },
+              },
+              '更多 ▾',
+            ),
+            h(
+              'div',
+              {
+                'data-rd-translation-more': '1',
+                style: {
+                  position: 'absolute',
+                  right: 0,
+                  top: 'calc(100% + 4px)',
+                  zIndex: 40,
+                  minWidth: 240,
+                  maxWidth: 330,
+                  padding: '8px 10px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'stretch',
+                  gap: 6,
+                  background: '#fff',
+                  border: `1px solid ${colors.border}`,
+                  borderRadius: 8,
+                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.14)',
+                  color: '#24292f',
+                  fontSize: 12,
+                },
+              },
+              h(
+                'label',
+                { style: { cursor: 'pointer', padding: '2px 0' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: includeReferences,
+                  onChange: () => toggleReferences(),
+                  style: { marginRight: 4 },
+                }),
+                '包含参考文献',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  'data-rd-redo-page': currentPage,
+                  onClick: (event: React.MouseEvent) => {
+                    closeMoreMenu(event)
+                    requestPageTranslation(currentPageRef.current, true)
+                  },
+                  style: moreButtonStyle,
+                },
+                '重新翻译本页',
+              ),
+              translationLayout === 'original' &&
+                currentPageAnalysis?.mode === 'continuous' &&
+                currentPageAnalysis.degraded
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: (event: React.MouseEvent) => {
+                        closeMoreMenu(event)
+                        retryTranslationLayout(currentPage)
+                      },
+                      style: moreButtonStyle,
+                    },
+                    '重试原位排版（不调用模型）',
+                  )
+                : null,
+              translatedPages[currentPage] !== undefined
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: (event: React.MouseEvent) => {
+                        closeMoreMenu(event)
+                        setTranslationDialogPage(currentPage)
+                      },
+                      style: moreButtonStyle,
+                    },
+                    '打开本页完整译文',
+                  )
+                : null,
+              h(
+                'div',
+                {
+                  'data-rd-layout-details': '1',
+                  style: {
+                    borderTop: '1px solid #e5e7eb',
+                    paddingTop: 6,
+                    color: colors.muted,
+                    lineHeight: 1.6,
+                    whiteSpace: 'pre-wrap',
+                  },
+                },
+                `排版详情：${
+                  translationLayout === 'reflow'
+                    ? `图文阅读按内容流重排，不依赖原位检查；本页原图区域 ${reflowRegionCount} 处。`
+                    : currentPageAnalysis?.mode === 'in-place'
+                      ? '全部区块通过原位检查。'
+                      : currentPageAnalysis?.detail !== undefined
+                        ? currentPageAnalysis.detail
+                        : '暂无原位失败记录。'
+                }${
+                  currentPageAnalysis !== undefined && currentPageAnalysis.retainedOriginalCount > 0
+                    ? `\n保留原文 ${currentPageAnalysis.retainedOriginalCount} 块`
+                    : ''
+                }${translationErrors[currentPage] === undefined ? '' : `\n最近错误：${translationErrors[currentPage]}`}`,
+              ),
+            ),
+          ),
+          locatedOriginal === undefined
+            ? null
+            : h(
+                'button',
+                {
+                  type: 'button',
+                  'data-rd-locate-return': '1',
+                  onClick: returnToReadingPosition,
+                  title: '回到点击「定位原文」前的中文阅读位置',
+                  style: {
+                    padding: '3px 10px',
+                    borderRadius: 6,
+                    border: `1px solid ${colors.accent}`,
+                    background: '#fff',
+                    color: colors.accent,
+                    cursor: 'pointer',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    whiteSpace: 'nowrap',
+                  },
+                },
+                '返回阅读位置',
+              ),
+        )
+      : null
+
   const statusText =
     bridge.status === 'ok'
       ? t('bridge.ok')
@@ -4090,7 +4675,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               {
                 type: 'button',
                 onClick: toggleTranslateMode,
-                title: '显示中文译文；只翻译你滚动到的页面',
+                title: '显示中文译文（图文阅读）；只翻译你滚动到的页面',
                 style: {
                   padding: '3px 12px',
                   borderRadius: 6,
@@ -4104,7 +4689,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   flexShrink: 0,
                 },
               },
-              translateMode ? '退出中文翻译' : '中文对照',
+              translateMode ? '退出翻译' : '翻译为中文',
             ),
             h(
               'button',
@@ -4961,131 +5546,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 userSelect: panning ? 'none' : undefined,
               },
             },
-            translateMode
-              ? h(
-                  'div',
-                  {
-                    'data-rd-translate-toolbar': inFocus ? 'focus' : 'reader',
-                    style: {
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 12,
-                      flexWrap: 'wrap',
-                      padding: '4px 8px',
-                      fontSize: 12,
-                      color: colors.muted,
-                      // In focus reading this is the persistent current-page
-                      // translation toolbar; otherwise it sits above the pages.
-                      ...(inFocus
-                        ? {
-                            position: 'sticky',
-                            top: 0,
-                            zIndex: 12,
-                            padding: '8px 12px',
-                            background: 'var(--dsw-alias-bg-base, #fff)',
-                            borderBottom: `1px solid ${colors.border}`,
-                          }
-                        : {}),
-                    },
-                  },
-                  currentPageAnalysis === undefined
-                    ? null
-                    : h(
-                        'span',
-                        {
-                          'data-rd-translation-state': currentPageAnalysis.mode,
-                          'data-rd-translation-degraded': currentPageAnalysis.degraded
-                            ? '1'
-                            : undefined,
-                          title: currentPageAnalysis.status,
-                          style: {
-                            padding: '2px 9px',
-                            borderRadius: 999,
-                            border: `1px solid ${
-                              currentPageAnalysis.degraded &&
-                              currentPageAnalysis.mode === 'continuous' &&
-                              currentPageAnalysis.pendingIds.length === 0
-                                ? '#e0b47a'
-                                : colors.border
-                            }`,
-                            background: '#fff',
-                            color:
-                              currentPageAnalysis.degraded &&
-                              currentPageAnalysis.mode === 'continuous' &&
-                              currentPageAnalysis.pendingIds.length === 0
-                                ? '#8a4b08'
-                                : '#24292f',
-                            fontSize: 11,
-                            fontWeight: 600,
-                            whiteSpace: 'nowrap',
-                            flexShrink: 0,
-                          },
-                        },
-                        currentPageAnalysis.badge,
-                      ),
-                  h(
-                    'span',
-                    {
-                      title: translateStatus,
-                      style: {
-                        minWidth: 0,
-                        flex: '1 1 150px',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      },
-                    },
-                    translateStatus || '滚动到哪一页，就翻译哪一页',
-                  ),
-                  h(
-                    'label',
-                    { style: { cursor: 'pointer' } },
-                    h('input', {
-                      type: 'checkbox',
-                      checked: includeReferences,
-                      onChange: () => toggleReferences(),
-                      style: { marginRight: 4 },
-                    }),
-                    '包含参考文献',
-                  ),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      onClick: () => setTranslateSingle((value) => !value),
-                      title: '只显示中文页，字更大；再点回到左右对照',
-                      style: {
-                        padding: '2px 8px',
-                        borderRadius: 4,
-                        border: `1px solid ${colors.border}`,
-                        background: translateSingle ? colors.accent : 'transparent',
-                        color: translateSingle ? '#fff' : colors.muted,
-                        cursor: 'pointer',
-                        fontSize: 11,
-                      },
-                    },
-                    translateSingle ? '左右对照' : '中文单页',
-                  ),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      onClick: () => requestPageTranslation(currentPageRef.current, true),
-                      style: {
-                        padding: '2px 8px',
-                        borderRadius: 4,
-                        border: `1px solid ${colors.border}`,
-                        background: 'transparent',
-                        color: colors.muted,
-                        cursor: 'pointer',
-                        fontSize: 11,
-                      },
-                    },
-                    '重新翻译本页',
-                  ),
-                )
-              : null,
+            renderTranslationToolbar(inFocus),
             ...Array.from({ length: opened.pageCount }, (_, index) => {
               const page = index + 1
               const size = pageSizeOf(page)
@@ -5127,17 +5588,39 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               // One page-level decision powers side-by-side, Chinese single page,
               // toolbar and footer. It never exposes an English copy of the right
               // page unless that page truly has no translation to show.
+              const reflowLayout = translateMode && translationLayout === 'reflow'
+              // 图文阅读 never waits for the measured text layer or strict
+              // in-place validation: cached Chinese is typeset immediately from
+              // the parsed page + effective cached translation (docs/25).
               const analysis = analyzeTranslationPage({
                 page: pageForAnalysis,
                 translated,
-                report,
+                report: reflowLayout ? undefined : report,
                 pending,
                 error,
-                pinnedContinuous: continuousPinnedPages.has(page),
+                pinnedContinuous: reflowLayout ? false : continuousPinnedPages.has(page),
                 showOriginal: translateSingle && originalPreviewPages.has(page),
                 tokenEstimate,
               })
               const mode = analysis.mode
+              let reflowContent: ReflowContent | undefined
+              const reflowReading =
+                reflowLayout &&
+                translated !== undefined &&
+                translated.skipped === undefined &&
+                (mode === 'continuous' || mode === 'in-place')
+              if (reflowReading) {
+                reflowContent = buildReflowContent({
+                  page: pageForAnalysis,
+                  units: analysis.units,
+                  graphics: translationGraphicsByPage[page] ?? EMPTY_GRAPHICS,
+                })
+                reflowContentRef.current[page] = reflowContent
+              } else if (page in reflowContentRef.current) {
+                delete reflowContentRef.current[page]
+              }
+              const reflowWaiting =
+                reflowLayout && translated === undefined && (mode === 'loading' || mode === 'error')
               const baseHidden = singleView && mode !== 'original' && mode !== 'in-place'
               const placeholder = (message: string, retry?: () => void) =>
                 h(
@@ -5184,8 +5667,25 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 )
               const openFull = () => setTranslationDialogPage(page)
               const retryMissing = () => requestPageTranslation(page)
+              const reflowPanel =
+                reflowReading && reflowContent !== undefined
+                  ? h(ReflowTranslation, {
+                      key: `reflow-${page}`,
+                      page,
+                      content: reflowContent,
+                      pageWidth: pageForAnalysis.width,
+                      pageHeight: pageForAnalysis.height,
+                      highlights,
+                      fontScale: reflowFontScale,
+                      getPageCanvas,
+                      renderVersion: renderedVersion,
+                      onRetryUnit: (unitId: string) => retryReflowUnit(page, unitId),
+                      onLocateOriginal: (unitId: string) => locateOriginalBlock(page, unitId),
+                      onHeight: (measured: number) => reportReflowHeight(page, measured),
+                    })
+                  : null
               const readingPanel =
-                mode === 'continuous'
+                !reflowReading && mode === 'continuous'
                   ? h(ContinuousTranslation, {
                       key: `continuous-${page}-${singleView ? 'single' : 'pair'}`,
                       page,
@@ -5216,7 +5716,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     ? '正在查看原页'
                     : analysis.status
                   : undefined
-              const noticeChip = (text: string, back?: () => void) =>
+              const noticeChip = (text: string, back?: () => void, backLabel = '返回连续译文') =>
                 h(
                   'div',
                   {
@@ -5257,9 +5757,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                             cursor: 'pointer',
                             fontSize: 12,
                             whiteSpace: 'nowrap',
+                            pointerEvents: 'auto',
                           },
                         },
-                        '返回连续译文',
+                        backLabel,
                       ),
                 )
               const pageInner = h(
@@ -5364,67 +5865,130 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               // Side-by-side right page. The canvas copy stays mounted (so the
               // bitmap can be copied/zoomed) but is only visible when the page
               // decision is in-place or deliberately original.
-              const rightContent =
-                mode === 'in-place'
-                  ? rendered
-                    ? h(TranslationInk, { boxes, page, highlights })
-                    : placeholder(`正在载入第 ${page} 页…`)
-                  : mode === 'continuous'
-                    ? readingPanel
-                    : mode === 'original'
-                      ? rendered
-                        ? h(
-                            'div',
-                            {
-                              style: {
-                                position: 'absolute',
-                                inset: 0,
-                                zIndex: 5,
-                                display: 'flex',
-                                justifyContent: 'center',
-                                alignItems: 'flex-start',
-                                paddingTop: 10,
-                                pointerEvents: 'none',
-                              },
-                            },
-                            noticeChip(originalNoticeText ?? analysis.status),
-                          )
-                        : placeholder(`正在载入第 ${page} 页…`)
-                      : placeholder(
-                          analysis.status,
-                          mode === 'error' || error !== undefined ? retryMissing : undefined,
-                        )
-              const translatedInner = sideBySide
-                ? h(
-                    TranslatedRightPage,
-                    {
-                      page,
-                      mode,
-                      rendered,
-                      left: width + 12,
-                      width: contentWidth,
-                      height: contentHeight,
-                      ...(previewTransform === undefined ? {} : { transform: previewTransform }),
-                      canvasRef: pageRefSetter('translated', page) as React.Ref<HTMLCanvasElement>,
+              const noticeOverlay = (chip: React.ReactNode) =>
+                h(
+                  'div',
+                  {
+                    style: {
+                      position: 'absolute',
+                      inset: 0,
+                      zIndex: 5,
+                      display: 'flex',
+                      justifyContent: 'center',
+                      alignItems: 'flex-start',
+                      paddingTop: 10,
+                      pointerEvents: 'none',
                     },
-                    rightContent,
-                  )
+                  },
+                  chip,
+                )
+              const rightContent = reflowReading
+                ? reflowPanel
+                : reflowWaiting
+                  ? rendered
+                    ? noticeOverlay(
+                        noticeChip(
+                          error === undefined ? '正在翻译 · 等待首批段落…' : `翻译失败：${error}`,
+                          error === undefined ? undefined : retryMissing,
+                          '重试',
+                        ),
+                      )
+                    : placeholder(`正在载入第 ${page} 页…`)
+                  : mode === 'in-place'
+                    ? rendered
+                      ? h(TranslationInk, { boxes, page, highlights })
+                      : placeholder(`正在载入第 ${page} 页…`)
+                    : mode === 'continuous'
+                      ? readingPanel
+                      : mode === 'original'
+                        ? rendered
+                          ? noticeOverlay(noticeChip(originalNoticeText ?? analysis.status))
+                          : placeholder(`正在载入第 ${page} 页…`)
+                        : placeholder(
+                            analysis.status,
+                            mode === 'error' || error !== undefined ? retryMissing : undefined,
+                          )
+              // 图文阅读: the right face grows with its Chinese column; the
+              // bitmap copy stays mounted (hidden) for canvas reuse only.
+              // 等待首批译文时先展示原页副本（Edge 式先看原文，译文到达即重排）。
+              const translatedInner = sideBySide
+                ? reflowReading
+                  ? h(
+                      TranslatedRightPage,
+                      {
+                        page,
+                        mode: 'continuous',
+                        rendered,
+                        left: width + 12,
+                        width: contentWidth,
+                        height: contentHeight,
+                        autoHeight: true,
+                        ...(previewTransform === undefined ? {} : { transform: previewTransform }),
+                        canvasRef: pageRefSetter(
+                          'translated',
+                          page,
+                        ) as React.Ref<HTMLCanvasElement>,
+                      },
+                      reflowPanel,
+                    )
+                  : reflowWaiting
+                    ? h(
+                        TranslatedRightPage,
+                        {
+                          page,
+                          mode: 'original',
+                          rendered,
+                          left: width + 12,
+                          width: contentWidth,
+                          height: contentHeight,
+                          ...(previewTransform === undefined
+                            ? {}
+                            : { transform: previewTransform }),
+                          canvasRef: pageRefSetter(
+                            'translated',
+                            page,
+                          ) as React.Ref<HTMLCanvasElement>,
+                        },
+                        rightContent,
+                      )
+                    : h(
+                        TranslatedRightPage,
+                        {
+                          page,
+                          mode,
+                          rendered,
+                          left: width + 12,
+                          width: contentWidth,
+                          height: contentHeight,
+                          ...(previewTransform === undefined
+                            ? {}
+                            : { transform: previewTransform }),
+                          canvasRef: pageRefSetter(
+                            'translated',
+                            page,
+                          ) as React.Ref<HTMLCanvasElement>,
+                        },
+                        rightContent,
+                      )
                 : null
               // Chinese single-page view: continuous/readable content replaces the
               // English page face entirely; in-place keeps the canvas + ink.
+              const singleReflow = singleView && reflowReading
               const singleFace =
-                singleView && mode !== 'in-place' && mode !== 'original'
+                singleView && (reflowReading || (mode !== 'in-place' && mode !== 'original'))
                   ? h(
                       'div',
                       {
                         'data-rd-single-face': page,
                         'data-rd-translation-mode': mode,
+                        'data-rd-auto-height': singleReflow ? '1' : undefined,
                         style: {
                           position: 'absolute',
                           left: 0,
                           top: 0,
                           width: contentWidth,
-                          height: contentHeight,
+                          height: singleReflow ? 'auto' : contentHeight,
+                          minHeight: singleReflow ? contentHeight : undefined,
                           transform: previewTransform,
                           transformOrigin: 'top left',
                           background: '#fff',
@@ -5433,12 +5997,14 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                           zIndex: 5,
                         },
                       },
-                      mode === 'continuous'
-                        ? readingPanel
-                        : placeholder(
-                            analysis.status,
-                            mode === 'error' || error !== undefined ? retryMissing : undefined,
-                          ),
+                      singleReflow
+                        ? reflowPanel
+                        : mode === 'continuous'
+                          ? readingPanel
+                          : placeholder(
+                              analysis.status,
+                              mode === 'error' || error !== undefined ? retryMissing : undefined,
+                            ),
                     )
                   : null
               const singleNotice =
@@ -5481,64 +6047,86 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     )
                   : null
               const status = analysis.status
-              const footer = translateMode
-                ? h(
-                    'div',
-                    {
-                      'data-rd-translation-footer': page,
-                      'data-rd-translation-mode': mode,
-                      style: {
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 6,
-                        minWidth: 0,
-                        height: 28,
-                        padding: '0 3px',
-                        fontSize: 12,
-                        color: error === undefined ? colors.muted : '#b42318',
-                      },
-                    },
-                    h(
-                      'span',
+              // 图文阅读 keeps exactly one status in the toolbar; per-page
+              // footers repeated the same "layout failed" sentence and are
+              // only kept for 原版对照.
+              const footer =
+                translateMode && !reflowLayout
+                  ? h(
+                      'div',
                       {
-                        title: status,
-                        'aria-live': page === currentPage ? 'polite' : undefined,
+                        'data-rd-translation-footer': page,
+                        'data-rd-translation-mode': mode,
                         style: {
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          minWidth: 0,
+                          height: 28,
+                          padding: '0 3px',
+                          fontSize: 12,
+                          color: error === undefined ? colors.muted : '#b42318',
                         },
                       },
-                      status,
-                    ),
-                    h(
-                      'div',
-                      { style: { display: 'flex', gap: 6, flexShrink: 0 } },
-                      error === undefined
-                        ? null
-                        : h('button', { type: 'button', onClick: retryMissing }, '重试'),
-                      translated === undefined || translated.blocks.length === 0
-                        ? null
-                        : h(
-                            'button',
-                            { type: 'button', onClick: openFull },
-                            analysis.pendingIds.length > 0 ? '查看译文' : '完整译文',
-                          ),
-                    ),
-                  )
-                : null
+                      h(
+                        'span',
+                        {
+                          title: status,
+                          'aria-live': page === currentPage ? 'polite' : undefined,
+                          style: {
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          },
+                        },
+                        status,
+                      ),
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: 6, flexShrink: 0 } },
+                        error === undefined
+                          ? null
+                          : h('button', { type: 'button', onClick: retryMissing }, '重试'),
+                        translated === undefined || translated.blocks.length === 0
+                          ? null
+                          : h(
+                              'button',
+                              { type: 'button', onClick: openFull },
+                              analysis.pendingIds.length > 0 ? '查看译文' : '完整译文',
+                            ),
+                      ),
+                    )
+                  : null
+              // Row height: side-by-side rows take the taller of the left PDF
+              // page and the reflowed Chinese column; Chinese single-page view
+              // grows naturally with its content.
+              const measuredReflow = reflowReading ? reflowHeights[page] : undefined
+              const rowHeight =
+                measuredReflow === undefined
+                  ? height
+                  : singleView
+                    ? Math.max(120, Math.ceil(measuredReflow * previewRatio))
+                    : Math.max(height, Math.ceil(measuredReflow * previewRatio))
               return h(
                 'div',
                 {
                   key: page,
                   'data-rd-page': page,
+                  'data-rd-row-height': rowHeight,
                   ref: pageRefSetter('wrapper', page),
                   style: { margin: '0 auto', width: pairWidth, flex: '0 0 auto' },
                 },
                 h(
                   'div',
-                  { style: { position: 'relative', width: pairWidth, height, flex: '0 0 auto' } },
+                  {
+                    style: {
+                      position: 'relative',
+                      width: pairWidth,
+                      height: rowHeight,
+                      flex: '0 0 auto',
+                    },
+                  },
                   pageInner,
                   singleFace,
                   singleNotice,

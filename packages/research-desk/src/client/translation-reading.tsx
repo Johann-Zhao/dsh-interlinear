@@ -42,6 +42,7 @@ export function TranslatedRightPage({
   transform,
   canvasRef,
   children,
+  autoHeight = false,
 }: {
   page: number
   mode: TranslationPageAnalysis['mode']
@@ -52,6 +53,8 @@ export function TranslatedRightPage({
   transform?: string
   canvasRef?: React.Ref<HTMLCanvasElement>
   children?: React.ReactNode
+  /** Reflow ("图文阅读") pages grow with their Chinese column instead of clipping at page height. */
+  autoHeight?: boolean
 }) {
   const showCanvas = mode === 'in-place' || mode === 'original'
   return h(
@@ -59,12 +62,14 @@ export function TranslatedRightPage({
     {
       'data-rd-translated-face': page,
       'data-rd-translation-mode': mode,
+      'data-rd-auto-height': autoHeight ? '1' : undefined,
       style: {
         position: 'absolute',
         left,
         top: 0,
         width,
-        height,
+        height: autoHeight ? 'auto' : height,
+        minHeight: autoHeight ? height : undefined,
         transform,
         transformOrigin: 'top left',
         background: '#fff',
@@ -97,7 +102,7 @@ function writeScroll(key: string, value: number): void {
   scrollMemory.set(key, value)
 }
 
-function HighlightedText({
+export function HighlightedText({
   unit,
   text,
   highlights,

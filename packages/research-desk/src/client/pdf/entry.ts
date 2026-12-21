@@ -854,6 +854,32 @@ export function hasTranslationGraphics(container: HTMLElement): boolean {
   return layer !== null && graphicsByLayer.has(layer)
 }
 
+export interface PageGraphicBox {
+  /** Fractions of the page (0..1), origin top-left. */
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/**
+ * Drawing/image bounds recorded while rendering this overlay, as page
+ * fractions (origin top-left). Used by the reflowing "图文阅读" layout to find
+ * figure regions; returns an empty list for overlays rendered without
+ * `collectGraphics`.
+ */
+export function translationGraphics(container: HTMLElement): PageGraphicBox[] {
+  const layer = container.querySelector<HTMLElement>('.textLayer')
+  const boxes = layer === null ? undefined : graphicsByLayer.get(layer)
+  if (boxes === undefined) return []
+  return boxes.map((rect) => ({
+    x: rect.left,
+    y: rect.top,
+    width: rect.width,
+    height: rect.height,
+  }))
+}
+
 interface DirectGeometry {
   geometry?: TranslationGeometry
   reason?: TranslationFailureReason

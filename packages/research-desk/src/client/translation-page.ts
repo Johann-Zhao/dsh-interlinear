@@ -1,13 +1,7 @@
 import * as React from 'react'
 import type { ParsedPage, TextBlock } from '../shared/documents.js'
 import type { TranslatedPage } from '../shared/translate.js'
-import {
-  analyzePageStructure,
-  isHeadingBlock,
-  isRunningHeaderOrFooter,
-  type PageStructure,
-  type TranslationUnitRole,
-} from '../shared/translation-structure.js'
+import { analyzePageStructure, type PageStructure } from '../shared/translation-structure.js'
 import type { HighlightEntry } from '../shared/vault.js'
 import { sourceBlockGeometry } from './translation-fallback.js'
 import {
@@ -20,7 +14,16 @@ import {
   type TranslationLocatePath,
   type TranslationLocateResult,
 } from './translation-layout.js'
+import {
+  buildRoleContext,
+  captionPattern,
+  classifySourceRole,
+  type RoleContext,
+  type TranslationBlockRole,
+} from './translation-roles.js'
 import { highlightedRanges } from './translation-selection.js'
+
+export type { TranslationBlockRole } from './translation-roles.js'
 
 const h = React.createElement
 // Chinese papers use 宋体 for body text and Times New Roman for Western text;
@@ -47,16 +50,12 @@ const inkTextStyle: React.CSSProperties = {
   overflowWrap: 'normal',
   fontVariantLigatures: 'normal',
 }
-const captionPattern = /^\s*(?:fig(?:ure)?\.?|table)\s*\d+/i
-
 const abstractPattern = /^\s*abstract\b/i
 const sectionPattern =
   /^\s*(?:\d+(?:\.\d+)*[.)]?\s+\p{L}|(?:introduction|references|acknowledg[e]?ments?|keywords|index terms)\s*[:.]?\s*$)/iu
 
 /** Smallest body font accepted by in-place trial layout, relative to the source font. */
 export const MIN_BODY_FONT_RATIO = 0.8
-
-export type TranslationBlockRole = TranslationUnitRole | 'header' | 'unknown'
 
 export interface TranslationBlockReport {
   /** Stable source block (or unit) id. */
@@ -231,71 +230,6 @@ function intersects(a: LocalBoxes, b: LocalBoxes): boolean {
   )
 }
 
-interface RoleContext {
-  page: ParsedPage
-  overlayWidth: number
-  overlayHeight: number
-  structure: PageStructure
-  titleFontFloor: number
-  firstBodyTop: number
-  titleLimit: number
-  captionTop: number
-  abstractTop: number | undefined
-  lineSize: Map<number, number>
-}
-
-function sourceTop(block: TextBlock, page: ParsedPage, overlayHeight: number): number {
-  return (1 - (block.rect.y + block.rect.height) / page.height) * overlayHeight
-}
-
-/** Source role used for layout, reporting and continuous-reading typography. */
-export function classifySourceRole(
-  source: TextBlock,
-  sourceText: string,
-  role: RoleContext,
-): TranslationBlockRole {
-  const { page, structure, overlayHeight } = role
-  if (isRunningHeaderOrFooter(page, source, structure)) return 'header'
-  const top = sourceTop(source, page, overlayHeight)
-  const title =
-    page.page === 1 &&
-    source.headingLevel !== undefined &&
-    top < Math.min(role.firstBodyTop, overlayHeight * 0.3) &&
-    (role.lineSize.get(source.start) ?? 0) >= role.titleFontFloor &&
-    !/@|\b(?:university|institute|department|laboratory)\b/i.test(source.text)
-  if (title) return 'title'
-  if (captionPattern.test(sourceText)) return 'caption'
-  if (isHeadingBlock(page, source, structure)) return 'heading'
-  if (
-    source.headingLevel !== undefined &&
-    sourceText.length <= 160 &&
-    source.text.trim() === sourceText.trim()
-  ) {
-    // The Host parser's heading guess uses an unweighted median font size; on
-    // figure-heavy pages every abstract line can be tagged headingLevel 2.
-    // Trust level 1, or level 2 only when the line is visibly larger than the
-    // structural body size (e.g. "Attention Visualizations").
-    const startSize = role.lineSize.get(source.start) ?? 0
-    if (source.headingLevel === 1 || startSize >= structure.bodySize * 1.15) return 'heading'
-  }
-  if (
-    /^\s*[•·▪◦●‣–—-]\s+/u.test(sourceText) ||
-    /^\s*(?:\(?\d{1,2}\)|[a-z]\)|[A-Z]\))\s+/u.test(sourceText)
-  ) {
-    return 'list'
-  }
-  if (/^\s*\d{1,2}[.)]\s+\p{Lu}/u.test(sourceText)) {
-    // "1. Carefully read..." is a list item when indented from the column's
-    // left edge; "2. Related Works" sits at the column edge and is a heading.
-    const lineIndex = page.lines.findIndex((line) => line.start === source.start)
-    const layout = lineIndex >= 0 ? structure.lines[lineIndex] : undefined
-    if (layout !== undefined && source.rect.x - layout.columnLeft > structure.bodySize * 0.6) {
-      return 'list'
-    }
-  }
-  return 'body'
-}
-
 function emptyReport(page: ParsedPage, translated: TranslatedPage): TranslationLayoutReport {
   const blocks: TranslationBlockReport[] = []
   if (translated.units !== undefined) {
@@ -366,35 +300,11 @@ export function positionTranslationsWithReport(
   const structure = analyzePageStructure(page)
   const translatedById = new Map(translated.blocks.map((block) => [block.id, block]))
   const missingSet = new Set(translated.missingBlockIds ?? [])
-  const lineSize = new Map(page.lines.map((line) => [line.start, line.fontSize]))
-  const titleFontFloor =
-    Math.max(
-      0,
-      ...page.lines
-        .filter((line) => line.rect.y > page.height * 0.65 && !/^\s*arxiv:/i.test(line.text))
-        .map((line) => line.fontSize),
-    ) * 0.85
-  const captionTop =
-    page.page === 1
-      ? Math.min(
-          ...page.blocks
-            .filter((source) => captionPattern.test(source.text))
-            .map((source) => sourceTop(source, page, pageHeight)),
-        )
-      : Number.POSITIVE_INFINITY
-  const firstBodyTop = Math.min(abstractTop ?? Number.POSITIVE_INFINITY, captionTop)
-  const roleContext: RoleContext = {
-    page,
-    overlayWidth,
+  const roleContext: RoleContext = buildRoleContext(page, {
     overlayHeight: pageHeight,
-    structure,
-    titleFontFloor,
-    firstBodyTop,
-    titleLimit: Math.min(firstBodyTop, pageHeight * 0.3),
-    captionTop,
-    abstractTop,
-    lineSize,
-  }
+    overlayWidth,
+    ...(abstractTop === undefined ? {} : { abstractTop }),
+  })
 
   const reports = new Map<string, TranslationBlockReport>()
   const order: string[] = []
@@ -608,8 +518,8 @@ export function positionTranslationsWithReport(
       page.page === 1 &&
       !caption &&
       !first.title &&
-      bounds.top < (abstractTop ?? captionTop) - 2 &&
-      Number.isFinite(firstBodyTop)
+      bounds.top < (abstractTop ?? roleContext.captionTop) - 2 &&
+      Number.isFinite(roleContext.firstBodyTop)
     ) {
       fail(items, 'bounds-outside', reasons, located)
       return false

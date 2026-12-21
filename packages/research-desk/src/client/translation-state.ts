@@ -5,7 +5,8 @@
 import type { ParsedPage } from '../shared/documents.js'
 import type { TranslatedPage } from '../shared/translate.js'
 import { analyzePageStructure } from '../shared/translation-structure.js'
-import type { TranslationBlockRole, TranslationLayoutReport } from './translation-page.js'
+import type { TranslationLayoutReport } from './translation-page.js'
+import { classifyPageRoles, type TranslationBlockRole } from './translation-roles.js'
 
 export interface TranslationReadingUnit {
   /** Stable source block id (P0) or translation-unit id (P1). */
@@ -133,9 +134,14 @@ function roleOf(
   report: TranslationLayoutReport | undefined,
   id: string,
   sourceText: string,
+  inferred?: ReadonlyMap<string, TranslationBlockRole>,
 ): TranslationBlockRole {
   const entry = report?.blocks.find((block) => block.id === id)
   if (entry !== undefined) return entry.role
+  // Before (or without) a measured text layer, infer title/heading/list roles
+  // from the parsed page so cached Chinese can be typeset immediately.
+  const fromPage = inferred?.get(id)
+  if (fromPage !== undefined) return fromPage
   if (CAPTION.test(sourceText)) return 'caption'
   return 'body'
 }
@@ -407,6 +413,7 @@ export function analyzeTranslationPage(
       })
     }
   } else {
+    const inferredRoles = report === undefined ? classifyPageRoles(page) : undefined
     const pushUnit = (id: string, sourceText: string, role: TranslationBlockRole): void => {
       if (role === 'header' || seen.has(id)) return
       seen.add(id)
@@ -427,7 +434,7 @@ export function analyzeTranslationPage(
       const block = translatedById.get(source.id)
       if (block === undefined && !missingSet.has(source.id)) continue
       const sourceText = block?.sourceText ?? source.text
-      pushUnit(source.id, sourceText, roleOf(report, source.id, sourceText))
+      pushUnit(source.id, sourceText, roleOf(report, source.id, sourceText, inferredRoles))
     }
     // Translations whose source block is no longer part of the parsed page must
     // still be visible (never silently dropped during a schema transition).
@@ -435,7 +442,11 @@ export function analyzeTranslationPage(
       if (seen.has(block.id)) continue
       if (reportById.get(block.id)?.role === 'header') continue
       if (!page.blocks.some((source) => source.id === block.id)) {
-        pushUnit(block.id, block.sourceText ?? '', roleOf(report, block.id, block.sourceText ?? ''))
+        pushUnit(
+          block.id,
+          block.sourceText ?? '',
+          roleOf(report, block.id, block.sourceText ?? '', inferredRoles),
+        )
       }
     }
   }
@@ -581,6 +592,38 @@ export function analyzeTranslationPage(
     badge,
     status,
   }
+}
+
+/**
+ * The single compact status shown in the translation toolbar: "正在翻译 · 还剩
+ * 3 段" / "已完成" / "2 段待重试". Layout-failure details belong in 更多 → 排版详情.
+ */
+export function translationToolbarState(
+  analysis: TranslationPageAnalysis | undefined,
+  waiting: boolean,
+  error: string | undefined,
+  layout: 'reflow' | 'original',
+): { label: string; tone: 'ok' | 'busy' | 'warn' } {
+  if (analysis === undefined) return { label: '正在准备…', tone: 'ok' }
+  if (analysis.mode === 'error') return { label: '翻译失败', tone: 'warn' }
+  if (analysis.mode === 'loading') {
+    if (waiting) return { label: '正在翻译…', tone: 'busy' }
+    return error === undefined
+      ? { label: '待翻译', tone: 'warn' }
+      : { label: '翻译失败', tone: 'warn' }
+  }
+  if (analysis.mode === 'original') return { label: analysis.badge, tone: 'ok' }
+  const pending = analysis.pendingIds.length
+  if (pending > 0) {
+    if (waiting) return { label: `正在翻译 · 还剩 ${pending} 段`, tone: 'busy' }
+    if (error !== undefined) return { label: `${pending} 段待重试`, tone: 'warn' }
+    return { label: `${pending} 段待译`, tone: 'warn' }
+  }
+  if (error !== undefined) return { label: '翻译失败', tone: 'warn' }
+  if (layout === 'reflow') return { label: '已完成', tone: 'ok' }
+  if (analysis.mode === 'in-place') return { label: '原位显示', tone: 'ok' }
+  if (analysis.degraded) return { label: '已切换为连续译文', tone: 'warn' }
+  return { label: '已完成', tone: 'ok' }
 }
 
 export interface InPlaceSelectionBox {
