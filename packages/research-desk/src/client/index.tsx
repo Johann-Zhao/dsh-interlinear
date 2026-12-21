@@ -78,6 +78,7 @@ import {
   TranslationInk,
   type TranslationLayoutReport,
 } from './translation-page.js'
+import { coldStartPriorityIds } from './translation-priority.js'
 import {
   ContinuousTranslation,
   PageTranslationDialog,
@@ -2383,6 +2384,25 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       current[pageNumber] === height ? current : { ...current, [pageNumber]: height },
     )
   }, [])
+  /** Visible slice of one page in normalised top-left page fractions. */
+  const currentPageViewport = React.useCallback(
+    (pageNumber: number): { top: number; bottom: number } | undefined => {
+      const container = focusReading ? readerSectionRef.current : pageRootRef.current
+      const inner = pageInnerRefs.current.get(pageNumber) ?? pageWrapperRefs.current.get(pageNumber)
+      if (container === null || inner === undefined) return undefined
+      const rect = inner.getBoundingClientRect()
+      if (rect.height <= 0) return undefined
+      const containerRect = container.getBoundingClientRect()
+      const visibleTop = Math.max(containerRect.top, 0)
+      const visibleBottom = Math.min(containerRect.bottom, window.innerHeight)
+      const clamp = (value: number): number => Math.max(0, Math.min(1, value))
+      return {
+        top: clamp((visibleTop - rect.top) / rect.height),
+        bottom: clamp((visibleBottom - rect.top) / rect.height),
+      }
+    },
+    [focusReading],
+  )
   /** Per-paragraph retry: translate only this missing unit, never the page. */
   const retryReflowUnit = React.useCallback(
     (pageNumber: number, unitId: string) => {
@@ -2538,6 +2558,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             setTranslateStatus(`正在翻译第 ${pageNumber} 页…`)
           }
           if (manual && manualTranslation) consumedTicket.current = manualTranslation.ticket
+          // Cold page: ask the Host for a read-only checklist first (cacheOnly),
+          // then send the reader's visible paragraph first. Automatic batches
+          // recompute from the latest result so the remaining same-screen text
+          // keeps priority over off-screen units.
+          const pageForPriority = pageDataRefs.current.get(pageNumber)
+          const cachedView = translatedPagesRef.current[pageNumber]
+          const autoPriorityIds =
+            !cacheOnly &&
+            manualRequest?.priorityIds === undefined &&
+            pageForPriority !== undefined &&
+            cachedView !== undefined
+              ? coldStartPriorityIds(pageForPriority, cachedView, currentPageViewport(pageNumber))
+              : undefined
+          const priorityIds = manualRequest?.priorityIds ?? autoPriorityIds
           const result = await rpc<TranslatedPage>('translate.page', {
             id,
             page: pageNumber,
@@ -2545,9 +2579,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             cacheOnly,
             blockBudget: before < 0 ? (manualRequest?.onlyPriority === true ? 1 : 2) : 6,
             force,
-            ...(manualRequest?.priorityIds === undefined
-              ? {}
-              : { priorityIds: manualRequest.priorityIds }),
+            ...(priorityIds === undefined || priorityIds.length === 0 ? {} : { priorityIds }),
             ...(before < 0 && manualRequest?.onlyPriority !== true ? { maxSourceChars: 680 } : {}),
           })
           if (!active()) return
@@ -2619,6 +2651,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     includeReferences,
     manualTranslation,
     computeTranslationBoxes,
+    currentPageViewport,
     rpc,
   ])
 

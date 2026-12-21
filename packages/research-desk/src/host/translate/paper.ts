@@ -68,6 +68,58 @@ export interface TranslatePageOptions {
   force?: boolean
   blockBudget?: number
   cacheOnly?: boolean
+  /**
+   * Reader-visible units/blocks to translate first (e.g. the paragraph on
+   * screen or the one a "补译本段" button refers to). Host validates ownership:
+   * ids that are not pending on this page are ignored instead of failing.
+   */
+  priorityIds?: string[]
+  /**
+   * Soft source-character budget for one batch (docs/25: 400–800 for the first
+   * batch). Whole units only: the first selected unit is always included even
+   * when it alone exceeds the budget so every request can make progress.
+   */
+  maxSourceChars?: number
+}
+
+/**
+ * Choose the next batch of pending items: explicit reader priorities first
+ * (only ids that really are pending here, in the order given), then natural
+ * reading order. A soft character budget limits the batch without ever
+ * splitting a paragraph/unit; if nothing fits the first priority still runs.
+ */
+export function selectTranslationBatch<T extends { id: string; text: string }>(
+  pending: readonly T[],
+  options: { blockBudget?: number; maxSourceChars?: number; priorityIds?: readonly string[] },
+): T[] {
+  if (pending.length === 0) return []
+  const budget = Math.max(1, Math.floor(options.blockBudget ?? pending.length))
+  const byId = new Map(pending.map((item) => [item.id, item] as const))
+  const ordered: T[] = []
+  const seen = new Set<string>()
+  for (const id of options.priorityIds ?? []) {
+    const item = byId.get(id)
+    if (item === undefined || seen.has(id)) continue
+    ordered.push(item)
+    seen.add(id)
+  }
+  for (const item of pending) {
+    if (seen.has(item.id)) continue
+    ordered.push(item)
+    seen.add(item.id)
+  }
+  const maxChars = options.maxSourceChars
+  if (maxChars === undefined) return ordered.slice(0, budget)
+  const batch: T[] = []
+  let chars = 0
+  for (const item of ordered) {
+    if (batch.length >= budget) break
+    const length = item.text.trim().length
+    if (batch.length > 0 && chars + length > maxChars) continue
+    batch.push(item)
+    chars += length
+  }
+  return batch
 }
 
 interface TranslationFile {
@@ -842,7 +894,11 @@ async function legacyTranslateCachedPage(
       {
         title: context.title,
         pageNumber: page.page,
-        blocks: pending.slice(0, deps.blockBudget),
+        blocks: selectTranslationBatch(pending, {
+          blockBudget: deps.blockBudget,
+          ...(deps.maxSourceChars === undefined ? {} : { maxSourceChars: deps.maxSourceChars }),
+          ...(deps.priorityIds === undefined ? {} : { priorityIds: deps.priorityIds }),
+        }),
         glossary: glossaryEntriesFor(page.text, glossary),
       },
     )
@@ -1186,10 +1242,14 @@ async function runSegmentedPage(input: SegmentedRunInput): Promise<TranslatedPag
       {
         title: context.title,
         pageNumber: page.page,
-        items: pendingUnits.slice(0, deps.blockBudget).map((unit) => ({
-          id: unit.id,
-          text: unit.text,
-        })),
+        items: selectTranslationBatch(
+          pendingUnits.map((unit) => ({ id: unit.id, text: unit.text, unit })),
+          {
+            blockBudget: deps.blockBudget,
+            ...(deps.maxSourceChars === undefined ? {} : { maxSourceChars: deps.maxSourceChars }),
+            ...(deps.priorityIds === undefined ? {} : { priorityIds: deps.priorityIds }),
+          },
+        ).map(({ unit }) => ({ id: unit.id, text: unit.text })),
         glossary: glossaryEntriesFor(page.text, glossary),
         system: PAPER_TRANSLATE_UNIT_SYSTEM,
       },
@@ -1285,6 +1345,121 @@ async function runSegmentedPage(input: SegmentedRunInput): Promise<TranslatedPag
   return segmentedResult
 }
 
+/**
+ * Read-only checklist for a page with no cached translation at all. It uses
+ * the same segmentation plan as a fresh v3 translation (units, roles, ids and
+ * source fragments) but never calls the model and never writes a cache file.
+ * The reader can therefore render the planned paragraphs as pending
+ * placeholders immediately while the first model batch is in flight.
+ */
+export function planSegmentedChecklist(
+  vaultRoot: string,
+  context: PaperTranslateContext,
+  page: ParsedPage,
+  deps: TranslatePageDeps & TranslatePageOptions,
+): TranslatedPage {
+  const glossary = deps.glossary ?? DEFAULT_PHM_GLOSSARY
+  const hash = sourceHash(page)
+  const hasReferences = hasReferencesContent(page)
+  const includeReferences = hasReferences && deps.includeReferences === true
+  const variant = { page: page.page, includeReferences }
+  const filtered = filterPageBlocks(page, includeReferences)
+  const skip =
+    !includeReferences &&
+    (looksLikeReferencePage(page) || (filtered.blocks.length === 0 && filtered.cutAtReferences))
+      ? 'references'
+      : (pageSkipReason(page) ?? (filtered.blocks.length === 0 ? 'empty' : undefined))
+  const base = {
+    ...variant,
+    sourceHash: hash,
+    ...(hasReferences ? { hasReferences: true } : {}),
+    updatedAt: new Date().toISOString(),
+  }
+  if (skip !== undefined) return { ...base, blocks: [], skipped: skip }
+  const structure = analyzePageStructure(page)
+  const originalTexts = new Map(page.blocks.map(({ id, text }) => [id, text]))
+  const wholeReuse = new Map<string, string>()
+  const legacy = readFile(translationFile(vaultRoot, context.id, LEGACY_PROMPT_VERSION))
+  if (validFile(legacy, context, glossary, LEGACY_PROMPT_VERSION)) {
+    const legacyHash = createHash('sha1')
+      .update(page.text.replace(/\r\n/g, '\n').trim())
+      .digest('hex')
+    const legacyPage = legacy.pages.find(
+      (item) => item.page === page.page && item.sourceHash === legacyHash,
+    )
+    const reusableIds = new Set(
+      filtered.blocks.filter(({ id, text }) => text === originalTexts.get(id)).map(({ id }) => id),
+    )
+    for (const { id, zh } of legacyPage?.blocks ?? []) {
+      if (reusableIds.has(id) && typeof zh === 'string' && zh.trim() !== '') {
+        wholeReuse.set(id, zh)
+      }
+    }
+  }
+  const parents = filtered.blocks.map((block) => {
+    const reused = wholeReuse.get(block.id)
+    if (reused !== undefined) {
+      const role = wholeBlockRole(page, block, structure)
+      const text = block.text.trim()
+      return {
+        block,
+        units: [
+          {
+            id: block.id,
+            parentId: block.id,
+            start: block.start,
+            end: block.end,
+            role,
+            text,
+            sourceText: text,
+          } satisfies PlannedUnit,
+        ],
+      }
+    }
+    return { block, units: planUnitsForBlock(page, block, structure, originalTexts) }
+  })
+  const allUnits = parents.flatMap((parent) => parent.units)
+  const knownZh = new Map(wholeReuse)
+  const pendingIds = allUnits.filter((unit) => !knownZh.has(unit.id)).map((unit) => unit.id)
+  const pendingSet = new Set(pendingIds)
+  const units: TranslatedUnit[] = allUnits.map((unit) => {
+    const zh = knownZh.get(unit.id)
+    return {
+      id: unit.id,
+      parentId: unit.parentId,
+      start: unit.start,
+      end: unit.end,
+      role: unit.role,
+      ...(zh === undefined || zh.trim() === '' ? {} : { zh }),
+      sourceText: unit.sourceText,
+    }
+  })
+  const blocks: TranslatedPage['blocks'] = parents.flatMap((parent) => {
+    if (parent.units.some((unit) => pendingSet.has(unit.id))) return []
+    const zh = joinUnitTexts(parent.units.map((unit) => knownZh.get(unit.id) ?? ''))
+    if (zh.trim() === '') return []
+    const text = parent.block.text
+    return [
+      {
+        id: parent.block.id,
+        zh,
+        ...(text === originalTexts.get(parent.block.id) ? {} : { sourceText: text }),
+      },
+    ]
+  })
+  const missingBlockIds = parents
+    .filter((parent) => parent.units.some((unit) => pendingSet.has(unit.id)))
+    .map((parent) => parent.block.id)
+  return {
+    ...base,
+    blocks,
+    units,
+    ...(pendingIds.length === 0 ? {} : { missingUnitIds: pendingIds }),
+    ...(missingBlockIds.length === 0 ? {} : { missingBlockIds }),
+    segmentationVersion: PAPER_TRANSLATE_SEGMENTATION_VERSION,
+  }
+}
+
 /** Route between the v3 structured pipeline and the legacy whole-block cache. */
 async function translateCachedPage(
   vaultRoot: string,
@@ -1330,6 +1505,12 @@ async function translateCachedPage(
 
   if (cacheOnly) {
     if (segPage !== undefined) return segPage
+    if (wholePage === undefined) {
+      // Full miss: read-only structured checklist from the same planner as a
+      // fresh v3 translation, so pending paragraphs appear before any model
+      // call. Never writes a cache file by itself.
+      return planSegmentedChecklist(vaultRoot, context, page, deps)
+    }
     return legacyTranslateCachedPage(vaultRoot, context, page, deps)
   }
   if (!force && segPage !== undefined) {

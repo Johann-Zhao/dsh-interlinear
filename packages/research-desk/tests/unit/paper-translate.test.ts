@@ -17,6 +17,7 @@ import {
   legacyCachedPageView,
   looksLikeReferencePage,
   pageSkipReason,
+  selectTranslationBatch,
   translatePaperPage,
 } from '../../src/host/translate/paper.js'
 import { vaultPaths } from '../../src/host/vault/config.js'
@@ -719,5 +720,123 @@ describe('structured translation units and legacy cache compatibility (P1)', () 
     expect(result.missingUnitIds).toEqual(['p6-b0-u1', 'p6-b0-u2'])
     expect(result.missingBlockIds).toEqual(['p6-b0'])
     expect(result.blocks).toEqual([])
+  })
+})
+
+describe('first-paragraph speedup: checklist, priorities and character budget (docs/25 C)', () => {
+  const item = (id: string, chars: number) => ({ id, text: 'x'.repeat(chars) })
+
+  it('selectTranslationBatch puts valid priorities first and ignores unknown ids', () => {
+    const pending = [item('a', 100), item('b', 300), item('c', 50), item('d', 20)]
+    // c (priority) + a fit 200 chars within a 2-item budget; b is skipped.
+    expect(
+      selectTranslationBatch(pending, {
+        priorityIds: ['c', 'ghost', 'c'],
+        blockBudget: 2,
+        maxSourceChars: 200,
+      }).map((entry) => entry.id),
+    ).toEqual(['c', 'a'])
+    // Without a character budget the count budget applies as before.
+    expect(selectTranslationBatch(pending, { blockBudget: 2 }).map((entry) => entry.id)).toEqual([
+      'a',
+      'b',
+    ])
+    // Unknown priorities fall back to natural order.
+    expect(
+      selectTranslationBatch(pending, { priorityIds: ['missing'], blockBudget: 1 }).map(
+        (entry) => entry.id,
+      ),
+    ).toEqual(['a'])
+  })
+
+  it('always makes progress: the first prioritized unit runs even over the character budget', () => {
+    const pending = [item('a', 900), item('b', 40), item('c', 40)]
+    expect(
+      selectTranslationBatch(pending, {
+        priorityIds: ['a'],
+        blockBudget: 3,
+        maxSourceChars: 120,
+      }).map((entry) => entry.id),
+    ).toEqual(['a'])
+    // A small title/heading after the lead paragraph still fits the same budget.
+    expect(
+      selectTranslationBatch(pending, {
+        priorityIds: ['b', 'a', 'c'],
+        blockBudget: 3,
+        maxSourceChars: 120,
+      }).map((entry) => entry.id),
+    ).toEqual(['b', 'c'])
+    expect(selectTranslationBatch([], { blockBudget: 2 })).toEqual([])
+  })
+
+  it('returns a read-only v3-shaped checklist on a full cache miss without writing or calling the model', async () => {
+    const page = linedPage(6)
+    const llm = fakeLlm()
+    const checklist = await translatePaperPage(vaultRoot, context, page, { cacheOnly: true, llm })
+    expect(llm.calls).toHaveLength(0)
+    expect(checklist.units?.map((unit) => unit.id)).toEqual(['p6-b0-u0', 'p6-b0-u1', 'p6-b0-u2'])
+    expect(checklist.units?.every((unit) => unit.zh === undefined)).toBe(true)
+    expect(checklist.units?.[1]?.sourceText).toContain('First paragraph line one')
+    expect(checklist.missingUnitIds).toEqual(['p6-b0-u0', 'p6-b0-u1', 'p6-b0-u2'])
+    expect(checklist.missingBlockIds).toEqual(['p6-b0'])
+    expect(checklist.blocks).toEqual([])
+    expect(checklist.segmentationVersion).toBe(PAPER_TRANSLATE_SEGMENTATION_VERSION)
+    const dir = vaultPaths(vaultRoot).translationsDir
+    await expect(
+      readFile(path.join(dir, PAPER_TRANSLATE_PROMPT_VERSION, `${context.id}.json`), 'utf8'),
+    ).rejects.toThrow()
+    await expect(
+      readFile(path.join(dir, PAPER_TRANSLATE_WHOLE_BLOCK_VERSION, `${context.id}.json`), 'utf8'),
+    ).rejects.toThrow()
+  })
+
+  it('translates the requested paragraph first and keeps it when the rest of the page is still pending', async () => {
+    const page = linedPage(6)
+    const llm = fakeLlm()
+    const first = await translatePaperPage(vaultRoot, context, page, {
+      llm,
+      priorityIds: ['p6-b0-u2', 'p99-not-on-this-page'],
+      blockBudget: 1,
+      maxSourceChars: 400,
+    })
+    expect(llm.calls).toHaveLength(1)
+    expect(llm.calls[0]?.user).toContain('[[b1]] Second paragraph starts')
+    expect(llm.calls[0]?.user).not.toContain('First paragraph line one')
+    expect(first.units?.map((unit) => unit.zh)).toEqual([undefined, undefined, '中文 b1'])
+    expect(first.missingUnitIds).toEqual(['p6-b0-u0', 'p6-b0-u1'])
+    expect(first.blocks).toEqual([])
+
+    // The next call prioritizes the first paragraph; the already translated
+    // second paragraph is not sent again.
+    const second = await translatePaperPage(vaultRoot, context, page, {
+      llm,
+      priorityIds: ['p6-b0-u1'],
+      blockBudget: 2,
+      maxSourceChars: 500,
+    })
+    expect(llm.calls).toHaveLength(2)
+    expect(llm.calls[1]?.user).toContain('First paragraph line one')
+    expect(llm.calls[1]?.user).toContain('1. Introduction')
+    expect(llm.calls[1]?.user).not.toContain('Second paragraph starts')
+    expect(second.missingUnitIds).toBeUndefined()
+    expect(second.missingBlockIds).toBeUndefined()
+    expect(second.units?.every((unit) => (unit.zh ?? '').trim() !== '')).toBe(true)
+    expect(second.blocks).toHaveLength(1)
+  })
+
+  it('uses the character budget from the first batch instead of a fixed two units', async () => {
+    const page = linedPage(6)
+    const llm = fakeLlm()
+    const first = await translatePaperPage(vaultRoot, context, page, {
+      llm,
+      priorityIds: ['p6-b0-u2'],
+      blockBudget: 3,
+      maxSourceChars: 80,
+    })
+    // u2 is longer than 80 chars on its own: it still runs alone (progress),
+    // and the two short remaining units wait for the next batch.
+    expect(llm.calls).toHaveLength(1)
+    expect(llm.calls[0]?.user).not.toContain('First paragraph line one')
+    expect(first.missingUnitIds).toEqual(['p6-b0-u0', 'p6-b0-u1'])
   })
 })

@@ -513,6 +513,27 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           ) {
             throw appError('ERR_VALIDATION', 'blockBudget 参数必须是正整数')
           }
+          const priorityIds = params.priorityIds
+          if (
+            priorityIds !== undefined &&
+            (!Array.isArray(priorityIds) ||
+              priorityIds.length > 200 ||
+              priorityIds.some(
+                (entry) => typeof entry !== 'string' || entry.length === 0 || entry.length > 160,
+              ))
+          ) {
+            throw appError('ERR_VALIDATION', 'priorityIds 参数必须是不超过 200 个非空字符串的数组')
+          }
+          const maxSourceChars = params.maxSourceChars
+          if (
+            maxSourceChars !== undefined &&
+            (typeof maxSourceChars !== 'number' ||
+              !Number.isFinite(maxSourceChars) ||
+              maxSourceChars < 40 ||
+              maxSourceChars > 20000)
+          ) {
+            throw appError('ERR_VALIDATION', 'maxSourceChars 参数必须在 40 到 20000 之间')
+          }
           return {
             ok: true,
             value: await requireLibrary(deps).translatePage(id, page, {
@@ -520,6 +541,8 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               ...(params.includeReferences === true ? { includeReferences: true } : {}),
               ...(params.cacheOnly === true ? { cacheOnly: true } : {}),
               ...(blockBudget === undefined ? {} : { blockBudget }),
+              ...(priorityIds === undefined ? {} : { priorityIds: priorityIds as string[] }),
+              ...(maxSourceChars === undefined ? {} : { maxSourceChars }),
             }),
           }
         }
