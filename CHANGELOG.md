@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Changed（2026-12-21 晚 · 图文阅读、首段提速与原版对照局部旁注，docs/25 A–D，`6b0fc36` / `d078f29` / `fa92184`）
+
+- **图文阅读（默认版式）**：新增纯函数 `client/translation-reflow.ts` 把「解析页 + 阅读单元 + PDF.js 绘图边界」排成有阅读顺序的内容清单：可换行的中文标题/小标题/正文/图注，图与表以页分数区域从**已绘制的原页 canvas** 直接裁切（含子图、曲线、图例、表格线）；第 1 页作者/机构/链接区、残留公式簇（含旧缓存当正文译出的 p4-b18）也以原图保留。图注默认紧跟图下、表题在表上；页眉规则线裁出区域；旧 v2 缓存图注续行回并、跨栏连字符段落/开放句尾同栏段合并、编号小节/列表不合并；被公式区隔开的段落不合并。`client/translation-reflow-view.tsx` 提供无内层滚动的自然增高中文栏、点击原图放大层（Esc/点背景关闭）、单段待译占位与「补译本段」、沿用旧译标记；`client/translation-roles.ts` 让标题/小标题/图注/列表角色无需测量文字层即可判定。
+- **视图与版式分离**：工具栏改为「原文｜左右对照｜中文单页」+「版式：图文阅读｜原版对照」+「字号」+「更多 ▾」；顶部入口改名「翻译为中文/退出翻译」。视图、版式、字号持久化到 localStorage。图文阅读跳过严格原位校验：左右对照行高取左侧原页与右侧中文自然高较大值，中文单页随内容增高；工具栏只保留一个紧凑状态（`正在翻译 · 还剩 N 段` / `N 段待重试` / `已完成` / `原页 · 参考文献` / `部分原位 · N 条旁注`），包含参考文献、整页重译、完整译文与排版详情收进「更多」；图文阅读不显示重复的每页失败页脚。中文段落/图注双击按源块坐标滚动左页并可「返回阅读位置」。
+- **首段提速（C）**：`translate.page` 新增 `priorityIds`（≤200 个≤160 字符，主机核对归属、忽略未知/已译 id）与 `maxSourceChars`（40–20000 软上限，整单元取批，首单元超预算也单跑）。完全未命中时 `cacheOnly` 返回 `planSegmentedChecklist` 只读 v3 分段清单（0 模型、0 写入），客户端立刻渲染待译占位；`client/translation-priority.ts` 把当前视口内正文/摘要段排第一，短标题/小标题进同一 680 字符首批预算，其后同屏余段、页面余段、其余待译；无可见正文回退第一个 ≥30 字符正文段。「补译本段」只发 `[unitId]`、`blockBudget:1`、只跑一批。RPC 对非法 `priorityIds`/`maxSourceChars` 报 `ERR_VALIDATION`。
+- **原版对照局部冲突（D 部分）**：`analyzeTranslationPage({ partialInPlace:true })` 新增 `mode:'partial'`：通过严格原位检查的块继续原位显示，冲突块保留原像素并在源块位置画编号标记，翻译作为旁注卡片**默认展开**（可选中/高亮，编号可回定位标记）；宽窗放页边（224px），窄窗放页下并撑高行高；`TranslationAsideNotes` 实现该列表。全部失败或旧缓存合并段横跨"原位成功 + 失败"源块时回退整页连续，防重复/丢段。
+- **验证与边界**：`npm run check` 通过 **73 文件 / 760 项通过**（+2 manual 文件跳过/+3 跳过；基线 71/737，本轮 +23 条：新 `translation-reflow` 12、`translation-priority` 4、`translation-state` +2、`paper-translate` +5）；`npm run build` 通过：`lib/index.js 356.4 KB`、`lib/client.js 989.2 KB`、`lib/client.pdf.js 2828.1 KB`。真实 PDF.js/TextLayer/系统字体 + 真实原页 canvas + ReactDOM 18.3.1 无界面 Chrome 回放 Fast-RUA 旧 v2（659px/DPR2，零模型零缓存写入）：p1 图文条目为 标题→作者区→图1(1077×527 像素非空)+中文图注→摘要标题→单段完整摘要；p3/p5/p6/p9 保持原位，p4 图3+续行图注回并+公式原图，p8 两表原图；partial 判定 p1 31 位/1 旁注、p4 7 位/2 旁注、p8 5 位/1 旁注（p4 挂载：2 条旁注+2 个标记+9 处可选文本，旁注高 208px）。**未做**：真实 DSH 桌面重载/点击走查、真实模型冷启动计时（P95/缩短 ≥30% 未测）、缩放后重裁/高亮重开端到端、宽窗页边布局截图。详见 [验收记录](docs/verification/2026-12-21-translation-reflow-and-first-paragraph.md)。
+
 ### Fixed（2026-12-21 下午 · 旧 v2 缓存视图过滤 + 解析行优先定位，docs/24 后续 1+2）
 
 - **旧缓存只读兼容视图**：`host/translate/paper.ts` 新增 `legacyCachedPageView(page,cached,includeReferences)`，读取完整 v2 缓存时按当前 `filterPageBlocks` 过滤并重算参考页，但不改写缓存文件/不调模型。返回的 `TranslatedPage.retainedBlockIds`（新增可选字段，仅视图）记录保留原文的图表/公式/元数据块；`missingBlockIds` 同步过滤；缓存早返回、非强制完整旧块返回及 v3 刷新期间的旧块 staleDisplay 都接该视图。`translation-state.ts` 在 `status` 追加“ · 保留原文 N 块”并输出 `retainedOriginalCount`。
