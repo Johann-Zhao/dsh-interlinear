@@ -152,12 +152,20 @@ describe('damaged notes are skipped by read-only vault scans', () => {
 
   it('read-only summary probing tolerates broken YAML; writing it throws ERR_NOTE_CORRUPT and preserves bytes', () => {
     const before = readFileSync(brokenFile)
-    expect(readStoredSummary(vault, BROKEN_ID)).toEqual({ markdown: '', state: 'none' })
+    expect(readStoredSummary(vault, BROKEN_ID)).toMatchObject({
+      markdown: '',
+      state: 'none',
+      hasContent: false,
+    })
 
     const error = thrownBy(() => writeStoredSummary(vault, BROKEN_ID, '不应写入的摘要', 'ai'))
     expect(isAppError(error)).toBe(true)
     expect(error).toMatchObject({ code: 'ERR_NOTE_CORRUPT' })
     expect(readFileSync(brokenFile).equals(before)).toBe(true)
-    expect(readStoredSummary(vault, BROKEN_ID)).toEqual({ markdown: '', state: 'none' })
+    expect(readStoredSummary(vault, BROKEN_ID)).toMatchObject({
+      markdown: '',
+      state: 'none',
+      hasContent: false,
+    })
   })
 })

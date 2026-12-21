@@ -14,7 +14,7 @@ import {
   removeHighlightFromContent,
   renderHighlights,
 } from '../../src/host/vault/highlight'
-import { renderNote, updateNoteFile } from '../../src/host/vault/note'
+import { renderNote, updateNoteFile, updateNoteRawFile } from '../../src/host/vault/note'
 
 let root: string
 let vault: string
@@ -29,25 +29,30 @@ afterEach(async () => {
 })
 
 const seed = { id: '2024-x', title: 'X paper', authors: ['Ada'], year: 2024, tags: ['PHM'] }
+const FRESH_ID = /^hl-[0-9a-f]{12,}$/
 
 describe('highlight markdown', () => {
   it('round-trips entries through the ## 高亮 section', () => {
     const content = renderNote(seed)
     const added = addHighlightToContent(content, { quote: 'fault diagnosis', page: 3 })
-    expect(added.entry.id).toBe('hl-01')
+    expect(added.entry.id).toMatch(FRESH_ID)
+    expect(added.entry.id).not.toBe('hl-01')
     const parsed = parseHighlights(added.content)
     expect(parsed).toHaveLength(1)
-    expect(parsed[0]).toMatchObject({ id: 'hl-01', quote: 'fault diagnosis', page: 3 })
-    expect(highlightSection(added.content)).toContain('^hl-01')
+    expect(parsed[0]).toMatchObject({ id: added.entry.id, quote: 'fault diagnosis', page: 3 })
+    expect(highlightSection(added.content)).toContain(`^${added.entry.id}`)
 
     const withNote = addHighlightToContent(added.content, {
       quote: 'transfer learning',
       page: 4,
       note: '和我的课题相关',
     })
+    expect(withNote.entry.id).toMatch(FRESH_ID)
+    expect(withNote.entry.id).not.toBe(added.entry.id)
     const parsed2 = parseHighlights(withNote.content)
     expect(parsed2).toHaveLength(2)
-    expect(parsed2[1]).toMatchObject({ id: 'hl-02', note: '和我的课题相关' })
+    expect(parsed2[0]).toMatchObject({ id: added.entry.id })
+    expect(parsed2[1]).toMatchObject({ id: withNote.entry.id, note: '和我的课题相关' })
   })
 
   it('round-trips the Chinese selection used for bilingual sync', () => {
@@ -119,12 +124,16 @@ describe('highlight markdown', () => {
   })
 
   it('removes an entry by block id', () => {
-    const content = addHighlightToContent(renderNote(seed), { quote: 'a', page: 1 }).content
+    const original = renderNote(seed)
+    const added = addHighlightToContent(original, { quote: 'a', page: 1 })
+    const content = added.content
     const missing = removeHighlightFromContent(renderNote(seed), 'hl-01')
     expect(missing.removed).toBe(false)
-    const removed = removeHighlightFromContent(content, 'hl-01')
+    const removed = removeHighlightFromContent(content, added.entry.id)
     expect(removed.removed).toBe(true)
     expect(parseHighlights(removed.content)).toHaveLength(0)
+    // Removing the only new entry restores the untouched original bytes.
+    expect(removed.content).toBe(original)
   })
 
   it('renders nothing for an empty list and keeps user sections intact', () => {
@@ -144,23 +153,30 @@ describe('highlight file operations', () => {
     const list = addHighlight(vault, seed.id, { quote: 'first highlight', page: 2 })
     expect(list).toHaveLength(1)
     expect(listHighlights(vault, seed.id)).toHaveLength(1)
+    const firstId = list[0]?.id ?? ''
+    expect(firstId).toMatch(FRESH_ID)
 
     const file = path.join(dir, `${seed.id}.md`)
-    expect(await readFile(file, 'utf8')).toContain('> first highlight（p.2） ^hl-01')
+    expect(await readFile(file, 'utf8')).toContain(`> first highlight（p.2） ^${firstId}`)
 
     // user writes in Obsidian, then we add another highlight: user text survives
     await writeFile(file, `${await readFile(file, 'utf8')}\n我自己的补充\n`, 'utf8')
-    addHighlight(vault, seed.id, { quote: 'second', page: 5 })
+    const both = addHighlight(vault, seed.id, { quote: 'second', page: 5 })
+    expect(both).toHaveLength(2)
+    const secondId = both[1]?.id ?? ''
+    expect(secondId).toMatch(FRESH_ID)
+    expect(secondId).not.toBe(firstId)
     const after = await readFile(file, 'utf8')
     expect(after).toContain('我自己的补充')
-    expect(after).toContain('^hl-02')
+    expect(after).toContain(`^${secondId}`)
 
-    const remaining = removeHighlight(vault, seed.id, 'hl-01')
-    expect(remaining.map((entry) => entry.id)).toEqual(['hl-02'])
-    expect(await readFile(file, 'utf8')).not.toContain('^hl-01')
+    const remaining = removeHighlight(vault, seed.id, firstId)
+    expect(remaining.map((entry) => entry.id)).toEqual([secondId])
+    expect(await readFile(file, 'utf8')).not.toContain(`^${firstId}`)
+    expect(await readFile(file, 'utf8')).toContain('我自己的补充')
   })
 
-  it('computes ids from the latest on-disk highlights and preserves manual entries', async () => {
+  it('preserves manual entries and old numeric ids without deriving new ids from them', async () => {
     const dir = path.join(vaultPaths(vault).papersDir, seed.id)
     await mkdir(dir, { recursive: true })
     const file = path.join(dir, `${seed.id}.md`)
@@ -171,15 +187,16 @@ describe('highlight file operations', () => {
       highlights: renderHighlights([{ id: 'hl-01', quote: 'user manual entry', page: 1 }]),
     })
     const afterAdd = addHighlight(vault, seed.id, { quote: 'plugin entry', page: 2 })
-    expect(afterAdd.map((entry) => [entry.id, entry.quote])).toEqual([
-      ['hl-01', 'user manual entry'],
-      ['hl-02', 'plugin entry'],
-    ])
+    expect(afterAdd.map((entry) => entry.quote)).toEqual(['user manual entry', 'plugin entry'])
+    expect(afterAdd[0]?.id).toBe('hl-01')
+    const pluginId = afterAdd[1]?.id ?? ''
+    expect(pluginId).toMatch(FRESH_ID)
+    expect(pluginId).not.toBe('hl-02')
 
     const afterRemove = removeHighlight(vault, seed.id, 'hl-01')
     expect(afterRemove.map((entry) => entry.quote)).toEqual(['plugin entry'])
     const content = await readFile(file, 'utf8')
-    expect(content).toContain('^hl-02')
+    expect(content).toContain(`^${pluginId}`)
     expect(content).not.toContain('user manual entry')
   })
 
@@ -189,29 +206,32 @@ describe('highlight file operations', () => {
     const file = path.join(dir, `${seed.id}.md`)
     await writeFile(file, renderNote(seed), 'utf8')
     let calls = 0
-    const final = updateNoteFile(file, (current) => {
+    const final = updateNoteRawFile(file, (current) => {
       calls += 1
+      // Compute our insertion from the snapshot this attempt read.
+      const merged = addHighlightToContent(current, { quote: 'my highlight', page: 2 })
       if (calls === 1) {
         // Another writer adds a highlight while we are still working on the old snapshot.
         const other = addHighlightToContent(current, { quote: 'other writer', page: 1 })
         writeFileSync(file, other.content, 'utf8')
       }
-      // A stale-list implementation would assign hl-01 again and drop the other entry.
-      const merged = addHighlightToContent(current, { quote: 'my highlight', page: 2 })
-      return { highlights: highlightSection(merged.content) }
+      // The first result is stale and must not overwrite the other writer.
+      return merged.content
     })
     expect(calls).toBe(2)
-    expect(parseHighlights(final).map((entry) => [entry.id, entry.quote])).toEqual([
-      ['hl-01', 'other writer'],
-      ['hl-02', 'my highlight'],
-    ])
+    const entries = parseHighlights(final)
+    expect(entries.map((entry) => entry.quote)).toEqual(['other writer', 'my highlight'])
+    const [otherId, myId] = entries.map((entry) => entry.id)
+    expect(otherId).toMatch(FRESH_ID)
+    expect(myId).toMatch(FRESH_ID)
+    expect(myId).not.toBe(otherId)
     expect(await readFile(file, 'utf8')).toBe(final)
 
     // Removing one entry keeps the concurrently added one intact.
-    const remaining = removeHighlight(vault, seed.id, 'hl-02')
+    const remaining = removeHighlight(vault, seed.id, myId ?? '')
     expect(remaining.map((entry) => entry.quote)).toEqual(['other writer'])
     expect(parseHighlights(await readFile(file, 'utf8')).map((entry) => entry.id)).toEqual([
-      'hl-01',
+      otherId,
     ])
   })
 
@@ -254,13 +274,17 @@ describe('highlight file operations', () => {
     await mkdir(dir, { recursive: true })
     const file = path.join(dir, `${id}.md`)
     await writeFile(file, renderNote({ ...seed, id }), 'utf8')
-    addHighlight(vault, id, { quote: 'keep me', page: 1 })
-    addHighlight(vault, id, { quote: 'remove me', page: 2 })
+    const first = addHighlight(vault, id, { quote: 'keep me', page: 1 })
+    const both = addHighlight(vault, id, { quote: 'remove me', page: 2 })
+    const firstId = first[0]?.id ?? ''
+    expect(both).toHaveLength(2)
+    expect(both[0]?.id).toBe(firstId)
+    expect(firstId).toMatch(FRESH_ID)
     const beforeRemove = await readFile(file)
     const backupDir = path.join(vaultPaths(vault).cacheDir, 'backups', 'notes', id)
     const backupsBefore = readdirSync(backupDir).length
 
-    const remaining = removeHighlight(vault, id, 'hl-01')
+    const remaining = removeHighlight(vault, id, firstId)
     expect(remaining.map((entry) => entry.quote)).toEqual(['remove me'])
     const backupsAfter = readdirSync(backupDir)
     expect(backupsAfter).toHaveLength(backupsBefore + 1)
@@ -268,6 +292,6 @@ describe('highlight file operations', () => {
       (a, b) => Number.parseInt(b, 10) - Number.parseInt(a, 10),
     )[0]
     expect((await readFile(path.join(backupDir, latest ?? ''))).equals(beforeRemove)).toBe(true)
-    expect(await readFile(file, 'utf8')).not.toContain('^hl-01')
+    expect(await readFile(file, 'utf8')).not.toContain(`^${firstId}`)
   })
 })

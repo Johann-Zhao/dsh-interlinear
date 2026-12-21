@@ -128,7 +128,10 @@ export async function warmPaperTranslations(options: WarmPaperTranslationsOption
   await wait(Math.max(0, options.initialDelayMs ?? 0), signal)
   if (signal.aborted) return
   try {
-    const summary = await rpc<PaperTranslationSummary>('translate.get', { id })
+    const summary = await rpc<PaperTranslationSummary>('translate.get', {
+      id,
+      includeReferences: options.includeReferences === true,
+    })
     if (signal.aborted) return
     if (summary === undefined) throw new Error('Host 未返回译文缓存状态')
     for (const page of summary.cachedPages) {
@@ -152,19 +155,22 @@ export async function warmPaperTranslations(options: WarmPaperTranslationsOption
         if (signal.aborted) return
         if (result === undefined) throw new Error(`Host 无响应（第 ${pageNumber} 页）`)
         const missing = result.missingBlockIds?.length ?? 0
-        if (missing === 0) {
+        // Structured pages may finish no whole parent block in the first small
+        // batch yet still have translated units; progress is measured in units.
+        const remaining = result.missingUnitIds?.length ?? missing
+        const progressed =
+          result.blocks.length > 0 ||
+          (result.units?.some((unit) => (unit.zh ?? '').trim() !== '') ?? false)
+        if (remaining === 0) {
           completed.add(pageNumber)
           break
         }
         // Stop on a failed batch instead of hammering the model with the same
         // blocks. Completed batches are already durable and resume next time.
-        if (
-          result.blocks.length === 0 ||
-          (previousMissing !== undefined && missing >= previousMissing)
-        ) {
+        if (!progressed || (previousMissing !== undefined && remaining >= previousMissing)) {
           throw new Error(`第 ${pageNumber} 页还有 ${missing} 段待译，请稍后重试`)
         }
-        previousMissing = missing
+        previousMissing = remaining
       }
       emit('translating')
     }

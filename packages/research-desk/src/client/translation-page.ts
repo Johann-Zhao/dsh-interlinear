@@ -1,13 +1,24 @@
 import * as React from 'react'
 import type { ParsedPage, TextBlock } from '../shared/documents.js'
-import type { TranslatedBlock, TranslatedPage } from '../shared/translate.js'
+import type { TranslatedPage } from '../shared/translate.js'
+import {
+  analyzePageStructure,
+  isHeadingBlock,
+  isRunningHeaderOrFooter,
+  type PageStructure,
+  type TranslationUnitRole,
+} from '../shared/translation-structure.js'
 import type { HighlightEntry } from '../shared/vault.js'
 import { sourceBlockGeometry } from './translation-fallback.js'
 import {
+  inkEraseRect,
   type LocalBoxes,
   layoutTranslationText,
   TRANSLATION_LINE_HEIGHT,
+  type TranslationFailureReason,
   type TranslationGeometry,
+  type TranslationLocatePath,
+  type TranslationLocateResult,
 } from './translation-layout.js'
 import { highlightedRanges } from './translation-selection.js'
 
@@ -42,34 +53,69 @@ const abstractPattern = /^\s*abstract\b/i
 const sectionPattern =
   /^\s*(?:\d+(?:\.\d+)*[.)]?\s+\p{L}|(?:introduction|references|acknowledg[e]?ments?|keywords|index terms)\s*[:.]?\s*$)/iu
 
-interface SourceTranslation {
-  block: TranslatedBlock
-  source: TextBlock
-  sourceText: string
-  title: boolean
+/** Smallest body font accepted by in-place trial layout, relative to the source font. */
+export const MIN_BODY_FONT_RATIO = 0.8
+
+export type TranslationBlockRole = TranslationUnitRole | 'header' | 'unknown'
+
+export interface TranslationBlockReport {
+  /** Stable source block (or unit) id. */
+  id: string
+  role: TranslationBlockRole
+  hasTranslation: boolean
+  /** Final placement of this block before the page-level decision. */
+  outcome: 'placed' | 'failed' | 'retained' | 'missing'
+  /** Id of the box that finally displays this block. */
+  boxId?: string
+  path?: TranslationLocatePath
+  reason?: TranslationFailureReason
+  reasons?: {
+    primary?: TranslationFailureReason
+    structured?: TranslationFailureReason
+    fallback?: TranslationFailureReason
+  }
+  segments?: number
 }
 
-function continues(previous: SourceTranslation, next: SourceTranslation, centered: boolean) {
-  const before = previous.source.rect
-  const after = next.source.rect
-  const gap = before.y - after.y - after.height
-  const lineHeight = Math.min(before.height, after.height)
-  const sharedWidth =
-    Math.min(before.x + before.width, after.x + after.width) - Math.max(before.x, after.x)
-  const aligned = centered
-    ? Math.abs(before.x + before.width / 2 - after.x - after.width / 2) < lineHeight * 1.5
-    : Math.abs(before.x - after.x) < lineHeight * 1.5
-  return (
-    lineHeight > 0 &&
-    gap >= -lineHeight * 0.4 &&
-    gap <= lineHeight * 0.9 &&
-    aligned &&
-    sharedWidth >= Math.min(before.width, after.width) * 0.55
-  )
+export interface TranslationLayoutReport {
+  page: number
+  blocks: TranslationBlockReport[]
+  counts: { expected: number; placed: number; failed: number; retained: number; missing: number }
+}
+
+export interface TranslationLayoutResult {
+  boxes: PositionedTranslation[]
+  report: TranslationLayoutReport
+}
+
+export interface TranslationLocateHint {
+  blockIds: readonly string[]
+  primaryId: string
+}
+
+export type DetailedTranslationLocator = (
+  text: string,
+  hint: TranslationLocateHint,
+) => TranslationLocateResult
+
+export interface PositionTranslationsOptions {
+  overlay: HTMLElement
+  page: ParsedPage
+  translated: TranslatedPage
+  locate: DetailedTranslationLocator
+  abstractTop?: number
+  previous?: readonly PositionedTranslation[]
+  /** Legacy callers may still provide an external geometry validator/fallback. */
+  legacy?: {
+    locate: (text: string) => TranslationGeometry | undefined
+    validateGeometry?: (geometry: TranslationGeometry) => boolean
+  }
 }
 
 export interface PositionedTranslation extends TranslationGeometry {
   id: string
+  /** P1: parent parsed block id, used to keep old highlight anchors linked. */
+  parentId?: string
   sourceIds: string[]
   lines: string[]
   source: string
@@ -146,20 +192,181 @@ function breakTitle(text: string): string {
   return `${text.slice(0, best.index).trimEnd()}\n${text.slice(best.index).trimStart()}`
 }
 
-export function positionTranslations(
-  overlay: HTMLElement,
-  page: ParsedPage,
-  translated: TranslatedPage,
-  locate: (text: string) => TranslationGeometry | undefined,
-  abstractTop: number | undefined,
-  validateGeometry?: (geometry: TranslationGeometry) => boolean,
-  previous: readonly PositionedTranslation[] = [],
-): PositionedTranslation[] {
+interface SourceTranslation {
+  block: { id: string; zh: string; sourceText?: string }
+  source: TextBlock
+  sourceText: string
+  title: boolean
+  role: TranslationBlockRole
+  /** True when this item is a P1 structured unit rather than a whole legacy block. */
+  unitBacked?: boolean
+  parentId?: string
+}
+
+function continues(previous: SourceTranslation, next: SourceTranslation, centered: boolean) {
+  const before = previous.source.rect
+  const after = next.source.rect
+  const gap = before.y - after.y - after.height
+  const lineHeight = Math.min(before.height, after.height)
+  const sharedWidth =
+    Math.min(before.x + before.width, after.x + after.width) - Math.max(before.x, after.x)
+  const aligned = centered
+    ? Math.abs(before.x + before.width / 2 - after.x - after.width / 2) < lineHeight * 1.5
+    : Math.abs(before.x - after.x) < lineHeight * 1.5
+  return (
+    lineHeight > 0 &&
+    gap >= -lineHeight * 0.4 &&
+    gap <= lineHeight * 0.9 &&
+    aligned &&
+    sharedWidth >= Math.min(before.width, after.width) * 0.55
+  )
+}
+
+function intersects(a: LocalBoxes, b: LocalBoxes): boolean {
+  return (
+    a.left < b.left + b.width &&
+    b.left < a.left + a.width &&
+    a.top < b.top + b.height &&
+    b.top < a.top + a.height
+  )
+}
+
+interface RoleContext {
+  page: ParsedPage
+  overlayWidth: number
+  overlayHeight: number
+  structure: PageStructure
+  titleFontFloor: number
+  firstBodyTop: number
+  titleLimit: number
+  captionTop: number
+  abstractTop: number | undefined
+  lineSize: Map<number, number>
+}
+
+function sourceTop(block: TextBlock, page: ParsedPage, overlayHeight: number): number {
+  return (1 - (block.rect.y + block.rect.height) / page.height) * overlayHeight
+}
+
+/** Source role used for layout, reporting and continuous-reading typography. */
+export function classifySourceRole(
+  source: TextBlock,
+  sourceText: string,
+  role: RoleContext,
+): TranslationBlockRole {
+  const { page, structure, overlayHeight } = role
+  if (isRunningHeaderOrFooter(page, source, structure)) return 'header'
+  const top = sourceTop(source, page, overlayHeight)
+  const title =
+    page.page === 1 &&
+    source.headingLevel !== undefined &&
+    top < Math.min(role.firstBodyTop, overlayHeight * 0.3) &&
+    (role.lineSize.get(source.start) ?? 0) >= role.titleFontFloor &&
+    !/@|\b(?:university|institute|department|laboratory)\b/i.test(source.text)
+  if (title) return 'title'
+  if (captionPattern.test(sourceText)) return 'caption'
+  if (isHeadingBlock(page, source, structure)) return 'heading'
+  if (
+    source.headingLevel !== undefined &&
+    sourceText.length <= 160 &&
+    source.text.trim() === sourceText.trim()
+  ) {
+    // The Host parser's heading guess uses an unweighted median font size; on
+    // figure-heavy pages every abstract line can be tagged headingLevel 2.
+    // Trust level 1, or level 2 only when the line is visibly larger than the
+    // structural body size (e.g. "Attention Visualizations").
+    const startSize = role.lineSize.get(source.start) ?? 0
+    if (source.headingLevel === 1 || startSize >= structure.bodySize * 1.15) return 'heading'
+  }
+  if (
+    /^\s*[•·▪◦●‣–—-]\s+/u.test(sourceText) ||
+    /^\s*(?:\(?\d{1,2}\)|[a-z]\)|[A-Z]\))\s+/u.test(sourceText)
+  ) {
+    return 'list'
+  }
+  if (/^\s*\d{1,2}[.)]\s+\p{Lu}/u.test(sourceText)) {
+    // "1. Carefully read..." is a list item when indented from the column's
+    // left edge; "2. Related Works" sits at the column edge and is a heading.
+    const lineIndex = page.lines.findIndex((line) => line.start === source.start)
+    const layout = lineIndex >= 0 ? structure.lines[lineIndex] : undefined
+    if (layout !== undefined && source.rect.x - layout.columnLeft > structure.bodySize * 0.6) {
+      return 'list'
+    }
+  }
+  return 'body'
+}
+
+function emptyReport(page: ParsedPage, translated: TranslatedPage): TranslationLayoutReport {
+  const blocks: TranslationBlockReport[] = []
+  if (translated.units !== undefined) {
+    for (const unit of translated.units) {
+      const hasTranslation = (unit.zh ?? '').trim() !== ''
+      blocks.push({
+        id: unit.id,
+        role: unit.role as TranslationBlockRole,
+        hasTranslation,
+        outcome: hasTranslation ? 'failed' : 'missing',
+        ...(hasTranslation ? { reason: 'text-layer-not-ready' as const } : {}),
+      })
+    }
+  } else {
+    const translatedById = new Map(translated.blocks.map((block) => [block.id, block]))
+    const missing = new Set(translated.missingBlockIds ?? [])
+    for (const source of page.blocks) {
+      const block = translatedById.get(source.id)
+      if (block === undefined && !missing.has(source.id)) continue
+      const hasTranslation = block !== undefined && block.zh.trim() !== ''
+      blocks.push({
+        id: source.id,
+        role: captionPattern.test(block?.sourceText ?? source.text) ? 'caption' : 'body',
+        hasTranslation,
+        outcome: hasTranslation ? 'failed' : 'missing',
+        ...(hasTranslation ? { reason: 'text-layer-not-ready' as const } : {}),
+      })
+    }
+  }
+  return {
+    page: page.page,
+    blocks,
+    counts: {
+      expected: blocks.length,
+      placed: 0,
+      failed: blocks.filter((block) => block.outcome === 'failed').length,
+      retained: 0,
+      missing: blocks.filter((block) => block.outcome === 'missing').length,
+    },
+  }
+}
+
+function failureReasons(result: TranslationLocateResult): TranslationBlockReport['reasons'] {
+  return {
+    ...(result.primary === undefined ? {} : { primary: result.primary }),
+    ...(result.structured === undefined ? {} : { structured: result.structured }),
+    ...(result.fallback === undefined ? {} : { fallback: result.fallback }),
+  }
+}
+
+/**
+ * Place translated blocks in place and return a per-block layout report.
+ *
+ * `positionTranslations` (the historical array-returning entry) delegates
+ * here; the reader uses this report to decide between in-place ink and a
+ * continuous Chinese page.
+ */
+export function positionTranslationsWithReport(
+  options: PositionTranslationsOptions,
+): TranslationLayoutResult {
+  const { overlay, page, translated, locate, abstractTop, previous = [], legacy } = options
   const pageHeight = overlay.clientHeight
+  const overlayWidth = overlay.clientWidth
   const context = overlay.ownerDocument.createElement('canvas').getContext('2d')
-  if (pageHeight === 0 || context === null) return []
+  if (pageHeight === 0 || context === null) {
+    return { boxes: [], report: emptyReport(page, translated) }
+  }
+  const structure = analyzePageStructure(page)
   const translatedById = new Map(translated.blocks.map((block) => [block.id, block]))
-  const sourceFontSizes = new Map(page.lines.map((line) => [line.start, line.fontSize]))
+  const missingSet = new Set(translated.missingBlockIds ?? [])
+  const lineSize = new Map(page.lines.map((line) => [line.start, line.fontSize]))
   const titleFontFloor =
     Math.max(
       0,
@@ -167,50 +374,179 @@ export function positionTranslations(
         .filter((line) => line.rect.y > page.height * 0.65 && !/^\s*arxiv:/i.test(line.text))
         .map((line) => line.fontSize),
     ) * 0.85
-  const sourceTop = (block: TextBlock) =>
-    (1 - (block.rect.y + block.rect.height) / page.height) * pageHeight
   const captionTop =
     page.page === 1
-      ? Math.min(...page.blocks.filter((source) => captionPattern.test(source.text)).map(sourceTop))
-      : Infinity
-  const firstBodyTop = Math.min(abstractTop ?? Infinity, captionTop)
+      ? Math.min(
+          ...page.blocks
+            .filter((source) => captionPattern.test(source.text))
+            .map((source) => sourceTop(source, page, pageHeight)),
+        )
+      : Number.POSITIVE_INFINITY
+  const firstBodyTop = Math.min(abstractTop ?? Number.POSITIVE_INFINITY, captionTop)
+  const roleContext: RoleContext = {
+    page,
+    overlayWidth,
+    overlayHeight: pageHeight,
+    structure,
+    titleFontFloor,
+    firstBodyTop,
+    titleLimit: Math.min(firstBodyTop, pageHeight * 0.3),
+    captionTop,
+    abstractTop,
+    lineSize,
+  }
+
+  const reports = new Map<string, TranslationBlockReport>()
+  const order: string[] = []
   const groups: SourceTranslation[][] = []
-  let chain: SourceTranslation[] | undefined
-  for (const source of page.blocks) {
-    const block = translatedById.get(source.id)
-    if (block === undefined || block.zh.trim() === '' || /^\s*arxiv:/i.test(source.text)) {
-      chain = undefined
-      continue
+  /** P1: every structured unit is an independent layout box (heading, paragraph, list, caption). */
+  if (translated.units !== undefined) {
+    for (const unit of translated.units) {
+      const role = unit.role as TranslationBlockRole
+      const zh = (unit.zh ?? '').trim()
+      order.push(unit.id)
+      reports.set(unit.id, {
+        id: unit.id,
+        role,
+        hasTranslation: zh !== '',
+        outcome: zh === '' ? 'missing' : 'failed',
+      })
+      if (zh === '') continue
+      const parent = page.blocks.find((block) => block.id === unit.parentId)
+      const slice = page.text.slice(unit.start, unit.end).trim()
+      const sourceText =
+        unit.sourceText ??
+        (slice !== '' ? slice : (parent?.text ?? page.text.slice(unit.start, unit.end)))
+      const source: TextBlock = parent ?? {
+        id: unit.parentId,
+        page: page.page,
+        start: unit.start,
+        end: unit.end,
+        text: sourceText,
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+      }
+      groups.push([
+        {
+          block: {
+            id: unit.id,
+            zh: unit.zh ?? '',
+            ...(unit.sourceText === undefined ? {} : { sourceText: unit.sourceText }),
+          },
+          source,
+          sourceText,
+          title: role === 'title',
+          role,
+          unitBacked: true,
+          parentId: unit.parentId,
+        },
+      ])
     }
-    const title =
-      page.page === 1 &&
-      source.headingLevel !== undefined &&
-      sourceTop(source) < Math.min(firstBodyTop, pageHeight * 0.3) &&
-      (sourceFontSizes.get(source.start) ?? 0) >= titleFontFloor &&
-      !/@|\b(?:university|institute|department|laboratory)\b/i.test(source.text)
-    const item = { block, source, title, sourceText: block.sourceText ?? source.text }
-    const first = chain?.[0]
-    const last = chain?.at(-1)
-    const continuation =
-      first !== undefined &&
-      last !== undefined &&
-      (first.title
-        ? title
-        : (captionPattern.test(first.sourceText) || abstractPattern.test(first.sourceText)) &&
-          !title &&
-          !captionPattern.test(item.sourceText) &&
-          !abstractPattern.test(item.sourceText) &&
-          !sectionPattern.test(item.sourceText)) &&
-      continues(last, item, first.title)
-    if (continuation && chain !== undefined) {
-      chain.push(item)
-    } else {
-      chain = [item]
-      groups.push(chain)
+    for (const id of translated.missingUnitIds ?? []) {
+      if (reports.has(id)) continue
+      order.push(id)
+      reports.set(id, { id, role: 'unknown', hasTranslation: false, outcome: 'missing' })
+    }
+  } else {
+    for (const source of page.blocks) {
+      const block = translatedById.get(source.id)
+      const isMissing = missingSet.has(source.id)
+      if (block === undefined && !isMissing) continue
+      order.push(source.id)
+      const sourceText = block?.sourceText ?? source.text
+      const role = classifySourceRole(source, sourceText, roleContext)
+      const hasTranslation = block !== undefined && block.zh.trim() !== ''
+      if (role === 'header') {
+        reports.set(source.id, {
+          id: source.id,
+          role,
+          hasTranslation,
+          outcome: 'retained',
+        })
+      } else if (hasTranslation) {
+        reports.set(source.id, { id: source.id, role, hasTranslation: true, outcome: 'failed' })
+      } else {
+        reports.set(source.id, { id: source.id, role, hasTranslation: false, outcome: 'missing' })
+      }
+    }
+    for (const block of translated.blocks) {
+      if (reports.has(block.id)) continue
+      order.push(block.id)
+      reports.set(block.id, {
+        id: block.id,
+        role: 'unknown',
+        hasTranslation: block.zh.trim() !== '',
+        outcome: block.zh.trim() === '' ? 'missing' : 'failed',
+        reason: 'text-missing',
+      })
+    }
+    for (const id of missingSet) {
+      if (reports.has(id)) continue
+      order.push(id)
+      reports.set(id, { id, role: 'unknown', hasTranslation: false, outcome: 'missing' })
+    }
+    let chain: SourceTranslation[] | undefined
+    for (const source of page.blocks) {
+      const block = translatedById.get(source.id)
+      const entry = reports.get(source.id)
+      if (
+        block === undefined ||
+        block.zh.trim() === '' ||
+        entry === undefined ||
+        entry.role === 'header' ||
+        /^\s*arxiv:/i.test(source.text)
+      ) {
+        chain = undefined
+        continue
+      }
+      const item: SourceTranslation = {
+        block,
+        source,
+        sourceText: block.sourceText ?? source.text,
+        title: entry.role === 'title',
+        role: entry.role,
+      }
+      const first = chain?.[0]
+      const last = chain?.at(-1)
+      const continuation =
+        first !== undefined &&
+        last !== undefined &&
+        (first.title
+          ? item.title
+          : (captionPattern.test(first.sourceText) || abstractPattern.test(first.sourceText)) &&
+            !item.title &&
+            !captionPattern.test(item.sourceText) &&
+            !abstractPattern.test(item.sourceText) &&
+            !sectionPattern.test(item.sourceText)) &&
+        continues(last, item, first.title)
+      if (continuation && chain !== undefined) {
+        chain.push(item)
+      } else {
+        chain = [item]
+        groups.push(chain)
+      }
     }
   }
 
   const result: PositionedTranslation[] = []
+  const fail = (
+    items: readonly SourceTranslation[],
+    reason: TranslationFailureReason,
+    reasons?: TranslationBlockReport['reasons'],
+    loc?: TranslationLocateResult,
+  ): void => {
+    for (const item of items) {
+      const entry = reports.get(item.block.id)
+      if (entry === undefined) continue
+      // A retry of a split group may have already placed this block; never
+      // downgrade a placed block because another grouping attempt failed.
+      if (entry.outcome === 'placed') continue
+      entry.outcome = 'failed'
+      entry.reason = reason
+      if (reasons !== undefined && Object.keys(reasons).length > 0) entry.reasons = reasons
+      if (loc?.path === undefined && loc?.segments !== undefined) entry.segments = loc.segments
+    }
+  }
+
   const probe = overlay.ownerDocument.createElement('div')
   const probeText = overlay.ownerDocument.createElement('div')
   Object.assign(probe.style, {
@@ -226,23 +562,48 @@ export function positionTranslations(
     const first = items[0]
     if (first === undefined) return false
     const sourceText = items.map((item) => item.sourceText).join('\n')
-    const caption = captionContinuation || captionPattern.test(first.sourceText)
-    let geometry = locate(sourceText)
+    const blockIds = items.map((item) => item.block.id)
+    const caption =
+      captionContinuation || first.role === 'caption' || captionPattern.test(first.sourceText)
+    const located: TranslationLocateResult = locate(sourceText, {
+      blockIds,
+      primaryId: first.block.id,
+    })
+    let geometry = located.geometry
+    let path: TranslationLocatePath | undefined =
+      located.path ?? (geometry === undefined ? undefined : 'direct')
+    let reasons = failureReasons(located)
+    const segments = located.segments
+    if (geometry === undefined && legacy !== undefined) {
+      const directLegacy = legacy.locate(sourceText)
+      let fallback: TranslationGeometry | undefined
+      if (directLegacy !== undefined) fallback = directLegacy
+      else {
+        const fromLines = sourceBlockGeometry(page, blockIds, overlayWidth, pageHeight)
+        if (
+          fromLines !== undefined &&
+          (legacy.validateGeometry === undefined || legacy.validateGeometry(fromLines))
+        ) {
+          fallback = fromLines
+        }
+      }
+      if (fallback !== undefined) {
+        geometry = fallback
+        path = directLegacy === undefined ? 'region' : 'direct'
+        reasons = {}
+      }
+    }
     if (geometry === undefined) {
-      const fallback = sourceBlockGeometry(
-        page,
-        items.map((item) => item.source.id),
-        overlay.clientWidth,
-        overlay.clientHeight,
-      )
-      if (fallback === undefined) return false
-      if (validateGeometry !== undefined && !validateGeometry(fallback)) return false
-      geometry = fallback
+      fail(items, located.reason ?? 'text-missing', reasons, located)
+      return false
     }
     const bounds = geometry.bounds
     const lineHeight = geometry.lineHeight
     const centerY = bounds.top + bounds.height / 2
-    if (centerY < pageHeight * 0.04 || centerY > pageHeight * 0.94) return false
+    if (centerY < pageHeight * 0.04 || centerY > pageHeight * 0.94) {
+      fail(items, 'off-page', reasons, located)
+      return false
+    }
     if (
       page.page === 1 &&
       !caption &&
@@ -250,14 +611,18 @@ export function positionTranslations(
       bounds.top < (abstractTop ?? captionTop) - 2 &&
       Number.isFinite(firstBodyTop)
     ) {
+      fail(items, 'bounds-outside', reasons, located)
       return false
     }
     const heading =
       first.title ||
       (!caption &&
-        items.length === 1 &&
-        first.source.headingLevel !== undefined &&
-        first.sourceText.length <= 160)
+        (first.role === 'heading' ||
+          (!first.unitBacked &&
+            items.length === 1 &&
+            first.source.headingLevel !== undefined &&
+            first.sourceText.length <= 160 &&
+            first.role !== 'list')))
     const fontWeight = heading ? 700 : 400
     const roleFont = first.title
       ? titleFont
@@ -267,15 +632,25 @@ export function positionTranslations(
           ? captionFont
           : bodyFont
     const wantsIndent =
+      first.role === 'body' &&
       !first.title &&
       !heading &&
       !caption &&
       !abstractPattern.test(first.sourceText) &&
       !/^\s*(?:keywords|index terms)\b/i.test(first.sourceText)
+    const sourceFontSize = geometry.sourceFontSize ?? lineHeight
+    const minSize =
+      first.title || heading || caption
+        ? undefined
+        : Math.max(0, sourceFontSize) * MIN_BODY_FONT_RATIO
     const joined = joinTranslated(
       items.map((item) => item.block.zh),
       first.title,
     )
+    if (result.some((other) => intersects(other.bounds, bounds))) {
+      fail(items, 'box-collision', reasons, located)
+      return false
+    }
     let accepted: { fontSize: number; lines: string[] } | undefined
     // Zooming changes the pixel size of the measured font, not the intended
     // Chinese line breaks. If this exact group was laid out before, reuse its
@@ -293,8 +668,11 @@ export function positionTranslations(
         candidate.sourceIds.length === items.length &&
         candidate.sourceIds.every((id, index) => id === items[index]?.block.id),
     )
-    if (prior !== undefined && !result.some((other) => intersects(other.bounds, bounds))) {
+    if (prior !== undefined) {
       accepted = reuseTranslationLayout(prior, bounds)
+      if (accepted !== undefined && minSize !== undefined && accepted.fontSize < minSize - 0.01) {
+        accepted = undefined
+      }
     }
     if (accepted === undefined) {
       for (const attempt of [
@@ -314,6 +692,7 @@ export function positionTranslations(
             return context.measureText(value).width
           },
           first.title,
+          minSize,
         )
         if (layout === undefined) continue
         probe.style.width = `${bounds.width}px`
@@ -336,7 +715,10 @@ export function positionTranslations(
         break
       }
     }
-    if (accepted === undefined) return false
+    if (accepted === undefined) {
+      fail(items, 'fit-failed', reasons, located)
+      return false
+    }
     result.push({
       ...geometry,
       ...accepted,
@@ -348,27 +730,80 @@ export function positionTranslations(
       caption,
       fontFamily: roleFont,
       translated: joined,
+      ...(first.parentId === undefined ? {} : { parentId: first.parentId }),
     })
+    for (const item of items) {
+      const entry = reports.get(item.block.id)
+      if (entry === undefined || entry.role === 'header') continue
+      entry.outcome = 'placed'
+      entry.hasTranslation = true
+      entry.boxId = first.block.id
+      entry.path = path
+      entry.reason = undefined
+      if (reasons !== undefined && Object.keys(reasons).length > 0) entry.reasons = reasons
+      if (segments !== undefined) entry.segments = segments
+    }
     return true
   }
   try {
     for (const group of groups) {
       if (place(group) || group.length === 1) continue
-      const caption = captionPattern.test(group[0]?.sourceText ?? '')
+      const caption =
+        group[0]?.role === 'caption' || captionPattern.test(group[0]?.sourceText ?? '')
       for (const item of group) place([item], caption)
     }
   } finally {
     probe.remove()
   }
-  return result
+  const blocks = order.flatMap((id) => {
+    const entry = reports.get(id)
+    return entry === undefined ? [] : [entry]
+  })
+  const expectedBlocks = blocks.filter((block) => block.role !== 'header')
+  return {
+    boxes: result,
+    report: {
+      page: page.page,
+      blocks,
+      counts: {
+        expected: expectedBlocks.length,
+        placed: expectedBlocks.filter((block) => block.outcome === 'placed').length,
+        failed: expectedBlocks.filter((block) => block.outcome === 'failed').length,
+        retained: blocks.length - expectedBlocks.length,
+        missing: expectedBlocks.filter((block) => block.outcome === 'missing').length,
+      },
+    },
+  }
 }
-function intersects(a: LocalBoxes, b: LocalBoxes): boolean {
-  return (
-    a.left < b.left + b.width &&
-    b.left < a.left + a.width &&
-    a.top < b.top + b.height &&
-    b.top < a.top + a.height
-  )
+
+/**
+ * Historical positional API: returns only accepted boxes. New reader code uses
+ * `positionTranslationsWithReport`; highlights and older callers keep working.
+ */
+export function positionTranslations(
+  overlay: HTMLElement,
+  page: ParsedPage,
+  translated: TranslatedPage,
+  locate: (text: string) => TranslationGeometry | undefined,
+  abstractTop?: number,
+  validateGeometry?: (geometry: TranslationGeometry) => boolean,
+  previous: readonly PositionedTranslation[] = [],
+): PositionedTranslation[] {
+  return positionTranslationsWithReport({
+    overlay,
+    page,
+    translated,
+    abstractTop,
+    previous,
+    locate: (text) => {
+      const geometry = locate(text)
+      return geometry === undefined ? { reason: 'text-missing' } : { geometry, path: 'direct' }
+    },
+    legacy: {
+      locate,
+      ...(validateGeometry === undefined ? {} : { validateGeometry }),
+    },
+  }).boxes
 }
 
 export function TranslationInk({
@@ -384,20 +819,25 @@ export function TranslationInk({
     'div',
     { style: { position: 'absolute', inset: 0, zIndex: 3, pointerEvents: 'none' } },
     boxes.flatMap((box) =>
-      box.eraseRects.map((rect, index) =>
-        h('div', {
+      box.eraseRects.map((rect, index) => {
+        // Final strips already include every margin (adaptive text/graphic
+        // gaps + paint padding). Only legacy/pre-final strips need the old
+        // fixed expansion, so nothing is ever expanded twice.
+        const painted = inkEraseRect(rect, box.eraseRectsAreFinal === true)
+        return h('div', {
           key: `${box.id}-${index}`,
           'aria-hidden': true,
+          'data-rd-erase': '1',
           style: {
             position: 'absolute',
-            left: rect.left - 0.35,
-            top: rect.top - 0.35,
-            width: rect.width + 0.7,
-            height: rect.height + 0.7,
+            left: painted.left,
+            top: painted.top,
+            width: painted.width,
+            height: painted.height,
             background: '#fff',
           },
-        }),
-      ),
+        })
+      }),
     ),
     boxes.map((box) => {
       const lastLine = box.lines.length - 1
@@ -473,138 +913,5 @@ export function TranslationInk({
         }),
       )
     }),
-  )
-}
-
-function dialogParagraphs(blocks: readonly TranslatedBlock[]): Array<{ id: string; text: string }> {
-  const paragraphs: Array<{ id: string; text: string }> = []
-  for (const block of blocks) {
-    const text = block.zh.trim()
-    if (text === '') continue
-    const previous = paragraphs.at(-1)
-    const source = block.sourceText ?? ''
-    const startsSection =
-      captionPattern.test(source) ||
-      abstractPattern.test(source) ||
-      /^\s*(?:keywords|index terms)\b/i.test(source) ||
-      sectionPattern.test(source)
-    // The Host splits one visual paragraph into several blocks. Joining the
-    // fragments avoids a blank line after every comma in the reading dialog.
-    if (previous !== undefined && !startsSection && !/[。！？!?…]$/u.test(previous.text)) {
-      previous.text += text
-      continue
-    }
-    paragraphs.push({ id: block.id, text })
-  }
-  return paragraphs
-}
-
-export function PageTranslationDialog({
-  translated,
-  onClose,
-}: {
-  translated: TranslatedPage
-  onClose: () => void
-}) {
-  const dialog = React.useRef<HTMLDialogElement>(null)
-  const missingCount = translated.missingBlockIds?.length ?? 0
-  const paragraphs = dialogParagraphs(translated.blocks)
-  React.useLayoutEffect(() => {
-    const element = dialog.current
-    element?.showModal()
-    return () => element?.close()
-  }, [])
-  return h(
-    'dialog',
-    {
-      ref: dialog,
-      'aria-label': `第 ${translated.page} 页译文`,
-      onCancel: (event: React.SyntheticEvent) => {
-        event.preventDefault()
-        onClose()
-      },
-      onKeyDown: (event: React.KeyboardEvent) => {
-        if (event.key === 'Escape') event.stopPropagation()
-      },
-      style: {
-        width: 'min(680px, calc(100vw - 48px))',
-        maxHeight: 'min(80vh, 900px)',
-        boxSizing: 'border-box',
-        border: '1px solid #d6d9de',
-        borderRadius: 10,
-        padding: 0,
-        color: '#161b22',
-        background: '#fff',
-        boxShadow: '0 18px 48px rgba(15, 23, 42, 0.18)',
-      },
-    },
-    h(
-      'header',
-      {
-        style: {
-          position: 'sticky',
-          top: 0,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-          padding: '13px 20px',
-          borderBottom: '1px solid #e1e4e8',
-          background: '#f8fafc',
-        },
-      },
-      h(
-        'div',
-        null,
-        h(
-          'strong',
-          { style: { fontSize: 15, letterSpacing: '0.01em' } },
-          `第 ${translated.page} 页译文`,
-        ),
-        missingCount > 0
-          ? h(
-              'div',
-              { style: { fontSize: 12, marginTop: 3, color: '#57606a' } },
-              `${missingCount} 段待翻译`,
-            )
-          : null,
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          onClick: onClose,
-          autoFocus: true,
-          style: {
-            padding: '5px 14px',
-            borderRadius: 6,
-            border: '1px solid #d0d7de',
-            background: '#fff',
-            color: '#24292f',
-            cursor: 'pointer',
-          },
-        },
-        '关闭',
-      ),
-    ),
-    h(
-      'div',
-      {
-        lang: 'zh-CN',
-        style: {
-          ...bodyTextStyle,
-          maxWidth: '68ch',
-          margin: '0 auto',
-          padding: '18px 22px 26px',
-          fontSize: 16,
-          lineHeight: 1.85,
-          letterSpacing: '0.012em',
-          textAlign: 'justify',
-        },
-      },
-      paragraphs.map((paragraph) =>
-        h('p', { key: paragraph.id, style: { margin: '0 0 0.9em' } }, paragraph.text),
-      ),
-    ),
   )
 }

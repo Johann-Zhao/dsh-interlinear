@@ -3,19 +3,24 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { glossaryVersion } from '../../src/host/content/phm-glossary.js'
+import { DEFAULT_PHM_GLOSSARY, glossaryVersion } from '../../src/host/content/phm-glossary.js'
 import { PARSER_VERSION, parsePdf } from '../../src/host/ingest/parse.js'
 import type { LlmTextPort, LlmTextRequest } from '../../src/host/llm/port.js'
-import { PAPER_TRANSLATE_PROMPT_VERSION } from '../../src/host/llm/prompts.js'
+import {
+  PAPER_TRANSLATE_PROMPT_VERSION,
+  PAPER_TRANSLATE_SEGMENTATION_VERSION,
+  PAPER_TRANSLATE_WHOLE_BLOCK_VERSION,
+} from '../../src/host/llm/prompts.js'
 import {
   filterPageBlocks,
   getTranslationSummary,
+  legacyCachedPageView,
   looksLikeReferencePage,
   pageSkipReason,
   translatePaperPage,
 } from '../../src/host/translate/paper.js'
 import { vaultPaths } from '../../src/host/vault/config.js'
-import type { ParsedPage } from '../../src/shared/documents.js'
+import type { ParsedPage, TextBlock } from '../../src/shared/documents.js'
 
 let vaultRoot: string
 
@@ -55,6 +60,41 @@ function makePage(page: number, blocks: BlockInput[], text?: string): ParsedPage
       return entry
     }),
   }
+}
+
+function styledPage(
+  pageNumber: number,
+  specs: Array<{ text: string; size?: number; headingLevel?: 1 | 2 | 3 }>,
+): ParsedPage {
+  let text = ''
+  const lines: ParsedPage['lines'] = []
+  const blocks: ParsedPage['blocks'] = []
+  specs.forEach((spec, index) => {
+    const start = text.length
+    if (index > 0) text += '\n'
+    text += spec.text
+    const adjusted = index === 0 ? 0 : start + 1
+    const size = spec.size ?? 10
+    const rect = { x: 54, y: 700 - index * 20, width: 400, height: size }
+    lines.push({
+      page: pageNumber,
+      text: spec.text,
+      start: adjusted,
+      end: text.length,
+      rect,
+      fontSize: size,
+    })
+    blocks.push({
+      id: `p${pageNumber}-b${index}`,
+      page: pageNumber,
+      start: adjusted,
+      end: text.length,
+      text: spec.text,
+      rect,
+      ...(spec.headingLevel === undefined ? {} : { headingLevel: spec.headingLevel }),
+    })
+  })
+  return { page: pageNumber, width: 595, height: 793, text, lines, blocks }
 }
 
 function fakeLlm(): LlmTextPort & { calls: LlmTextRequest[] } {
@@ -114,6 +154,21 @@ describe('filterPageBlocks', () => {
     const filtered = filterPageBlocks(page)
     expect(filtered.cutAtReferences).toBe(true)
     expect(filtered.blocks).toHaveLength(1)
+  })
+
+  it('skips tiny figure labels, contributor credits and equation fragments', () => {
+    const page = styledPage(6, [
+      { text: 'Main body paragraph describes the experiment and its results.' },
+      { text: 'GPT-astra 80.6%', size: 5.2 },
+      { text: 'Contributors Alice Smith, Bob Jones' },
+      { text: 'Advisor Jianyu Chen' },
+      { text: 'log pθ (yt | ht). (2)' },
+      { text: 'x + 1 = 3 and writes' },
+    ])
+    const filtered = filterPageBlocks(page)
+    expect(filtered.blocks.map((block) => block.id)).toEqual(['p6-b0'])
+    expect(filtered.skipped?.map((entry) => entry.reason)).toContain('figure-or-table-label')
+    expect(filtered.skipped?.map((entry) => entry.reason)).toContain('non-prose')
   })
 })
 
@@ -216,6 +271,14 @@ describe('translatePaperPage', () => {
       { text: '[1] Example reference entry with a title.' },
     ])
     const body = await translatePaperPage(vaultRoot, context, mixed, { llm })
+    // Reference-bearing pages complete per variant; a body-only cache is not
+    // reported as complete when the reader asked to include references.
+    expect(getTranslationSummary(vaultRoot, context).cachedPages).toEqual([5])
+    expect(
+      getTranslationSummary(vaultRoot, context, DEFAULT_PHM_GLOSSARY, {
+        includeReferences: true,
+      }).cachedPages,
+    ).toEqual([])
     const withReferences = await translatePaperPage(vaultRoot, context, mixed, {
       llm,
       includeReferences: true,
@@ -224,6 +287,12 @@ describe('translatePaperPage', () => {
     expect(body.blocks).toHaveLength(1)
     expect(withReferences.blocks).toHaveLength(3)
     expect(llm.calls[1]?.user).not.toContain(mixed.blocks[0]?.text)
+    expect(
+      getTranslationSummary(vaultRoot, context, DEFAULT_PHM_GLOSSARY, {
+        includeReferences: true,
+      }).cachedPages,
+    ).toEqual([5])
+    expect(getTranslationSummary(vaultRoot, context).cachedPages).toEqual([5])
     expect(await translatePaperPage(vaultRoot, context, mixed, { llm })).toEqual(body)
     expect(
       await translatePaperPage(vaultRoot, context, mixed, { llm, includeReferences: true }),
@@ -290,6 +359,120 @@ describe('looksLikeReferencePage', () => {
       text: `[${index + 1}] Author, Title, Journal, 2020.`,
     }))
     expect(looksLikeReferencePage(makePage(14, blocks))).toBe(true)
+  })
+
+  it('detects author-year reference continuations without [n] markers', () => {
+    const page = styledPage(
+      11,
+      Array.from({ length: 8 }, (_, index) => ({
+        text: `Hausman, K., Ichter, B., Title ${index}, Journal, 2026.`,
+      })),
+    )
+    expect(looksLikeReferencePage(page)).toBe(true)
+  })
+})
+
+describe('legacy cache compatibility view', () => {
+  const noisyPage = () =>
+    styledPage(6, [
+      { text: 'Main body paragraph describes the experiment and its results.' },
+      { text: 'GPT-astra 80.6%', size: 5.2 },
+      { text: 'Contributors Alice Smith, Bob Jones' },
+      { text: 'log pθ (yt | ht). (2)' },
+    ])
+
+  it('drops non-prose old blocks from the view while preserving the cached data', () => {
+    const page = noisyPage()
+    const cached = {
+      page: 6,
+      sourceHash: 'hash',
+      includeReferences: false,
+      blocks: page.blocks.map(({ id }) => ({ id, zh: `旧译 ${id}` })),
+      missingBlockIds: ['p6-b1'],
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    }
+    const before = JSON.stringify(cached)
+    const view = legacyCachedPageView(page, cached, false)
+    expect(view.blocks.map(({ id }) => id)).toEqual(['p6-b0'])
+    expect(view.retainedBlockIds).toEqual(['p6-b1', 'p6-b2', 'p6-b3'])
+    expect(view.missingBlockIds).toBeUndefined()
+    expect(JSON.stringify(cached)).toBe(before)
+  })
+
+  it('turns a cached author-year reference continuation into an explicit skipped original page', () => {
+    const page = styledPage(
+      11,
+      Array.from({ length: 8 }, (_, index) => ({
+        text: `Hausman, K., Ichter, B., Title ${index}, Journal, 2026.`,
+      })),
+    )
+    const cached = {
+      page: 11,
+      sourceHash: 'hash',
+      includeReferences: false,
+      blocks: page.blocks.map(({ id }) => ({ id, zh: `旧译 ${id}` })),
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    }
+    const view = legacyCachedPageView(page, cached, false)
+    expect(view.skipped).toBe('references')
+    expect(view.hasReferences).toBe(true)
+    expect(view.blocks).toEqual([])
+    expect(cached.blocks).toHaveLength(8)
+  })
+
+  it('keeps translatable body when a references section only starts mid-page', () => {
+    const page = styledPage(10, [
+      { text: 'Conclusion body paragraph stays translatable in place.' },
+      { text: 'References', headingLevel: 1 },
+      { text: 'Hausman, K., Ichter, B., Journal, 2026.' },
+      { text: 'Black, K., Brown, N., Conference, 2025.' },
+    ])
+    const cached = {
+      page: 10,
+      sourceHash: 'hash',
+      includeReferences: false,
+      blocks: page.blocks.map(({ id }) => ({ id, zh: `旧译 ${id}` })),
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    }
+    const view = legacyCachedPageView(page, cached, false)
+    expect(view.skipped).toBeUndefined()
+    expect(view.hasReferences).toBe(true)
+    expect(view.blocks.map(({ id }) => id)).toEqual(['p10-b0'])
+    expect(view.retainedBlockIds).toEqual(['p10-b1', 'p10-b2', 'p10-b3'])
+  })
+
+  it('returns the compatibility view from the cacheOnly legacy path without rewriting the file', async () => {
+    const page = noisyPage()
+    const dir = vaultPaths(vaultRoot).translationsDir
+    const wholeDir = path.join(dir, PAPER_TRANSLATE_WHOLE_BLOCK_VERSION)
+    await mkdir(wholeDir, { recursive: true })
+    const sourceHash = createHash('sha1')
+      .update(JSON.stringify([page.text, page.blocks.map(({ id, text }) => [id, text])]))
+      .digest('hex')
+    const cached = {
+      page: 6,
+      includeReferences: false,
+      sourceHash,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      blocks: page.blocks.map(({ id }) => ({ id, zh: `旧译 ${id}` })),
+    }
+    const content = JSON.stringify({
+      id: context.id,
+      pdfMtimeMs: context.pdfMtimeMs,
+      parserVersion: PARSER_VERSION,
+      promptVersion: PAPER_TRANSLATE_WHOLE_BLOCK_VERSION,
+      glossaryVersion: glossaryVersion(),
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      pages: [cached],
+    })
+    const file = path.join(wholeDir, `${context.id}.json`)
+    await writeFile(file, content)
+    const llm = fakeLlm()
+    const view = await translatePaperPage(vaultRoot, context, page, { llm })
+    expect(llm.calls).toHaveLength(0)
+    expect(view.blocks.map(({ id }) => id)).toEqual(['p6-b0'])
+    expect(view.retainedBlockIds).toEqual(['p6-b1', 'p6-b2', 'p6-b3'])
+    expect(await readFile(file, 'utf8')).toBe(content)
   })
 })
 
@@ -373,5 +556,168 @@ describe('real PDF translation classification', () => {
     expect(first).not.toContain('University of Waterloo')
     expect(filterPageBlocks(pages[1] as ParsedPage).cutAtReferences).toBe(true)
     expect(looksLikeReferencePage(pages[2] as ParsedPage)).toBe(true)
+  })
+})
+
+function linedPage(pageNumber: number): ParsedPage {
+  const specs: Array<{ text: string; y: number; size?: number }> = [
+    { text: '1. Introduction', y: 700, size: 12 },
+    { text: 'First paragraph line one discusses bearing fault diagnosis.', y: 680 },
+    { text: 'line two continues the first paragraph of this page.', y: 668 },
+    { text: 'Second paragraph starts with a sentence ending here.', y: 650 },
+    { text: 'and it finishes with a final short line.', y: 638 },
+  ]
+  let text = ''
+  const lines = specs.map((spec, index) => {
+    if (index > 0) text += '\n'
+    const start = text.length
+    text += spec.text
+    const size = spec.size ?? 10
+    return {
+      page: pageNumber,
+      text: spec.text,
+      start,
+      end: text.length,
+      rect: { x: 54, y: spec.y, width: 420, height: size },
+      fontSize: size,
+    }
+  })
+  const block: TextBlock = {
+    id: `p${pageNumber}-b0`,
+    page: pageNumber,
+    start: 0,
+    end: text.length,
+    text: specs.map((spec) => spec.text).join(' '),
+    rect: { x: 54, y: 638, width: 420, height: 74 },
+    headingLevel: 1,
+  }
+  return { page: pageNumber, width: 612, height: 792, text, lines, blocks: [block] }
+}
+
+describe('structured translation units and legacy cache compatibility (P1)', () => {
+  it('splits new translations into stable heading/paragraph units and stores them in v3 only', async () => {
+    const page = linedPage(6)
+    const llm = fakeLlm()
+    const result = await translatePaperPage(vaultRoot, context, page, { llm, blockBudget: 100 })
+    expect(result.units).toBeDefined()
+    expect(result.units?.map((unit) => unit.role)).toEqual(['heading', 'body', 'body'])
+    expect(result.units?.map((unit) => unit.id)).toEqual(['p6-b0-u0', 'p6-b0-u1', 'p6-b0-u2'])
+    expect(result.units?.[0]).toMatchObject({ parentId: 'p6-b0', sourceText: '1. Introduction' })
+    expect(result.units?.[1]?.sourceText).toContain('First paragraph line one')
+    expect(result.units?.[1]?.start).toBe(page.lines[1]?.start)
+    expect(result.units?.[1]?.end).toBe(page.lines[2]?.end)
+    expect(result.units?.every((unit) => (unit.zh ?? '').trim() !== '')).toBe(true)
+    expect(result.missingUnitIds).toBeUndefined()
+    expect(result.missingBlockIds).toBeUndefined()
+    expect(result.segmentationVersion).toBe(PAPER_TRANSLATE_SEGMENTATION_VERSION)
+    expect(result.blocks).toHaveLength(1)
+    expect(result.blocks[0]?.zh.split('\n')).toHaveLength(3)
+    const dir = vaultPaths(vaultRoot).translationsDir
+    const v3 = JSON.parse(
+      await readFile(path.join(dir, PAPER_TRANSLATE_PROMPT_VERSION, `${context.id}.json`), 'utf8'),
+    )
+    expect(v3.promptVersion).toBe(PAPER_TRANSLATE_PROMPT_VERSION)
+    expect(v3.segmentationVersion).toBe(PAPER_TRANSLATE_SEGMENTATION_VERSION)
+    expect(v3.pages[0].units).toHaveLength(3)
+    await expect(
+      readFile(path.join(dir, PAPER_TRANSLATE_WHOLE_BLOCK_VERSION, `${context.id}.json`), 'utf8'),
+    ).rejects.toThrow()
+    expect(getTranslationSummary(vaultRoot, context).cachedPages).toEqual([6])
+  })
+
+  it('keeps a complete v2 whole-block cache visible until every structured unit of a forced refresh is ready', async () => {
+    const page = linedPage(6)
+    const dir = vaultPaths(vaultRoot).translationsDir
+    const wholeDir = path.join(dir, PAPER_TRANSLATE_WHOLE_BLOCK_VERSION)
+    await mkdir(wholeDir, { recursive: true })
+    const sourceHash = createHash('sha1')
+      .update(JSON.stringify([page.text, page.blocks.map(({ id, text }) => [id, text])]))
+      .digest('hex')
+    const oldBlocks = page.blocks.map(({ id }) => ({ id, zh: '旧整块译文' }))
+    const v2Content = JSON.stringify({
+      id: context.id,
+      pdfMtimeMs: context.pdfMtimeMs,
+      parserVersion: PARSER_VERSION,
+      promptVersion: PAPER_TRANSLATE_WHOLE_BLOCK_VERSION,
+      glossaryVersion: glossaryVersion(),
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      pages: [
+        {
+          page: 6,
+          includeReferences: false,
+          sourceHash,
+          updatedAt: '2026-12-01T00:00:00.000Z',
+          blocks: oldBlocks,
+        },
+      ],
+    })
+    const wholeFile = path.join(wholeDir, `${context.id}.json`)
+    await writeFile(wholeFile, v2Content)
+
+    // A normal read keeps using the complete old cache with zero model calls.
+    const llm = fakeLlm()
+    expect(await translatePaperPage(vaultRoot, context, page, { llm })).toMatchObject({
+      blocks: oldBlocks,
+    })
+    expect(llm.calls).toHaveLength(0)
+
+    // One unit per forced-refresh call: the complete old block stays on screen.
+    const first = await translatePaperPage(vaultRoot, context, page, {
+      llm,
+      force: true,
+      blockBudget: 1,
+    })
+    expect(llm.calls).toHaveLength(1)
+    expect(llm.calls[0]?.user).toContain('1. Introduction')
+    expect(llm.calls[0]?.user).not.toContain('Second paragraph starts')
+    expect(first.blocks).toEqual(oldBlocks)
+    expect(first.units).toBeUndefined()
+    expect(first.missingBlockIds).toEqual(['p6-b0'])
+    expect(await readFile(wholeFile, 'utf8')).toBe(v2Content)
+    expect(getTranslationSummary(vaultRoot, context).cachedPages).toEqual([6])
+
+    const second = await translatePaperPage(vaultRoot, context, page, { llm, blockBudget: 1 })
+    expect(llm.calls).toHaveLength(2)
+    expect(second.blocks).toEqual(oldBlocks)
+    expect(second.units).toBeUndefined()
+    expect(second.missingBlockIds).toEqual(['p6-b0'])
+    const v3File = path.join(dir, PAPER_TRANSLATE_PROMPT_VERSION, `${context.id}.json`)
+    const persistedPartial = JSON.parse(await readFile(v3File, 'utf8')).pages[0]
+    expect(persistedPartial.units.map((unit: { zh?: string }) => Boolean(unit.zh))).toEqual([
+      true,
+      true,
+      false,
+    ])
+    expect(persistedPartial.missingUnitIds).toEqual(['p6-b0-u2'])
+
+    const third = await translatePaperPage(vaultRoot, context, page, { llm, blockBudget: 1 })
+    expect(llm.calls).toHaveLength(3)
+    expect(third.units).toHaveLength(3)
+    expect(third.missingUnitIds).toBeUndefined()
+    expect(third.missingBlockIds).toBeUndefined()
+    expect(third.blocks).toHaveLength(1)
+    expect(third.blocks[0]?.zh.split('\n')).toHaveLength(3)
+    expect(await readFile(wholeFile, 'utf8')).toBe(v2Content)
+    expect(getTranslationSummary(vaultRoot, context).cachedPages).toEqual([6])
+    // Once structured units are complete, later reads use them without the model.
+    const reread = await translatePaperPage(vaultRoot, context, page, { llm })
+    expect(reread.units).toHaveLength(3)
+    expect(llm.calls).toHaveLength(3)
+  })
+
+  it('reports missing unit ids for a partially translated new page', async () => {
+    const page = linedPage(6)
+    const llm = {
+      async complete(request: LlmTextRequest) {
+        if (request.user.includes('First paragraph line one')) return 'broken JSON'
+        return '{"b1":"引言"}'
+      },
+    }
+    const result = await translatePaperPage(vaultRoot, context, page, { llm, blockBudget: 1 })
+    expect(result.units?.map((unit) => unit.zh)).toEqual(['引言', undefined, undefined])
+    expect(result.units?.[0]?.role).toBe('heading')
+    expect(result.missingUnitIds).toEqual(['p6-b0-u1', 'p6-b0-u2'])
+    expect(result.missingBlockIds).toEqual(['p6-b0'])
+    expect(result.blocks).toEqual([])
   })
 })

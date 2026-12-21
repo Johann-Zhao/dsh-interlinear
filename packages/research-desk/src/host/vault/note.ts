@@ -3,7 +3,8 @@
  *
  * A note is YAML frontmatter + markdown body. The plugin only owns:
  *   - the frontmatter fields listed in `VaultNoteFrontmatter`
- *   - the three sections `## 摘要`, `## 高亮`, `## AI 摘录`
+ *   - the sections `## 摘要`, `## 高亮` (schema 2) or `## 高亮引用` (schema 3),
+ *     and `## AI 摘录`
  * Everything else in the file belongs to the user and must be preserved.
  */
 import { randomBytes } from 'node:crypto'
@@ -24,8 +25,10 @@ import type { ReadingStatus, SummaryState } from '../../shared/vault.js'
 
 export type { ReadingStatus, SummaryState }
 
+export type VaultNoteSchema = 2 | 3
+
 export interface VaultNoteFrontmatter {
-  schema: 2
+  schema: VaultNoteSchema
   id: string
   title: string
   authors: string[]
@@ -58,15 +61,29 @@ export interface NoteSeed {
 
 export const SECTION_SUMMARY = '## 摘要'
 export const SECTION_HIGHLIGHTS = '## 高亮'
+export const SECTION_HIGHLIGHT_REFS = '## 高亮引用'
 export const SECTION_AI = '## AI 摘录'
+
+export interface RenderNoteOptions {
+  /**
+   * Note contract to render. Omitted keeps the historical `schema: 2` template
+   * with an empty `## 高亮` section; `3` writes `schema: 3` with an empty
+   * `## 高亮引用` section so legacy writers (which only own `## 高亮`) can
+   * never overwrite the new reference block.
+   */
+  schema?: VaultNoteSchema
+}
 
 function today(): string {
   return new Date().toISOString().slice(0, 10)
 }
 
-export function frontmatterFor(seed: NoteSeed): VaultNoteFrontmatter {
+export function frontmatterFor(
+  seed: NoteSeed,
+  options: RenderNoteOptions = {},
+): VaultNoteFrontmatter {
   const fm: VaultNoteFrontmatter = {
-    schema: 2,
+    schema: options.schema ?? 2,
     id: seed.id,
     title: seed.title,
     authors: seed.authors,
@@ -84,23 +101,34 @@ export function frontmatterFor(seed: NoteSeed): VaultNoteFrontmatter {
 }
 
 /** Render a fresh note for a newly imported paper (FR-OBS-02). */
-export function renderNote(seed: NoteSeed): string {
-  const fm = frontmatterFor(seed)
+export function renderNote(seed: NoteSeed, options: RenderNoteOptions = {}): string {
+  const schema = options.schema ?? 2
+  const fm = frontmatterFor(seed, { schema })
   const yamlText = stringifyYaml(fm, { lineWidth: 100 }).trimEnd()
+  const pdfLink =
+    seed.pdfPath === undefined
+      ? []
+      : ['', `[[${seed.pdfPath.split(path.sep).join('/')}|打开原始论文]]`]
   return [
     '---',
     yamlText,
     '---',
     '',
     `# ${seed.title}`,
+    ...pdfLink,
+    '',
+    '## 我的笔记',
+    '',
     '',
     SECTION_SUMMARY,
     '',
     '> （读完点「生成摘要」，或自己写。AI 草稿会标注 summary: ai）',
     '',
-    SECTION_HIGHLIGHTS,
+    schema === 3 ? SECTION_HIGHLIGHT_REFS : SECTION_HIGHLIGHTS,
     '',
     SECTION_AI,
+    '',
+    '## 延伸思考',
     '',
   ].join('\n')
 }
@@ -259,7 +287,7 @@ export interface WriteNoteOptions {
 }
 
 /** Internal signal: the file changed between our read and our write. */
-class NoteWriteConflictError extends Error {}
+export class NoteWriteConflictError extends Error {}
 
 let lastBackupTimestamp = 0
 
@@ -426,6 +454,44 @@ export function updateNoteFile(file: string, patch: NotePatch | NotePatchResolve
     // the raw content again as a compare-and-swap guard).
     if (statSignature(file) !== before || readFileSync(file, 'utf8') !== content) continue
     if (next === content) return content
+    try {
+      writeNoteAtomic(file, next, { expectedContent: content })
+      return next
+    } catch (error) {
+      if (error instanceof NoteWriteConflictError) continue
+      throw error
+    }
+  }
+  throw appError(
+    'ERR_INTERNAL',
+    `笔记在写入过程中持续被外部修改（已重试 ${NOTE_UPDATE_MAX_ATTEMPTS} 次），已放弃写入以免覆盖：${file}`,
+    '本次没有写入任何内容；请稍后重试，或先关闭正在保存该笔记的其他程序。',
+  )
+}
+
+/**
+ * CAS-protected raw edit for owned Markdown ranges.
+ *
+ * Unlike updateNoteFile, `transform` receives the original bytes-as-text and
+ * returns the complete next text. It must preserve everything outside the
+ * range it owns. Return `null` for an idempotent no-op. Retries always
+ * recompute from the latest disk content, and backup/atomic replacement stays
+ * the same as every other note write.
+ */
+export function updateNoteRawFile(
+  file: string,
+  transform: (content: string) => string | null,
+): string {
+  for (let attempt = 0; attempt < NOTE_UPDATE_MAX_ATTEMPTS; attempt += 1) {
+    if (!existsSync(file)) {
+      throw appError('ERR_NOT_FOUND', `要更新的笔记不存在或已被移走：${file}`)
+    }
+    const before = statSignature(file)
+    const content = readFileSync(file, 'utf8')
+    if (statSignature(file) !== before) continue
+    const next = transform(content)
+    if (next === null || next === content) return content
+    if (statSignature(file) !== before || readFileSync(file, 'utf8') !== content) continue
     try {
       writeNoteAtomic(file, next, { expectedContent: content })
       return next

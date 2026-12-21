@@ -27,7 +27,8 @@ import {
   verifyQuoteInPages,
 } from './chat.js'
 import { noteFilePath } from './config.js'
-import { parseNote, SECTION_SUMMARY, updateNoteFile } from './note.js'
+import { parseNote, SECTION_SUMMARY, updateNoteRawFile } from './note.js'
+import { replaceSummaryContent, summarySignature } from './summary-workflow.js'
 
 export interface SummaryFields {
   tldr: string
@@ -747,9 +748,19 @@ export function readStoredSummary(vaultRoot: string, id: string): StoredSummary 
   const content = readFileSync(file, 'utf8')
   const parsed = parseNote(content)
   const state = parsed.frontmatter['summary']
+  const markdown = summaryBody(content)
+  const hasContent =
+    markdown.length > 0 &&
+    !markdown
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*>\s?/, '').trim())
+      .filter((line) => line.length > 0)
+      .every((line) => line.includes('读完点「生成摘要」') || line === '读完点生成摘要')
   return {
-    markdown: summaryBody(content),
+    markdown,
     state: state === 'ai' || state === 'edited' ? state : 'none',
+    hasContent,
+    signature: summarySignature(content),
   }
 }
 
@@ -760,6 +771,6 @@ export function writeStoredSummary(
   state: Exclude<SummaryState, 'none'>,
 ): StoredSummary {
   const file = noteFilePath(vaultRoot, id)
-  updateNoteFile(file, { summary: markdown, frontmatter: { summary: state } })
+  updateNoteRawFile(file, (content) => replaceSummaryContent(content, markdown, state))
   return readStoredSummary(vaultRoot, id)
 }

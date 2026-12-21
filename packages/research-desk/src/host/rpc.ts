@@ -22,11 +22,20 @@ import type {
   NoteMeta,
   SearchHit,
   StoredSummary,
+  SummaryDraft,
+  SummaryWriteResult,
   VaultInfo,
   VaultPaperSummary,
 } from '../shared/vault.js'
+import type {
+  PropertyDelta,
+  PropertyPatch,
+  PropertyUpdateRequest,
+  WorkspaceQuery,
+} from '../shared/workspace.js'
 import { diag } from './diagnostics.js'
 import type { TranslatePageOptions } from './translate/paper.js'
+import type { WorkspaceService } from './vault/workspace.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
 export interface LibraryGateway {
@@ -49,7 +58,7 @@ export interface LibraryGateway {
   openPage(id: string, page: number): Promise<unknown>
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
   translate(input: { text: string; context?: string }): Promise<unknown>
-  getTranslation(id: string): Promise<PaperTranslationSummary>
+  getTranslation(id: string, includeReferences?: boolean): Promise<PaperTranslationSummary>
   translatePage(id: string, page: number, options?: TranslatePageOptions): Promise<TranslatedPage>
   lookup(input: { term: string; context?: string }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
@@ -62,6 +71,7 @@ export interface LibraryGateway {
       end?: number
       zhQuote?: string
       zhBlockId?: string
+      note?: string
     },
   ): Promise<HighlightEntry[]>
   removeHighlight(id: string, highlightId: string): Promise<HighlightEntry[]>
@@ -72,6 +82,24 @@ export interface LibraryGateway {
   getSummary(id: string): Promise<StoredSummary>
   generateSummary(id: string): Promise<StoredSummary>
   saveSummary(id: string, markdown: string): Promise<StoredSummary>
+  generateSummaryDraft?(id: string): Promise<SummaryDraft>
+  commitSummaryDraft?(id: string, draftId: string, override?: boolean): Promise<SummaryWriteResult>
+  saveSummaryEdit?(
+    id: string,
+    markdown: string,
+    baseSignature: string,
+    override?: boolean,
+  ): Promise<SummaryWriteResult>
+  saveAiExcerpt?(
+    id: string,
+    input: {
+      question: string
+      answer: string
+      mode?: 'explain' | 'evidence'
+      citations?: ChatAnswer['citations']
+      savedAt: string
+    },
+  ): Promise<{ created: boolean; marker: string }>
   getNoteMeta(id: string): Promise<NoteMeta>
   setNoteMeta(
     id: string,
@@ -110,6 +138,7 @@ export interface HostDeps {
   now?: () => Date
   library?: LibraryGateway
   vault?: VaultGateway
+  workspace?: WorkspaceService
 }
 
 /** Sig of DSH `connection.rpc.handle` handlers. */
@@ -139,6 +168,81 @@ function requireVault(deps: HostDeps): VaultGateway {
     throw appError('ERR_NOT_FOUND', 'Obsidian vault 尚未就绪')
   }
   return deps.vault
+}
+
+function requireWorkspace(deps: HostDeps): WorkspaceService {
+  if (deps.workspace === undefined) {
+    throw appError('ERR_NOT_FOUND', '论文库工作区尚未就绪')
+  }
+  return deps.workspace
+}
+
+function optionalStringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+    .slice(0, 200)
+}
+
+function parseWorkspaceQuery(params: Record<string, unknown>): WorkspaceQuery {
+  const query: WorkspaceQuery = {}
+  if (typeof params.q === 'string') query.q = params.q.slice(0, 200)
+  if (Array.isArray(params.statuses)) {
+    const statuses = params.statuses.filter(
+      (value): value is '待读' | '在读' | '已读' =>
+        value === '待读' || value === '在读' || value === '已读',
+    )
+    if (statuses.length > 0) query.statuses = [...new Set(statuses)]
+  }
+  const tags = optionalStringList(params.tags)
+  if (tags !== undefined && tags.length > 0) query.tags = tags.slice(0, 100)
+  const projects = optionalStringList(params.projects)
+  if (projects !== undefined && projects.length > 0) query.projects = projects.slice(0, 50)
+  if (Array.isArray(params.flags)) {
+    const flags = params.flags.filter(
+      (value): value is 'with-summary' | 'with-highlights' | 'needs-info' =>
+        value === 'with-summary' || value === 'with-highlights' || value === 'needs-info',
+    )
+    if (flags.length > 0) query.flags = [...new Set(flags)]
+  }
+  if (typeof params.sort === 'string') {
+    if (!['added', 'title', 'year', 'status', 'highlights', 'lastRead'].includes(params.sort)) {
+      throw appError('ERR_VALIDATION', '非法的排序字段')
+    }
+    query.sort = params.sort as NonNullable<WorkspaceQuery['sort']>
+  }
+  if (params.order === 'asc' || params.order === 'desc') query.order = params.order
+  if (typeof params.limit === 'number' && Number.isInteger(params.limit)) {
+    query.limit = Math.max(1, Math.min(200, params.limit))
+  }
+  if (typeof params.cursor === 'string' && params.cursor.length > 0) query.cursor = params.cursor
+  if (typeof params.focusId === 'string') query.focusId = params.focusId
+  if (params.fresh === true) query.fresh = true
+  return query
+}
+
+function parsePropertyUpdate(params: Record<string, unknown>): PropertyUpdateRequest {
+  const id = requireString(params, 'id')
+  const request: PropertyUpdateRequest = { id }
+  if (params.patch !== undefined) {
+    if (typeof params.patch !== 'object' || params.patch === null || Array.isArray(params.patch)) {
+      throw appError('ERR_VALIDATION', 'patch 参数不合法')
+    }
+    request.patch = params.patch as PropertyPatch
+  }
+  if (params.base !== undefined) {
+    if (typeof params.base !== 'object' || params.base === null || Array.isArray(params.base)) {
+      throw appError('ERR_VALIDATION', 'base 参数不合法')
+    }
+    request.base = params.base as Record<string, unknown>
+  }
+  if (params.delta !== undefined) {
+    if (!Array.isArray(params.delta)) throw appError('ERR_VALIDATION', 'delta 参数不合法')
+    request.delta = params.delta as PropertyDelta[]
+  }
+  return request
 }
 
 function requireString(params: Record<string, unknown>, field: string): string {
@@ -285,6 +389,44 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           }
           return { ok: true, value: await requireLibrary(deps).libraryPage(query) }
         }
+        case 'library.query':
+          return {
+            ok: true,
+            value: await requireWorkspace(deps).query(parseWorkspaceQuery(params)),
+          }
+        case 'library.detail':
+          return {
+            ok: true,
+            value: await requireWorkspace(deps).detail(requireString(params, 'id')),
+          }
+        case 'paper.properties.update':
+          return {
+            ok: true,
+            value: await requireWorkspace(deps).updateProperties(parsePropertyUpdate(params)),
+          }
+        case 'projects.create': {
+          const template = params.template
+          if (template !== undefined && template !== 'blank' && template !== 'papers') {
+            throw appError('ERR_VALIDATION', 'template 只能是 blank 或 papers')
+          }
+          return {
+            ok: true,
+            value: await requireWorkspace(deps).createProject(
+              requireString(params, 'name'),
+              template === 'papers' ? 'papers' : 'blank',
+            ),
+          }
+        }
+        case 'obsidian.base.status':
+          return {
+            ok: true,
+            value: await requireWorkspace(deps).obsidianBaseStatus(),
+          }
+        case 'obsidian.base.install':
+          return {
+            ok: true,
+            value: await requireWorkspace(deps).installObsidianBase(),
+          }
         case 'import.uploadStart': {
           const name = requireString(params, 'name').slice(0, 200)
           const size = params.size
@@ -351,7 +493,10 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         case 'translate.get':
           return {
             ok: true,
-            value: await requireLibrary(deps).getTranslation(requireString(params, 'id')),
+            value: await requireLibrary(deps).getTranslation(
+              requireString(params, 'id'),
+              params.includeReferences === true,
+            ),
           }
         case 'translate.page': {
           const id = requireString(params, 'id')
@@ -421,12 +566,13 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             end > start
           const zhQuote =
             typeof params.zhQuote === 'string' && params.zhQuote.trim().length > 0
-              ? params.zhQuote.trim().slice(0, 500)
+              ? params.zhQuote.trim()
               : undefined
           const zhBlockId =
             typeof params.zhBlockId === 'string' && params.zhBlockId.trim().length > 0
               ? params.zhBlockId.trim()
               : undefined
+          const note = typeof params.note === 'string' ? params.note.trim() : undefined
           return {
             ok: true,
             value: await requireLibrary(deps).addHighlight(id, {
@@ -435,6 +581,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               ...(validSpan ? { start: start as number, end: end as number } : {}),
               ...(zhQuote === undefined ? {} : { zhQuote }),
               ...(zhBlockId === undefined ? {} : { zhBlockId }),
+              ...(note === undefined || note.length === 0 ? {} : { note }),
             }),
           }
         }
@@ -536,6 +683,66 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return {
             ok: true,
             value: await requireLibrary(deps).saveSummary(id, markdown),
+          }
+        }
+        case 'summary.draft': {
+          const gateway = requireLibrary(deps)
+          if (gateway.generateSummaryDraft === undefined) {
+            throw appError('ERR_NOT_FOUND', '摘要草稿功能尚未就绪')
+          }
+          return {
+            ok: true,
+            value: await gateway.generateSummaryDraft(requireString(params, 'id')),
+          }
+        }
+        case 'summary.commitDraft': {
+          const gateway = requireLibrary(deps)
+          if (gateway.commitSummaryDraft === undefined) {
+            throw appError('ERR_NOT_FOUND', '摘要草稿功能尚未就绪')
+          }
+          return {
+            ok: true,
+            value: await gateway.commitSummaryDraft(
+              requireString(params, 'id'),
+              requireString(params, 'draftId'),
+              params.override === true,
+            ),
+          }
+        }
+        case 'summary.saveEdit': {
+          const gateway = requireLibrary(deps)
+          if (gateway.saveSummaryEdit === undefined) {
+            throw appError('ERR_NOT_FOUND', '摘要保存功能尚未就绪')
+          }
+          return {
+            ok: true,
+            value: await gateway.saveSummaryEdit(
+              requireString(params, 'id'),
+              requireString(params, 'markdown'),
+              requireString(params, 'baseSignature'),
+              params.override === true,
+            ),
+          }
+        }
+        case 'aiExcerpt.save': {
+          const gateway = requireLibrary(deps)
+          if (gateway.saveAiExcerpt === undefined) {
+            throw appError('ERR_NOT_FOUND', 'AI 摘录保存功能尚未就绪')
+          }
+          const savedAt = now().toISOString()
+          return {
+            ok: true,
+            value: await gateway.saveAiExcerpt(requireString(params, 'id'), {
+              question: requireString(params, 'question'),
+              answer: requireString(params, 'answer'),
+              ...(params.mode === 'explain' || params.mode === 'evidence'
+                ? { mode: params.mode }
+                : {}),
+              ...(Array.isArray(params.citations)
+                ? { citations: params.citations as ChatAnswer['citations'] }
+                : {}),
+              savedAt,
+            }),
           }
         }
         default:

@@ -15,7 +15,10 @@ export function effectiveReadingStatus(stored: unknown, lastPage?: number): Read
   return typeof lastPage === 'number' && Number.isFinite(lastPage) && lastPage > 1 ? '在读' : '待读'
 }
 
-/** One highlight entry stored in the note's `## 高亮` section. */
+/** Which owned note section an entry lives in (legacy `## 高亮` or schema 3 `## 高亮引用`). */
+export type HighlightStorage = 'legacy' | 'reference'
+
+/** One highlight entry stored in the note's `## 高亮` or `## 高亮引用` section. */
 export interface HighlightEntry {
   /** Block id, e.g. `hl-01`. */
   id: string
@@ -29,6 +32,11 @@ export interface HighlightEntry {
   /** Translation block id that owns zhQuote (validated when painting Chinese). */
   zhBlockId?: string
   note?: string
+  /**
+   * Annotation added only by the merged reader (`parseAllHighlights`); the
+   * single-section parsers and writers keep the historical shape without it.
+   */
+  storage?: HighlightStorage
 }
 
 export interface ObsidianVaultEntry {
@@ -214,6 +222,32 @@ export interface StoredSummary {
   state: SummaryState
   /** Optional one-line provenance shown after generation (coverage, mapping). */
   notice?: string
+  /** True when the section has real content, independent of where it was last recorded. */
+  hasContent?: boolean
+  /** Snapshot token required to save over the exact section the user read. */
+  signature?: string
+}
+
+export interface SummaryDraft {
+  draftId: string
+  markdown: string
+  notice?: string
+}
+
+export interface SummaryWriteConflict {
+  summaryChanged: boolean
+  sourceChanged: boolean
+  current: StoredSummary
+  draftMarkdown: string
+}
+
+export type SummaryWriteResult =
+  | { status: 'saved'; summary: StoredSummary }
+  | { status: 'conflict'; conflict: SummaryWriteConflict }
+
+export interface AiExcerptSaveResult {
+  created: boolean
+  marker: string
 }
 
 /** Streaming chat: `chat.start` returns a job after warming the context. */

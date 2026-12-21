@@ -219,3 +219,95 @@ describe('resumable whole-paper warm-up', () => {
     expect(errors.at(-1)?.phase).toBe('error')
   })
 })
+
+describe('reference-aware summary query', () => {
+  it('forwards includeReferences and warms only the page missing for that variant', async () => {
+    const summaryPayloads: Array<Record<string, unknown>> = []
+    const pagePayloads: Array<Record<string, unknown>> = []
+    const rpc = (async (endpoint: string, payload: Record<string, unknown>) => {
+      if (endpoint === 'translate.get') {
+        summaryPayloads.push(payload)
+        // Pages 1-6/8 are pure body pages shared by both variants. Page 7 has a
+        // references section: it is only cached for the without-references variant.
+        return payload.includeReferences === true
+          ? { cachedPages: [1, 2, 3, 4, 5, 6, 8], partialPages: [7] }
+          : { cachedPages: [1, 2, 3, 4, 5, 6, 7, 8] }
+      }
+      if (endpoint === 'translate.page') {
+        pagePayloads.push(payload)
+        return {
+          page: 7,
+          sourceHash: 'hash-7',
+          includeReferences: true,
+          hasReferences: true,
+          blocks: [{ id: 'p7-b1', zh: '第七页' }],
+          updatedAt: 'now',
+        }
+      }
+      throw new Error(`unexpected endpoint ${endpoint}`)
+    }) as unknown as BackgroundTranslationRpc
+    const statuses: BackgroundTranslationStatus[] = []
+    await warmPaperTranslations({
+      id: 'paper-ref',
+      pageCount: 8,
+      rpc,
+      signal: new AbortController().signal,
+      onProgress: (status) => statuses.push(status),
+      orderFrom: 7,
+      includeReferences: true,
+    })
+    expect(summaryPayloads).toEqual([{ id: 'paper-ref', includeReferences: true }])
+    expect(pagePayloads).toHaveLength(1)
+    expect(pagePayloads[0]).toMatchObject({ id: 'paper-ref', page: 7, includeReferences: true })
+    expect(statuses.at(-1)).toMatchObject({ phase: 'done', completedPages: 8 })
+  })
+})
+
+describe('structured unit progress in warm-up', () => {
+  it('keeps going when a first unit batch has no complete parent block yet', async () => {
+    let pageCalls = 0
+    let completedOnce = false
+    const rpc = (async (endpoint: string) => {
+      if (endpoint === 'translate.get') {
+        return completedOnce ? { cachedPages: [1] } : { cachedPages: [], partialPages: [1] }
+      }
+      pageCalls += 1
+      if (pageCalls === 1) {
+        return {
+          page: 1,
+          sourceHash: 'hash',
+          blocks: [],
+          units: [
+            { id: 'p1-b0-u0', parentId: 'p1-b0', start: 0, end: 5, role: 'heading', zh: '标题' },
+            { id: 'p1-b0-u1', parentId: 'p1-b0', start: 6, end: 20, role: 'body' },
+          ],
+          missingUnitIds: ['p1-b0-u1'],
+          missingBlockIds: ['p1-b0'],
+          updatedAt: 'now',
+        } satisfies TranslatedPage
+      }
+      completedOnce = true
+      return {
+        page: 1,
+        sourceHash: 'hash',
+        blocks: [{ id: 'p1-b0', zh: '标题\\n正文' }],
+        units: [
+          { id: 'p1-b0-u0', parentId: 'p1-b0', start: 0, end: 5, role: 'heading', zh: '标题' },
+          { id: 'p1-b0-u1', parentId: 'p1-b0', start: 6, end: 20, role: 'body', zh: '正文' },
+        ],
+        updatedAt: 'now',
+      } satisfies TranslatedPage
+    }) as unknown as BackgroundTranslationRpc
+    const statuses: BackgroundTranslationStatus[] = []
+    await warmPaperTranslations({
+      id: 'paper-units',
+      pageCount: 1,
+      rpc,
+      signal: new AbortController().signal,
+      onProgress: (status) => statuses.push(status),
+      orderFrom: 1,
+    })
+    expect(pageCalls).toBe(2)
+    expect(statuses.at(-1)).toMatchObject({ phase: 'done', completedPages: 1 })
+  })
+})

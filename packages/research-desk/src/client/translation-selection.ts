@@ -179,7 +179,17 @@ export function highlightedRanges(
   const source = normalizeWhitespace(box.source)
   const found: HighlightRange[] = []
   for (const highlight of highlights) {
-    if (highlight.zhBlockId !== undefined && highlight.zhBlockId !== box.id) continue
+    // P1 uses unit ids; an older anchor referencing the parent block still
+    // applies to that block's units. A continuous paragraph may group several
+    // legacy line fragments, so any grouped internal source id also matches.
+    if (
+      highlight.zhBlockId !== undefined &&
+      highlight.zhBlockId !== box.id &&
+      highlight.zhBlockId !== box.parentId &&
+      !box.sourceIds.includes(highlight.zhBlockId)
+    ) {
+      continue
+    }
     if (highlight.zhQuote !== undefined && highlight.zhQuote.trim() !== '') {
       const exact = chinese.indexOf(highlight.zhQuote.trim())
       if (exact >= 0) {

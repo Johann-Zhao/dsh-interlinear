@@ -8,11 +8,14 @@ import {
 } from '../../src/client/reader-layout.js'
 import {
   estimatePageTokens,
+  finalPaintedEraseRects,
+  inkEraseRect,
   layoutTranslationText,
   matchTranslationText,
   normalizeTranslationText,
   TRANSLATION_LINE_HEIGHT,
   translationGeometry,
+  translationGeometryFromLineRects,
   unionRects,
 } from '../../src/client/translation-layout.js'
 
@@ -163,6 +166,7 @@ describe('translation layout', () => {
       bounds: { left: 18, top: 22, width: 183, height: 27 },
       eraseRects: [{ left: 18, top: 22, width: 183, height: 12 }, second],
       lineHeight: 12,
+      sourceFontSize: 12,
     })
     expect(translationGeometry([first, { ...second, left: 240 }])).toBeUndefined()
     expect(translationGeometry([first, { ...second, left: 240, top: 22 }])).toBeUndefined()
@@ -182,5 +186,97 @@ describe('translation layout', () => {
   it('estimates page tokens from characters', () => {
     expect(estimatePageTokens(4000)).toBe(2200)
     expect(estimatePageTokens(0)).toBe(100)
+  })
+})
+
+describe('adaptive final erase strips', () => {
+  it('limits vertical padding to a tight neighbour line gap without touching either run', () => {
+    const raw = { left: 100, top: 100, width: 100, height: 11.3 }
+    const above = { left: 100, top: 88.517, width: 100, height: 11 }
+    const below = { left: 100, top: 111.783, width: 100, height: 11 }
+    const [strip] = finalPaintedEraseRects({
+      rawStrips: [raw],
+      ownedRuns: [raw],
+      runs: [above, raw, below],
+      graphics: [],
+      pageWidth: 600,
+      pageHeight: 800,
+    })
+    expect(strip).toBeDefined()
+    // Available gap 0.483 each side -> 0.463 margin after the 0.02 epsilon.
+    expect(strip?.top).toBeCloseTo(99.537, 5)
+    expect(strip?.top ?? 0).toBeGreaterThanOrEqual(above.top + above.height + 0.02)
+    expect(strip?.['height'] ?? 0).toBeGreaterThan(11.3)
+    const bottom = (strip?.top ?? 0) + (strip?.height ?? 0)
+    expect(bottom).toBeCloseTo(111.763, 5)
+    expect(bottom).toBeLessThanOrEqual(below.top - 0.02)
+    expect(strip?.left).toBeCloseTo(99.2, 5)
+    expect(strip?.width).toBeCloseTo(101.6, 5)
+  })
+
+  it('limits a strip against graphics, ignores far graphics, and never mutates raw rects', () => {
+    const raw = { left: 100, top: 100, width: 100, height: 11.3 }
+    const snapshot = { ...raw }
+    const nearGraphic = { left: 100, top: 99.7, width: 10, height: 0.2 }
+    const farGraphic = { left: 0, top: 90, width: 50, height: 9 }
+    const [withNear] = finalPaintedEraseRects({
+      rawStrips: [raw],
+      ownedRuns: [raw],
+      runs: [raw],
+      graphics: [nearGraphic],
+      pageWidth: 600,
+      pageHeight: 800,
+    })
+    expect(withNear?.top).toBeCloseTo(99.92, 5)
+    expect(withNear?.top ?? 0).toBeGreaterThanOrEqual(nearGraphic.top + nearGraphic.height + 0.02)
+    expect((withNear?.top ?? 0) + (withNear?.height ?? 0)).toBeCloseTo(112.25, 4)
+
+    const [withFar] = finalPaintedEraseRects({
+      rawStrips: [raw],
+      ownedRuns: [raw],
+      runs: [raw],
+      graphics: [farGraphic],
+      pageWidth: 600,
+      pageHeight: 800,
+    })
+    // Full historical 0.6 + 0.35 margin is kept when nothing is close.
+    expect(withFar?.top).toBeCloseTo(99.05, 5)
+    expect((withFar?.top ?? 0) + (withFar?.height ?? 0)).toBeCloseTo(112.25, 5)
+    expect(raw).toEqual(snapshot)
+  })
+
+  it('paints final rects exactly once and only expands legacy pre-final strips', () => {
+    const rect = { left: 10, top: 20, width: 30, height: 12 }
+    expect(inkEraseRect(rect, true)).toBe(rect)
+    expect(inkEraseRect(rect, false)).toEqual({
+      left: 9.65,
+      top: 19.65,
+      width: 30.7,
+      height: 12.7,
+    })
+  })
+})
+
+describe('line-authoritative geometry (region fallback)', () => {
+  it('accepts already-grouped line boxes and still enforces spacing and column continuity', () => {
+    const line1 = { left: 10, top: 10, width: 100, height: 10 }
+    const line2 = { left: 10, top: 24, width: 80, height: 10 }
+    const built = translationGeometryFromLineRects([line1, line2], 10, 9)
+    expect(built.reason).toBeUndefined()
+    expect(built.geometry).toEqual({
+      bounds: { left: 10, top: 10, width: 100, height: 24 },
+      eraseRects: [line1, line2],
+      lineHeight: 10,
+      sourceFontSize: 9,
+    })
+    expect(translationGeometryFromLineRects([line1, { ...line2, top: 32 }], 10).reason).toBe(
+      'line-spacing',
+    )
+    expect(translationGeometryFromLineRects([line1, { ...line2, left: 50 }], 10).reason).toBe(
+      'column-jump',
+    )
+    expect(translationGeometryFromLineRects([{ ...line1, width: 4 }], 10).reason).toBe(
+      'glyph-alignment',
+    )
   })
 })

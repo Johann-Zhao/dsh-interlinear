@@ -3,7 +3,10 @@ import type { PageSource } from '../evidence/binder.js'
 
 export const FIVEC_PROMPT_VERSION = 'fivec-v1'
 export const TRANSLATE_PROMPT_VERSION = 'translate-v1'
-export const PAPER_TRANSLATE_PROMPT_VERSION = 'paper-translate-v2'
+/** Whole-block v2 caches stay readable; new translations are structured and stored under v3. */
+export const PAPER_TRANSLATE_PROMPT_VERSION = 'paper-translate-v3'
+export const PAPER_TRANSLATE_WHOLE_BLOCK_VERSION = 'paper-translate-v2'
+export const PAPER_TRANSLATE_SEGMENTATION_VERSION = 'translation-units-v1'
 export const LOOKUP_PROMPT_VERSION = 'lookup-v1'
 
 export const FIVEC_SYSTEM = `你是科研阅读助教，只做定位、翻译和拆解，不替读者下结论。
@@ -83,6 +86,15 @@ export const PAPER_TRANSLATE_SYSTEM = `你是学术论文翻译助手，面向�
 3. 术语必须使用给定术语表的固定译法；术语表没有的专有名词保留英文。
 4. 保留公式、变量名、引用编号（如 [15]）和图表编号（如 Fig. 1、Table 2）。
 5. 图注、表注要翻译；表格内部数字和公式块由程序跳过，不需要处理。
+6. 存在歧义时按字面直译，不要自由发挥。`
+
+export const PAPER_TRANSLATE_UNIT_SYSTEM = `你是学术论文翻译助手，面向英语基础薄弱的中国工科学生。
+规则：
+1. 只输出一个 JSON 对象，不要 Markdown 围栏、不要解释；键必须与输入单元编号完全一致。
+2. 输入中的每个单元是已经切分好的章节标题、自然段、列表项或图注。逐个翻译，不合并、不拆分、不增删信息。
+3. 章节标题译成简短的中文标题，不要加句号；正文按自然的中文学术段落翻译。
+4. 术语必须使用给定术语表的固定译法；术语表没有的专有名词保留英文。
+5. 保留公式、变量名、引用编号（如 [15]）和图表编号（如 Fig. 1、Table 2）。
 6. 存在歧义时按字面直译，不要自由发挥。`
 
 export const LOOKUP_SYSTEM = `你是工科术语讲解助手，面向科研零基础的学生。规则：

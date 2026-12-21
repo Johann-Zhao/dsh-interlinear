@@ -45,7 +45,7 @@ import {
   pickCitationMatch,
 } from './chat-evidence.js'
 import { findMatchingHighlight } from './highlight-match.js'
-import { LibraryView } from './library-view.js'
+import { LibraryWorkspace } from './library-workspace.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
 import {
@@ -66,18 +66,34 @@ import {
   formatBackgroundTranslationStatus,
   warmPaperTranslations,
 } from './translation-background.js'
-import { estimatePageTokens, type TranslationGeometry, unionRects } from './translation-layout.js'
 import {
-  PageTranslationDialog,
+  estimatePageTokens,
+  type TranslationGeometry,
+  type TranslationLocateResult,
+  unionRects,
+} from './translation-layout.js'
+import {
   type PositionedTranslation,
-  positionTranslations,
+  positionTranslationsWithReport,
   TranslationInk,
+  type TranslationLayoutReport,
 } from './translation-page.js'
+import {
+  ContinuousTranslation,
+  PageTranslationDialog,
+  TranslatedRightPage,
+} from './translation-reading.js'
 import {
   mapSourceQuoteToChinese,
   mapTranslatedSelection,
   textOffsetWithin,
 } from './translation-selection.js'
+import {
+  analyzeTranslationPage,
+  continuousSelectionBoxes,
+  isTranslationLayoutComplete,
+  type TranslationPageAnalysis,
+} from './translation-state.js'
 
 const h = React.createElement
 
@@ -188,6 +204,14 @@ interface PdfChunk {
     text: string,
   ): Array<{ x: number; y: number; width: number; height: number }>
   locateTranslationBlock?(overlay: HTMLElement, text: string): TranslationGeometry | undefined
+  /** Detailed locator used by translation layout (reasons, structural retry, region fallback). */
+  locateTranslationDetailed?(
+    overlay: HTMLElement,
+    text: string,
+    context?: { page?: ParsedPage; blockIds?: readonly string[] },
+  ): TranslationLocateResult
+  /** Whether this overlay was rendered with translation graphics bounds. */
+  hasTranslationGraphics?(overlay: HTMLElement): boolean
   isTranslationAreaSafe?(
     overlay: HTMLElement,
     geometry: Pick<TranslationGeometry, 'bounds' | 'eraseRects'>,
@@ -531,6 +555,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [translationBoxes, setTranslationBoxes] = React.useState<
     Record<number, PositionedTranslation[]>
   >({})
+  const translationBoxesRef = React.useRef<Record<number, PositionedTranslation[]>>({})
+  /** Per-block layout outcome of the latest measured text layer (shared by all views). */
+  const translationReportsRef = React.useRef<Record<number, TranslationLayoutReport>>({})
+  const [translationReports, setTranslationReports] = React.useState<
+    Record<number, TranslationLayoutReport>
+  >({})
+  /** Pages where the reader already scrolled/selected the continuous view. */
+  const [continuousPinnedPages, setContinuousPinnedPages] = React.useState<Set<number>>(
+    () => new Set(),
+  )
+  /** Single-page temporary "view original page" for the current page. */
+  const [originalPreviewPages, setOriginalPreviewPages] = React.useState<Set<number>>(
+    () => new Set(),
+  )
   const [translationDialogPage, setTranslationDialogPage] = React.useState<number>()
   const [pendingTranslationPages, setPendingTranslationPages] = React.useState<Set<number>>(
     new Set(),
@@ -549,6 +587,38 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [backgroundTranslationRetry, setBackgroundTranslationRetry] = React.useState(0)
   const [includeReferences, setIncludeReferences] = React.useState(false)
   const [translateStatus, setTranslateStatus] = React.useState('')
+  /** Keep a page in continuous mode once the reader scrolls/selects its Chinese text. */
+  const pinContinuousPage = React.useCallback((page: number) => {
+    setContinuousPinnedPages((current) => {
+      if (current.has(page)) return current
+      const next = new Set(current)
+      next.add(page)
+      return next
+    })
+  }, [])
+  /**
+   * Selection/highlight metadata for the continuous Chinese view of one page.
+   * It shares ids/source/zh mapping with in-place boxes; computed on demand so
+   * the document selection listener always sees the latest cache.
+   */
+  const continuousBoxesOfPage = React.useCallback((pageNumber: number): PositionedTranslation[] => {
+    const pageData = pageDataRefs.current.get(pageNumber)
+    const translated = translatedPagesRef.current[pageNumber]
+    if (pageData === undefined || translated === undefined) return []
+    const analysis = analyzeTranslationPage({
+      page: pageData,
+      translated,
+      report: translationReportsRef.current[pageNumber],
+      pending: false,
+    })
+    return continuousSelectionBoxes(analysis) as PositionedTranslation[]
+  }, [])
+  // Leaving the Chinese single-page view drops any temporary "view original".
+  React.useEffect(() => {
+    if (!translateSingle) {
+      setOriginalPreviewPages((current) => (current.size === 0 ? current : new Set()))
+    }
+  }, [translateSingle])
   // --- Reader chrome: custom rail + scrolled-away toolbar bubble -----------
   const [scrollPane, setScrollPane] = React.useState<HTMLElement>()
   const [readerToolsVisible, setReaderToolsVisible] = React.useState(false)
@@ -783,6 +853,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const [summaryPending, setSummaryPending] = React.useState(false)
   const [summaryEditing, setSummaryEditing] = React.useState(false)
   const [summaryDraft, setSummaryDraft] = React.useState('')
+  const [summaryDraftId, setSummaryDraftId] = React.useState<string | undefined>(undefined)
   const [summaryStatus, setSummaryStatus] = React.useState('')
   const [notePreview, setNotePreview] = React.useState<string | undefined>(undefined)
 
@@ -846,6 +917,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const renderEpochRef = React.useRef(0)
   const scrollRafRef = React.useRef(0)
   const lastPageTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const openTargetRef = React.useRef<{ page: number; highlightId?: string } | undefined>(undefined)
   const [pageSizes, setPageSizes] = React.useState<PageSize[]>([])
   const [pageLinksByPage, setPageLinksByPage] = React.useState<Record<number, PageLinkBox[]>>({})
   const [, setRenderedVersion] = React.useState(0)
@@ -1100,28 +1172,31 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     [uploadPdfFile],
   )
 
-  const importPaper = React.useCallback(async () => {
-    setLibraryStatus(t('library.importing'))
-    try {
-      const result = await rpc<LibraryImportResult>('library.import', { pdfPath })
-      if (result === undefined) {
-        setLibraryStatus(`${t('library.importFailed')}：连接不可用`)
-        return
+  const importPaper = React.useCallback(
+    async (targetPath: string) => {
+      setImportProgress(`正在导入：${targetPath}`)
+      try {
+        const result = await rpc<LibraryImportResult>('library.import', { pdfPath: targetPath })
+        if (result === undefined) {
+          setImportProgress(`${t('library.importFailed')}：连接不可用`)
+          return
+        }
+        const labels = result.record.labels.join(' / ') || '未分类'
+        setImportProgress(
+          result.status === 'duplicate'
+            ? `已在库中：${result.record.title}（${labels}）`
+            : `已入库：${result.record.title} · ${labels} · ${result.pageCount ?? '?'} 页 · 解析 ${result.quality ?? '?'}`,
+        )
+        await refreshVault()
+      } catch (error) {
+        setImportProgress(
+          `${t('library.importFailed')}：${error instanceof Error ? error.message : String(error)}`,
+        )
+        throw error
       }
-      const labels = result.record.labels.join(' / ') || '未分类'
-      setLibraryStatus(
-        result.status === 'duplicate'
-          ? `已在库中：${result.record.title}（${labels}）`
-          : `已入库：${result.record.title} · ${labels} · ${result.pageCount ?? '?'} 页 · 解析 ${result.quality ?? '?'}`,
-      )
-      await loadLibrary()
-      await refreshVault()
-    } catch (error) {
-      setLibraryStatus(
-        `${t('library.importFailed')}：${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
-  }, [loadLibrary, pdfPath, refreshVault, rpc, t])
+    },
+    [refreshVault, rpc, t],
+  )
 
   /** Scale at which one page column exactly fits the available reader width. */
   const computeFitScale = React.useCallback(() => {
@@ -1222,7 +1297,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     async (paperId: string): Promise<void> => {
       try {
         const stored = await rpc<StoredSummary>('summary.get', { id: paperId })
-        if (stored !== undefined) setSummary(stored)
+        if (stored !== undefined) {
+          setSummary(stored)
+          setSummaryDraftId(undefined)
+        }
       } catch (error) {
         setSummaryStatus(`读取摘要失败：${error instanceof Error ? error.message : String(error)}`)
       }
@@ -1232,27 +1310,26 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const generateSummaryForPaper = React.useCallback(async () => {
     if (opened === undefined) return
-    if (
-      summary?.state === 'edited' &&
-      !window.confirm('当前摘要你手动修改过，重新生成会覆盖你的修改，继续？')
-    ) {
-      return
-    }
     const highlightHint =
       highlights.length === 0 ? '（未划高亮，基于全文生成；先划几句关键句会更贴合你的关注点）' : ''
     setSummaryPending(true)
     setSummaryStatus(`正在生成摘要${highlightHint}…`)
     try {
-      const stored = await rpc<StoredSummary>('summary.generate', { id: opened.record.id })
-      if (stored !== undefined) {
-        setSummary(stored)
+      const draft = await rpc<{ draftId: string; markdown: string; notice?: string }>(
+        'summary.draft',
+        { id: opened.record.id },
+      )
+      if (draft !== undefined) {
+        setSummaryDraftId(draft.draftId)
+        setSummary({
+          markdown: draft.markdown,
+          state: 'ai',
+          hasContent: true,
+          ...(draft.notice === undefined ? {} : { notice: draft.notice }),
+        })
         setSummaryEditing(false)
-        setSummaryStatus(formatGeneratedSummaryStatus(stored))
-        pushDebug(
-          stored.notice === undefined
-            ? 'summary.generate ok'
-            : `summary.generate ok：${stored.notice}`,
-        )
+        setSummaryStatus('AI 草稿已生成，尚未写入笔记。请检查后选择“采用草稿”。')
+        pushDebug('summary.draft ok')
       }
     } catch (error) {
       const message = `生成摘要失败：${error instanceof Error ? error.message : String(error)}`
@@ -1261,7 +1338,52 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     } finally {
       setSummaryPending(false)
     }
-  }, [highlights.length, opened, pushDebug, rpc, summary?.state])
+  }, [highlights.length, opened, pushDebug, rpc])
+
+  const adoptSummaryDraft = React.useCallback(
+    async (override = false): Promise<void> => {
+      if (opened === undefined || summaryDraftId === undefined) return
+      try {
+        const result = await rpc<
+          | { status: 'saved'; summary: StoredSummary }
+          | {
+              status: 'conflict'
+              conflict: {
+                summaryChanged: boolean
+                sourceChanged: boolean
+                current: StoredSummary
+                draftMarkdown: string
+              }
+            }
+        >('summary.commitDraft', { id: opened.record.id, draftId: summaryDraftId, override })
+        if (result === undefined) return
+        if (result.status === 'conflict') {
+          const reasons = [
+            result.conflict.summaryChanged ? '摘要已被修改' : '',
+            result.conflict.sourceChanged ? '原始 PDF 已变化' : '',
+          ]
+            .filter(Boolean)
+            .join('、')
+          setSummary(result.conflict.current)
+          setSummaryStatus(`草稿未写入：${reasons}。草稿仍保留，可比较后明确覆盖。`)
+          if (
+            window.confirm(
+              `检测到${reasons}，草稿没有写入。\n\n当前磁盘摘要：\n${result.conflict.current.markdown || '（空）'}\n\n本次草稿：\n${result.conflict.draftMarkdown}\n\n确认用草稿覆盖当前摘要吗？`,
+            )
+          ) {
+            await adoptSummaryDraft(true)
+          }
+          return
+        }
+        setSummary(result.summary)
+        setSummaryDraftId(undefined)
+        setSummaryStatus('已采用 AI 草稿')
+      } catch (error) {
+        setSummaryStatus(`采用摘要失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    [opened, rpc, summaryDraftId],
+  )
 
   /** Load editable note metadata (tags / reading status). */
   const refreshNoteMeta = React.useCallback(
@@ -1285,7 +1407,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       .split(/[,，]/)
       .map((tag) => tag.trim())
       .filter((tag) => tag.length > 0)
-      .slice(0, 5)
     setMetaStatus('正在保存…')
     try {
       const meta = await rpc<NoteMeta>('note.meta.set', {
@@ -1307,19 +1428,58 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const saveSummaryEdit = React.useCallback(async () => {
     if (opened === undefined) return
     try {
-      const stored = await rpc<StoredSummary>('summary.save', {
+      const baseSignature = summary?.signature ?? ''
+      const result = await rpc<
+        | { status: 'saved'; summary: StoredSummary }
+        | {
+            status: 'conflict'
+            conflict: {
+              summaryChanged: boolean
+              sourceChanged: boolean
+              current: StoredSummary
+              draftMarkdown: string
+            }
+          }
+      >('summary.saveEdit', {
         id: opened.record.id,
         markdown: summaryDraft,
+        baseSignature,
       })
-      if (stored !== undefined) {
-        setSummary(stored)
+      if (result === undefined) return
+      if (result.status === 'conflict') {
+        setSummary(result.conflict.current)
+        setSummaryStatus('摘要已被外部修改，你的编辑仍保留在输入框中。可比较后明确覆盖。')
+        if (
+          window.confirm(
+            `摘要已被外部修改，本次没有写入。\n\n当前磁盘摘要：\n${result.conflict.current.markdown || '（空）'}\n\n你的编辑：\n${summaryDraft}\n\n确认覆盖当前摘要吗？`,
+          )
+        ) {
+          const forced = await rpc<{ status: 'saved'; summary: StoredSummary }>(
+            'summary.saveEdit',
+            {
+              id: opened.record.id,
+              markdown: summaryDraft,
+              baseSignature: result.conflict.current.signature ?? '',
+              override: true,
+            },
+          )
+          if (forced?.status === 'saved') {
+            setSummary(forced.summary)
+            setSummaryEditing(false)
+            setSummaryStatus('已覆盖并保存你的修改')
+          }
+        }
+        return
+      }
+      if (result.status === 'saved') {
+        setSummary(result.summary)
         setSummaryEditing(false)
         setSummaryStatus('已保存你的修改')
       }
     } catch (error) {
       setSummaryStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [opened, rpc, summaryDraft])
+  }, [opened, rpc, summary?.signature, summaryDraft])
 
   /** Preheat the whole-paper context so the first question is instant. */
   const prepareChatContext = React.useCallback(
@@ -1415,35 +1575,40 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     return () => window.clearTimeout(timer)
   }, [ensurePdfChunk, libraryItems.length, opened])
 
-  const importFolder = React.useCallback(async () => {
-    setLibraryStatus('正在扫描文件夹并批量导入（每篇会联网查元数据，请稍候）…')
-    try {
-      const results = await rpc<
-        Array<{ file: string; status: string; id?: string; title?: string; error?: string }>
-      >('library.importFolder', { dir: pdfPath })
-      if (results === undefined) {
-        setLibraryStatus('批量导入失败：RPC 无响应')
-        return
+  const importFolder = React.useCallback(
+    async (targetFolder: string) => {
+      setImportProgress('正在扫描文件夹并批量导入（每篇会联网查元数据，请稍候）…')
+      try {
+        const results = await rpc<
+          Array<{ file: string; status: string; id?: string; title?: string; error?: string }>
+        >('library.importFolder', { dir: targetFolder })
+        if (results === undefined) {
+          setImportProgress('批量导入失败：RPC 无响应')
+          return
+        }
+        const created = results.filter((row) => row.status === 'created').length
+        const duplicate = results.filter((row) => row.status === 'duplicate').length
+        const failed = results.filter((row) => row.status === 'error')
+        setImportProgress(
+          `批量导入完成：新增 ${created} 篇，重复 ${duplicate} 篇，失败 ${failed.length} 篇${
+            failed.length > 0
+              ? `（${failed.map((row) => `${row.file.split(/[\\/]/).pop()}: ${row.error ?? '未知错误'}`).join('；')}）`
+              : ''
+          }`,
+        )
+        await loadLibrary()
+        await refreshVault()
+      } catch (error) {
+        setImportProgress(`批量导入失败：${error instanceof Error ? error.message : String(error)}`)
+        throw error
       }
-      const created = results.filter((row) => row.status === 'created').length
-      const duplicate = results.filter((row) => row.status === 'duplicate').length
-      const failed = results.filter((row) => row.status === 'error')
-      setLibraryStatus(
-        `批量导入完成：新增 ${created} 篇，重复 ${duplicate} 篇，失败 ${failed.length} 篇${
-          failed.length > 0
-            ? `（${failed.map((row) => `${row.file.split(/[\\/]/).pop()}: ${row.error ?? '未知错误'}`).join('；')}）`
-            : ''
-        }`,
-      )
-      await loadLibrary()
-      await refreshVault()
-    } catch (error) {
-      setLibraryStatus(`批量导入失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }, [loadLibrary, pdfPath, refreshVault, rpc])
+    },
+    [loadLibrary, refreshVault, rpc],
+  )
 
   const openPaper = React.useCallback(
-    async (id: string) => {
+    async (id: string, target?: { page: number; highlightId?: string }) => {
+      openTargetRef.current = target
       pushDebug(`openPaper(${id}) 开始`)
       setReaderStatus('正在打开 PDF…')
       setLibraryStatus(`正在打开：${id}…`)
@@ -1493,7 +1658,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         translatedPagesRef.current = {}
         setTranslatedPages({})
         translationLayoutsRef.current = {}
+        translationBoxesRef.current = {}
         setTranslationBoxes({})
+        translationReportsRef.current = {}
+        setTranslationReports({})
+        setContinuousPinnedPages(new Set())
+        setOriginalPreviewPages(new Set())
         setTranslationDialogPage(undefined)
         setTranslationErrors({})
         setPendingTranslationPages(new Set())
@@ -1512,7 +1682,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         thumbsLoadedRef.current.clear()
         try {
           const last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
-          resumePageRef.current = last ?? null
+          resumePageRef.current = target?.page ?? last ?? null
         } catch {
           resumePageRef.current = null
         }
@@ -1542,6 +1712,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             .catch(() => undefined)
         }
         const saved = await refreshHighlights(result.record.id)
+        if (
+          target?.highlightId !== undefined &&
+          !saved.some((entry) => entry.id === target.highlightId)
+        ) {
+          setReaderStatus(`已到第 ${target.page} 页，但未找到对应的原句。`)
+        }
         for (const pageNumber of renderedPagesRef.current) {
           const overlay = pageOverlayRefs.current.get(pageNumber)
           const page = pageDataRefs.current.get(pageNumber)
@@ -1619,12 +1795,18 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     // Keep its Chinese ink boxes too: they are CSS-scaled with the page until
     // the new raster/text layer is ready, so the page never flashes English.
     if (!keepBitmap) {
-      setTranslationBoxes((current) => {
-        if (!(pageNumber in current)) return current
-        const next = { ...current }
-        delete next[pageNumber]
-        return next
-      })
+      if (pageNumber in translationBoxesRef.current) {
+        const nextBoxes = { ...translationBoxesRef.current }
+        delete nextBoxes[pageNumber]
+        translationBoxesRef.current = nextBoxes
+        setTranslationBoxes(nextBoxes)
+      }
+      if (pageNumber in translationReportsRef.current) {
+        const nextReports = { ...translationReportsRef.current }
+        delete nextReports[pageNumber]
+        translationReportsRef.current = nextReports
+        setTranslationReports(nextReports)
+      }
     }
   }, [])
 
@@ -1649,7 +1831,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     const page = pageDataRefs.current.get(pageNumber)
     const translated = translatedPagesRef.current[pageNumber]
     const chunk = chunkRef.current
-    const locate = chunk?.locateTranslationBlock
+    const locate = chunk?.locateTranslationDetailed
     if (
       overlay === undefined ||
       page === undefined ||
@@ -1660,24 +1842,59 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     ) {
       return
     }
+    const paperId = activePaperRef.current
+    const epoch = renderEpochRef.current
+    const scale = pageRenderScaleRef.current.get(pageNumber)
     const abstractTop =
       pageNumber === 1 && chunk !== undefined
         ? unionRects(chunk.findQuoteRects(overlay, 'Abstract'))?.top
         : undefined
-    const boxes = positionTranslations(
+    const { boxes, report } = positionTranslationsWithReport({
       overlay,
       page,
       translated,
-      (text) => locate(overlay, text),
       abstractTop,
-      chunk.isTranslationAreaSafe === undefined
-        ? undefined
-        : (geometry) => chunk.isTranslationAreaSafe?.(overlay, geometry) ?? false,
-      translationLayoutsRef.current[pageNumber] ?? [],
-    )
+      previous: translationLayoutsRef.current[pageNumber] ?? [],
+      locate: (text, hint) => locate(overlay, text, { page, blockIds: hint.blockIds }),
+    })
+    // Discard late results from a previous paper / render generation / scale.
+    if (
+      activePaperRef.current !== paperId ||
+      renderEpochRef.current !== epoch ||
+      !renderedPagesRef.current.has(pageNumber) ||
+      pageRenderScaleRef.current.get(pageNumber) !== scale ||
+      translatedPagesRef.current[pageNumber] !== translated
+    ) {
+      return
+    }
     translationLayoutsRef.current = { ...translationLayoutsRef.current, [pageNumber]: boxes }
+    translationBoxesRef.current = { ...translationBoxesRef.current, [pageNumber]: boxes }
     setTranslationBoxes((current) => ({ ...current, [pageNumber]: boxes }))
+    translationReportsRef.current = { ...translationReportsRef.current, [pageNumber]: report }
+    setTranslationReports((current) => ({ ...current, [pageNumber]: report }))
   }, [])
+
+  /**
+   * Explicit "retry in-place layout" action: recompute only (never call the
+   * model). If the new report covers every expected block, release the
+   * continuous-mode pin for this page; otherwise keep the pin, scroll position
+   * and the (updated) failure reason untouched.
+   */
+  const retryTranslationLayout = React.useCallback(
+    (pageNumber: number) => {
+      computeTranslationBoxes(pageNumber)
+      const report = translationReportsRef.current[pageNumber]
+      if (report === undefined) return
+      if (!isTranslationLayoutComplete(report)) return
+      setContinuousPinnedPages((current) => {
+        if (!current.has(pageNumber)) return current
+        const next = new Set(current)
+        next.delete(pageNumber)
+        return next
+      })
+    },
+    [computeTranslationBoxes],
+  )
 
   /**
    * Fetch parsed page text once per page. RPC waits stay OUTSIDE the render
@@ -2027,25 +2244,53 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   )
 
   const toggleTranslateMode = React.useCallback(() => {
-    setTranslateMode((current) => {
-      const next = !current
-      translateModeRef.current = next
-      if (next) {
-        updateChatDock(false)
-        setTranslateStatus('滚动到哪一页，就翻译哪一页')
-      }
-      return next
-    })
+    const next = !translateModeRef.current
+    translateModeRef.current = next
+    setTranslateMode(next)
+    if (next) {
+      updateChatDock(false)
+      setTranslateStatus('滚动到哪一页，就翻译哪一页')
+    }
   }, [updateChatDock])
 
   React.useLayoutEffect(() => {
     translateModeRef.current = translateMode
     if (!translateMode || !opened) return
-    for (const page of renderedPagesRef.current) {
-      copyCanvasToTranslated(page)
-      computeTranslationBoxes(page)
+    for (const page of [...renderedPagesRef.current]) {
+      const overlay = pageOverlayRefs.current.get(page)
+      const hasGraphics =
+        overlay !== undefined && chunkRef.current?.hasTranslationGraphics?.(overlay) === true
+      if (hasGraphics) {
+        copyCanvasToTranslated(page)
+        computeTranslationBoxes(page)
+        continue
+      }
+      // Ordinary reading renders pages without recording drawing bounds. On
+      // entering bilingual mode, re-render each already-painted page once with
+      // collectGraphics so the in-place safety checks have real data. Drop its
+      // old layout so the page shows continuous Chinese until that finishes.
+      const { [page]: _oldBoxes, ...remainingBoxes } = translationBoxesRef.current
+      translationBoxesRef.current = remainingBoxes
+      setTranslationBoxes(remainingBoxes)
+      const { [page]: _oldLayout, ...remainingLayouts } = translationLayoutsRef.current
+      translationLayoutsRef.current = remainingLayouts
+      if (page in translationReportsRef.current) {
+        const { [page]: _oldReport, ...remainingReports } = translationReportsRef.current
+        translationReportsRef.current = remainingReports
+        setTranslationReports(remainingReports)
+      }
+      clearPageDom(page, true)
+      void renderPageNow(page, page === currentPageRef.current ? 0 : 1)
     }
-  }, [translateMode, translateSingle, opened, copyCanvasToTranslated, computeTranslationBoxes])
+  }, [
+    translateMode,
+    translateSingle,
+    opened,
+    copyCanvasToTranslated,
+    computeTranslationBoxes,
+    clearPageDom,
+    renderPageNow,
+  ])
 
   const toggleReferences = React.useCallback(() => {
     setIncludeReferences((current) => !current)
@@ -2096,7 +2341,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           if (!result) throw new Error('RPC 无响应')
           force = false
           const missing = result.missingBlockIds?.length ?? 0
-          if (!cacheOnly || result.blocks.length || !missing) {
+          const remaining = result.missingUnitIds?.length ?? missing
+          if (
+            !cacheOnly ||
+            result.blocks.length ||
+            (result.units?.length ?? 0) > 0 ||
+            remaining === 0
+          ) {
             translatedPagesRef.current = { ...translatedPagesRef.current, [pageNumber]: result }
             setTranslatedPages(translatedPagesRef.current)
             computeTranslationBoxes(pageNumber)
@@ -2107,7 +2358,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             delete next[pageNumber]
             return next
           })
-          if (!missing) {
+          if (remaining === 0) {
             setTranslateStatus(`第 ${pageNumber} 页已处理（${result.blocks.length} 块）`)
             return
           }
@@ -2117,10 +2368,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             }, 350)
             return
           }
-          if (before === missing || (!result.blocks.length && before < 0)) {
-            throw new Error(`还有 ${missing} 段待译，可重试`)
+          // A structured page can finish no whole parent block in its first
+          // small batch yet still make progress in units.
+          const progressed =
+            result.blocks.length > 0 ||
+            (result.units?.some((unit) => (unit.zh ?? '').trim() !== '') ?? false)
+          if (before === remaining || (!progressed && before < 0)) {
+            throw new Error(`还有 ${remaining} 段待译，可重试`)
           }
-          before = missing
+          before = remaining
         }
       } catch (error) {
         if (!active()) return
@@ -3168,7 +3424,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       let zhQuote = selectionMenu.zhQuote
       let zhBlockId = selectionMenu.zhBlockId
       if (zhQuote === undefined && selectionMenu.source === 'pdf') {
-        const boxes = translationBoxes[selectionMenu.page] ?? []
+        const boxes = [
+          ...(translationBoxes[selectionMenu.page] ?? []),
+          ...continuousBoxesOfPage(selectionMenu.page),
+        ]
         for (const box of boxes) {
           const mapped = mapSourceQuoteToChinese(box, quote)
           if (mapped !== undefined) {
@@ -3210,7 +3469,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     } finally {
       setSelectionMenu(undefined)
     }
-  }, [opened, pushDebug, repaintHighlightsOnly, rpc, selectionMenu])
+  }, [
+    opened,
+    pushDebug,
+    repaintHighlightsOnly,
+    rpc,
+    selectionMenu,
+    translationBoxes,
+    continuousBoxesOfPage,
+  ])
 
   const removeHighlightEntry = React.useCallback(
     async (highlightId: string) => {
@@ -3355,12 +3622,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           setHighlightStatus('跨段选择按首段保存')
         }
         const inkPage = Number(ink.dataset.rdInkPage ?? pageNumber)
-        const box = (translationBoxes[inkPage] ?? []).find(
-          (candidate) => candidate.id === ink.dataset.rdInkId,
-        )
+        const box =
+          (translationBoxes[inkPage] ?? []).find(
+            (candidate) => candidate.id === ink.dataset.rdInkId,
+          ) ??
+          continuousBoxesOfPage(inkPage).find((candidate) => candidate.id === ink.dataset.rdInkId)
         if (box === undefined) {
           setSelectionMenu(undefined)
           return
+        }
+        // Reading or selecting continuous Chinese pins that page to this mode:
+        // a later layout/batch completion must not jump the reader away.
+        if (ink.dataset.rdRole !== undefined || ink.closest('[data-rd-continuous]') !== null) {
+          pinContinuousPage(inkPage)
         }
         const startOffset = textOffsetWithin(ink, range.startContainer, range.startOffset)
         const endOffset = textOffsetWithin(ink, range.endContainer, range.endOffset)
@@ -3404,7 +3678,32 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
     document.addEventListener('selectionchange', onChange)
     return () => document.removeEventListener('selectionchange', onChange)
-  }, [opened, showSelectionMenu, translationBoxes])
+  }, [opened, showSelectionMenu, translationBoxes, continuousBoxesOfPage, pinContinuousPage])
+
+  // Current-page translation state shared by the focus/sticky toolbar and the
+  // per-page footer. Uses the same pure decision as the rendered faces.
+  const currentPageSize = pageSizeOf(currentPage)
+  const currentAnalysisPage: ParsedPage = pageDataRefs.current.get(currentPage) ?? {
+    page: currentPage,
+    width: currentPageSize.width,
+    height: currentPageSize.height,
+    text: '',
+    lines: [],
+    blocks: [],
+  }
+  const currentPageAnalysis: TranslationPageAnalysis | undefined =
+    opened === undefined
+      ? undefined
+      : analyzeTranslationPage({
+          page: currentAnalysisPage,
+          translated: translatedPages[currentPage],
+          report: translationReports[currentPage],
+          pending: pendingTranslationPages.has(currentPage),
+          error: translationErrors[currentPage],
+          pinnedContinuous: continuousPinnedPages.has(currentPage),
+          showOriginal: translateSingle && originalPreviewPages.has(currentPage),
+          tokenEstimate: `约 ${estimatePageTokens(currentAnalysisPage.text.length || Math.round(currentPageSize.width * currentPageSize.height * 0.5))} tokens`,
+        })
 
   const statusText =
     bridge.status === 'ok'
@@ -3535,60 +3834,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           ),
     ),
     opened === undefined
-      ? h(LibraryView, {
-          items: libraryItems,
-          counts: libraryCounts,
-          collection: libraryCollection,
-          onCollection: setLibraryCollection,
-          search: librarySearch,
-          onSearchChange: setLibrarySearch,
-          onSearchSubmit: () => {
-            setLibraryQueryText(librarySearch)
+      ? h(LibraryWorkspace, {
+          connection: props.connection,
+          onOpen: (id: string, target?: { page: number; highlightId?: string }) => {
+            void openPaper(id, target)
           },
-          sort: librarySort,
-          onSort: setLibrarySort,
-          order: libraryOrder,
-          onToggleOrder: () => {
-            setLibraryOrder((value) => (value === 'desc' ? 'asc' : 'desc'))
-          },
-          activeTag,
-          onTag: setActiveTag,
-          selectedId: selectedPaperId,
-          onSelect: setSelectedPaperId,
-          onOpen: (id: string) => {
-            void openPaper(id)
-          },
-          dragging,
-          onDragOver: () => setDragging(true),
-          onDragLeave: () => setDragging(false),
-          onDropFiles: (files: FileList) => {
-            void importFiles(files)
-          },
-          onPickFile: () => fileInputRef.current?.click(),
-          fileInputRef,
-          onFilesPicked: (files: FileList) => {
-            void importFiles(files)
-          },
-          importProgress,
-          libraryStatus,
-          onRefresh: () => {
-            void loadLibrary()
-          },
-          pdfPath,
-          onPdfPathChange: setPdfPath,
-          onImportPath: () => {
-            void importPaper()
-          },
-          onImportFolder: () => {
-            void importFolder()
-          },
-          vault,
-          vaultStatus,
           onOpenObsidian: (file: string) => {
             const anchor = document.createElement('a')
             anchor.href = `obsidian://open?path=${encodeURIComponent(file)}`
             anchor.click()
           },
+          onImportFiles: (files: FileList | File[]) => importFiles(files),
+          onImportPath: (targetPath: string) => importPaper(targetPath),
+          onImportFolder: (targetFolder: string) => importFolder(targetFolder),
+          importProgress,
         })
       : null,
     opened === undefined && readerStatus.length > 0
@@ -3677,60 +3936,83 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   {
                     type: 'button',
                     onClick: () => {
-                      setOpened(undefined)
-                      activePaperRef.current = undefined
-                      currentPageDataRef.current = undefined
-                      resumePageRef.current = null
-                      renderEpochRef.current += 1
-                      renderSchedulerRef.current?.cancelAll()
-                      if (renderIdleTimerRef.current !== undefined) {
-                        clearTimeout(renderIdleTimerRef.current)
-                        renderIdleTimerRef.current = undefined
+                      const paperId = opened.record.id
+                      const page = currentPageRef.current
+                      if (lastPageTimerRef.current !== undefined) {
+                        clearTimeout(lastPageTimerRef.current)
+                        lastPageTimerRef.current = undefined
                       }
-                      idlePagesRef.current = []
-                      pageRenderScaleRef.current.clear()
-                      zoomPreviewRef.current = false
-                      zoomAnchorRef.current = undefined
-                      pendingZoomRef.current = undefined
-                      if (zoomCommitTimerRef.current !== undefined) {
-                        clearTimeout(zoomCommitTimerRef.current)
-                        zoomCommitTimerRef.current = undefined
-                      }
-                      if (zoomRafRef.current !== 0) {
-                        cancelAnimationFrame(zoomRafRef.current)
-                        zoomRafRef.current = 0
-                      }
-                      lastReaderPointerRef.current = undefined
-                      setPanMode(false)
-                      spacePanRef.current = false
-                      setSpacePan(false)
-                      setPanning(false)
-                      panDragRef.current = null
-                      neededPagesRef.current.clear()
-                      pageRequestTasksRef.current.clear()
-                      for (const page of [...renderedPagesRef.current]) clearPageDom(page)
-                      renderedPagesRef.current.clear()
-                      setRenderedVersion((value) => value + 1)
-                      setPageLinksByPage({})
-                      setChunkReady(false)
-                      setPageSizes([])
-                      setTranslateMode(false)
-                      translateModeRef.current = false
-                      translatedPagesRef.current = {}
-                      setTranslatedPages({})
-                      translationLayoutsRef.current = {}
-                      setTranslationBoxes({})
-                      setTranslationDialogPage(undefined)
-                      setTranslationErrors({})
-                      setThumbsOpen(false)
-                      setThumbs({})
-                      thumbsLoadedRef.current.clear()
-                      setReaderStatus('')
-                      setSelectionMenu(undefined)
-                      setPopover(undefined)
-                      setFocusReading(false)
-                      pdfBytesRef.current = undefined
-                      void chunkRef.current?.releaseDocument?.()
+                      void (async () => {
+                        try {
+                          await rpc('paper.lastPage.set', { id: paperId, page })
+                        } catch (error) {
+                          setReaderStatus(
+                            `页码未保存：${error instanceof Error ? error.message : String(error)}。请重试返回，或先保持本页。`,
+                          )
+                          return
+                        }
+                        setOpened(undefined)
+                        activePaperRef.current = undefined
+                        currentPageDataRef.current = undefined
+                        resumePageRef.current = null
+                        openTargetRef.current = undefined
+                        renderEpochRef.current += 1
+                        renderSchedulerRef.current?.cancelAll()
+                        if (renderIdleTimerRef.current !== undefined) {
+                          clearTimeout(renderIdleTimerRef.current)
+                          renderIdleTimerRef.current = undefined
+                        }
+                        idlePagesRef.current = []
+                        pageRenderScaleRef.current.clear()
+                        zoomPreviewRef.current = false
+                        zoomAnchorRef.current = undefined
+                        pendingZoomRef.current = undefined
+                        if (zoomCommitTimerRef.current !== undefined) {
+                          clearTimeout(zoomCommitTimerRef.current)
+                          zoomCommitTimerRef.current = undefined
+                        }
+                        if (zoomRafRef.current !== 0) {
+                          cancelAnimationFrame(zoomRafRef.current)
+                          zoomRafRef.current = 0
+                        }
+                        lastReaderPointerRef.current = undefined
+                        setPanMode(false)
+                        spacePanRef.current = false
+                        setSpacePan(false)
+                        setPanning(false)
+                        panDragRef.current = null
+                        neededPagesRef.current.clear()
+                        pageRequestTasksRef.current.clear()
+                        for (const renderedPage of [...renderedPagesRef.current])
+                          clearPageDom(renderedPage)
+                        renderedPagesRef.current.clear()
+                        setRenderedVersion((value) => value + 1)
+                        setPageLinksByPage({})
+                        setChunkReady(false)
+                        setPageSizes([])
+                        setTranslateMode(false)
+                        translateModeRef.current = false
+                        translatedPagesRef.current = {}
+                        setTranslatedPages({})
+                        translationLayoutsRef.current = {}
+                        translationBoxesRef.current = {}
+                        setTranslationBoxes({})
+                        translationReportsRef.current = {}
+                        setTranslationReports({})
+                        setContinuousPinnedPages(new Set())
+                        setOriginalPreviewPages(new Set())
+                        setTranslationDialogPage(undefined)
+                        setTranslationErrors({})
+                        setThumbsOpen(false)
+                        setThumbs({})
+                        thumbsLoadedRef.current.clear()
+                        setReaderStatus('')
+                        setSelectionMenu(undefined)
+                        setPopover(undefined)
+                        setFocusReading(false)
+                        pdfBytesRef.current = undefined
+                        void chunkRef.current?.releaseDocument?.()
+                      })()
                     },
                     style: {
                       padding: '3px 10px',
@@ -4319,7 +4601,53 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         : '还没有摘要',
                   ),
                   h('span', { style: { flex: 1 } }),
-                  summaryEditing
+                  summaryDraftId !== undefined && !summaryEditing
+                    ? h(
+                        React.Fragment,
+                        null,
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            onClick: () => {
+                              void adoptSummaryDraft()
+                            },
+                            style: {
+                              padding: '2px 10px',
+                              borderRadius: 6,
+                              border: 'none',
+                              background: colors.accent,
+                              color: '#fff',
+                              cursor: 'pointer',
+                              fontSize: 12,
+                            },
+                          },
+                          '采用草稿',
+                        ),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            onClick: () => {
+                              setSummaryDraftId(undefined)
+                              setSummaryStatus('已丢弃草稿，笔记未变化。')
+                              void refreshSummary(opened?.record.id ?? '')
+                            },
+                            style: {
+                              padding: '2px 10px',
+                              borderRadius: 6,
+                              border: `1px solid ${colors.border}`,
+                              background: 'transparent',
+                              color: colors.muted,
+                              cursor: 'pointer',
+                              fontSize: 12,
+                            },
+                          },
+                          '丢弃草稿',
+                        ),
+                      )
+                    : null,
+                  summaryEditing || summaryDraftId !== undefined
                     ? null
                     : h(
                         'button',
@@ -4327,7 +4655,12 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                           type: 'button',
                           onClick: () => {
                             // For an empty summary the note body holds a helper placeholder, not user text.
-                            setSummaryDraft(summary.state === 'none' ? '' : summary.markdown)
+                            setSummaryDraft(
+                              summary.hasContent === false ||
+                                (summary.hasContent === undefined && summary.state === 'none')
+                                ? ''
+                                : summary.markdown,
+                            )
                             setSummaryEditing(true)
                             setSummaryStatus('')
                           },
@@ -4343,7 +4676,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         },
                         '编辑',
                       ),
-                  summaryEditing
+                  summaryEditing || summaryDraftId !== undefined
                     ? null
                     : h(
                         'button',
@@ -4632,6 +4965,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               ? h(
                   'div',
                   {
+                    'data-rd-translate-toolbar': inFocus ? 'focus' : 'reader',
                     style: {
                       display: 'flex',
                       alignItems: 'center',
@@ -4641,8 +4975,55 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       padding: '4px 8px',
                       fontSize: 12,
                       color: colors.muted,
+                      // In focus reading this is the persistent current-page
+                      // translation toolbar; otherwise it sits above the pages.
+                      ...(inFocus
+                        ? {
+                            position: 'sticky',
+                            top: 0,
+                            zIndex: 12,
+                            padding: '8px 12px',
+                            background: 'var(--dsw-alias-bg-base, #fff)',
+                            borderBottom: `1px solid ${colors.border}`,
+                          }
+                        : {}),
                     },
                   },
+                  currentPageAnalysis === undefined
+                    ? null
+                    : h(
+                        'span',
+                        {
+                          'data-rd-translation-state': currentPageAnalysis.mode,
+                          'data-rd-translation-degraded': currentPageAnalysis.degraded
+                            ? '1'
+                            : undefined,
+                          title: currentPageAnalysis.status,
+                          style: {
+                            padding: '2px 9px',
+                            borderRadius: 999,
+                            border: `1px solid ${
+                              currentPageAnalysis.degraded &&
+                              currentPageAnalysis.mode === 'continuous' &&
+                              currentPageAnalysis.pendingIds.length === 0
+                                ? '#e0b47a'
+                                : colors.border
+                            }`,
+                            background: '#fff',
+                            color:
+                              currentPageAnalysis.degraded &&
+                              currentPageAnalysis.mode === 'continuous' &&
+                              currentPageAnalysis.pendingIds.length === 0
+                                ? '#8a4b08'
+                                : '#24292f',
+                            fontSize: 11,
+                            fontWeight: 600,
+                            whiteSpace: 'nowrap',
+                            flexShrink: 0,
+                          },
+                        },
+                        currentPageAnalysis.badge,
+                      ),
                   h(
                     'span',
                     {
@@ -4725,11 +5106,162 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               const rendered =
                 renderedPagesRef.current.has(page) ||
                 Boolean(pageCanvasRefs.current.get(page)?.dataset.painted)
+              const pageData = pageDataRefs.current.get(page)
+              const pageChars = pageData?.text.length ?? Math.round(size.width * size.height * 0.5)
+              const tokenEstimate = `约 ${estimatePageTokens(pageChars)} tokens`
               const links = pageLinksByPage[page] ?? []
               const boxes = translationBoxes[page] ?? []
               const translated = translatedPages[page]
+              const report = translationReports[page]
               const pending = pendingTranslationPages.has(page)
               const error = translationErrors[page]
+              const singleView = translateMode && translateSingle
+              const pageForAnalysis: ParsedPage = pageData ?? {
+                page,
+                width: size.width,
+                height: size.height,
+                text: '',
+                lines: [],
+                blocks: [],
+              }
+              // One page-level decision powers side-by-side, Chinese single page,
+              // toolbar and footer. It never exposes an English copy of the right
+              // page unless that page truly has no translation to show.
+              const analysis = analyzeTranslationPage({
+                page: pageForAnalysis,
+                translated,
+                report,
+                pending,
+                error,
+                pinnedContinuous: continuousPinnedPages.has(page),
+                showOriginal: translateSingle && originalPreviewPages.has(page),
+                tokenEstimate,
+              })
+              const mode = analysis.mode
+              const baseHidden = singleView && mode !== 'original' && mode !== 'in-place'
+              const placeholder = (message: string, retry?: () => void) =>
+                h(
+                  'div',
+                  {
+                    'data-rd-translation-placeholder': page,
+                    style: {
+                      position: 'absolute',
+                      inset: 0,
+                      zIndex: 5,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 10,
+                      padding: 24,
+                      boxSizing: 'border-box',
+                      background: '#fafafa',
+                      color: colors.muted,
+                      fontSize: 13,
+                      textAlign: 'center',
+                    },
+                  },
+                  h('span', { style: { maxWidth: 360, lineHeight: 1.7 } }, message),
+                  retry === undefined
+                    ? null
+                    : h(
+                        'button',
+                        {
+                          type: 'button',
+                          onClick: retry,
+                          style: {
+                            padding: '4px 14px',
+                            borderRadius: 6,
+                            border: `1px solid ${colors.border}`,
+                            background: '#fff',
+                            color: colors.fg,
+                            cursor: 'pointer',
+                            fontSize: 12,
+                          },
+                        },
+                        '重试',
+                      ),
+                )
+              const openFull = () => setTranslationDialogPage(page)
+              const retryMissing = () => requestPageTranslation(page)
+              const readingPanel =
+                mode === 'continuous'
+                  ? h(ContinuousTranslation, {
+                      key: `continuous-${page}-${singleView ? 'single' : 'pair'}`,
+                      page,
+                      analysis,
+                      highlights,
+                      paperId: opened.record.id,
+                      onRetryLayout: analysis.degraded
+                        ? () => retryTranslationLayout(page)
+                        : undefined,
+                      onRetryMissing: error === undefined ? undefined : retryMissing,
+                      ...(singleView
+                        ? {
+                            onShowOriginal: () =>
+                              setOriginalPreviewPages((current) => {
+                                const next = new Set(current)
+                                next.add(page)
+                                return next
+                              }),
+                          }
+                        : { onLocateOriginal: () => scrollToPage(page) }),
+                      onOpenFull: openFull,
+                      onRead: () => pinContinuousPage(page),
+                    })
+                  : null
+              const originalNoticeText =
+                mode === 'original'
+                  ? analysis.originalReason === 'preview'
+                    ? '正在查看原页'
+                    : analysis.status
+                  : undefined
+              const noticeChip = (text: string, back?: () => void) =>
+                h(
+                  'div',
+                  {
+                    'data-rd-original-note': page,
+                    style: {
+                      position: 'absolute',
+                      top: 10,
+                      left: '50%',
+                      transform: 'translateX(-50%)',
+                      maxWidth: '86%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '5px 12px',
+                      borderRadius: 8,
+                      border: '1px solid #d8dee4',
+                      background: 'rgba(248, 250, 252, 0.96)',
+                      color: '#24292f',
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                      boxShadow: '0 2px 8px rgba(15, 23, 42, 0.1)',
+                    },
+                  },
+                  h('span', null, text),
+                  back === undefined
+                    ? null
+                    : h(
+                        'button',
+                        {
+                          type: 'button',
+                          onClick: back,
+                          style: {
+                            padding: '2px 8px',
+                            borderRadius: 5,
+                            border: '1px solid #d0d7de',
+                            background: '#fff',
+                            color: '#24292f',
+                            cursor: 'pointer',
+                            fontSize: 12,
+                            whiteSpace: 'nowrap',
+                          },
+                        },
+                        '返回连续译文',
+                      ),
+                )
               const pageInner = h(
                 'div',
                 {
@@ -4743,6 +5275,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     transformOrigin: 'top left',
                     background: '#fff',
                     boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
+                    visibility: baseHidden ? 'hidden' : undefined,
                   },
                   ref: pageRefSetter('inner', page),
                 },
@@ -4758,10 +5291,10 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     position: 'absolute',
                     inset: 0,
                     overflow: 'hidden',
-                    visibility: translateMode && translateSingle ? 'hidden' : undefined,
+                    visibility: singleView ? 'hidden' : undefined,
                   },
                 }),
-                translateMode && translateSingle && rendered
+                singleView && mode === 'in-place' && rendered
                   ? h(TranslationInk, { boxes, page, highlights })
                   : null,
                 rendered
@@ -4828,60 +5361,132 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     )
                   : null,
               )
-              const pageData = pageDataRefs.current.get(page)
-              const pageChars = pageData?.text.length ?? Math.round(size.width * size.height * 0.5)
-              const tokenEstimate = `约 ${estimatePageTokens(pageChars)} tokens`
-              const positionedCount = boxes.reduce((count, box) => count + box.sourceIds.length, 0)
-              const offPageCount = (translated?.blocks.length ?? 0) - positionedCount
-              const missingCount = translated?.missingBlockIds?.length ?? 0
-              const status =
-                error !== undefined
-                  ? `翻译失败：${error}`
-                  : pending
-                    ? `正在翻译（${tokenEstimate}）`
-                    : translated?.skipped === 'references'
-                      ? '参考文献，已跳过翻译'
-                      : translated?.skipped === 'chinese'
-                        ? '原文已是中文'
-                        : translated?.skipped === 'empty'
-                          ? '此页无文字层'
-                          : translated === undefined
-                            ? `滚动到本页时翻译（${tokenEstimate}）`
-                            : missingCount > 0
-                              ? `已有 ${translated.blocks.length} 段译文，${missingCount} 段待翻译`
-                              : offPageCount > 0
-                                ? `${offPageCount} 段译文可在旁注阅读`
-                                : '本页翻译完成'
+              // Side-by-side right page. The canvas copy stays mounted (so the
+              // bitmap can be copied/zoomed) but is only visible when the page
+              // decision is in-place or deliberately original.
+              const rightContent =
+                mode === 'in-place'
+                  ? rendered
+                    ? h(TranslationInk, { boxes, page, highlights })
+                    : placeholder(`正在载入第 ${page} 页…`)
+                  : mode === 'continuous'
+                    ? readingPanel
+                    : mode === 'original'
+                      ? rendered
+                        ? h(
+                            'div',
+                            {
+                              style: {
+                                position: 'absolute',
+                                inset: 0,
+                                zIndex: 5,
+                                display: 'flex',
+                                justifyContent: 'center',
+                                alignItems: 'flex-start',
+                                paddingTop: 10,
+                                pointerEvents: 'none',
+                              },
+                            },
+                            noticeChip(originalNoticeText ?? analysis.status),
+                          )
+                        : placeholder(`正在载入第 ${page} 页…`)
+                      : placeholder(
+                          analysis.status,
+                          mode === 'error' || error !== undefined ? retryMissing : undefined,
+                        )
               const translatedInner = sideBySide
                 ? h(
-                    'div',
+                    TranslatedRightPage,
                     {
-                      style: {
-                        position: 'absolute',
-                        left: width + 12,
-                        top: 0,
-                        width: contentWidth,
-                        height: contentHeight,
-                        transform: previewTransform,
-                        transformOrigin: 'top left',
-                        background: '#fff',
-                        boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
-                        overflow: 'hidden',
-                      },
+                      page,
+                      mode,
+                      rendered,
+                      left: width + 12,
+                      width: contentWidth,
+                      height: contentHeight,
+                      ...(previewTransform === undefined ? {} : { transform: previewTransform }),
+                      canvasRef: pageRefSetter('translated', page) as React.Ref<HTMLCanvasElement>,
                     },
-                    h('canvas', {
-                      'data-rd-translated': page,
-                      'aria-label': `第 ${page} 页译文底图`,
-                      ref: pageRefSetter('translated', page),
-                      style: { display: 'block', width: '100%', height: '100%' },
-                    }),
-                    rendered ? h(TranslationInk, { boxes, page, highlights }) : null,
+                    rightContent,
                   )
                 : null
+              // Chinese single-page view: continuous/readable content replaces the
+              // English page face entirely; in-place keeps the canvas + ink.
+              const singleFace =
+                singleView && mode !== 'in-place' && mode !== 'original'
+                  ? h(
+                      'div',
+                      {
+                        'data-rd-single-face': page,
+                        'data-rd-translation-mode': mode,
+                        style: {
+                          position: 'absolute',
+                          left: 0,
+                          top: 0,
+                          width: contentWidth,
+                          height: contentHeight,
+                          transform: previewTransform,
+                          transformOrigin: 'top left',
+                          background: '#fff',
+                          boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
+                          overflow: 'hidden',
+                          zIndex: 5,
+                        },
+                      },
+                      mode === 'continuous'
+                        ? readingPanel
+                        : placeholder(
+                            analysis.status,
+                            mode === 'error' || error !== undefined ? retryMissing : undefined,
+                          ),
+                    )
+                  : null
+              const singleNotice =
+                singleView && mode === 'original'
+                  ? h(
+                      'div',
+                      {
+                        style: {
+                          position: 'absolute',
+                          left: 0,
+                          top: 0,
+                          width: contentWidth,
+                          height: contentHeight,
+                          transform: previewTransform,
+                          transformOrigin: 'top left',
+                          zIndex: 6,
+                          pointerEvents: 'none',
+                          display: 'flex',
+                          justifyContent: 'center',
+                          alignItems: 'flex-start',
+                          paddingTop: 10,
+                          boxSizing: 'border-box',
+                        },
+                      },
+                      h(
+                        'div',
+                        { style: { pointerEvents: 'auto' } },
+                        noticeChip(
+                          originalNoticeText ?? analysis.status,
+                          analysis.originalReason === 'preview'
+                            ? () =>
+                                setOriginalPreviewPages((current) => {
+                                  const next = new Set(current)
+                                  next.delete(page)
+                                  return next
+                                })
+                            : undefined,
+                        ),
+                      ),
+                    )
+                  : null
+              const status = analysis.status
               const footer = translateMode
                 ? h(
                     'div',
                     {
+                      'data-rd-translation-footer': page,
+                      'data-rd-translation-mode': mode,
                       style: {
                         display: 'flex',
                         alignItems: 'center',
@@ -4912,17 +5517,13 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                       { style: { display: 'flex', gap: 6, flexShrink: 0 } },
                       error === undefined
                         ? null
-                        : h(
-                            'button',
-                            { type: 'button', onClick: () => requestPageTranslation(page) },
-                            '重试',
-                          ),
+                        : h('button', { type: 'button', onClick: retryMissing }, '重试'),
                       translated === undefined || translated.blocks.length === 0
                         ? null
                         : h(
                             'button',
-                            { type: 'button', onClick: () => setTranslationDialogPage(page) },
-                            missingCount > 0 ? '查看译文' : '完整译文',
+                            { type: 'button', onClick: openFull },
+                            analysis.pendingIds.length > 0 ? '查看译文' : '完整译文',
                           ),
                     ),
                   )
@@ -4939,6 +5540,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                   'div',
                   { style: { position: 'relative', width: pairWidth, height, flex: '0 0 auto' } },
                   pageInner,
+                  singleFace,
+                  singleNotice,
                   translatedInner,
                 ),
                 footer,
@@ -5596,6 +6199,57 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         { className: 'rd-chat-md' },
                         h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, message.content),
                       ),
+                      message.content.trim().length > 0 &&
+                        !(chatPending && index === chatMessages.length - 1)
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              onClick: () => {
+                                const question =
+                                  chatMessages
+                                    .slice(0, index)
+                                    .reverse()
+                                    .find((item) => item.role === 'user')?.content ?? ''
+                                if (question.trim() === '') {
+                                  setChatStatus('找不到对应的问题，未保存 AI 摘录。')
+                                  return
+                                }
+                                void rpc('aiExcerpt.save', {
+                                  id: opened?.record.id,
+                                  question,
+                                  answer: message.content,
+                                  mode: message.mode ?? 'explain',
+                                  citations: message.citations ?? [],
+                                })
+                                  .then((saved) => {
+                                    const result = saved as { created?: boolean } | undefined
+                                    setChatStatus(
+                                      result?.created === false
+                                        ? '这条回答已经保存过，没有重复追加。'
+                                        : '已由你主动保存到笔记的「AI 摘录」；不会混入论文原文或高亮。',
+                                    )
+                                  })
+                                  .catch((error) =>
+                                    setChatStatus(
+                                      `保存 AI 摘录失败：${error instanceof Error ? error.message : String(error)}`,
+                                    ),
+                                  )
+                              },
+                              style: {
+                                marginTop: 6,
+                                padding: '2px 8px',
+                                borderRadius: 6,
+                                border: `1px solid ${colors.border}`,
+                                background: 'transparent',
+                                color: colors.muted,
+                                cursor: 'pointer',
+                                fontSize: 11,
+                              },
+                            },
+                            '保存这条回答到 AI 摘录',
+                          )
+                        : null,
                     )
                   : message.content,
                 showEvidence

@@ -2,6 +2,7 @@
 import type { PaperRecord, PaperSummary } from './library.js'
 import type { PaperTranslationSummary, TranslatedPage } from './translate.js'
 import type {
+  AiExcerptSaveResult,
   ChatAnswer,
   ChatJob,
   ChatJobStatus,
@@ -11,9 +12,20 @@ import type {
   NoteMeta,
   SearchHit,
   StoredSummary,
+  SummaryDraft,
+  SummaryWriteResult,
   VaultInfo,
   VaultPaperSummary,
 } from './vault.js'
+import type {
+  ObsidianBaseStatus,
+  ProjectCreateResult,
+  PropertyUpdateRequest,
+  PropertyUpdateResult,
+  WorkspaceDetail,
+  WorkspacePageResult,
+  WorkspaceQuery,
+} from './workspace.js'
 
 export const RPC_CHANNEL = '/research-desk'
 
@@ -26,6 +38,8 @@ export const RPC_METHODS = [
   'library.importFolder',
   'library.update',
   'library.page',
+  'library.query',
+  'library.detail',
   'import.uploadStart',
   'import.uploadChunk',
   'import.uploadFinish',
@@ -53,9 +67,17 @@ export const RPC_METHODS = [
   'summary.get',
   'summary.generate',
   'summary.save',
+  'summary.draft',
+  'summary.commitDraft',
+  'summary.saveEdit',
+  'aiExcerpt.save',
   'note.meta.get',
   'note.meta.set',
   'note.preview',
+  'paper.properties.update',
+  'projects.create',
+  'obsidian.base.status',
+  'obsidian.base.install',
 ] as const
 
 export type RpcMethod = (typeof RPC_METHODS)[number]
@@ -87,6 +109,8 @@ export interface RpcResults {
   'library.get': PaperRecord | null
   'library.import': LibraryImportResult
   'library.page': LibraryPageResult
+  'library.query': WorkspacePageResult
+  'library.detail': WorkspaceDetail
   'import.uploadStart': { uploadId: string; chunkSize: number }
   'import.uploadChunk': { received: number; size: number }
   'import.uploadFinish': LibraryImportResult
@@ -115,9 +139,17 @@ export interface RpcResults {
   'summary.get': StoredSummary
   'summary.generate': StoredSummary
   'summary.save': StoredSummary
+  'summary.draft': SummaryDraft
+  'summary.commitDraft': SummaryWriteResult
+  'summary.saveEdit': SummaryWriteResult
+  'aiExcerpt.save': AiExcerptSaveResult
   'note.meta.get': NoteMeta
   'note.meta.set': NoteMeta
   'note.preview': string
+  'paper.properties.update': PropertyUpdateResult
+  'projects.create': ProjectCreateResult
+  'obsidian.base.status': ObsidianBaseStatus
+  'obsidian.base.install': ObsidianBaseStatus
   'paper.lastPage.get': number | null
   'paper.lastPage.set': number
   'translate.get': PaperTranslationSummary

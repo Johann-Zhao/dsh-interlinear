@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -12,46 +12,45 @@ import type {
   LibraryQuery,
   NoteMeta,
   ReadingStatus,
+  SummaryDraft,
+  SummaryWriteConflict,
+  SummaryWriteResult,
 } from '../shared/vault.js'
-import { effectiveReadingStatus } from '../shared/vault.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from './config.js'
+import { DEFAULT_PHM_GLOSSARY } from './content/phm-glossary.js'
 import { configureDiagnostics, diag } from './diagnostics.js'
 import type { HttpClient } from './ingest/metadata.js'
-import { ingestPdfFile } from './ingest/paper.js'
 import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
+import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
+import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
+import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
-import { createPaperService } from './services/paper-service.js'
-import { LibraryStore } from './store/library.js'
 import {
   getTranslationSummary,
   type TranslatePageOptions,
   translatePaperPage,
 } from './translate/paper.js'
+import { createMemoryCache, translateSelection } from './translate/service.js'
 import {
   askPaper,
   buildChatPrompt,
   finalizeChatAnswer,
   finalizeExplainAnswer,
 } from './vault/chat.js'
-import {
-  ensureVaultLayout,
-  noteFilePath,
-  pdfFilePath,
-  resolveVault,
-  writeSettings,
-} from './vault/config.js'
+import { ensureVaultLayout, pdfFilePath, resolveVault, writeSettings } from './vault/config.js'
 import { prepareContext, summarizeContext } from './vault/context.js'
-import { addHighlight, listHighlights, removeHighlight } from './vault/highlight.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { collectLibraryItems, queryLibrary } from './vault/library.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
-import { parseNote, updateNoteFile } from './vault/note.js'
-import { ensureVaultPdf, publishImportedPaper } from './vault/publish.js'
+import { createNativeImporter } from './vault/native-import.js'
+import { updateNoteRawFile } from './vault/note.js'
 import { createVaultReader } from './vault/reader.js'
 import { searchContext } from './vault/search.js'
 import { generateSummary, readStoredSummary, writeStoredSummary } from './vault/summary.js'
+import { replaceSummaryContent, summarySignature } from './vault/summary-workflow.js'
 import { UploadStore } from './vault/upload.js'
+import { createWorkspace, storedSummaryFromContent } from './vault/workspace.js'
 
 export const name = 'research-desk'
 
@@ -97,7 +96,6 @@ function createHttpClient(): HttpClient {
 /** Markdown-backed library + paper services + Obsidian vault exposed to the RPC layer. */
 export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const dataRoot = config.dataRoot
-  const store = new LibraryStore({ root: dataRoot })
   const http = createHttpClient()
   let llm: ReturnType<typeof createDshLlmPort> | undefined
   let llmService: DshLlmService | undefined
@@ -136,7 +134,41 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   // previously this passed the not-yet-created `llm` variable (always undefined
   // after the lazy adapter refactor), so even words the offline dictionary did
   // not cover failed with "模型服务不可用".
-  const paper = createPaperService({ store, getLlm })
+  const selectionCache = createMemoryCache()
+  const translationTools = {
+    translate: async (input: { text: string; context?: string }) => {
+      const activeLlm = getLlm()
+      if (activeLlm === undefined) {
+        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+      }
+      return translateSelection({ llm: activeLlm, cache: selectionCache }, input)
+    },
+    lookup: async (input: { term: string; context?: string }) => {
+      const ports: LookupPorts = {
+        domain: DEFAULT_PHM_GLOSSARY,
+        dictionary: (term) => lookupOfflineDictionary(term),
+      }
+      const activeLlm = getLlm()
+      if (activeLlm !== undefined) {
+        ports.model = async (term, context) => {
+          const raw = await activeLlm.complete({
+            system: LOOKUP_SYSTEM,
+            user: buildLookupUserPrompt({
+              term,
+              ...(context === undefined ? {} : { context }),
+            }),
+          })
+          try {
+            const parsed = JSON.parse(raw) as { explanation?: string; oneLine?: string }
+            return parsed.explanation ?? parsed.oneLine ?? raw
+          } catch {
+            return raw
+          }
+        }
+      }
+      return lookupTerm(input.term, ports, input.context)
+    },
+  }
 
   // --- Obsidian vault (ADR-0007) -----------------------------------------
   // Initialisation must never stop the plugin from registering RPC: a broken
@@ -166,22 +198,15 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       candidates: vaultState.candidates,
     })
   const vaultReader = () => createVaultReader(vaultState.vaultRoot)
+  const workspace = createWorkspace({
+    vaultRoot: () => vaultState.vaultRoot,
+    source: () => vaultState.source,
+  })
   const uploads = new UploadStore(path.join(dataRoot, '.cache', 'uploads'))
 
-  /**
-   * Older imports recorded the store-relative `pdfPath` in frontmatter but the
-   * PDF was never copied into the vault. Copy it on first use so existing
-   * papers become readable without a manual repair step.
-   */
-  const healVaultPdf = async (id: string): Promise<void> => {
-    if (!vaultReader().has(id)) return
-    if (existsSync(pdfFilePath(vaultState.vaultRoot, id))) return
-    const record = await paper.get(id)
-    const copied = ensureVaultPdf(vaultState.vaultRoot, id, [
-      record?.pdfPath === undefined ? undefined : store.absolute(record.pdfPath),
-    ])
-    diag('vault-pdf-healed', { id, copied: copied !== undefined })
-  }
+  // Missing attachments are explicit workspace diagnostics/relinks. The
+  // gateway does not silently copy from a legacy record into this vault.
+  const healVaultPdf = async (_id: string): Promise<void> => undefined
 
   // Streaming chat jobs (polled by the client; removed once finished).
   const chatJobs = new Map<
@@ -193,70 +218,46 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     string,
     Promise<import('../shared/translate.js').TranslatedPage>
   >()
-
-  const readNoteMeta = (id: string): NoteMeta => {
-    const file = noteFilePath(vaultState.vaultRoot, id)
-    const parsed = parseNote(readFileSync(file, 'utf8'))
-    const fm = parsed.frontmatter
-    const lastPage = fm['last_page']
-    const tags = Array.isArray(fm['tags'])
-      ? fm['tags'].filter((tag): tag is string => typeof tag === 'string')
-      : []
-    return {
-      id,
-      title: typeof fm['title'] === 'string' ? fm['title'] : id,
-      authors: Array.isArray(fm['authors'])
-        ? fm['authors'].filter((item): item is string => typeof item === 'string')
-        : [],
-      tags,
-      status: effectiveReadingStatus(
-        fm['status'],
-        typeof lastPage === 'number' ? lastPage : undefined,
-      ),
-      ...(typeof fm['year'] === 'number' ? { year: fm['year'] } : {}),
-      ...(typeof fm['venue'] === 'string' ? { venue: fm['venue'] } : {}),
+  const summaryDrafts = new Map<
+    string,
+    {
+      root: string
+      id: string
+      markdown: string
+      notice?: string
+      baseSignature: string
+      sourceFingerprint: string
     }
+  >()
+
+  const fileSha256 = (file: string): string =>
+    createHash('sha256').update(readFileSync(file)).digest('hex')
+
+  const storedAt = (file: string): ReturnType<typeof readStoredSummary> => {
+    const content = readFileSync(file, 'utf8')
+    const summary = storedSummaryFromContent(content)
+    return { ...summary, signature: summarySignature(content) }
   }
 
-  /**
-   * Ingest one PDF and publish it into the vault. The vault is the user-facing
-   * library, so "created" is only reported after the note + PDF are on disk.
-   * Duplicate legacy records are still re-published: this repairs imports whose
-   * earlier vault publish failed instead of leaving them permanently invisible.
-   */
+  /** Queue a Vault-native import and bind its root when execution begins. */
   const ingestAndPublishNow = async (pdfPath: string): Promise<LibraryImportResult> => {
-    const result = await ingestPdfFile({ store, http }, { pdfPath })
+    // Import is now Vault-native: no legacy store write precedes this step.
+    // The root is bound when the operation begins, before parsing/network I/O.
+    const root = vaultState.vaultRoot
+    const importer = createNativeImporter({ vaultRoot: root, http })
     try {
-      const published = publishImportedPaper(vaultState.vaultRoot, result.record, pdfPath)
-      diag('vault-publish', {
-        id: result.record.id,
-        created: published.created,
-        noteFile: published.noteFile,
-      })
-      if (result.status === 'duplicate') {
-        return published.created
-          ? {
-              status: 'created',
-              record: result.record,
-              quality: result.record.parseQuality ?? 'high',
-            }
-          : { status: 'duplicate', record: result.record, duplicateOf: result.duplicateOf }
-      }
-      return {
-        status: 'created',
-        record: result.record,
-        pageCount: result.pageCount,
-        quality: result.quality.level,
-      }
+      const result = await importer.importFile(pdfPath)
+      diag('vault-native-import', { vaultRoot: root, id: result.record.id, status: result.status })
+      return result
     } catch (error) {
-      diag('vault-publish-failed', {
-        id: result.record.id,
+      diag('vault-native-import-failed', {
+        vaultRoot: root,
         message: error instanceof Error ? error.message : String(error),
       })
       if (isAppError(error)) throw error
       throw appError(
         'ERR_VAULT_PUBLISH',
-        `论文已入库，但发布到 Obsidian 失败：${error instanceof Error ? error.message : String(error)}`,
+        `导入到 Obsidian 失败：${error instanceof Error ? error.message : String(error)}`,
       )
     }
   }
@@ -273,6 +274,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   }
 
   return {
+    workspace,
     vault: {
       get: async () => vaultInfo(),
       set: async (targetPath: string) => {
@@ -303,8 +305,9 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         return result
       },
     },
-    list: () => paper.list(),
-    get: (id: string) => paper.get(id),
+    // Retained only as legacy wire shapes. They never open LibraryStore.
+    list: async () => [],
+    get: async (_id: string) => undefined,
     importFile: (pdfPath: string) => ingestAndPublish(pdfPath),
     importFolder: async (dir: string) => {
       const entries = await fs.readdir(dir, { withFileTypes: true })
@@ -351,41 +354,50 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         await fs.rm(finished.path, { force: true }).catch(() => undefined)
       }
     },
-    updateMeta: (id: string, patch: Record<string, unknown>) =>
-      paper.updateMeta(id, patch as Parameters<typeof paper.updateMeta>[1]),
+    updateMeta: async (_id: string, _patch: Record<string, unknown>) => {
+      throw appError(
+        'ERR_NOT_FOUND',
+        '旧论文库元数据写入入口已停用',
+        '请在论文库“属性”页修改；它只写当前 Obsidian 笔记。',
+      )
+    },
     open: async (id: string) => {
       await healVaultPdf(id)
       const reader = vaultReader()
-      return reader.has(id) ? reader.open(id) : paper.open(id)
+      if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `当前知识库没有可阅读的论文：${id}`)
+      return reader.open(id)
     },
     openPage: async (id: string, pageNumber: number) => {
       await healVaultPdf(id)
       const reader = vaultReader()
-      return reader.has(id) ? reader.page(id, pageNumber) : paper.page(id, pageNumber)
+      if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `当前知识库没有可阅读的论文：${id}`)
+      return reader.page(id, pageNumber)
     },
     pdfChunk: async (id: string, offset: number, length: number) => {
       await healVaultPdf(id)
       const reader = vaultReader()
-      return reader.has(id)
-        ? reader.pdfChunk(id, offset, length)
-        : paper.pdfChunk(id, offset, length)
+      if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `当前知识库没有可阅读的论文：${id}`)
+      return reader.pdfChunk(id, offset, length)
     },
     highlights: async (id: string) => {
-      if (!vaultReader().has(id)) return []
-      return listHighlights(vaultState.vaultRoot, id)
+      return workspace.highlights(id)
     },
     addHighlight: async (
       id: string,
-      input: { quote: string; page: number; start?: number; end?: number },
+      input: {
+        quote: string
+        page: number
+        start?: number
+        end?: number
+        zhQuote?: string
+        zhBlockId?: string
+        note?: string
+      },
     ) => {
-      if (!vaultReader().has(id)) {
-        throw appError('ERR_NOT_FOUND', `只有 vault 中的论文支持高亮：${id}`)
-      }
-      return addHighlight(vaultState.vaultRoot, id, input)
+      return workspace.addHighlight(id, input)
     },
     removeHighlight: async (id: string, highlightId: string) => {
-      if (!vaultReader().has(id)) return []
-      return removeHighlight(vaultState.vaultRoot, id, highlightId)
+      return workspace.removeHighlight(id, highlightId)
     },
     prepareContext: async (id: string) => {
       await healVaultPdf(id)
@@ -491,22 +503,53 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (job.done) chatJobs.delete(jobId)
       return status
     },
-    getNoteMeta: async (id: string) => readNoteMeta(id),
+    getNoteMeta: async (id: string): Promise<NoteMeta> => {
+      const paper = workspace.detail(id)
+      return {
+        id: paper.id,
+        tags: paper.tags,
+        status: paper.status,
+        title: paper.title,
+        authors: paper.authors,
+        ...(paper.year === undefined ? {} : { year: paper.year }),
+        ...(paper.venue === undefined ? {} : { venue: paper.venue }),
+      }
+    },
     setNoteMeta: async (id: string, patch: { tags?: string[]; status?: ReadingStatus }) => {
-      const file = noteFilePath(vaultState.vaultRoot, id)
-      if (!vaultReader().has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
-      const tags = patch.tags === undefined ? undefined : patch.tags.slice(0, 5)
-      updateNoteFile(file, {
-        frontmatter: {
-          ...(tags === undefined ? {} : { tags }),
-          ...(patch.status === undefined ? {} : { status: patch.status }),
-        },
-      })
-      return readNoteMeta(id)
+      const detail = workspace.detail(id)
+      const delta: Array<
+        | { op: 'add-tag' | 'remove-tag'; value: string }
+        | { op: 'set-status'; status: ReadingStatus; resetLastPage?: boolean }
+      > = []
+      if (patch.tags !== undefined) {
+        for (const tag of detail.tags) {
+          if (!patch.tags.includes(tag)) delta.push({ op: 'remove-tag', value: tag })
+        }
+        for (const tag of patch.tags) {
+          if (!detail.tags.includes(tag)) delta.push({ op: 'add-tag', value: tag })
+        }
+      }
+      if (patch.status !== undefined && patch.status !== detail.status) {
+        delta.push({
+          op: 'set-status',
+          status: patch.status,
+          ...(patch.status === '待读' && (detail.lastPage ?? 0) > 1 ? { resetLastPage: true } : {}),
+        })
+      }
+      if (delta.length > 0) await workspace.updateProperties({ id, delta })
+      const paper = workspace.detail(id)
+      return {
+        id: paper.id,
+        tags: paper.tags,
+        status: paper.status,
+        title: paper.title,
+        authors: paper.authors,
+        ...(paper.year === undefined ? {} : { year: paper.year }),
+        ...(paper.venue === undefined ? {} : { venue: paper.venue }),
+      }
     },
     previewNote: async (id: string) => {
-      if (!vaultReader().has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
-      return readFileSync(noteFilePath(vaultState.vaultRoot, id), 'utf8')
+      return readFileSync(workspace.detail(id).notePath, 'utf8')
     },
     getSummary: async (id: string) => readStoredSummary(vaultState.vaultRoot, id),
     generateSummary: async (id: string) => {
@@ -529,43 +572,203 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     saveSummary: async (id: string, markdown: string) => {
       return writeStoredSummary(vaultState.vaultRoot, id, markdown, 'edited')
     },
+    saveAiExcerpt: async (
+      id: string,
+      input: {
+        question: string
+        answer: string
+        mode?: 'explain' | 'evidence'
+        citations?: ChatAnswer['citations']
+        savedAt: string
+      },
+    ) => {
+      const result = workspace.saveAiExcerpt(id, {
+        question: input.question,
+        answer: input.answer,
+        ...(input.mode === undefined ? {} : { mode: input.mode }),
+        ...(input.citations === undefined ? {} : { citations: input.citations }),
+        savedAt: input.savedAt.slice(0, 10),
+      })
+      diag('ai-excerpt-saved', { id, created: result.created })
+      return result
+    },
+    generateSummaryDraft: async (id: string): Promise<SummaryDraft> => {
+      // Bind the vault before any await. A draft is only memory: generating it
+      // must not change the note, title, summary marker, or backups.
+      const root = vaultState.vaultRoot
+      const selected = workspace.detail(id)
+      if (!selected.pdfAvailable || selected.pdfPath === undefined) {
+        throw appError(
+          'ERR_FILE_MISSING',
+          '找不到这篇论文的 PDF，无法生成摘要',
+          '请先重新关联 PDF。',
+        )
+      }
+      const activeLlm = getLlm()
+      if (activeLlm === undefined) {
+        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+      }
+      const pdfFile = selected.pdfPath
+      const noteFile = selected.notePath
+      const baseSignature = summarySignature(readFileSync(noteFile, 'utf8'))
+      const sourceFingerprint = fileSha256(pdfFile)
+      const reader = createVaultReader(root)
+      const prepared = await prepareContext(root, id, reader)
+      const generated = await generateSummary(prepared.context, activeLlm)
+      if (vaultState.vaultRoot !== root) {
+        throw appError(
+          'ERR_VALIDATION',
+          '生成摘要期间切换了知识库，草稿未保存到任何库',
+          '请回到原知识库后重试。',
+        )
+      }
+      const draftId = randomUUID()
+      const notice = (generated as { notice?: string }).notice
+      summaryDrafts.set(draftId, {
+        root,
+        id,
+        markdown: generated.markdown,
+        ...(notice === undefined ? {} : { notice }),
+        baseSignature,
+        sourceFingerprint,
+      })
+      diag('summary-drafted', { id, chars: generated.markdown.length })
+      return { draftId, markdown: generated.markdown, ...(notice === undefined ? {} : { notice }) }
+    },
+    commitSummaryDraft: async (
+      id: string,
+      draftId: string,
+      override = false,
+    ): Promise<SummaryWriteResult> => {
+      const draft = summaryDrafts.get(draftId)
+      if (draft === undefined || draft.id !== id) {
+        throw appError('ERR_NOT_FOUND', '摘要草稿已不存在，请重新生成')
+      }
+      if (vaultState.vaultRoot !== draft.root) {
+        throw appError('ERR_VALIDATION', '草稿属于另一个知识库，不能写入当前库')
+      }
+      const selected = workspace.detail(id)
+      if (selected.pdfPath === undefined || !selected.pdfAvailable) {
+        throw appError('ERR_FILE_MISSING', '原始 PDF 已不可用，草稿未写入')
+      }
+      const current = storedAt(selected.notePath)
+      const currentSignature = current.signature ?? ''
+      const summaryChanged = currentSignature !== draft.baseSignature
+      const sourceChanged = fileSha256(selected.pdfPath) !== draft.sourceFingerprint
+      if ((summaryChanged || sourceChanged) && !override) {
+        const conflict: SummaryWriteConflict = {
+          summaryChanged,
+          sourceChanged,
+          current,
+          draftMarkdown: draft.markdown,
+        }
+        return { status: 'conflict', conflict }
+      }
+      const expected = currentSignature
+      try {
+        updateNoteRawFile(selected.notePath, (content) => {
+          if (summarySignature(content) !== expected) {
+            throw appError(
+              'ERR_INTERNAL',
+              '摘要刚刚又被其他程序修改，本次没有写入',
+              '请重新查看当前摘要后再决定。',
+            )
+          }
+          return replaceSummaryContent(content, draft.markdown, 'ai')
+        })
+      } catch (error) {
+        if (isAppError(error) && error.message.includes('刚刚又被')) {
+          return {
+            status: 'conflict',
+            conflict: {
+              summaryChanged: true,
+              sourceChanged: false,
+              current: storedAt(selected.notePath),
+              draftMarkdown: draft.markdown,
+            },
+          }
+        }
+        throw error
+      }
+      summaryDrafts.delete(draftId)
+      return { status: 'saved', summary: storedAt(selected.notePath) }
+    },
+    saveSummaryEdit: async (
+      id: string,
+      markdown: string,
+      baseSignature: string,
+      override = false,
+    ): Promise<SummaryWriteResult> => {
+      const selected = workspace.detail(id)
+      const current = storedAt(selected.notePath)
+      if ((current.signature ?? '') !== baseSignature && !override) {
+        return {
+          status: 'conflict',
+          conflict: {
+            summaryChanged: true,
+            sourceChanged: false,
+            current,
+            draftMarkdown: markdown,
+          },
+        }
+      }
+      const expected = current.signature ?? ''
+      try {
+        updateNoteRawFile(selected.notePath, (content) => {
+          if (summarySignature(content) !== expected) {
+            throw appError(
+              'ERR_INTERNAL',
+              '摘要刚刚又被其他程序修改，本次没有写入',
+              '请重新查看当前摘要后再决定。',
+            )
+          }
+          return replaceSummaryContent(content, markdown, 'edited')
+        })
+      } catch (error) {
+        if (isAppError(error) && error.message.includes('刚刚又被')) {
+          return {
+            status: 'conflict',
+            conflict: {
+              summaryChanged: true,
+              sourceChanged: false,
+              current: storedAt(selected.notePath),
+              draftMarkdown: markdown,
+            },
+          }
+        }
+        throw error
+      }
+      return { status: 'saved', summary: storedAt(selected.notePath) }
+    },
     getLastPage: async (id: string) => {
-      if (!vaultReader().has(id)) return null
-      const note = parseNote(readFileSync(noteFilePath(vaultState.vaultRoot, id), 'utf8'))
-      const value = note.frontmatter['last_page']
-      return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null
+      try {
+        return workspace.detail(id).lastPage ?? null
+      } catch {
+        return null
+      }
     },
     setLastPage: async (id: string, page: number) => {
-      if (!vaultReader().has(id)) return page
-      const file = noteFilePath(vaultState.vaultRoot, id)
-      const current = parseNote(readFileSync(file, 'utf8'))
-      // Reading beyond the first page marks an unstarted paper as in progress.
-      // Never overwrite an explicit `已读`, and leave other pages untouched.
-      const promote =
-        page > 1 &&
-        current.frontmatter['status'] !== '已读' &&
-        current.frontmatter['status'] !== '在读'
-      updateNoteFile(file, {
-        frontmatter: promote ? { last_page: page, status: '在读' } : { last_page: page },
-      })
-      return page
+      // Store only the page. Effective "在读" is derived on read, so older
+      // 待读 notes promote visually without overwriting a concurrent 已读 mark.
+      return workspace.recordReadingPosition(id, page)
     },
     searchPaper: async (id: string, query: string) => {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       return searchContext(prepared.context, query)
     },
-    translate: (input: { text: string; context?: string }) => paper.translate(input),
-    getTranslation: async (id: string) => {
+    translate: (input: { text: string; context?: string }) => translationTools.translate(input),
+    getTranslation: async (id: string, includeReferences = false) => {
       const reader = vaultReader()
       if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
       const info = reader.info(id)
       const pdf = pdfFilePath(vaultState.vaultRoot, id)
       const pdfMtimeMs = existsSync(pdf) ? statSync(pdf).mtimeMs : 0
-      return getTranslationSummary(vaultState.vaultRoot, {
-        id,
-        title: info?.title ?? id,
-        pdfMtimeMs,
-      })
+      return getTranslationSummary(
+        vaultState.vaultRoot,
+        { id, title: info?.title ?? id, pdfMtimeMs },
+        DEFAULT_PHM_GLOSSARY,
+        { includeReferences },
+      )
     },
     translatePage: async (id: string, page: number, options: TranslatePageOptions = {}) => {
       await healVaultPdf(id)
@@ -606,7 +809,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         translationTasks.delete(key)
       }
     },
-    lookup: (input: { term: string; context?: string }) => paper.lookup(input),
+    lookup: (input: { term: string; context?: string }) => translationTools.lookup(input),
   }
 }
 
@@ -625,6 +828,7 @@ export function apply(ctx: PluginContext, config: HostConfig = {}): void {
     ...resolved,
     library: gateway,
     vault: gateway.vault,
+    workspace: gateway.workspace,
   })
 
   const register = (

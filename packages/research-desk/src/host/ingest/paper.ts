@@ -273,3 +273,72 @@ export async function ingestPdfFile(deps: IngestDeps, input: IngestInput): Promi
     metadataSource: meta.source,
   }
 }
+
+export interface AnalyzedPdf {
+  bytes: Uint8Array
+  sha1: string
+  sha256: string
+  parsed: ParsedPaper
+  meta: PaperMeta
+  classification: Classification
+}
+
+/**
+ * Pure analysis half of import: bytes, parsing, metadata lookup and keyword
+ * suggestions. Persistence is deliberately absent so the vault importer can
+ * allocate identity after comparing against the current vault.
+ */
+export async function analyzePdfFile(
+  deps: Pick<IngestDeps, 'http' | 'mailto' | 'parsed' | 'classify'>,
+  input: IngestInput,
+): Promise<AnalyzedPdf> {
+  let bytes: Uint8Array
+  try {
+    bytes = new Uint8Array(await fs.readFile(input.pdfPath))
+  } catch {
+    throw appError(
+      'ERR_FILE_MISSING',
+      `找不到 PDF：${input.pdfPath}`,
+      '检查路径后重试，或把文件拖进来。',
+    )
+  }
+  const sha1 = sha1Hex(bytes)
+  const parse = deps.parsed ?? ((data: Uint8Array) => parsePdf(data))
+  const parsed = await parse(bytes)
+  const fileName = input.pdfPath.split(/[\\/]/).pop() ?? 'paper.pdf'
+  const titleGuess = titleFromParsed(parsed, fileName.replace(/\.pdf$/i, ''))
+  const declaredTitle = titleGuess.title
+  const pageOneText = parsed.pages[0]?.text ?? ''
+  const doi = extractDoi(pageOneText) ?? extractDoi(parsed.metadata.subject ?? '')
+  const declaredAuthors = authorsFromParsed(parsed)
+  const authors =
+    declaredAuthors.length > 0 ? declaredAuthors : titleFromFirstPageLines(parsed, titleGuess)
+  const remote = await resolveMetadata(
+    {
+      ...(doi === undefined ? {} : { doi }),
+      title: declaredTitle,
+      authors,
+    },
+    deps.http,
+    deps.mailto === undefined ? {} : { mailto: deps.mailto },
+  )
+  const meta: PaperMeta = remote ?? {
+    title: declaredTitle,
+    authors,
+    ...(doi === undefined ? {} : { doi: normalizeDoi(doi) }),
+    source: 'pdf',
+  }
+  if (meta.year === undefined) {
+    const year = yearFromDoi(meta.doi ?? doi)
+    if (year !== undefined) meta.year = year
+  }
+  const classify = deps.classify ?? ((text: string) => classifyByKeywords(text))
+  return {
+    bytes,
+    sha1,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    parsed,
+    meta,
+    classification: classify(classificationText(parsed, meta.title)),
+  }
+}

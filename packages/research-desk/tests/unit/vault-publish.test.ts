@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -10,6 +10,8 @@ import { isAppError } from '../../src/shared/errors'
 import type { PaperRecord } from '../../src/shared/library'
 
 const SOURCE_PDF = '%PDF-1.4 fake'
+/** Old timestamp pinned on existing PDFs so any rewrite is observable even with identical bytes. */
+const PINNED_MTIME = new Date('2020-01-02T03:04:05.000Z')
 
 let root: string
 let vault: string
@@ -29,6 +31,16 @@ function expectAppError(fn: () => unknown, code: string): Record<string, unknown
   expect(isAppError(error)).toBe(true)
   expect(error).toMatchObject({ code })
   return error as unknown as Record<string, unknown>
+}
+
+/** A different existing PDF is rejected as a version conflict with the structured guidance. */
+function expectPdfConflict(fn: () => unknown): Record<string, unknown> {
+  const error = expectAppError(fn, 'ERR_DUPLICATE')
+  expect(error).toMatchObject({
+    message: '同一论文 ID 的现有 PDF 内容不同；已保留原稿，未替换',
+    hint: '导入为独立记录，或由用户明确处理版本；本次没有改写任何文件。',
+  })
+  return error
 }
 
 function paperDir(id = '2024-demo'): string {
@@ -80,7 +92,7 @@ describe('publishImportedPaper', () => {
     const parsed = parseNote(await readFile(noteFilePath(vault, '2024-demo'), 'utf8'))
     expect(parsed.invalidFrontmatter).toBe(false)
     expect(parsed.frontmatter).toMatchObject({
-      schema: 2,
+      schema: 3,
       id: '2024-demo',
       title: 'Demo Paper',
       year: 2024,
@@ -92,24 +104,35 @@ describe('publishImportedPaper', () => {
       pdf_path: 'Research/Papers/2024-demo/2024-demo.pdf',
     })
     expect(parsed.body).toContain('## 摘要')
-    expect(parsed.body).toContain('## 高亮')
+    // New notes own the schema 3 reference block; the legacy `## 高亮` heading
+    // is not present at all (only `## 高亮引用` contains those characters).
+    expect(parsed.body.split('\n')).toContain('## 高亮引用')
+    expect(parsed.body.split('\n')).not.toContain('## 高亮')
     expect(parsed.body).toContain('## AI 摘录')
     expect(await readFile(pdfFilePath(vault, '2024-demo'), 'utf8')).toBe(SOURCE_PDF)
     // Only the final note + PDF exist: no temp files left behind.
     expect(readdirSync(paperDir()).sort()).toEqual(['2024-demo.md', '2024-demo.pdf'])
   })
 
-  it('is idempotent and never overwrites an existing note', async () => {
+  it('is idempotent and never overwrites an existing note or a byte-identical PDF', async () => {
     publishImportedPaper(vault, record(), sourcePdf)
     const noteFile = noteFilePath(vault, '2024-demo')
+    const pdfFile = pdfFilePath(vault, '2024-demo')
     await writeFile(noteFile, `${await readFile(noteFile, 'utf8')}\n用户自己的补充\n`, 'utf8')
+    // Pin the PDF mtime: a re-copy would change it even though bytes match.
+    await utimes(pdfFile, PINNED_MTIME, PINNED_MTIME)
+    const pdfMtime = statSync(pdfFile).mtimeMs
+    const noteBefore = await readFile(noteFile)
 
     const again = publishImportedPaper(vault, record(), sourcePdf)
     expect(again.created).toBe(false)
-    expect(again.pdfFile).toBe(pdfFilePath(vault, '2024-demo'))
-    expect(await readFile(noteFile, 'utf8')).toContain('用户自己的补充')
-    expect(await readFile(pdfFilePath(vault, '2024-demo'), 'utf8')).toBe(SOURCE_PDF)
+    expect(again.pdfFile).toBe(pdfFile)
+    expect(again.message).toBe('笔记已存在，跳过')
+    expect(await readFile(noteFile)).toEqual(noteBefore)
+    expect(await readFile(pdfFile, 'utf8')).toBe(SOURCE_PDF)
+    expect(statSync(pdfFile).mtimeMs).toBe(pdfMtime)
     expect(readdirSync(paperDir()).sort()).toEqual(['2024-demo.md', '2024-demo.pdf'])
+    expect(existsSync(path.join(vaultPaths(vault).cacheDir, 'backups'))).toBe(false)
   })
 
   it('throws ERR_FILE_MISSING when the PDF source is missing and leaves no half publish', () => {
@@ -186,29 +209,75 @@ describe('publishImportedPaper', () => {
     expect(readdirSync(paperDir()).sort()).toEqual(['2024-demo.md', '2024-demo.pdf'])
   })
 
-  it('replaces an existing PDF with a different size atomically and skips a same-size one', async () => {
+  it('rejects a same-size but different-content existing PDF as a conflict without touching PDF or note', async () => {
     publishImportedPaper(vault, record(), sourcePdf)
     const noteFile = noteFilePath(vault, '2024-demo')
     const pdfFile = pdfFilePath(vault, '2024-demo')
-    const noteBefore = await readFile(noteFile, 'utf8')
+    await writeFile(noteFile, `${await readFile(noteFile, 'utf8')}\n用户自己的补充\n`, 'utf8')
+    // Exactly the same byte length as the source, but different bytes. The old
+    // size-only check treated this as already current and skipped silently.
+    const sameSizeDifferent = 'X'.repeat(Buffer.byteLength(SOURCE_PDF, 'utf8'))
+    expect(Buffer.byteLength(sameSizeDifferent, 'utf8')).toBe(Buffer.byteLength(SOURCE_PDF, 'utf8'))
+    expect(sameSizeDifferent).not.toBe(SOURCE_PDF)
+    await writeFile(pdfFile, sameSizeDifferent, 'utf8')
+    const pdfBefore = await readFile(pdfFile)
+    const noteBefore = await readFile(noteFile)
+    await utimes(pdfFile, PINNED_MTIME, PINNED_MTIME)
+    const pdfMtime = statSync(pdfFile).mtimeMs
 
-    // Older/truncated PDF -> replaced with the real source.
-    await writeFile(pdfFile, '%PDF', 'utf8')
-    const replaced = publishImportedPaper(vault, record(), sourcePdf)
-    expect(replaced.created).toBe(false)
-    expect(replaced.message).toContain('已补齐 PDF')
-    expect(await readFile(pdfFile, 'utf8')).toBe(SOURCE_PDF)
-    expect(await readFile(noteFile, 'utf8')).toBe(noteBefore)
+    expectPdfConflict(() => publishImportedPaper(vault, record(), sourcePdf))
+    expect(await readFile(pdfFile)).toEqual(pdfBefore)
+    expect(await readFile(noteFile)).toEqual(noteBefore)
+    expect(await readFile(noteFile, 'utf8')).toContain('用户自己的补充')
+    expect(statSync(pdfFile).mtimeMs).toBe(pdfMtime)
+    // No temp target and no note backup: only the two original files remain.
     expect(readdirSync(paperDir()).sort()).toEqual(['2024-demo.md', '2024-demo.pdf'])
+    expect(existsSync(path.join(vaultPaths(vault).cacheDir, 'backups'))).toBe(false)
+  })
 
-    // Same byte length as the source: treated as already current and left alone.
-    const sameSizeButDifferent = 'X'.repeat(Buffer.byteLength(SOURCE_PDF))
-    await writeFile(pdfFile, sameSizeButDifferent, 'utf8')
-    const skipped = publishImportedPaper(vault, record(), sourcePdf)
-    expect(skipped.created).toBe(false)
-    expect(skipped.message).toBe('笔记已存在，跳过')
-    expect(await readFile(pdfFile, 'utf8')).toBe(sameSizeButDifferent)
-    expect(await readFile(noteFile, 'utf8')).toBe(noteBefore)
+  it('rejects a different-size existing PDF as a conflict instead of replacing it or the note', async () => {
+    publishImportedPaper(vault, record(), sourcePdf)
+    const noteFile = noteFilePath(vault, '2024-demo')
+    const pdfFile = pdfFilePath(vault, '2024-demo')
+    await writeFile(noteFile, `${await readFile(noteFile, 'utf8')}\n用户自己的补充\n`, 'utf8')
+    // An older/truncated PDF under the same id is a different version, not a
+    // stale copy to overwrite automatically. Previously this got replaced.
+    const olderPdf = '%PDF-1.0 older version'
+    expect(Buffer.byteLength(olderPdf, 'utf8')).not.toBe(Buffer.byteLength(SOURCE_PDF, 'utf8'))
+    await writeFile(pdfFile, olderPdf, 'utf8')
+    const pdfBefore = await readFile(pdfFile)
+    const noteBefore = await readFile(noteFile)
+    await utimes(pdfFile, PINNED_MTIME, PINNED_MTIME)
+    const pdfMtime = statSync(pdfFile).mtimeMs
+
+    expectPdfConflict(() => publishImportedPaper(vault, record(), sourcePdf))
+    expect(await readFile(pdfFile)).toEqual(pdfBefore)
+    expect(await readFile(pdfFile, 'utf8')).toBe(olderPdf)
+    expect(await readFile(noteFile)).toEqual(noteBefore)
+    expect(await readFile(noteFile, 'utf8')).toContain('用户自己的补充')
+    expect(statSync(pdfFile).mtimeMs).toBe(pdfMtime)
+    // No replacement temp file was even staged, and no note backup was made.
+    expect(readdirSync(paperDir()).sort()).toEqual(['2024-demo.md', '2024-demo.pdf'])
+    expect(existsSync(path.join(vaultPaths(vault).cacheDir, 'backups'))).toBe(false)
+  })
+
+  it('does not write a missing note when a different PDF already occupies the id', async () => {
+    const noteFile = noteFilePath(vault, '2024-demo')
+    const pdfFile = pdfFilePath(vault, '2024-demo')
+    await mkdir(path.dirname(pdfFile), { recursive: true })
+    // Same size as the source but different bytes: a prior attempt or the user
+    // put a different version there. The conflict must be detected before the
+    // missing note is created.
+    const existingPdf = 'Y'.repeat(Buffer.byteLength(SOURCE_PDF, 'utf8'))
+    await writeFile(pdfFile, existingPdf, 'utf8')
+    const pdfBefore = await readFile(pdfFile)
+
+    expectPdfConflict(() => publishImportedPaper(vault, record(), sourcePdf))
+    expect(existsSync(noteFile)).toBe(false)
+    expect(await readFile(pdfFile)).toEqual(pdfBefore)
+    expect(await readFile(pdfFile, 'utf8')).toBe(existingPdf)
+    expect(readdirSync(paperDir())).toEqual(['2024-demo.pdf'])
+    expect(existsSync(path.join(vaultPaths(vault).cacheDir, 'backups'))).toBe(false)
   })
 
   it('recovers on retry when the PDF already landed but the note never got written', async () => {
@@ -218,12 +287,17 @@ describe('publishImportedPaper', () => {
     // Simulate an earlier attempt that copied the PDF and then failed on the note.
     await mkdir(path.dirname(pdfFile), { recursive: true })
     await writeFile(pdfFile, SOURCE_PDF, 'utf8')
+    await utimes(pdfFile, PINNED_MTIME, PINNED_MTIME)
+    const pdfMtime = statSync(pdfFile).mtimeMs
     expect(existsSync(noteFile)).toBe(false)
 
     const retry = publishImportedPaper(vault, record(), sourcePdf)
     expect(retry.created).toBe(true)
     expect(existsSync(noteFile)).toBe(true)
     expect(await readFile(pdfFile, 'utf8')).toBe(SOURCE_PDF)
+    // The already-landed PDF was confirmed identical and not rewritten: the
+    // retry only filled the missing note.
+    expect(statSync(pdfFile).mtimeMs).toBe(pdfMtime)
     expect(readdirSync(paperDir()).sort()).toEqual(['2024-demo.md', '2024-demo.pdf'])
   })
 
@@ -298,10 +372,17 @@ describe('ensureVaultPdf', () => {
     expect(await readFile(healed as string, 'utf8')).toBe('%PDF-1.4 legacy')
     expect(readdirSync(paperDir(id)).sort()).toEqual(['2024-demo.md', '2024-demo.pdf'])
 
-    // Idempotent: once the target exists it is kept even if the candidate changes.
-    await writeFile(legacy, '%PDF-1.4 changed', 'utf8')
+    // Idempotent and no-clobber: once the target exists it is kept even when
+    // the candidate is a different PDF of the same byte length.
+    const sameSizeDifferent = 'X'.repeat(Buffer.byteLength('%PDF-1.4 legacy', 'utf8'))
+    expect(sameSizeDifferent).not.toBe('%PDF-1.4 legacy')
+    await writeFile(legacy, sameSizeDifferent, 'utf8')
+    const pdfFile = pdfFilePath(vault, id)
+    await utimes(pdfFile, PINNED_MTIME, PINNED_MTIME)
+    const pdfMtime = statSync(pdfFile).mtimeMs
     expect(ensureVaultPdf(vault, id, [legacy])).toBe(healed)
-    expect(await readFile(pdfFilePath(vault, id), 'utf8')).toBe('%PDF-1.4 legacy')
+    expect(await readFile(pdfFile, 'utf8')).toBe('%PDF-1.4 legacy')
+    expect(statSync(pdfFile).mtimeMs).toBe(pdfMtime)
     expect(readdirSync(paperDir(id)).sort()).toEqual(['2024-demo.md', '2024-demo.pdf'])
   })
 
