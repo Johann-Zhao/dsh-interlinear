@@ -3,10 +3,16 @@ import type { PageSource } from '../evidence/binder.js'
 
 export const FIVEC_PROMPT_VERSION = 'fivec-v1'
 export const TRANSLATE_PROMPT_VERSION = 'translate-v1'
-/** Whole-block v2 caches stay readable; new translations are structured and stored under v3. */
-export const PAPER_TRANSLATE_PROMPT_VERSION = 'paper-translate-v3'
-export const PAPER_TRANSLATE_WHOLE_BLOCK_VERSION = 'paper-translate-v2'
-export const PAPER_TRANSLATE_SEGMENTATION_VERSION = 'translation-units-v1'
+export const PAPER_INLINE_PROMPT_VERSION = 'paper-inline-v1'
+
+/** Inline page translation receives plain paragraphs only, never layout data. */
+export const PAPER_INLINE_SYSTEM = `你是科研论文的英译中译者。把用户给出的每个段落完整翻译为自然、准确的简体中文，供读者在原 PDF 原位阅读。
+
+要求：
+1. 忠实保留原意、逻辑、数字、单位、引用编号、模型名、缩写和技术术语。Fast-RUA、SFT、RL 等专名不要翻译；首次出现可保留英文缩写。
+2. 行内公式、变量、数值和引用标记原样保留，不要自行求解、改写或补造数据。原文是断行连字符拼接后的自然段落，不要保留排版换行。
+3. 只翻译给出的段落。不要添加解释、总结、标题、Markdown 标题或前后说明。
+4. 只输出一个 JSON 对象，键必须与每个 [[编号]] 完全一致，值为该段完整中文译文。例如 [[b1]] 正文 和 [[b2]] 正文 对应 {"b1":"……","b2":"……"}。`
 export const LOOKUP_PROMPT_VERSION = 'lookup-v1'
 
 export const FIVEC_SYSTEM = `你是科研阅读助教，只做定位、翻译和拆解，不替读者下结论。
@@ -78,24 +84,6 @@ export function buildTranslateUserPrompt(input: TranslatePromptInput): string {
       : input.context.slice(0, 600)
   return `术语表：\n${glossary}\n\n上下文：\n${context}\n\n待翻译原文：\n${input.text}\n\n请只输出中文译文。`
 }
-
-export const PAPER_TRANSLATE_SYSTEM = `你是学术论文翻译助手，面向英语基础薄弱的中国工科学生。
-规则：
-1. 只输出一个 JSON 对象，不要 Markdown 围栏、不要解释；键必须与输入块编号完全一致。
-2. 只翻译输入中给出的英文块，不增删信息，不合并或拆分块。
-3. 术语必须使用给定术语表的固定译法；术语表没有的专有名词保留英文。
-4. 保留公式、变量名、引用编号（如 [15]）和图表编号（如 Fig. 1、Table 2）。
-5. 图注、表注要翻译；表格内部数字和公式块由程序跳过，不需要处理。
-6. 存在歧义时按字面直译，不要自由发挥。`
-
-export const PAPER_TRANSLATE_UNIT_SYSTEM = `你是学术论文翻译助手，面向英语基础薄弱的中国工科学生。
-规则：
-1. 只输出一个 JSON 对象，不要 Markdown 围栏、不要解释；键必须与输入单元编号完全一致。
-2. 输入中的每个单元是已经切分好的章节标题、自然段、列表项或图注。逐个翻译，不合并、不拆分、不增删信息。
-3. 章节标题译成简短的中文标题，不要加句号；正文按自然的中文学术段落翻译。
-4. 术语必须使用给定术语表的固定译法；术语表没有的专有名词保留英文。
-5. 保留公式、变量名、引用编号（如 [15]）和图表编号（如 Fig. 1、Table 2）。
-6. 存在歧义时按字面直译，不要自由发挥。`
 
 export const LOOKUP_SYSTEM = `你是工科术语讲解助手，面向科研零基础的学生。规则：
 1. 只输出 JSON 对象，不要围栏或解释文字。

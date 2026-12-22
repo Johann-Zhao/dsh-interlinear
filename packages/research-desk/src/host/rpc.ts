@@ -8,7 +8,7 @@ import {
   type RpcMethod,
   type SettingsSnapshot,
 } from '../shared/rpc.js'
-import type { PaperTranslationSummary, TranslatedPage } from '../shared/translate.js'
+import type { InlineTranslationRequest, InlineTranslationResult } from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJob,
@@ -34,7 +34,6 @@ import type {
   WorkspaceQuery,
 } from '../shared/workspace.js'
 import { diag } from './diagnostics.js'
-import type { TranslatePageOptions } from './translate/paper.js'
 import type { WorkspaceService } from './vault/workspace.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
@@ -58,8 +57,7 @@ export interface LibraryGateway {
   openPage(id: string, page: number): Promise<unknown>
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
   translate(input: { text: string; context?: string }): Promise<unknown>
-  getTranslation(id: string, includeReferences?: boolean): Promise<PaperTranslationSummary>
-  translatePage(id: string, page: number, options?: TranslatePageOptions): Promise<TranslatedPage>
+  translateInline(id: string, request: InlineTranslationRequest): Promise<InlineTranslationResult>
   lookup(input: { term: string; context?: string }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(
@@ -490,59 +488,50 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             ),
           }
         }
-        case 'translate.get':
-          return {
-            ok: true,
-            value: await requireLibrary(deps).getTranslation(
-              requireString(params, 'id'),
-              params.includeReferences === true,
-            ),
-          }
-        case 'translate.page': {
+        case 'translate.inline': {
           const id = requireString(params, 'id')
           const page = params.page
           if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
             throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
           }
-          const blockBudget = params.blockBudget
-          if (
-            blockBudget !== undefined &&
-            (typeof blockBudget !== 'number' ||
-              !Number.isSafeInteger(blockBudget) ||
-              blockBudget < 1)
-          ) {
-            throw appError('ERR_VALIDATION', 'blockBudget 参数必须是正整数')
+          requireString(params, 'extractionVersion')
+          if (!Array.isArray(params.units) || params.units.length > 200) {
+            throw appError('ERR_VALIDATION', 'units 参数必须是不超过 200 项的数组')
           }
-          const priorityIds = params.priorityIds
-          if (
-            priorityIds !== undefined &&
-            (!Array.isArray(priorityIds) ||
-              priorityIds.length > 200 ||
-              priorityIds.some(
-                (entry) => typeof entry !== 'string' || entry.length === 0 || entry.length > 160,
-              ))
-          ) {
-            throw appError('ERR_VALIDATION', 'priorityIds 参数必须是不超过 200 个非空字符串的数组')
-          }
-          const maxSourceChars = params.maxSourceChars
-          if (
-            maxSourceChars !== undefined &&
-            (typeof maxSourceChars !== 'number' ||
-              !Number.isFinite(maxSourceChars) ||
-              maxSourceChars < 40 ||
-              maxSourceChars > 20000)
-          ) {
-            throw appError('ERR_VALIDATION', 'maxSourceChars 参数必须在 40 到 20000 之间')
-          }
+          let total = 0
+          const units = params.units.map((raw: unknown) => {
+            if (typeof raw !== 'object' || raw === null) {
+              throw appError('ERR_VALIDATION', 'units 中存在无效项')
+            }
+            const unit = raw as Record<string, unknown>
+            if (
+              typeof unit.id !== 'string' ||
+              unit.id.length === 0 ||
+              unit.id.length > 160 ||
+              typeof unit.text !== 'string' ||
+              unit.text.trim().length === 0 ||
+              unit.text.length > 20_000 ||
+              !['title', 'heading', 'body', 'caption'].includes(unit.kind as string)
+            ) {
+              throw appError('ERR_VALIDATION', 'units 中存在无效的文字单元')
+            }
+            total += unit.text.length
+            return {
+              id: unit.id,
+              text: unit.text,
+              kind: unit.kind as 'title' | 'heading' | 'body' | 'caption',
+            }
+          })
+          if (total > 160_000) throw appError('ERR_VALIDATION', '本页送译文字超过上限')
           return {
             ok: true,
-            value: await requireLibrary(deps).translatePage(id, page, {
-              ...(params.force === true ? { force: true } : {}),
+            value: await requireLibrary(deps).translateInline(id, {
+              id,
+              page,
+              extractionVersion: requireString(params, 'extractionVersion'),
+              units,
               ...(params.includeReferences === true ? { includeReferences: true } : {}),
-              ...(params.cacheOnly === true ? { cacheOnly: true } : {}),
-              ...(blockBudget === undefined ? {} : { blockBudget }),
-              ...(priorityIds === undefined ? {} : { priorityIds: priorityIds as string[] }),
-              ...(maxSourceChars === undefined ? {} : { maxSourceChars }),
+              ...(params.force === true ? { force: true } : {}),
             }),
           }
         }

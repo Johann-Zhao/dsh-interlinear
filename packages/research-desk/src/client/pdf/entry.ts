@@ -7,34 +7,15 @@
  * highlights are painted from `Range.getClientRects()`, so a highlight covers
  * exactly the selected characters instead of a whole line.
  */
-import { GlobalWorkerOptions, getDocument, OPS, TextLayer } from 'pdfjs-dist'
+import { GlobalWorkerOptions, getDocument, OPS, TextLayer, Util } from 'pdfjs-dist'
 import type { ParsedPage } from '../../shared/documents.js'
 import { toScreenRect } from '../../shared/selection.js'
-import {
-  analyzePageStructure,
-  segmentTranslationBlock,
-} from '../../shared/translation-structure.js'
 import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
+import { buildInlineModel, type InlinePageModel, type InlineRawItem } from '../inline/model.js'
 import { canvasRenderRatio } from '../reader-layout.js'
 import { pacedTextContentStream } from '../text-layer-pacing.js'
-import { selectFallbackRuns, sourceLineBoxes } from '../translation-fallback.js'
-import {
-  finalPaintedEraseRects,
-  type LocalBoxes,
-  locateNormalizedText,
-  matchTranslationText,
-  normalizeTranslationText,
-  overlap,
-  paintedEraseRects,
-  type TranslationFailureReason,
-  type TranslationGeometry,
-  type TranslationLocateResult,
-  translationGeometry,
-  translationGeometryDetailed,
-  translationGeometryFromLineRects,
-} from '../translation-layout.js'
 
 let workerUrl: string | undefined
 /** Diagnostics: document loads and page renders (T0/T1 acceptance counters). */
@@ -213,6 +194,122 @@ export interface RenderResult {
   height: number
   /** Internal PDF links (TOC, cross references) and external URLs. */
   links: PageLink[]
+}
+
+const TEXT_PAINT_OPERATIONS = new Set<number>([
+  OPS.beginText,
+  OPS.endText,
+  OPS.setCharSpacing,
+  OPS.setFont,
+  OPS.setTextRenderingMode,
+  OPS.setTextRise,
+  OPS.moveText,
+  OPS.setLeadingMoveText,
+  OPS.setTextMatrix,
+  OPS.showText,
+  OPS.showSpacedText,
+  OPS.nextLineShowText,
+  OPS.nextLineSetSpacingShowText,
+  OPS.setCharWidth,
+  OPS.setCharWidthAndBounds,
+])
+
+/**
+ * Extract the one inline-translation model for a page. Coordinates are in the
+ * unzoomed PDF viewport (CSS pixels at scale 1), so the model is independent
+ * of the reader zoom and device pixel ratio.
+ */
+export async function extractInlinePage(options: {
+  bytes: Uint8Array
+  pageNumber: number
+}): Promise<InlinePageModel> {
+  ensureWorker()
+  const doc = await acquireDocument(options.bytes)
+  const page = await doc.getPage(options.pageNumber)
+  const viewport = page.getViewport({ scale: 1 })
+  const content = await page.getTextContent()
+  const items: InlineRawItem[] = []
+  for (const raw of content.items) {
+    if (!('str' in raw) || raw.str.length === 0) continue
+    const transformed = Util.transform(viewport.transform, raw.transform)
+    const fontSize = Math.hypot(transformed[2] ?? 0, transformed[3] ?? 0)
+    const aa = transformed[0] ?? 0
+    const bb = transformed[1] ?? 0
+    const cc = transformed[2] ?? 0
+    // Horizontal runs only. A vertically set arXiv id, rotated axis label or
+    // watermark must stay original; it is not a small "heading".
+    if (
+      !(fontSize > 1) ||
+      Math.abs(bb) > fontSize * 0.08 ||
+      Math.abs(cc) > fontSize * 0.08 ||
+      Math.abs(Math.abs(aa) - fontSize) > fontSize * 0.08
+    ) {
+      continue
+    }
+    // buildInlineModel accepts horizontal text in downward-y coordinates. A
+    // rotated run stays out of the model and therefore remains original.
+    items.push({
+      str: raw.str,
+      transform: [fontSize, 0, 0, fontSize, transformed[4] ?? 0, transformed[5] ?? 0],
+      width: raw.width,
+      height: raw.height,
+      fontName: raw.fontName,
+    })
+  }
+  return buildInlineModel({
+    page: options.pageNumber,
+    width: viewport.width,
+    height: viewport.height,
+    items,
+  })
+}
+
+/**
+ * Paint only the non-text artwork of a page at the same viewport and render
+ * ratio as the visible original. The reader copies small patches from here
+ * inside source line boxes; it never displays this canvas directly as a page.
+ */
+export async function renderTextlessPage(options: {
+  bytes: Uint8Array
+  pageNumber: number
+  scale: number
+  canvas: HTMLCanvasElement
+  signal?: AbortSignal
+}): Promise<{ width: number; height: number }> {
+  const signal = options.signal
+  if (signal?.aborted === true) {
+    const error = new Error('PDF page render cancelled')
+    error.name = 'AbortError'
+    throw error
+  }
+  ensureWorker()
+  const doc = await acquireDocument(options.bytes)
+  const page = await doc.getPage(options.pageNumber)
+  const viewport = page.getViewport({ scale: options.scale })
+  const ratio = canvasRenderRatio(viewport.width, viewport.height, window.devicePixelRatio || 1)
+  const canvas = options.canvas
+  canvas.width = Math.round(viewport.width * ratio)
+  canvas.height = Math.round(viewport.height * ratio)
+  canvas.style.width = `${Math.round(viewport.width)}px`
+  canvas.style.height = `${Math.round(viewport.height)}px`
+  const context = canvas.getContext('2d')
+  if (context === null) throw new Error('无法创建 canvas 上下文')
+  const task = page.render({
+    canvas,
+    canvasContext: context,
+    viewport,
+    transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
+    operationsFilter: (index: number, data: { fnArray: number[] }): boolean =>
+      !TEXT_PAINT_OPERATIONS.has(data.fnArray[index] ?? -1),
+  })
+  const cancel = (): void => task.cancel()
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    await task.promise
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+  }
+  return { width: viewport.width, height: viewport.height }
 }
 
 export interface PageLink {
@@ -406,6 +503,13 @@ interface RecordedOperationBoxes {
   minY(index: number): number
   maxX(index: number): number
   maxY(index: number): number
+}
+
+interface LocalBoxes {
+  left: number
+  top: number
+  width: number
+  height: number
 }
 
 // PDF.js records drawing bounds as fractions of the rendered canvas.
@@ -676,184 +780,6 @@ export function findQuoteRects(container: HTMLElement, quote: string): LocalRect
     }))
 }
 
-/** Rectangles for a complete, unambiguous block in the translation layer. */
-export function findTextRects(container: HTMLElement, text: string): LocalRect[] {
-  return (
-    locateTranslationBlock(container, text)?.eraseRects.map(({ left, top, width, height }) => ({
-      x: left,
-      y: top,
-      width,
-      height,
-    })) ?? []
-  )
-}
-
-interface TranslationRun extends TextNodeEntry {
-  rect: LocalBoxes
-  fontSize: number
-  rotated: boolean
-}
-
-interface TranslationPageGeometry {
-  width: number
-  height: number
-  runs: TranslationRun[]
-  graphics: LocalBoxes[]
-  normalized: ReturnType<typeof normalizeTranslationText>
-}
-
-const translationPages = new WeakMap<HTMLElement, TranslationPageGeometry>()
-
-function getTranslationPage(container: HTMLElement): TranslationPageGeometry | undefined {
-  const layer = container.querySelector<HTMLElement>('.textLayer')
-  if (layer === null) return undefined
-  const graphics = graphicsByLayer.get(layer)
-  if (graphics === undefined) return undefined
-  const base = container.getBoundingClientRect()
-  if (base.width <= 0 || base.height <= 0) return undefined
-  const cached = translationPages.get(layer)
-  if (cached?.width === base.width && cached.height === base.height) return cached
-  const { text, nodes } = collectTextNodes(layer)
-  const runs: TranslationRun[] = []
-  const probe = document.createRange()
-  const metrics = layer.ownerDocument.createElement('canvas').getContext('2d')
-  if (metrics === null) return undefined
-  for (const entry of nodes) {
-    const trimmed = entry.node.data.trim()
-    if (trimmed === '') continue
-    const start = entry.node.data.indexOf(trimmed)
-    probe.setStart(entry.node, start)
-    probe.setEnd(entry.node, start + trimmed.length)
-    const rect = probe.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) continue
-    const parent = entry.node.parentElement
-    if (parent === null) continue
-    const angle = Number.parseFloat(parent.style.getPropertyValue('--rotate'))
-    const rotated = Number.isFinite(angle) && Math.abs(angle) > 1
-    const style = getComputedStyle(parent)
-    const fontSize = Number.parseFloat(style.fontSize)
-    metrics.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-    const ink = metrics.measureText(trimmed)
-    const fontHeight = ink.fontBoundingBoxAscent + ink.fontBoundingBoxDescent
-    // Adjacent PDF baselines can have overlapping typographic boxes while
-    // their visible glyphs are separated by several pixels.
-    const inkScale = rect.height / fontHeight
-    const useInk =
-      !rotated && fontHeight > 0 && ink.actualBoundingBoxAscent + ink.actualBoundingBoxDescent > 0
-    const topInset = useInk
-      ? Math.max(0, ink.fontBoundingBoxAscent - ink.actualBoundingBoxAscent) * inkScale
-      : 0
-    const bottomInset = useInk
-      ? Math.max(0, ink.fontBoundingBoxDescent - ink.actualBoundingBoxDescent) * inkScale
-      : 0
-    runs.push({
-      ...entry,
-      rect: {
-        left: rect.left - base.left,
-        top: rect.top - base.top + topInset,
-        width: rect.width,
-        height: rect.height - topInset - bottomInset,
-      },
-      fontSize: Number.isFinite(fontSize) ? fontSize : rect.height,
-      rotated,
-    })
-  }
-  const geometry: TranslationPageGeometry = {
-    width: base.width,
-    height: base.height,
-    runs,
-    graphics: graphics.map((rect) => ({
-      left: rect.left * base.width,
-      top: rect.top * base.height,
-      width: rect.width * base.width,
-      height: rect.height * base.height,
-    })),
-    normalized: normalizeTranslationText(text),
-  }
-  translationPages.set(layer, geometry)
-  return geometry
-}
-
-function containsBox(outer: LocalBoxes, inner: LocalBoxes): boolean {
-  return (
-    outer.left <= inner.left &&
-    outer.top <= inner.top &&
-    outer.left + outer.width >= inner.left + inner.width - 0.02 &&
-    outer.top + outer.height >= inner.top + inner.height - 0.02
-  )
-}
-
-function intersectsBox(first: LocalBoxes, second: LocalBoxes, tolerance = 0): boolean {
-  const intersection = overlap(first, second)
-  return intersection.width > tolerance && intersection.height > tolerance
-}
-
-/**
- * Validate everything that will actually be painted. Callers pass the FINAL
- * erase rectangles (adaptive text/graphic margins and paint padding already
- * included) — nothing is expanded again here. When `ownedRuns` is given, any
- * non-owned run touching the text box or a painted strip is rejected even if
- * it happens to be geometrically inside the strip.
- */
-function inspectTranslationArea(
-  page: TranslationPageGeometry,
-  bounds: LocalBoxes,
-  eraseRects: readonly LocalBoxes[],
-  ownedRuns?: readonly LocalBoxes[],
-): { ok: true } | { ok: false; reason: TranslationFailureReason } {
-  const inside = (rect: LocalBoxes): boolean =>
-    rect.left >= -0.02 &&
-    rect.top >= -0.02 &&
-    rect.left + rect.width <= page.width + 0.02 &&
-    rect.top + rect.height <= page.height + 0.02
-  if (!inside(bounds) || !eraseRects.every(inside)) return { ok: false, reason: 'bounds-outside' }
-  const owned = ownedRuns === undefined ? undefined : new Set(ownedRuns)
-  for (const graphic of page.graphics) {
-    if (intersectsBox(bounds, graphic) || eraseRects.some((rect) => intersectsBox(rect, graphic))) {
-      return { ok: false, reason: 'graphics-overlap' }
-    }
-  }
-  for (const run of page.runs) {
-    const { rect, rotated } = run
-    const touched =
-      intersectsBox(bounds, rect, 0.05) || eraseRects.some((r) => intersectsBox(r, rect, 0.05))
-    if (!touched) continue
-    if (rotated) return { ok: false, reason: 'erasure-incomplete' }
-    if (owned !== undefined && !owned.has(rect)) {
-      return { ok: false, reason: 'erasure-incomplete' }
-    }
-    if (!eraseRects.some((erase) => containsBox(erase, rect))) {
-      return { ok: false, reason: 'erasure-incomplete' }
-    }
-  }
-  return { ok: true }
-}
-
-/** Validate a caller-provided overlay geometry against the page's graphics/text runs. */
-export function isTranslationAreaSafe(
-  container: HTMLElement,
-  geometry: {
-    bounds: LocalBoxes
-    eraseRects: readonly LocalBoxes[]
-    eraseRectsAreFinal?: boolean
-  },
-): boolean {
-  const page = getTranslationPage(container)
-  if (page === undefined) return false
-  // Legacy callers pass pre-final strips that TranslationInk used to expand.
-  const painted =
-    geometry.eraseRectsAreFinal === true
-      ? geometry.eraseRects
-      : paintedEraseRects(geometry.eraseRects)
-  return inspectTranslationArea(page, geometry.bounds, painted).ok
-}
-
-/** True when this overlay's text layer was rendered with drawing bounds recorded. */
-export function hasTranslationGraphics(container: HTMLElement): boolean {
-  const layer = container.querySelector<HTMLElement>('.textLayer')
-  return layer !== null && graphicsByLayer.has(layer)
-}
-
 export interface PageGraphicBox {
   /** Fractions of the page (0..1), origin top-left. */
   x: number
@@ -862,12 +788,7 @@ export interface PageGraphicBox {
   height: number
 }
 
-/**
- * Drawing/image bounds recorded while rendering this overlay, as page
- * fractions (origin top-left). Used by the reflowing "图文阅读" layout to find
- * figure regions; returns an empty list for overlays rendered without
- * `collectGraphics`.
- */
+/** Recorded drawing bounds only; inline translation treats these as fixed obstacles. */
 export function translationGraphics(container: HTMLElement): PageGraphicBox[] {
   const layer = container.querySelector<HTMLElement>('.textLayer')
   const boxes = layer === null ? undefined : graphicsByLayer.get(layer)
@@ -880,405 +801,8 @@ export function translationGraphics(container: HTMLElement): PageGraphicBox[] {
   }))
 }
 
-interface DirectGeometry {
-  geometry?: TranslationGeometry
-  reason?: TranslationFailureReason
-  runs: number
-  fontSizes: number[]
-  /** The exact glyph runs owned by this block (used by adaptive erasure + safety). */
-  ownedRuns: LocalBoxes[]
-  gapRatio?: number
-}
-
-/** Fast path: locate a unique complete text and check its line rhythm/alignment. */
-function directTranslationGeometry(page: TranslationPageGeometry, text: string): DirectGeometry {
-  const match = locateNormalizedText(page.normalized, text)
-  if (match.start === undefined || match.end === undefined) {
-    return { reason: match.reason ?? 'text-missing', runs: 0, fontSizes: [], ownedRuns: [] }
-  }
-  const runs: LocalBoxes[] = []
-  const fontSizes: number[] = []
-  let covered = ''
-  for (const run of page.runs) {
-    const value = run.node.data
-    if (run.start >= match.end || run.start + value.length <= match.start) continue
-    // The Host parser assigns full PDF text items to its blocks.
-    if (
-      run.rotated ||
-      value.slice(0, Math.max(0, match.start - run.start)).trim() !== '' ||
-      value.slice(Math.min(value.length, match.end - run.start)).trim() !== ''
-    ) {
-      return {
-        reason: run.rotated ? 'rotated' : 'glyph-mismatch',
-        runs: runs.length,
-        fontSizes,
-        ownedRuns: runs,
-      }
-    }
-    runs.push(run.rect)
-    fontSizes.push(run.fontSize)
-    covered += value
-  }
-  if (
-    runs.length === 0 ||
-    normalizeTranslationText(covered).text !== normalizeTranslationText(text).text
-  ) {
-    return { reason: 'glyph-mismatch', runs: runs.length, fontSizes, ownedRuns: runs }
-  }
-  const sorted = [...fontSizes].sort((a, b) => a - b)
-  const medianFont = sorted[Math.floor(sorted.length / 2)] ?? 0
-  const detail = translationGeometryDetailed(runs, medianFont, medianFont)
-  if (detail.geometry === undefined) {
-    return {
-      reason:
-        detail.reason === undefined || detail.reason === 'invalid-input'
-          ? 'glyph-alignment'
-          : detail.reason,
-      runs: runs.length,
-      fontSizes,
-      ownedRuns: runs,
-    }
-  }
-  return { geometry: detail.geometry, runs: runs.length, fontSizes, ownedRuns: runs }
-}
-
-function expandDrawingBounds(
-  page: TranslationPageGeometry,
-  bounds: LocalBoxes,
-  eraseRects: readonly LocalBoxes[],
-  lineHeight: number,
-  ownedRuns: readonly LocalBoxes[],
-): LocalBoxes {
-  const top = bounds.top
-  const bottom = top + bounds.height
-  const pad = lineHeight * 0.25
-  let expandedTop = Math.max(0, top - pad)
-  let expandedBottom = Math.min(page.height, bottom + pad)
-  for (const rect of [...page.graphics, ...page.runs.map((run) => run.rect)]) {
-    if (overlap(bounds, rect).width <= 0) continue
-    const rectBottom = rect.top + rect.height
-    if (rectBottom <= top) expandedTop = Math.max(expandedTop, (rectBottom + top) / 2)
-    if (rect.top >= bottom) expandedBottom = Math.min(expandedBottom, (rect.top + bottom) / 2)
-  }
-  const expanded = { ...bounds, top: expandedTop, height: expandedBottom - expandedTop }
-  return inspectTranslationArea(page, expanded, eraseRects, ownedRuns).ok ? expanded : bounds
-}
-
-/**
- * Compute the FINAL painted strips from raw glyph line boxes, then validate
- * the exact rectangles the ink layer will draw (no second expansion).
- */
-function finalizeGeometry(
-  page: TranslationPageGeometry,
-  geometry: TranslationGeometry,
-  ownedRuns: readonly LocalBoxes[],
-): { geometry?: TranslationGeometry; reason?: TranslationFailureReason } {
-  const eraseRects = finalPaintedEraseRects({
-    rawStrips: geometry.eraseRects,
-    ownedRuns,
-    runs: page.runs.map((run) => run.rect),
-    graphics: page.graphics,
-    pageWidth: page.width,
-    pageHeight: page.height,
-  })
-  const check = inspectTranslationArea(page, geometry.bounds, eraseRects, ownedRuns)
-  if (!check.ok) return { reason: check.reason }
-  const bounds = expandDrawingBounds(
-    page,
-    geometry.bounds,
-    eraseRects,
-    geometry.lineHeight,
-    ownedRuns,
-  )
-  return { geometry: { ...geometry, bounds, eraseRects, eraseRectsAreFinal: true } }
-}
-
-function medianOf(values: readonly number[]): number {
-  if (values.length === 0) return 0
-  const sorted = [...values].sort((a, b) => a - b)
-  return sorted[Math.floor(sorted.length / 2)] ?? 0
-}
-
-/**
- * P0 second batch: only for a uniquely matched, completely covered block whose
- * direct failure is line spacing. Validate each structural segment with the
- * same rhythm/alignment checks and real glyph strips, then merge into one safe
- * drawing rectangle for the legacy whole-block translation.
- */
-function structuredTranslationGeometry(
-  page: TranslationPageGeometry,
-  text: string,
-  parsedPage: ParsedPage,
-  blockId: string,
-): { geometry?: TranslationGeometry; reason?: TranslationFailureReason; segments?: number } {
-  const block = parsedPage.blocks.find((candidate) => candidate.id === blockId)
-  if (block === undefined) return { reason: 'unverified' }
-  const segments = segmentTranslationBlock(parsedPage, block, analyzePageStructure(parsedPage))
-  if (segments.length < 2) return { reason: 'unverified' }
-  const normalizedFull = normalizeTranslationText(text).text
-  const normalizedSegments = segments
-    .map((segment) => normalizeTranslationText(segment.text).text)
-    .join('')
-  if (normalizedSegments !== normalizedFull) return { reason: 'unverified' }
-  const parts: TranslationGeometry[] = []
-  const fontSizes: number[] = []
-  const ownedRuns: LocalBoxes[] = []
-  for (const segment of segments) {
-    const direct = directTranslationGeometry(page, segment.text)
-    if (direct.geometry === undefined) {
-      return { reason: direct.reason ?? 'glyph-alignment', segments: segments.length }
-    }
-    const finalized = finalizeGeometry(page, direct.geometry, direct.ownedRuns)
-    if (finalized.geometry === undefined) {
-      return { reason: finalized.reason ?? 'erasure-incomplete', segments: segments.length }
-    }
-    parts.push(finalized.geometry)
-    fontSizes.push(...direct.fontSizes)
-    ownedRuns.push(...direct.ownedRuns)
-  }
-  const first = parts[0]
-  if (first === undefined) return { reason: 'unverified' }
-  const left = Math.min(...parts.map((part) => part.bounds.left))
-  const top = Math.min(...parts.map((part) => part.bounds.top))
-  const right = Math.max(...parts.map((part) => part.bounds.left + part.bounds.width))
-  const bottom = Math.max(...parts.map((part) => part.bounds.top + part.bounds.height))
-  const eraseRects = parts.flatMap((part) => part.eraseRects)
-  const sourceFontSize = medianOf(fontSizes) || first.lineHeight
-  const merged: TranslationGeometry = {
-    bounds: { left, top, width: right - left, height: bottom - top },
-    eraseRects,
-    lineHeight: sourceFontSize,
-    sourceFontSize,
-    eraseRectsAreFinal: true,
-  }
-  const check = inspectTranslationArea(page, merged.bounds, eraseRects, ownedRuns)
-  if (!check.ok) return { reason: check.reason ?? 'erasure-incomplete', segments: segments.length }
-  return { geometry: merged, segments: segments.length }
-}
-
-/**
- * Fallback path: parsed line rectangles limit where to look; real TextLayer
- * glyph runs inside them must spell the exact sent fragment in order.
- */
-function regionTranslationGeometry(
-  page: TranslationPageGeometry,
-  text: string,
-  parsedPage: ParsedPage,
-  blockIds: readonly string[],
-): { geometry?: TranslationGeometry; reason?: TranslationFailureReason } {
-  const lineBoxes = sourceLineBoxes(parsedPage, blockIds, page.width, page.height)
-  if (lineBoxes.length === 0) return { reason: 'unverified' }
-  const runs = page.runs.map((run) => ({
-    rect: run.rect,
-    text: run.node.data,
-    rotated: run.rotated,
-    fontSize: run.fontSize,
-  }))
-  const selected = selectFallbackRuns(lineBoxes, runs, text)
-  if (selected.geometry === undefined) {
-    const reason = selected.reason
-    if (reason === 'rotated') return { reason: 'rotated' }
-    if (reason === 'ambiguous') return { reason: 'text-ambiguous' }
-    if (reason === 'line-spacing' || reason === 'column-jump' || reason === 'glyph-alignment') {
-      return { reason }
-    }
-    return { reason: 'glyph-mismatch' }
-  }
-  const ownedRuns = (selected.runIndexes ?? []).flatMap((index) => {
-    const run = runs[index]
-    return run === undefined ? [] : [run.rect]
-  })
-  const finalized = finalizeGeometry(page, selected.geometry, ownedRuns)
-  if (finalized.geometry === undefined) return { reason: finalized.reason ?? 'erasure-incomplete' }
-  return { geometry: finalized.geometry }
-}
-
-/**
- * When the direct text match covered every glyph exactly but its stream-order
- * grouping failed (a wide word gap, inline equation, superscript, etc.), use
- * the parsed line boxes only to assign those SAME owned runs to lines. We do
- * not re-match unrelated glyphs here; every owned run must fall into one parsed
- * line, and the resulting line boxes still go through the strict final safety
- * validation. This repairs body paragraphs without trusting formula/figure
- * labels that happen to share a parsed line region.
- */
-function lineGeometryFromOwnedRuns(
-  page: TranslationPageGeometry,
-  parsedPage: ParsedPage,
-  blockIds: readonly string[],
-  ownedRuns: readonly LocalBoxes[],
-  fontSizes: readonly number[],
-): { geometry?: TranslationGeometry; reason?: TranslationFailureReason } {
-  const lineBoxes = sourceLineBoxes(parsedPage, blockIds, page.width, page.height)
-  if (lineBoxes.length === 0 || ownedRuns.length === 0) return { reason: 'unverified' }
-  const groups: LocalBoxes[][] = lineBoxes.map(() => [])
-  const assigned = new Set<LocalBoxes>()
-  for (let index = 0; index < lineBoxes.length; index += 1) {
-    const line = lineBoxes[index]
-    if (line === undefined) continue
-    const tolerance = Math.max(1.5, line.height * 0.55)
-    const group = groups[index]
-    if (group === undefined) continue
-    for (const rect of ownedRuns) {
-      if (assigned.has(rect)) continue
-      const cx = rect.left + rect.width / 2
-      const cy = rect.top + rect.height / 2
-      if (
-        cx >= line.left - tolerance &&
-        cx <= line.left + line.width + tolerance &&
-        cy >= line.top - tolerance &&
-        cy <= line.top + line.height + tolerance
-      ) {
-        group.push(rect)
-        assigned.add(rect)
-      }
-    }
-  }
-  if (assigned.size !== ownedRuns.length) return { reason: 'unverified' }
-  const lineRects: LocalBoxes[] = []
-  for (const group of groups) {
-    const first = group[0]
-    if (first === undefined) continue
-    let left = first.left
-    let top = first.top
-    let right = left + first.width
-    let bottom = top + first.height
-    for (const rect of group.slice(1)) {
-      left = Math.min(left, rect.left)
-      top = Math.min(top, rect.top)
-      right = Math.max(right, rect.left + rect.width)
-      bottom = Math.max(bottom, rect.top + rect.height)
-    }
-    lineRects.push({ left, top, width: right - left, height: bottom - top })
-  }
-  if (lineRects.length === 0) return { reason: 'unverified' }
-  const font = medianOf(fontSizes) || medianOf(ownedRuns.map((rect) => rect.height))
-  const built = translationGeometryFromLineRects(lineRects, font, font)
-  if (built.geometry === undefined) {
-    return {
-      reason:
-        built.reason === undefined || built.reason === 'invalid-input'
-          ? 'glyph-alignment'
-          : built.reason,
-    }
-  }
-  return finalizeGeometry(page, built.geometry, ownedRuns)
-}
-
-export interface TranslationLocateContext {
-  page?: ParsedPage
-  /** Source block ids the text came from (one id enables structural splitting). */
-  blockIds?: readonly string[]
-}
-
-/**
- * Detailed entry point used by the translation layout. The legacy
- * `locateTranslationBlock` below stays for highlights/search and only runs the
- * fast path.
- */
-export function locateTranslationDetailed(
-  container: HTMLElement,
-  text: string,
-  context: TranslationLocateContext = {},
-): TranslationLocateResult {
-  const page = getTranslationPage(container)
-  if (page === undefined) {
-    return { reason: 'text-layer-not-ready', primary: 'text-layer-not-ready' }
-  }
-  const direct = directTranslationGeometry(page, text)
-  if (direct.geometry !== undefined) {
-    const finalized = finalizeGeometry(page, direct.geometry, direct.ownedRuns)
-    if (finalized.geometry !== undefined) {
-      return { geometry: finalized.geometry, path: 'direct', runs: direct.runs }
-    }
-    return {
-      reason: finalized.reason ?? 'erasure-incomplete',
-      primary: finalized.reason ?? 'erasure-incomplete',
-      runs: direct.runs,
-    }
-  }
-  const result: TranslationLocateResult = {
-    reason: direct.reason ?? 'glyph-mismatch',
-    primary: direct.reason ?? 'glyph-mismatch',
-    runs: direct.runs,
-  }
-  const blockIds = context.blockIds ?? []
-  // Only a genuine line-spacing failure on a uniquely matched, fully covered
-  // block may be repaired by structural segmentation. Never relax the global
-  // spacing threshold: 2.25 would join regions that belong apart.
-  if (
-    direct.reason === 'line-spacing' &&
-    context.page !== undefined &&
-    blockIds.length === 1 &&
-    blockIds[0] !== undefined
-  ) {
-    const structured = structuredTranslationGeometry(page, text, context.page, blockIds[0])
-    if (structured.geometry !== undefined) {
-      return {
-        ...result,
-        geometry: structured.geometry,
-        path: 'structured',
-        reason: undefined,
-        segments: structured.segments,
-        runs: direct.runs,
-      }
-    }
-    result.structured = structured.reason ?? 'unverified'
-  }
-  if (
-    context.page !== undefined &&
-    blockIds.length > 0 &&
-    direct.ownedRuns.length > 0 &&
-    (direct.reason === 'line-spacing' ||
-      direct.reason === 'column-jump' ||
-      direct.reason === 'glyph-alignment')
-  ) {
-    const lineGeometry = lineGeometryFromOwnedRuns(
-      page,
-      context.page,
-      blockIds,
-      direct.ownedRuns,
-      direct.fontSizes,
-    )
-    if (lineGeometry.geometry !== undefined) {
-      return {
-        ...result,
-        geometry: lineGeometry.geometry,
-        path: 'region',
-        reason: undefined,
-        runs: direct.runs,
-      }
-    }
-  }
-  if (context.page !== undefined && blockIds.length > 0) {
-    const region = regionTranslationGeometry(page, text, context.page, blockIds)
-    if (region.geometry !== undefined) {
-      return { ...result, geometry: region.geometry, path: 'region', reason: undefined }
-    }
-    result.fallback = region.reason ?? 'glyph-mismatch'
-  }
-  return result
-}
-
-/** Locate unique full-block text and return separate erase strips and a verified drawing box. */
-export function locateTranslationBlock(
-  container: HTMLElement,
-  text: string,
-): TranslationGeometry | undefined {
-  const page = getTranslationPage(container)
-  if (page === undefined) return undefined
-  const direct = directTranslationGeometry(page, text)
-  if (direct.geometry === undefined) return undefined
-  return finalizeGeometry(page, direct.geometry, direct.ownedRuns).geometry
-}
-
-/** Rectangles (element-local) for an explicit text-layer offset range. */
+/** Current text-layer rectangles for a character range, relative to the overlay. */
 export function rectsForRange(container: HTMLElement, start: number, end: number): LocalRect[] {
-  return blockRects(container, start, end)
-}
-
-/** Alias used by the bilingual reader: the DOM rectangles of one parsed block. */
-export function blockRects(container: HTMLElement, start: number, end: number): LocalRect[] {
   const textLayer = container.querySelector<HTMLElement>('.textLayer')
   if (textLayer === null) return []
   const { nodes } = collectTextNodes(textLayer)

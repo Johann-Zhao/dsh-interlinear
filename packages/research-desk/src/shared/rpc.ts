@@ -1,6 +1,6 @@
 /** Channel + endpoint names and payload types shared by Host and Client. */
 import type { PaperRecord, PaperSummary } from './library.js'
-import type { PaperTranslationSummary, TranslatedPage } from './translate.js'
+import type { InlineTranslationResult } from './translate.js'
 import type {
   AiExcerptSaveResult,
   ChatAnswer,
@@ -50,8 +50,7 @@ export const RPC_METHODS = [
   'paper.lastPage.set',
   'paper.search',
   'translate.selection',
-  'translate.get',
-  'translate.page',
+  'translate.inline',
   'lookup.term',
   'vault.get',
   'vault.set',
@@ -152,8 +151,7 @@ export interface RpcResults {
   'obsidian.base.install': ObsidianBaseStatus
   'paper.lastPage.get': number | null
   'paper.lastPage.set': number
-  'translate.get': PaperTranslationSummary
-  'translate.page': TranslatedPage
+  'translate.inline': InlineTranslationResult
   'paper.search': SearchHit[]
 }
 

@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError, isAppError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
+import type { InlineTranslationRequest } from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJobStatus,
@@ -26,11 +27,7 @@ import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
 import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
 import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
-import {
-  getTranslationSummary,
-  type TranslatePageOptions,
-  translatePaperPage,
-} from './translate/paper.js'
+import { translateInlineUnits } from './translate/inline.js'
 import { createMemoryCache, translateSelection } from './translate/service.js'
 import {
   askPaper,
@@ -38,7 +35,7 @@ import {
   finalizeChatAnswer,
   finalizeExplainAnswer,
 } from './vault/chat.js'
-import { ensureVaultLayout, pdfFilePath, resolveVault, writeSettings } from './vault/config.js'
+import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
 import { prepareContext, summarizeContext } from './vault/context.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { collectLibraryItems, queryLibrary } from './vault/library.js'
@@ -212,11 +209,6 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const chatJobs = new Map<
     string,
     { text: string; done: boolean; mode: ChatMode; answer?: ChatAnswer; error?: string }
-  >()
-  /** Deduplicate concurrent per-page translation requests for the same page. */
-  const translationTasks = new Map<
-    string,
-    Promise<import('../shared/translate.js').TranslatedPage>
   >()
   const summaryDrafts = new Map<
     string,
@@ -757,57 +749,22 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       return searchContext(prepared.context, query)
     },
     translate: (input: { text: string; context?: string }) => translationTools.translate(input),
-    getTranslation: async (id: string, includeReferences = false) => {
-      const reader = vaultReader()
-      if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
-      const info = reader.info(id)
-      const pdf = pdfFilePath(vaultState.vaultRoot, id)
-      const pdfMtimeMs = existsSync(pdf) ? statSync(pdf).mtimeMs : 0
-      return getTranslationSummary(
-        vaultState.vaultRoot,
-        { id, title: info?.title ?? id, pdfMtimeMs },
-        DEFAULT_PHM_GLOSSARY,
-        { includeReferences },
-      )
-    },
-    translatePage: async (id: string, page: number, options: TranslatePageOptions = {}) => {
+    translateInline: async (id: string, request: InlineTranslationRequest) => {
       await healVaultPdf(id)
-      const root = vaultState.vaultRoot
       const reader = vaultReader()
       if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
-      // Page translation must resolve the model on demand like selection
-      // translation/chat/summary. Reading the adapter closure here used to stay
-      // undefined until some unrelated chat/summary call happened to create it,
-      // so cold pages failed while cached pages still worked.
       const activeLlm = getLlm()
-      const key = JSON.stringify([root, id, page, options])
-      const running = translationTasks.get(key)
-      if (running !== undefined) return running
-      const task = (async () => {
-        const info = reader.info(id)
-        const pdf = pdfFilePath(root, id)
-        const pdfMtimeMs = existsSync(pdf) ? statSync(pdf).mtimeMs : 0
-        const pageResult = await reader.page(id, page)
-        const translated = await translatePaperPage(
-          root,
-          { id, title: info?.title ?? id, pdfMtimeMs },
-          pageResult.page,
-          { ...options, ...(activeLlm === undefined ? {} : { llm: activeLlm }) },
-        )
-        diag('paper-translated', {
-          id,
-          page,
-          blocks: translated.blocks.length,
-          skipped: translated.skipped ?? null,
-        })
-        return translated
-      })()
-      translationTasks.set(key, task)
-      try {
-        return await task
-      } finally {
-        translationTasks.delete(key)
-      }
+      const info = reader.info(id)
+      return translateInlineUnits(
+        vaultState.vaultRoot,
+        { id, title: info?.title ?? id },
+        request.page,
+        request.units,
+        {
+          ...(activeLlm === undefined ? {} : { llm: activeLlm }),
+          ...(request.force === true ? { force: true } : {}),
+        },
+      )
     },
     lookup: (input: { term: string; context?: string }) => translationTools.lookup(input),
   }

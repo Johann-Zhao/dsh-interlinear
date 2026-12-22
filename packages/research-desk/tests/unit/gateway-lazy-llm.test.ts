@@ -110,9 +110,18 @@ describe('legacy paper service resolves the model lazily', () => {
       library: gateway,
       vault: gateway.vault,
     })
-    const before = await rpc('translate.page', { id: paperId, page: 1 }, signal)
+    const request = {
+      id: paperId,
+      page: 1,
+      extractionVersion: 'inline-extract-v1',
+      units: [
+        { id: 'p1-c0', text: 'The method works on this page.', kind: 'body' },
+        { id: 'p1-c30', text: 'A second paragraph is translated too.', kind: 'body' },
+      ],
+    }
+    const before = await rpc('translate.inline', request, signal)
     expect(before.ok).toBe(false)
-    if (!before.ok) expect(before.error.code).toBe('ERR_MODEL_TIMEOUT')
+    if (!before.ok) expect(before.error.code).toBe('ERR_MODEL_UNAVAILABLE')
 
     service = {
       stream(options: Record<string, unknown>) {
@@ -130,12 +139,12 @@ describe('legacy paper service resolves the model lazily', () => {
       },
     }
     // No chat/ask/summary preceded this call: the page path itself must resolve llm.
-    const after = await rpc('translate.page', { id: paperId, page: 1 }, signal)
+    const after = await rpc('translate.inline', request, signal)
     expect(after.ok).toBe(true)
     if (after.ok) {
-      const page = after.value as { blocks: Array<{ zh: string }> }
-      expect(page.blocks.length).toBeGreaterThan(0)
-      expect(page.blocks.every((block) => block.zh.startsWith('译文 '))).toBe(true)
+      const page = after.value as { units: Array<{ zh: string }> }
+      expect(page.units.length).toBe(2)
+      expect(page.units.every((unit) => unit.zh.startsWith('译文 '))).toBe(true)
     } else {
       throw new Error(after.error.message)
     }
