@@ -1,6 +1,11 @@
 /**
- * Host side of inline page translation: plain text in, plain text out.
- * Geometry, fonts, boxes and fallback decisions never enter this module.
+ * Host side of block translation for the bilingual mirror: plain text in,
+ * plain text out. Geometry, fonts, boxes and layout never enter this module.
+ *
+ * Each paper page owns one small cache file. Independent pages therefore
+ * translate concurrently, while requests touching the same page serialize and
+ * merge their successful blocks without overwriting each other. A request's
+ * `force` flag is an operation option only; the Host stores no sticky token.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -17,6 +22,7 @@ import { PAPER_INLINE_PROMPT_VERSION, PAPER_INLINE_SYSTEM } from '../llm/prompts
 const MAX_BATCH_CHARS = 3200
 const MAX_BATCH_UNITS = 28
 const CALL_TIMEOUT_MS = 60_000
+const CACHE_VERSION = 2
 
 interface CacheEntry {
   sourceHash: string
@@ -24,10 +30,11 @@ interface CacheEntry {
 }
 
 interface InlineCacheFile {
-  version: 1
+  version: typeof CACHE_VERSION
   id: string
   promptVersion: string
-  pages: Record<string, Record<string, CacheEntry>>
+  page: number
+  entries: Record<string, CacheEntry>
 }
 
 export interface InlineTranslateDeps {
@@ -35,45 +42,65 @@ export interface InlineTranslateDeps {
   model?: string
   timeoutMs?: number
   maxBatchChars?: number
+  maxBatchUnits?: number
 }
 
+/** Keyed by the page cache file, so a slow page never queues another page. */
 const running = new Map<string, Promise<unknown>>()
 
 function sourceHash(text: string): string {
   return createHash('sha256').update(text.normalize('NFKC')).digest('hex')
 }
 
-function cachePath(vaultRoot: string, id: string): string {
+function cachePath(vaultRoot: string, id: string, page: number): string {
   return path.join(
     vaultRoot,
     'Research',
     '.research-desk',
     'translations',
     PAPER_INLINE_PROMPT_VERSION,
-    `${createHash('sha256').update(id).digest('hex').slice(0, 32)}.json`,
+    `${createHash('sha256').update(id).digest('hex').slice(0, 32)}-p${page}.json`,
   )
 }
 
-function readCache(file: string, id: string): InlineCacheFile {
+function readCache(file: string, id: string, page: number): InlineCacheFile {
   const empty: InlineCacheFile = {
-    version: 1,
+    version: CACHE_VERSION,
     id,
     promptVersion: PAPER_INLINE_PROMPT_VERSION,
-    pages: {},
+    page,
+    entries: {},
   }
   if (!existsSync(file)) return empty
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<InlineCacheFile>
     if (
-      parsed.version !== 1 ||
+      parsed.version !== CACHE_VERSION ||
       parsed.id !== id ||
+      parsed.page !== page ||
       parsed.promptVersion !== PAPER_INLINE_PROMPT_VERSION ||
-      typeof parsed.pages !== 'object' ||
-      parsed.pages === null
+      typeof parsed.entries !== 'object' ||
+      parsed.entries === null ||
+      Array.isArray(parsed.entries)
     ) {
       return empty
     }
-    return { ...empty, pages: parsed.pages }
+    const entries: Record<string, CacheEntry> = {}
+    for (const [unitId, entry] of Object.entries(parsed.entries)) {
+      if (
+        typeof entry === 'object' &&
+        entry !== null &&
+        typeof (entry as CacheEntry).sourceHash === 'string' &&
+        typeof (entry as CacheEntry).zh === 'string' &&
+        (entry as CacheEntry).zh.trim().length > 0
+      ) {
+        entries[unitId] = {
+          sourceHash: (entry as CacheEntry).sourceHash,
+          zh: (entry as CacheEntry).zh,
+        }
+      }
+    }
+    return { ...empty, entries }
   } catch {
     return empty
   }
@@ -120,10 +147,17 @@ function parseResponse(raw: unknown, batchSize: number): Map<number, string> {
   return translated
 }
 
+function timeoutError(timeoutMs: number) {
+  return appError(
+    'ERR_MODEL_TIMEOUT',
+    `翻译模型超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没有完成，已返回成功的段落`,
+  )
+}
+
 /**
  * Translate requested units, reusing only entries whose complete source text
- * still hashes to the same value. Successful paragraphs from a partial/failed
- * call are written before returning; the caller can simply retry missing ids.
+ * still hashes to the same value. Successful blocks from a partial/failed call
+ * are written before returning; the caller can retry only missing ids.
  */
 export async function translateInlineUnits(
   vaultRoot: string,
@@ -143,16 +177,13 @@ export async function translateInlineUnits(
   if (units.length === 0) {
     return { page, units: [], missingIds: [], cached: true, skipped: 'empty' }
   }
-  const file = cachePath(vaultRoot, context.id)
-  // One cache file contains all pages. Serialize read-modify-write per paper
-  // (not per page), otherwise a fast neighbouring page can overwrite the
-  // successful paragraphs another page just saved.
+  const file = cachePath(vaultRoot, context.id, page)
   const key = file
   const previous = running.get(key)
   const task = (previous === undefined ? Promise.resolve() : previous.catch(() => undefined)).then(
     async (): Promise<InlineTranslationResult> => {
-      const cache = readCache(file, context.id)
-      const pageEntries = cache.pages[String(page)] ?? {}
+      const cache = readCache(file, context.id, page)
+      const pageEntries = cache.entries
       const result = new Map<string, InlineTranslatedUnit>()
       const missing: InlineSourceUnit[] = []
       for (const unit of units) {
@@ -173,13 +204,14 @@ export async function translateInlineUnits(
           }
         } else {
           const maxChars = Math.max(400, options.maxBatchChars ?? MAX_BATCH_CHARS)
+          const maxUnits = Math.max(1, options.maxBatchUnits ?? MAX_BATCH_UNITS)
           const batches: InlineSourceUnit[][] = []
           let batch: InlineSourceUnit[] = []
           let chars = 0
           for (const unit of missing) {
             if (
               batch.length > 0 &&
-              (batch.length >= MAX_BATCH_UNITS || chars + unit.text.length > maxChars)
+              (batch.length >= maxUnits || chars + unit.text.length > maxChars)
             ) {
               batches.push(batch)
               batch = []
@@ -189,10 +221,11 @@ export async function translateInlineUnits(
             chars += unit.text.length
           }
           if (batch.length > 0) batches.push(batch)
-          const timeoutMs = Math.max(1000, options.timeoutMs ?? CALL_TIMEOUT_MS)
+          const timeoutMs = Math.max(20, options.timeoutMs ?? CALL_TIMEOUT_MS)
+          let stop = false
           for (const group of batches) {
             let pending = group
-            for (let attempt = 0; attempt < 2 && pending.length > 0; attempt += 1) {
+            for (let attempt = 0; attempt < 2 && pending.length > 0 && !stop; attempt += 1) {
               const proposal = promptBatch({ title: context.title, page, units: pending })
               const signal = AbortSignal.timeout(timeoutMs)
               try {
@@ -216,16 +249,14 @@ export async function translateInlineUnits(
               } catch (error) {
                 lastError = error
                 if (signal.aborted) {
-                  lastError = appError(
-                    'ERR_MODEL_TIMEOUT',
-                    '翻译模型超过 60 秒没有完成，已返回成功的段落',
-                  )
-                  break
+                  lastError = timeoutError(timeoutMs)
+                  stop = true
                 }
               }
               pending = pending.filter((unit) => !translatedNow.has(unit.id))
-              if (signal.aborted) break
+              if (signal.aborted) stop = true
             }
+            if (stop) break
           }
         }
       }
@@ -235,8 +266,7 @@ export async function translateInlineUnits(
           const zh = translatedNow.get(unit.id)
           if (zh !== undefined) nextEntries[unit.id] = { sourceHash: sourceHash(unit.text), zh }
         }
-        cache.pages[String(page)] = nextEntries
-        writeCache(file, cache)
+        writeCache(file, { ...cache, entries: nextEntries })
       }
       for (const unit of units) {
         const zh = translatedNow.get(unit.id)

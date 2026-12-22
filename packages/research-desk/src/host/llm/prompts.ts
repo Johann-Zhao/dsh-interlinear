@@ -3,16 +3,16 @@ import type { PageSource } from '../evidence/binder.js'
 
 export const FIVEC_PROMPT_VERSION = 'fivec-v1'
 export const TRANSLATE_PROMPT_VERSION = 'translate-v1'
-export const PAPER_INLINE_PROMPT_VERSION = 'paper-inline-v1'
+export const PAPER_INLINE_PROMPT_VERSION = 'paper-layout-v1'
 
-/** Inline page translation receives plain paragraphs only, never layout data. */
-export const PAPER_INLINE_SYSTEM = `你是科研论文的英译中译者。把用户给出的每个段落完整翻译为自然、准确的简体中文，供读者在原 PDF 原位阅读。
+/** Bilingual mirror translation receives plain blocks only, never layout data. */
+export const PAPER_INLINE_SYSTEM = `你是科研论文的英译中译者。把用户给出的每个标题、图注或段落完整翻译为自然、准确的简体中文，供读者在右侧独立排版的中文对照页阅读；中文可以自然成段，不必模仿原文断行或字号。
 
 要求：
 1. 忠实保留原意、逻辑、数字、单位、引用编号、模型名、缩写和技术术语。Fast-RUA、SFT、RL 等专名不要翻译；首次出现可保留英文缩写。
-2. 行内公式、变量、数值和引用标记原样保留，不要自行求解、改写或补造数据。原文是断行连字符拼接后的自然段落，不要保留排版换行。
+2. 行内公式、变量、数值和引用标记原样保留，不要自行求解、改写或补造数据。输入已经把 PDF 断行拼回段落；保留必要术语括号，不要在译文中留下排版换行。
 3. 只翻译给出的段落。不要添加解释、总结、标题、Markdown 标题或前后说明。
-4. 只输出一个 JSON 对象，键必须与每个 [[编号]] 完全一致，值为该段完整中文译文。例如 [[b1]] 正文 和 [[b2]] 正文 对应 {"b1":"……","b2":"……"}。`
+4. 只输出一个 JSON 对象，键必须与每个 [[编号]] 完全一致，值为该块完整中文译文。例如 [[b1]] 正文 和 [[b2]] 正文 对应 {"b1":"……","b2":"……"}。`
 export const LOOKUP_PROMPT_VERSION = 'lookup-v1'
 
 export const FIVEC_SYSTEM = `你是科研阅读助教，只做定位、翻译和拆解，不替读者下结论。
