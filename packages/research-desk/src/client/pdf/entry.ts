@@ -14,6 +14,11 @@ import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
 import { buildInlineModel, type InlinePageModel, type InlineRawItem } from '../inline/model.js'
+import {
+  buildBilingualModel,
+  type BilingualPageModel,
+  type BilingualRawItem,
+} from '../bilingual/model.js'
 import { canvasRenderRatio } from '../reader-layout.js'
 import { pacedTextContentStream } from '../text-layer-pacing.js'
 
@@ -257,6 +262,53 @@ export async function extractInlinePage(options: {
     })
   }
   return buildInlineModel({
+    page: options.pageNumber,
+    width: viewport.width,
+    height: viewport.height,
+    items,
+  })
+}
+
+/**
+ * Extract semantic blocks for the readable mirror page. Coordinates use the
+ * unzoomed PDF viewport, independent of zoom and canvas DPR. No translation or
+ * layout decision happens here: the same source text/geometry always produces
+ * the same stable block ids.
+ */
+export async function extractBilingualPage(options: {
+  bytes: Uint8Array
+  pageNumber: number
+}): Promise<BilingualPageModel> {
+  ensureWorker()
+  const doc = await acquireDocument(options.bytes)
+  const page = await doc.getPage(options.pageNumber)
+  const viewport = page.getViewport({ scale: 1 })
+  const content = await page.getTextContent()
+  const items: BilingualRawItem[] = []
+  for (const raw of content.items) {
+    if (!('str' in raw) || raw.str.length === 0) continue
+    const transformed = Util.transform(viewport.transform, raw.transform)
+    const fontSize = Math.hypot(transformed[2] ?? 0, transformed[3] ?? 0)
+    const aa = transformed[0] ?? 0
+    const bb = transformed[1] ?? 0
+    const cc = transformed[2] ?? 0
+    if (
+      !(fontSize > 1) ||
+      Math.abs(bb) > fontSize * 0.08 ||
+      Math.abs(cc) > fontSize * 0.08 ||
+      Math.abs(Math.abs(aa) - fontSize) > fontSize * 0.08
+    ) {
+      continue
+    }
+    items.push({
+      str: raw.str,
+      transform: [fontSize, 0, 0, fontSize, transformed[4] ?? 0, transformed[5] ?? 0],
+      width: raw.width,
+      height: raw.height,
+      fontName: raw.fontName,
+    })
+  }
+  return buildBilingualModel({
     page: options.pageNumber,
     width: viewport.width,
     height: viewport.height,

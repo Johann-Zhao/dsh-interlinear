@@ -907,9 +907,13 @@ export function attachMedia(
     if (band.length === 0) continue
     const pad = 1.5
     const left = Math.max(0, Math.min(...band.map((box) => box.left)) - pad)
-    const top = Math.max(0, Math.min(...band.map((box) => box.top)) - pad)
+    let top = Math.max(0, Math.min(...band.map((box) => box.top)) - pad)
     const right = Math.min(model.width, Math.max(...band.map((box) => box.right)) + pad)
-    const bottom = Math.min(model.height, Math.max(...band.map((box) => box.bottom)) + pad)
+    let bottom = Math.min(model.height, Math.max(...band.map((box) => box.bottom)) + pad)
+    // A drawing box can cross the caption baseline. The translated caption is
+    // emitted separately, so never include its original glyphs in the crop.
+    if (placement === 'before') bottom = Math.min(bottom, captionTop - 0.5)
+    else top = Math.max(top, captionBottom + 0.5)
     const width = right - left
     const boxHeight = bottom - top
     if (width < model.width * 0.15 || boxHeight < 18) continue

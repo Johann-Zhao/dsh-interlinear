@@ -179,7 +179,9 @@ describe('column-aware bilingual page model', () => {
       line('The pipeline contains several stages and a final check.', 72, 360, 10, 290),
     ]
     const base = buildBilingualModel({ page: 2, width: 612, height: 792, items })
-    const model = attachMedia(base, [{ x: 0.15, y: 0.15, width: 0.7, height: 0.24 }])
+    // The source drawing box extends below the caption baseline; the mirror
+    // crop must be clamped so original English caption glyphs never leak in.
+    const model = attachMedia(base, [{ x: 0.15, y: 0.15, width: 0.7, height: 0.33 }])
     const kinds = model.blocks.map((block) => block.kind)
     expect(kinds).toEqual(['figure', 'caption', 'paragraph'])
     const figure = model.blocks[0]!
@@ -187,6 +189,7 @@ describe('column-aware bilingual page model', () => {
     expect(figure.translatable).toBe(false)
     expect(figure.x).toBeLessThan(100)
     expect(figure.width).toBeGreaterThan(400)
+    expect(figure.y + figure.height).toBeLessThanOrEqual(model.blocks[1]?.y ?? 0)
   })
 })
 

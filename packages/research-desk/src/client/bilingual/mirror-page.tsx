@@ -1,0 +1,873 @@
+import * as React from 'react'
+import type { InlineTranslationRequest, InlineTranslationResult } from '../../shared/translate.js'
+import {
+  attachMedia,
+  BILINGUAL_MODEL_VERSION,
+  bilingualSourceUnits,
+  type BilingualBlock,
+  type BilingualGraphicBox,
+  type BilingualPageModel,
+} from './model.js'
+import {
+  applyTranslationFailure,
+  EMPTY_TRANSLATION_STATE,
+  errorMessageOf,
+  translateInBatches,
+  type PageTranslationState,
+} from './translation.js'
+
+const h = React.createElement
+
+export interface BilingualPageStatus {
+  page: number
+  phase: 'extracting' | 'translating' | 'ready' | 'error'
+  translated: number
+  pending: number
+  failed: number
+  total: number
+  hasReferences: boolean
+  error?: string
+}
+
+/** Per-paper work retained across zoom and temporary page unmounts. */
+export interface BilingualMirrorMemo {
+  model?: BilingualPageModel
+  extractPromise?: Promise<BilingualPageModel>
+  translation?: PageTranslationState
+}
+
+export interface BilingualMirrorPageProps {
+  paperId: string
+  page: number
+  active: boolean
+  bytes: Uint8Array
+  /** Target CSS width of the right page (equals the left page width). */
+  displayWidth: number
+  /** Unzoomed source page dimensions, used only for minimum canvas height. */
+  sourceWidth: number
+  sourceHeight: number
+  sourceCanvas?: HTMLCanvasElement
+  sourceRevision: number
+  graphics?: readonly BilingualGraphicBox[]
+  includeReferences: boolean
+  forceToken: number
+  rpc: <T>(endpoint: string, payload?: Record<string, unknown>) => Promise<T | undefined>
+  extract: (input: { bytes: Uint8Array; pageNumber: number }) => Promise<BilingualPageModel>
+  onHeight: (page: number, height: number) => void
+  onStatus: (status: BilingualPageStatus) => void
+  memoCache: Map<number, BilingualMirrorMemo>
+}
+
+const MIRROR_CSS = `
+[data-rd-mirror-page] .rd-zh-pending { display: flex; flex-direction: column; gap: .55em; }
+[data-rd-mirror-page] .rd-zh-bar { display: block; height: .78em; border-radius: .24em; background: linear-gradient(90deg,#edf0f3 0%,#e1e6eb 45%,#edf0f3 100%); background-size: 220% 100%; animation: rdZhMirrorPulse 1.5s ease-in-out infinite; }
+[data-rd-mirror-page] .rd-zh-retry { margin-top: .32em; padding: .18em .62em; border-radius: 6px; border: 1px solid #d0d7de; background: #fff; color: #344054; cursor: pointer; font: inherit; font-size: .78em; }
+@keyframes rdZhMirrorPulse { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) { [data-rd-mirror-page] .rd-zh-bar { animation: none; } }
+`
+
+function blockGeometry(
+  block: BilingualBlock,
+  modelWidth: number,
+  modelHeight: number,
+): { x: number; y: number; width: number; height: number } {
+  return {
+    x: Math.max(0, (block.x / modelWidth) * 100),
+    y: Math.max(0, (block.y / modelHeight) * 100),
+    width: Math.min(100, Math.max(0, (block.width / modelWidth) * 100)),
+    height: Math.max(0, (block.height / modelHeight) * 100),
+  }
+}
+
+function ArtBlock(props: {
+  block: BilingualBlock
+  displayWidth: number
+  modelWidth: number
+  sourceCanvas?: HTMLCanvasElement
+  sourceRevision: number
+  bodyPx: number
+  children?: React.ReactNode
+}): React.ReactElement {
+  const { block, displayWidth, modelWidth, sourceCanvas, sourceRevision, bodyPx } = props
+  const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
+  const hasSource = sourceCanvas !== undefined && sourceCanvas.width > 0 && sourceCanvas.height > 0
+  React.useEffect(() => {
+    const destination = canvasRef.current
+    if (destination === null || !hasSource) return
+    const sx = (block.x / modelWidth) * sourceCanvas.width
+    const sy = (block.y / modelWidth) * sourceCanvas.width
+    const sw = (block.width / modelWidth) * sourceCanvas.width
+    const sh = (block.height / modelWidth) * sourceCanvas.width
+    if (!(sw >= 1) || !(sh >= 1)) return
+    destination.width = Math.max(1, Math.round(sw))
+    destination.height = Math.max(1, Math.round(sh))
+    const context = destination.getContext('2d')
+    if (context === null) return
+    context.imageSmoothingEnabled = true
+    context.imageSmoothingQuality = 'high'
+    context.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, destination.width, destination.height)
+    destination.dataset.cropped = '1'
+  }, [
+    block.x,
+    block.y,
+    block.width,
+    block.height,
+    modelWidth,
+    sourceCanvas,
+    sourceRevision,
+    hasSource,
+  ])
+  const widthPx = Math.max(40, (block.width / modelWidth) * displayWidth)
+  const style: React.CSSProperties = {
+    margin: `${bodyPx * 0.55}px auto ${bodyPx * 0.55}px`,
+    maxWidth: '100%',
+    breakInside: 'avoid',
+  }
+  return h(
+    'figure',
+    {
+      'data-rd-block': block.id,
+      'data-rd-kind': block.kind,
+      style: { ...style },
+    },
+    hasSource
+      ? h('canvas', {
+          ref: canvasRef,
+          'data-rd-art': block.kind,
+          'data-rd-art-for': block.id,
+          'data-rd-art-x': block.x.toFixed(2),
+          'data-rd-art-y': block.y.toFixed(2),
+          'data-rd-art-width': block.width.toFixed(2),
+          'data-rd-art-height': block.height.toFixed(2),
+          'aria-label': block.kind === 'table' ? '原论文表格（原文）' : '原论文插图（原文）',
+          style: { display: 'block', width: `${widthPx}px`, maxWidth: '100%', height: 'auto' },
+        })
+      : h(
+          'div',
+          {
+            'data-rd-art-missing': block.kind,
+            role: 'note',
+            style: {
+              border: '1px dashed #c3cbd5',
+              borderRadius: 8,
+              padding: '14px 18px',
+              color: '#667085',
+              textAlign: 'center',
+              fontSize: Math.max(13, bodyPx * 0.85),
+              lineHeight: 1.6,
+              background: '#fbfcfd',
+            },
+          },
+          block.kind === 'table'
+            ? '原表见左页（本页暂无可裁剪的图形边界，表题译文见下）'
+            : '原图见左页（本页暂无可裁剪的图形边界）',
+        ),
+    props.children,
+  )
+}
+
+function metaRows(blocks: readonly BilingualBlock[]): Array<{ key: string; text: string }> {
+  const rows: Array<{ y: number; parts: string[]; key: string }> = []
+  for (const block of blocks) {
+    if (block.kind !== 'meta') continue
+    const previous = rows.at(-1)
+    if (
+      previous !== undefined &&
+      Math.abs(previous.y - block.y) <= Math.max(2, block.fontSize * 0.22)
+    ) {
+      previous.parts.push(block.text)
+    } else {
+      rows.push({ y: block.y, parts: [block.text], key: block.id })
+    }
+  }
+  return rows.map((row) => ({ key: row.key, text: row.parts.join('　·　') }))
+}
+
+/**
+ * Independent readable Chinese page for one source PDF page. It never edits or
+ * overlays the original text layer: source pixels are only copied into figure
+ * crops, while all prose is re-typeset as ordinary HTML.
+ */
+export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.ReactElement {
+  const {
+    paperId,
+    page,
+    active,
+    bytes,
+    displayWidth,
+    sourceWidth,
+    sourceHeight,
+    sourceCanvas,
+    sourceRevision,
+    graphics,
+    includeReferences,
+    forceToken,
+    rpc,
+    extract,
+    onHeight,
+    onStatus,
+    memoCache,
+  } = props
+  const memoRef = React.useRef<BilingualMirrorMemo | undefined>(undefined)
+  if (memoRef.current === undefined) {
+    let entry = memoCache.get(page)
+    if (entry === undefined) {
+      entry = {}
+      memoCache.set(page, entry)
+    }
+    memoRef.current = entry
+  }
+  const memo = memoRef.current
+  const rootRef = React.useRef<HTMLElement | null>(null)
+  const [model, setModel] = React.useState<BilingualPageModel | undefined>(memo.model)
+  const [extracting, setExtracting] = React.useState(memo.model === undefined)
+  const [extractError, setExtractError] = React.useState<string>()
+  const [extractNonce, setExtractNonce] = React.useState(0)
+  const stateRef = React.useRef<PageTranslationState>(memo.translation ?? EMPTY_TRANSLATION_STATE)
+  const [translation, setTranslation] = React.useState<PageTranslationState>(stateRef.current)
+  const [busy, setBusy] = React.useState(false)
+  const [translationError, setTranslationError] = React.useState<string>()
+  const [retryNonce, setRetryNonce] = React.useState(0)
+  const lastForceToken = React.useRef(forceToken)
+  const runSequence = React.useRef(0)
+
+  React.useEffect(() => {
+    if (memo.model !== undefined) {
+      setModel(memo.model)
+      setExtracting(false)
+      return
+    }
+    let alive = true
+    setExtracting(true)
+    setExtractError(undefined)
+    const task =
+      memo.extractPromise ??
+      (memo.extractPromise = Promise.resolve()
+        .then(() => extract({ bytes, pageNumber: page }))
+        .then((next) => {
+          memo.model = next
+          return next
+        })
+        .finally(() => {
+          delete memo.extractPromise
+        }))
+    task.then(
+      (next) => {
+        if (!alive) return
+        setModel(next)
+        setExtracting(false)
+      },
+      (error: unknown) => {
+        if (!alive) return
+        setExtracting(false)
+        setExtractError(errorMessageOf(error))
+      },
+    )
+    return () => {
+      alive = false
+    }
+  }, [bytes, extract, memo, page, extractNonce])
+
+  React.useEffect(() => {
+    if (!active || model === undefined) return
+    const units = bilingualSourceUnits(model, includeReferences)
+    const force = forceToken !== lastForceToken.current
+    lastForceToken.current = forceToken
+    const work = force ? units : units.filter((unit) => !stateRef.current.zh[unit.id])
+    if (work.length === 0) {
+      setBusy(false)
+      setTranslationError(undefined)
+      return
+    }
+    const runId = ++runSequence.current
+    let alive = true
+    let cancelled = false
+    setBusy(true)
+    setTranslationError(undefined)
+    const finish = (): void => {
+      if (alive && runId === runSequence.current) setBusy(false)
+    }
+    void translateInBatches(
+      work,
+      async (batch) => {
+        const payload: InlineTranslationRequest = {
+          id: paperId,
+          page,
+          extractionVersion: BILINGUAL_MODEL_VERSION,
+          includeReferences,
+          force,
+          units: batch,
+        }
+        const result = await rpc<InlineTranslationResult>(
+          'translate.inline',
+          payload as unknown as Record<string, unknown>,
+        )
+        if (result === undefined) throw new Error('翻译服务没有返回结果')
+        return result
+      },
+      stateRef.current,
+      {
+        onChange(next) {
+          if (runId !== runSequence.current) return
+          stateRef.current = next
+          memo.translation = next
+          if (alive) setTranslation(next)
+        },
+        onError(message) {
+          if (alive && runId === runSequence.current) setTranslationError(message)
+        },
+        isCancelled: () => cancelled || runId !== runSequence.current,
+      },
+      { maxChars: 1600, maxUnits: 6 },
+    ).then(finish, finish)
+    return () => {
+      alive = false
+      cancelled = true
+    }
+  }, [active, model, includeReferences, forceToken, retryNonce, paperId, page, rpc, memo])
+
+  const displayModel = React.useMemo(
+    () => (model === undefined ? undefined : attachMedia(model, graphics)),
+    [model, graphics],
+  )
+  const blocks = displayModel?.blocks ?? []
+  const units = React.useMemo(
+    () => (displayModel === undefined ? [] : bilingualSourceUnits(displayModel, includeReferences)),
+    [displayModel, includeReferences],
+  )
+  const translatedCount = units.filter((unit) => (translation.zh[unit.id] ?? '').length > 0).length
+  const failedCount = units.filter(
+    (unit) => !translation.zh[unit.id] && translation.failed[unit.id] !== undefined,
+  ).length
+  const pendingCount = active
+    ? units.filter((unit) => !translation.zh[unit.id] && translation.failed[unit.id] === undefined)
+        .length
+    : 0
+  const hasReferences = model?.blocks.some((block) => block.reference) ?? false
+  const firstFailedId = units.find(
+    (unit) => !translation.zh[unit.id] && translation.failed[unit.id] !== undefined,
+  )?.id
+  const firstFailedMessage =
+    firstFailedId === undefined ? undefined : translation.failed[firstFailedId]
+  const error = extractError ?? translationError ?? firstFailedMessage
+  const phase: BilingualPageStatus['phase'] = extracting
+    ? 'extracting'
+    : extractError !== undefined
+      ? 'error'
+      : displayModel === undefined
+        ? 'extracting'
+        : busy || (pendingCount > 0 && failedCount === 0 && error === undefined)
+          ? 'translating'
+          : (error !== undefined || failedCount > 0) && translatedCount === 0
+            ? 'error'
+            : 'ready'
+  const pageMinHeight = Math.round(displayWidth * (sourceHeight / Math.max(1, sourceWidth)))
+  const bodyPx = Math.max(16, Math.min(20, displayWidth * 0.021))
+  const titlePx = Math.round(Math.max(25, bodyPx * 1.55))
+  const padX = Math.max(20, Math.round(displayWidth * 0.065))
+  const gapPx = Math.max(18, Math.round(displayWidth * 0.04))
+
+  React.useEffect(() => {
+    const element = rootRef.current
+    if (element === null) return
+    let last = -1
+    const report = (): void => {
+      const next = Math.ceil(element.getBoundingClientRect().height)
+      if (next > 0 && Math.abs(next - last) >= 1) {
+        last = next
+        onHeight(page, next)
+      }
+    }
+    report()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(report)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [onHeight, page])
+
+  React.useEffect(() => {
+    const status: BilingualPageStatus = {
+      page,
+      phase,
+      translated: translatedCount,
+      pending: pendingCount,
+      failed: failedCount,
+      total: units.length,
+      hasReferences,
+      ...(error === undefined ? {} : { error }),
+    }
+    onStatus(status)
+  }, [
+    onStatus,
+    page,
+    phase,
+    translatedCount,
+    pendingCount,
+    failedCount,
+    units.length,
+    hasReferences,
+    error,
+  ])
+
+  const textStyle = (block: BilingualBlock): React.CSSProperties => {
+    if (block.kind === 'paragraph' || block.kind === 'caption') {
+      return {
+        margin: `0 0 ${block.kind === 'caption' ? bodyPx * 0.78 : bodyPx * 0.82}px`,
+        fontSize: block.kind === 'caption' ? Math.max(14, bodyPx * 0.9) : bodyPx,
+        lineHeight: block.kind === 'caption' ? 1.62 : 1.72,
+        color: block.kind === 'caption' ? '#445064' : '#202a36',
+        textAlign: block.kind === 'caption' ? 'left' : 'justify',
+        overflowWrap: 'anywhere',
+        wordBreak: 'normal',
+        lineBreak: 'strict',
+      }
+    }
+    if (block.kind === 'heading') {
+      return {
+        margin: `${bodyPx * 0.42}px 0 ${bodyPx * 0.52}px`,
+        fontSize: Math.round(bodyPx * 1.27),
+        lineHeight: 1.42,
+        fontWeight: 700,
+        color: '#111827',
+        overflowWrap: 'anywhere',
+      }
+    }
+    return {}
+  }
+
+  const renderOriginalText = (
+    block: BilingualBlock,
+    options: { muted?: boolean; failed?: boolean } = {},
+  ): React.ReactElement => {
+    const style = textStyle(block)
+    if (options.failed === true) {
+      return h(
+        'div',
+        {
+          'data-rd-block': block.id,
+          'data-rd-kind': block.kind,
+          'data-rd-failed': '1',
+          lang: 'en',
+          style: {
+            ...style,
+            padding: `${bodyPx * 0.35}px ${bodyPx * 0.65}px`,
+            borderLeft: '3px solid #e4a3a3',
+            background: '#fffafa',
+            color: '#4b5563',
+            textAlign: 'left',
+          },
+        },
+        h(
+          'span',
+          { style: { display: 'inline-block', marginRight: 6, color: '#a33a3a', fontWeight: 600 } },
+          '译',
+        ),
+        block.text,
+      )
+    }
+    return h(
+      block.kind === 'paragraph' || block.kind === 'caption' || block.kind === 'heading'
+        ? 'div'
+        : 'div',
+      {
+        'data-rd-block': block.id,
+        'data-rd-kind': block.kind,
+        'data-rd-source-text': '1',
+        lang: 'en',
+        style: {
+          ...style,
+          ...(options.muted === true ? { color: '#5b6675' } : {}),
+        },
+      },
+      block.text,
+    )
+  }
+
+  const renderSkeleton = (block: BilingualBlock): React.ReactElement => {
+    const base = textStyle(block)
+    const widths =
+      block.kind === 'title'
+        ? ['62%']
+        : block.kind === 'heading'
+          ? ['48%']
+          : block.kind === 'caption'
+            ? ['90%', '64%']
+            : ['100%', '96%', '68%']
+    return h(
+      'div',
+      {
+        'data-rd-block': block.id,
+        'data-rd-kind': block.kind,
+        'data-rd-pending': '1',
+        'aria-label': '正在翻译',
+        role: 'status',
+        style: {
+          ...base,
+          textAlign: 'left',
+          ...(block.kind === 'title' || block.kind === 'heading'
+            ? { marginLeft: 'auto', marginRight: 'auto' }
+            : {}),
+        },
+      },
+      h(
+        'div',
+        { className: 'rd-zh-pending', 'aria-hidden': 'true' },
+        widths.map((width, index) =>
+          h('span', {
+            key: `${block.id}-bar-${index}`,
+            className: 'rd-zh-bar',
+            style: {
+              width,
+              height: `${Math.max(9, Math.round(((base.fontSize as number | undefined) ?? bodyPx) * 0.72))}px`,
+              marginLeft: block.kind === 'title' || block.kind === 'heading' ? 'auto' : undefined,
+              marginRight: block.kind === 'title' || block.kind === 'heading' ? 'auto' : undefined,
+            },
+          }),
+        ),
+      ),
+    )
+  }
+
+  const renderProse = (block: BilingualBlock): React.ReactElement => {
+    const allowed = block.translatable && (!block.reference || includeReferences)
+    const zh = allowed ? (translation.zh[block.id] ?? '').trim() : ''
+    const twoColumns = displayModel?.columns === 2
+    const spanAll = twoColumns && block.lane === 'full'
+    const geometry =
+      displayModel === undefined
+        ? { x: 0, y: 0, width: 0, height: 0 }
+        : blockGeometry(block, displayModel.width, displayModel.height)
+    const wrapperStyle: React.CSSProperties = {
+      ...(spanAll ? { columnSpan: 'all' } : {}),
+      breakInside: block.kind === 'paragraph' ? 'auto' : 'avoid',
+    }
+    let content: React.ReactElement
+    if (block.kind === 'figure' || block.kind === 'table') {
+      content = h(ArtBlock, {
+        block,
+        displayWidth,
+        modelWidth: displayModel?.width ?? 612,
+        ...(sourceCanvas === undefined ? {} : { sourceCanvas }),
+        sourceRevision,
+        bodyPx,
+        children: h(
+          'figcaption',
+          {
+            'data-rd-art-caption': block.id,
+            style: { display: 'none' },
+          },
+          block.kind === 'table' ? '原表保留' : '原图保留',
+        ),
+      })
+      return h('div', { key: block.id, style: wrapperStyle }, content)
+    }
+    if (zh) {
+      content = h(
+        block.kind === 'paragraph' || block.kind === 'caption' || block.kind === 'heading'
+          ? 'div'
+          : 'div',
+        {
+          'data-rd-block': block.id,
+          'data-rd-kind': block.kind,
+          'data-rd-zh': '1',
+          lang: 'zh-CN',
+          style: textStyle(block),
+        },
+        zh,
+      )
+    } else if (allowed && active && translation.failed[block.id] === undefined) {
+      content = renderSkeleton(block)
+    } else if (allowed && active && translation.failed[block.id] !== undefined) {
+      content = renderOriginalText(block, { failed: true })
+    } else if (block.kind === 'formula') {
+      content = h(
+        'div',
+        {
+          'data-rd-block': block.id,
+          'data-rd-kind': block.kind,
+          'data-rd-source-text': '1',
+          style: {
+            fontFamily: '"Cambria Math", "STIX Two Math", "Times New Roman", serif',
+            fontSize: Math.max(14, bodyPx * 0.88),
+            lineHeight: 1.7,
+            color: '#374151',
+            textAlign: 'center',
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+            margin: `0 0 ${bodyPx * 0.6}px`,
+          },
+        },
+        block.text,
+      )
+    } else if (block.reference && !includeReferences) {
+      content = renderOriginalText({ ...block }, { muted: true })
+    } else {
+      content = renderOriginalText(block, { muted: active })
+    }
+    return h(
+      'div',
+      {
+        key: block.id,
+        'data-rd-flow-item': block.id,
+        'data-rd-span-all': spanAll ? '1' : undefined,
+        'data-rd-src-x': geometry.x.toFixed(2),
+        'data-rd-src-y': geometry.y.toFixed(2),
+        style: { ...wrapperStyle, ...(spanAll ? { width: '100%' } : {}) },
+      },
+      content,
+    )
+  }
+
+  const titleBlocks = blocks.filter((block) => block.kind === 'title')
+  const meta = metaRows(blocks)
+  const flow = blocks.filter((block) => block.kind !== 'title' && block.kind !== 'meta')
+  const renderTitle = (block: BilingualBlock): React.ReactElement => {
+    const zh = (translation.zh[block.id] ?? '').trim()
+    if (zh) {
+      return h(
+        'h1',
+        {
+          key: block.id,
+          'data-rd-block': block.id,
+          'data-rd-kind': 'title',
+          'data-rd-zh': '1',
+          lang: 'zh-CN',
+          style: {
+            margin: `0 0 ${bodyPx * 0.65}px`,
+            fontSize: titlePx,
+            lineHeight: 1.3,
+            fontWeight: 700,
+            letterSpacing: '0.005em',
+            textAlign: 'center',
+            color: '#111827',
+            overflowWrap: 'anywhere',
+          },
+        },
+        zh,
+      )
+    }
+    if (active && translation.failed[block.id] === undefined) {
+      return h(
+        'div',
+        {
+          key: block.id,
+          'data-rd-block': block.id,
+          'data-rd-kind': 'title',
+          'data-rd-pending': '1',
+          'aria-label': '正在翻译标题',
+          style: { margin: `0 0 ${bodyPx * 0.65}px`, padding: `0 ${bodyPx * 2}px` },
+        },
+        h('div', { className: 'rd-zh-pending', 'aria-hidden': 'true' }, [
+          h('span', {
+            key: 'title-bar',
+            className: 'rd-zh-bar',
+            style: { width: '64%', height: `${Math.round(titlePx * 0.7)}px`, margin: '0 auto' },
+          }),
+        ]),
+      )
+    }
+    return h(
+      'h1',
+      {
+        key: block.id,
+        'data-rd-block': block.id,
+        'data-rd-kind': 'title',
+        'data-rd-source-text': '1',
+        ...(translation.failed[block.id] === undefined ? {} : { 'data-rd-failed': '1' }),
+        lang: 'en',
+        style: {
+          margin: `0 0 ${bodyPx * 0.65}px`,
+          fontSize: titlePx,
+          lineHeight: 1.3,
+          fontWeight: 700,
+          textAlign: 'center',
+          color: active ? '#4b5563' : '#202a36',
+          overflowWrap: 'anywhere',
+        },
+      },
+      block.text,
+    )
+  }
+
+  const header = [
+    ...titleBlocks.map(renderTitle),
+    meta.length === 0
+      ? null
+      : h(
+          'div',
+          {
+            key: 'meta',
+            'data-rd-meta': '1',
+            style: {
+              textAlign: 'center',
+              color: '#4b5563',
+              fontSize: Math.max(12.5, bodyPx * 0.8),
+              lineHeight: 1.55,
+              margin: `0 0 ${bodyPx * 0.65}px`,
+              overflowWrap: 'anywhere',
+            },
+          },
+          meta.map((row) => h('div', { key: row.key }, row.text)),
+        ),
+  ]
+
+  const flowStyle: React.CSSProperties = {
+    ...(displayModel?.columns === 2
+      ? { columnCount: 2, columnGap: `${gapPx}px`, columnFill: 'balance' }
+      : {}),
+  }
+  let body: React.ReactNode
+  if (extracting) {
+    body = h(
+      'div',
+      {
+        'data-rd-mirror-message': 'extracting',
+        style: {
+          color: '#667085',
+          fontSize: 14,
+          lineHeight: 1.7,
+          paddingTop: 24,
+          textAlign: 'center',
+        },
+      },
+      '正在整理本页版式…',
+    )
+  } else if (extractError !== undefined) {
+    body = h(
+      'div',
+      {
+        'data-rd-mirror-message': 'error',
+        role: 'alert',
+        style: {
+          color: '#9a3412',
+          fontSize: 14,
+          lineHeight: 1.7,
+          paddingTop: 24,
+          textAlign: 'center',
+        },
+      },
+      h('div', null, `右页暂时无法整理：${extractError}`),
+      h(
+        'button',
+        {
+          type: 'button',
+          onClick: () => setExtractNonce((value) => value + 1),
+          style: {
+            marginTop: 10,
+            padding: '5px 12px',
+            borderRadius: 6,
+            border: '1px solid #d0d7de',
+            background: '#fff',
+            cursor: 'pointer',
+          },
+        },
+        '重试整理本页',
+      ),
+    )
+  } else if (displayModel !== undefined && blocks.length === 0) {
+    body = h(
+      'div',
+      {
+        'data-rd-mirror-message': 'no-text',
+        style: {
+          color: '#667085',
+          fontSize: 14,
+          lineHeight: 1.8,
+          paddingTop: 36,
+          textAlign: 'center',
+        },
+      },
+      h('div', null, '本页没有可提取的正文'),
+      h(
+        'div',
+        { style: { fontSize: 13, marginTop: 4 } },
+        '可能是扫描图片或整页图形，请直接阅读左侧原始 PDF。',
+      ),
+    )
+  } else {
+    body = [
+      ...header,
+      active && !busy && units.length > 0 && (pendingCount > 0 || failedCount > 0)
+        ? h(
+            'div',
+            {
+              key: 'retry-banner',
+              'data-rd-retry-banner': '1',
+              role: 'status',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                margin: `0 0 ${bodyPx * 0.85}px`,
+                padding: '8px 12px',
+                borderRadius: 8,
+                background: '#f6f8fa',
+                border: '1px solid #d8dee4',
+                color: '#475467',
+                fontSize: Math.max(12.5, bodyPx * 0.78),
+                lineHeight: 1.5,
+                breakInside: 'avoid',
+              },
+            },
+            h(
+              'span',
+              null,
+              `${failedCount + pendingCount} 块译文尚未完成${firstFailedMessage === undefined ? '' : `：${firstFailedMessage}`}`,
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'rd-zh-retry',
+                'data-rd-retry-missing': page,
+                onClick: () => setRetryNonce((value) => value + 1),
+                style: { flexShrink: 0 },
+              },
+              '重试未完成译文',
+            ),
+          )
+        : null,
+      h(
+        'div',
+        {
+          key: 'flow',
+          'data-rd-flow': displayModel?.columns === 2 ? 'columns' : 'single',
+          style: flowStyle,
+        },
+        flow.map((block) => h(React.Fragment, { key: block.id }, renderProse(block))),
+      ),
+    ]
+  }
+
+  return h(
+    'article',
+    {
+      ref: rootRef,
+      'data-rd-mirror-page': page,
+      'data-rd-mirror-phase': phase,
+      'data-rd-columns': displayModel?.columns ?? 0,
+      'data-rd-body-px': bodyPx,
+      lang: 'zh-CN',
+      style: {
+        position: 'relative',
+        display: 'flow-root',
+        boxSizing: 'border-box',
+        width: '100%',
+        minHeight: `${pageMinHeight}px`,
+        padding: `${Math.round(bodyPx * 2.1)}px ${padX}px ${Math.round(bodyPx * 2.4)}px`,
+        background: '#ffffff',
+        color: '#202a36',
+        fontFamily:
+          '"Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Source Han Sans SC", system-ui, sans-serif',
+        fontSize: bodyPx,
+        lineHeight: 1.72,
+        fontKerning: 'normal',
+        textRendering: 'optimizeLegibility',
+        boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
+      },
+    },
+    h('style', { key: 'mirror-css' }, MIRROR_CSS),
+    body,
+  )
+}

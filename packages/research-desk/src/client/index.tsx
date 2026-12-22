@@ -27,7 +27,12 @@ import type {
   StoredSummary,
   VaultInfo,
 } from '../shared/vault.js'
-import { TranslatedPageFace } from './bilingual-page.js'
+import type { BilingualPageModel } from './bilingual/model.js'
+import {
+  BilingualMirrorPage,
+  type BilingualMirrorMemo,
+  type BilingualPageStatus,
+} from './bilingual/mirror-page.js'
 import {
   buildCitationView,
   citationSearchQueries,
@@ -39,8 +44,6 @@ import {
   pickCitationMatch,
 } from './chat-evidence.js'
 import { findMatchingHighlight } from './highlight-match.js'
-import type { InlinePageModel } from './inline/model.js'
-import type { InlinePageStatus } from './inline-view.js'
 import { LibraryWorkspace } from './library-workspace.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
@@ -179,14 +182,10 @@ interface PdfChunk {
   paintSearchMatch(overlay: HTMLElement, quote: string, ordinal: number): number
   pdfStats?(): { documentLoads: number; pageRenders: number }
   releaseDocument?(): Promise<void>
-  extractInlinePage?(input: { bytes: Uint8Array; pageNumber: number }): Promise<InlinePageModel>
-  renderTextlessPage?(input: {
+  extractBilingualPage?(input: {
     bytes: Uint8Array
     pageNumber: number
-    scale: number
-    canvas: HTMLCanvasElement
-    signal?: AbortSignal
-  }): Promise<{ width: number; height: number }>
+  }): Promise<BilingualPageModel>
 }
 
 declare global {
@@ -501,8 +500,19 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   // The legacy flags below stay false and are removed with their modules.
   const [inlineMode, setInlineMode] = React.useState(false)
   const [inlineHeights, setInlineHeights] = React.useState<Record<number, number>>({})
-  const [inlineStatuses, setInlineStatuses] = React.useState<Record<number, InlinePageStatus>>({})
+  const [inlineStatuses, setInlineStatuses] = React.useState<Record<number, BilingualPageStatus>>(
+    {},
+  )
   const [inlineForceTokens, setInlineForceTokens] = React.useState<Record<number, number>>({})
+  const [pagePaintVersions, setPagePaintVersions] = React.useState<Record<number, number>>({})
+  /** Model/translation survives page unload, zoom and React remounts for this paper. */
+  const mirrorMemoCacheRef = React.useRef(new Map<number, BilingualMirrorMemo>())
+  const reportPagePaint = React.useCallback((pageNumber: number) => {
+    setPagePaintVersions((current) => ({
+      ...current,
+      [pageNumber]: (current[pageNumber] ?? 0) + 1,
+    }))
+  }, [])
   const reportInlineHeight = React.useCallback((pageNumber: number, nextHeight: number) => {
     setInlineHeights((current) => {
       const previous = current[pageNumber] ?? 0
@@ -516,7 +526,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       return { ...current, [pageNumber]: rounded }
     })
   }, [])
-  const reportInlineStatus = React.useCallback((status: InlinePageStatus) => {
+  const reportInlineStatus = React.useCallback((status: BilingualPageStatus) => {
     setInlineStatuses((current) => {
       const previous = current[status.page]
       if (JSON.stringify(previous) === JSON.stringify(status)) return current
@@ -1573,6 +1583,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setInlineStatuses({})
         setInlineForceTokens({})
         setTranslationGraphicsByPage({})
+        mirrorMemoCacheRef.current.clear()
+        setPagePaintVersions({})
         setPageSizes(
           result.pageSizes !== undefined && result.pageSizes.length > 0
             ? result.pageSizes
@@ -1795,6 +1807,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 canvas.style.height = `${Math.max(100, Math.round(page.height * targetScale))}px`
                 canvas.dataset.painted = '1'
                 pageRenderScaleRef.current.set(pageNumber, targetScale)
+                reportPagePaint(pageNumber)
                 const inner = pageInnerRefs.current.get(pageNumber)
                 if (inner !== undefined) {
                   inner.style.width = `${Math.max(80, Math.round(page.width * targetScale))}px`
@@ -1843,6 +1856,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               inner.style.transform = 'none'
             }
             renderedPagesRef.current.add(pageNumber)
+            reportPagePaint(pageNumber)
             setPageLinksByPage((current) => ({ ...current, [pageNumber]: rendered.links ?? [] }))
             const report = paintPageHighlights(overlay, page)
             if (pageNumber === currentPageRef.current) {
@@ -1906,7 +1920,15 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         return (await task) ?? 'cancelled'
       })
     },
-    [opened, loadPageData, paintPageHighlights, searchIndex, searchMatches, searchQuery],
+    [
+      opened,
+      loadPageData,
+      paintPageHighlights,
+      reportPagePaint,
+      searchIndex,
+      searchMatches,
+      searchQuery,
+    ],
   )
 
   /** Keep memory bounded: unload pages that are far from the viewport. */
@@ -3162,20 +3184,23 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     if (!inlineMode) return null
     const status = inlineStatuses[currentPage]
     const pending = status?.pending ?? 0
-    const fallback = status?.fallback ?? 0
     const translated = status?.translated ?? 0
+    const failed = status?.failed ?? 0
+    const total = status?.total ?? 0
     const label =
       status === undefined
         ? '正在准备右页…'
-        : status.error !== undefined
-          ? `右页待翻译 · ${status.error}`
-          : pending > 0
-            ? `正在翻译右页 · 还有 ${pending} 段`
-            : fallback > 0
-              ? `右页原位显示 ${translated} 段 · ${fallback} 段保留原文`
-              : translated > 0
-                ? `右页原位译文 ${translated} 段${status.cached ? ' · 缓存' : ''}`
-                : '右页没有可原位替换的正文'
+        : status.phase === 'extracting'
+          ? '正在整理右页版式…'
+          : status.phase === 'error' && status.error !== undefined
+            ? `右页未完成 · ${status.error}`
+            : total === 0
+              ? '本页没有可译正文（可能是扫描图片）'
+              : failed > 0
+                ? `右页已译 ${translated}/${total} 块 · ${failed} 块待重试`
+                : pending > 0
+                  ? `正在翻译右页 · 已完成 ${translated}/${total} 块`
+                  : `右页已译 ${translated}/${total} 块 · 可读中文版式`
     return h(
       'div',
       {
@@ -3207,49 +3232,59 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           'data-rd-inline-status': currentPage,
           title:
             status?.error ??
-            '左页为原始 PDF，右页只在原位置替换可安全排版的段落；图表、公式和作者区保持原貌。',
+            '左页为原始 PDF；右页按原阅读顺序重排为可读中文，图、表和公式保留原页图形。点击「重译本页」会重新请求本页全部译文。',
           'aria-live': 'polite',
           style: {
-            color: status?.error !== undefined ? '#b42318' : pending > 0 ? '#1f4f99' : '#1a7f37',
+            color:
+              status?.error !== undefined || failed > 0
+                ? '#b42318'
+                : pending > 0 || status?.phase === 'extracting'
+                  ? '#1f4f99'
+                  : '#1a7f37',
             fontWeight: 600,
           },
         },
         label,
       ),
-      h(
-        'label',
-        { style: { cursor: 'pointer', whiteSpace: 'nowrap' } },
-        h('input', {
-          type: 'checkbox',
-          checked: includeReferences,
-          onChange: () => setIncludeReferences((value) => !value),
-          style: { marginRight: 4 },
-        }),
-        '也翻译参考文献正文',
-      ),
-      h(
-        'button',
-        {
-          type: 'button',
-          'data-rd-inline-redo': currentPage,
-          onClick: () =>
-            setInlineForceTokens((current) => ({
-              ...current,
-              [currentPage]: (current[currentPage] ?? 0) + 1,
-            })),
-          style: {
-            padding: '3px 9px',
-            borderRadius: 6,
-            border: `1px solid ${colors.border}`,
-            background: '#fff',
-            color: '#24292f',
-            cursor: 'pointer',
-            fontSize: 12,
-            whiteSpace: 'nowrap',
-          },
-        },
-        '重译本页',
-      ),
+      status?.hasReferences === true
+        ? h(
+            'label',
+            { style: { cursor: 'pointer', whiteSpace: 'nowrap' } },
+            h('input', {
+              type: 'checkbox',
+              checked: includeReferences,
+              onChange: () => setIncludeReferences((value) => !value),
+              style: { marginRight: 4 },
+            }),
+            '也翻译参考文献正文',
+          )
+        : null,
+      status?.phase === 'ready' && total > 0 && pending === 0 && failed === 0
+        ? h(
+            'button',
+            {
+              type: 'button',
+              'data-rd-inline-redo': currentPage,
+              title: '只重新翻译本页；其他页与缩放不会受影响',
+              onClick: () =>
+                setInlineForceTokens((current) => ({
+                  ...current,
+                  [currentPage]: (current[currentPage] ?? 0) + 1,
+                })),
+              style: {
+                padding: '3px 9px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: '#fff',
+                color: '#24292f',
+                cursor: 'pointer',
+                fontSize: 12,
+                whiteSpace: 'nowrap',
+              },
+            },
+            '重译本页',
+          )
+        : null,
     )
   }
   const statusText =
@@ -3541,6 +3576,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         setInlineStatuses({})
                         setInlineForceTokens({})
                         setTranslationGraphicsByPage({})
+                        mirrorMemoCacheRef.current.clear()
+                        setPagePaintVersions({})
                         setThumbsOpen(false)
                         setThumbs({})
                         thumbsLoadedRef.current.clear()
@@ -4455,21 +4492,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               const size = pageSizeOf(page)
               const width = Math.max(80, Math.round(size.width * readerScale))
               const height = Math.max(100, Math.round(size.height * readerScale))
-              const renderedScale = pageRenderScaleRef.current.get(page) ?? readerScale
-              const contentWidth = Math.max(80, Math.round(size.width * renderedScale))
-              const contentHeight = Math.max(100, Math.round(size.height * renderedScale))
-              const previewRatio = width / Math.max(1, contentWidth)
-              const previewTransform =
-                Math.abs(previewRatio - 1) < 0.0001 ? undefined : `scale(${previewRatio})`
+              // Layout always follows the TARGET zoom. The old bitmap may still
+              // have the previous resolution during a gesture, but its CSS box
+              // is the target page box; staged repaint replaces only pixels.
+              // This removes the stale-geometry double transform on zoom.
+              const contentWidth = width
+              const contentHeight = height
               const rendered =
                 renderedPagesRef.current.has(page) ||
                 Boolean(pageCanvasRefs.current.get(page)?.dataset.painted)
               const inlineBytes = pdfBytesRef.current
               const inlineChunk = chunkRef.current
-              const extractInline = inlineChunk?.extractInlinePage
-              const renderTextless = inlineChunk?.renderTextlessPage
-              const renderInlinePage = inlineChunk?.renderPage
-              const translatedHeight = inlineMode
+              const extractBilingual = inlineChunk?.extractBilingualPage
+              const sourceCanvas = pageCanvasRefs.current.get(page)
+              const mirrorHeight = inlineMode
                 ? Math.max(contentHeight, inlineHeights[page] ?? contentHeight)
                 : contentHeight
               const bilingualWidth = inlineMode ? contentWidth * 2 + 12 : contentWidth
@@ -4477,52 +4513,45 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 inlineMode &&
                 rendered &&
                 inlineBytes !== undefined &&
-                extractInline !== undefined &&
-                renderTextless !== undefined &&
-                renderInlinePage !== undefined
+                extractBilingual !== undefined
                   ? h(
                       'div',
                       {
                         'data-rd-translated-page': page,
+                        'data-rd-zh-pane': page,
                         style: {
                           position: 'absolute',
                           left: contentWidth + 12,
                           top: 0,
                           width: contentWidth,
-                          height: translatedHeight,
-                          transform: previewTransform,
-                          transformOrigin: 'top left',
                         },
                       },
-                      h(TranslatedPageFace, {
+                      h(BilingualMirrorPage, {
+                        key: `${opened.record.id}:${page}`,
                         paperId: opened.record.id,
                         page,
-                        // Only the page at the reading position requests a
-                        // translation. Neighbours stay original bilingual
-                        // pages until they become current.
                         active: page === currentPage,
                         bytes: inlineBytes,
-                        scale: renderedScale,
-                        width: contentWidth,
-                        height: contentHeight,
+                        displayWidth: contentWidth,
+                        sourceWidth: size.width,
+                        sourceHeight: size.height,
+                        ...(sourceCanvas === undefined ? {} : { sourceCanvas }),
+                        sourceRevision: pagePaintVersions[page] ?? 0,
                         includeReferences,
                         forceToken: inlineForceTokens[page] ?? 0,
                         ...(translationGraphicsByPage[page] === undefined
                           ? {}
                           : { graphics: translationGraphicsByPage[page] }),
                         rpc,
-                        renderPage: renderInlinePage,
-                        extract: extractInline,
-                        renderTextless,
+                        extract: extractBilingual,
                         onHeight: reportInlineHeight,
                         onStatus: reportInlineStatus,
+                        memoCache: mirrorMemoCacheRef.current,
                       }),
                     )
                   : null
               const links = pageLinksByPage[page] ?? []
-              const rowHeight = inlineMode
-                ? Math.max(height, Math.ceil(translatedHeight * previewRatio))
-                : height
+              const rowHeight = mirrorHeight
               return h(
                 'div',
                 {
@@ -4552,8 +4581,6 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         top: 0,
                         width: contentWidth,
                         height: contentHeight,
-                        transform: previewTransform,
-                        transformOrigin: 'top left',
                         background: '#fff',
                         boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
                       },
@@ -4562,7 +4589,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                     h('canvas', {
                       'data-rd-canvas': page,
                       ref: pageRefSetter('canvas', page),
-                      style: { display: 'block', width: contentWidth, height: contentHeight },
+                      style: { display: 'block', width: '100%', height: '100%' },
                     }),
                     h('div', {
                       'data-rd-overlay': page,
