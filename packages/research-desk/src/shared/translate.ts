@@ -1,10 +1,12 @@
 /**
- * Single-page, in-place translation (paper-inline-v1).
+ * Plain-text block translation used by the readable mirror page.
  *
- * Geometry stays entirely on the client: PDF points, glyph boxes and line
- * breaks depend on the renderer and are deliberately absent from requests and
- * caches. A unit id is stable for one extracted source range; it is not a
- * layout id and must never be reused for different source text.
+ * The RPC name (`translate.inline`) and the type prefix are kept for wire
+ * compatibility with older clients, but the current client sends semantic
+ * title/heading/body/caption blocks, not in-place glyph boxes. Geometry stays
+ * entirely on the client: PDF points, fonts, figures and line breaks are
+ * deliberately absent from requests and caches. A unit id identifies one
+ * extracted block; it must never be reused for different source text.
  */
 export type InlineUnitKind = 'title' | 'heading' | 'body' | 'caption'
 

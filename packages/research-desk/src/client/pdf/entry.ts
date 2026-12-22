@@ -10,15 +10,14 @@
 import { GlobalWorkerOptions, getDocument, OPS, TextLayer, Util } from 'pdfjs-dist'
 import type { ParsedPage } from '../../shared/documents.js'
 import { toScreenRect } from '../../shared/selection.js'
+import {
+  type BilingualPageModel,
+  type BilingualRawItem,
+  buildBilingualModel,
+} from '../bilingual/model.js'
 import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
-import { buildInlineModel, type InlinePageModel, type InlineRawItem } from '../inline/model.js'
-import {
-  buildBilingualModel,
-  type BilingualPageModel,
-  type BilingualRawItem,
-} from '../bilingual/model.js'
 import { canvasRenderRatio } from '../reader-layout.js'
 import { pacedTextContentStream } from '../text-layer-pacing.js'
 
@@ -201,74 +200,6 @@ export interface RenderResult {
   links: PageLink[]
 }
 
-const TEXT_PAINT_OPERATIONS = new Set<number>([
-  OPS.beginText,
-  OPS.endText,
-  OPS.setCharSpacing,
-  OPS.setFont,
-  OPS.setTextRenderingMode,
-  OPS.setTextRise,
-  OPS.moveText,
-  OPS.setLeadingMoveText,
-  OPS.setTextMatrix,
-  OPS.showText,
-  OPS.showSpacedText,
-  OPS.nextLineShowText,
-  OPS.nextLineSetSpacingShowText,
-  OPS.setCharWidth,
-  OPS.setCharWidthAndBounds,
-])
-
-/**
- * Extract the one inline-translation model for a page. Coordinates are in the
- * unzoomed PDF viewport (CSS pixels at scale 1), so the model is independent
- * of the reader zoom and device pixel ratio.
- */
-export async function extractInlinePage(options: {
-  bytes: Uint8Array
-  pageNumber: number
-}): Promise<InlinePageModel> {
-  ensureWorker()
-  const doc = await acquireDocument(options.bytes)
-  const page = await doc.getPage(options.pageNumber)
-  const viewport = page.getViewport({ scale: 1 })
-  const content = await page.getTextContent()
-  const items: InlineRawItem[] = []
-  for (const raw of content.items) {
-    if (!('str' in raw) || raw.str.length === 0) continue
-    const transformed = Util.transform(viewport.transform, raw.transform)
-    const fontSize = Math.hypot(transformed[2] ?? 0, transformed[3] ?? 0)
-    const aa = transformed[0] ?? 0
-    const bb = transformed[1] ?? 0
-    const cc = transformed[2] ?? 0
-    // Horizontal runs only. A vertically set arXiv id, rotated axis label or
-    // watermark must stay original; it is not a small "heading".
-    if (
-      !(fontSize > 1) ||
-      Math.abs(bb) > fontSize * 0.08 ||
-      Math.abs(cc) > fontSize * 0.08 ||
-      Math.abs(Math.abs(aa) - fontSize) > fontSize * 0.08
-    ) {
-      continue
-    }
-    // buildInlineModel accepts horizontal text in downward-y coordinates. A
-    // rotated run stays out of the model and therefore remains original.
-    items.push({
-      str: raw.str,
-      transform: [fontSize, 0, 0, fontSize, transformed[4] ?? 0, transformed[5] ?? 0],
-      width: raw.width,
-      height: raw.height,
-      fontName: raw.fontName,
-    })
-  }
-  return buildInlineModel({
-    page: options.pageNumber,
-    width: viewport.width,
-    height: viewport.height,
-    items,
-  })
-}
-
 /**
  * Extract semantic blocks for the readable mirror page. Coordinates use the
  * unzoomed PDF viewport, independent of zoom and canvas DPR. No translation or
@@ -314,54 +245,6 @@ export async function extractBilingualPage(options: {
     height: viewport.height,
     items,
   })
-}
-
-/**
- * Paint only the non-text artwork of a page at the same viewport and render
- * ratio as the visible original. The reader copies small patches from here
- * inside source line boxes; it never displays this canvas directly as a page.
- */
-export async function renderTextlessPage(options: {
-  bytes: Uint8Array
-  pageNumber: number
-  scale: number
-  canvas: HTMLCanvasElement
-  signal?: AbortSignal
-}): Promise<{ width: number; height: number }> {
-  const signal = options.signal
-  if (signal?.aborted === true) {
-    const error = new Error('PDF page render cancelled')
-    error.name = 'AbortError'
-    throw error
-  }
-  ensureWorker()
-  const doc = await acquireDocument(options.bytes)
-  const page = await doc.getPage(options.pageNumber)
-  const viewport = page.getViewport({ scale: options.scale })
-  const ratio = canvasRenderRatio(viewport.width, viewport.height, window.devicePixelRatio || 1)
-  const canvas = options.canvas
-  canvas.width = Math.round(viewport.width * ratio)
-  canvas.height = Math.round(viewport.height * ratio)
-  canvas.style.width = `${Math.round(viewport.width)}px`
-  canvas.style.height = `${Math.round(viewport.height)}px`
-  const context = canvas.getContext('2d')
-  if (context === null) throw new Error('无法创建 canvas 上下文')
-  const task = page.render({
-    canvas,
-    canvasContext: context,
-    viewport,
-    transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
-    operationsFilter: (index: number, data: { fnArray: number[] }): boolean =>
-      !TEXT_PAINT_OPERATIONS.has(data.fnArray[index] ?? -1),
-  })
-  const cancel = (): void => task.cancel()
-  signal?.addEventListener('abort', cancel, { once: true })
-  try {
-    await task.promise
-  } finally {
-    signal?.removeEventListener('abort', cancel)
-  }
-  return { width: viewport.width, height: viewport.height }
 }
 
 export interface PageLink {

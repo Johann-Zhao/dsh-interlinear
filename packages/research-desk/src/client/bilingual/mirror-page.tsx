@@ -3,17 +3,17 @@ import type { InlineTranslationRequest, InlineTranslationResult } from '../../sh
 import {
   attachMedia,
   BILINGUAL_MODEL_VERSION,
-  bilingualSourceUnits,
   type BilingualBlock,
   type BilingualGraphicBox,
   type BilingualPageModel,
+  bilingualSourceUnits,
 } from './model.js'
 import {
   applyTranslationFailure,
   EMPTY_TRANSLATION_STATE,
   errorMessageOf,
-  translateInBatches,
   type PageTranslationState,
+  translateInBatches,
 } from './translation.js'
 
 const h = React.createElement
@@ -240,9 +240,9 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     let alive = true
     setExtracting(true)
     setExtractError(undefined)
-    const task =
-      memo.extractPromise ??
-      (memo.extractPromise = Promise.resolve()
+    let task = memo.extractPromise
+    if (task === undefined) {
+      task = Promise.resolve()
         .then(() => extract({ bytes, pageNumber: page }))
         .then((next) => {
           memo.model = next
@@ -250,7 +250,9 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         })
         .finally(() => {
           delete memo.extractPromise
-        }))
+        })
+      memo.extractPromise = task
+    }
     task.then(
       (next) => {
         if (!alive) return
@@ -366,6 +368,10 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   const titlePx = Math.round(Math.max(25, bodyPx * 1.55))
   const padX = Math.max(20, Math.round(displayWidth * 0.065))
   const gapPx = Math.max(18, Math.round(displayWidth * 0.04))
+  // Below this page width a second Chinese column would fall under roughly
+  // twelve characters per line. Keep readable type size and linearize the
+  // source columns instead of squeezing them.
+  const useTwoColumns = displayModel?.columns === 2 && displayWidth >= 620
 
   React.useEffect(() => {
     const element = rootRef.current
@@ -531,7 +537,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   const renderProse = (block: BilingualBlock): React.ReactElement => {
     const allowed = block.translatable && (!block.reference || includeReferences)
     const zh = allowed ? (translation.zh[block.id] ?? '').trim() : ''
-    const twoColumns = displayModel?.columns === 2
+    const twoColumns = useTwoColumns
     const spanAll = twoColumns && block.lane === 'full'
     const geometry =
       displayModel === undefined
@@ -711,10 +717,55 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         ),
   ]
 
-  const flowStyle: React.CSSProperties = {
-    ...(displayModel?.columns === 2
-      ? { columnCount: 2, columnGap: `${gapPx}px`, columnFill: 'balance' }
-      : {}),
+  const renderFlow = (): React.ReactNode[] => {
+    if (!useTwoColumns) return flow.map((block) => renderProse(block))
+    // Preserve the source's two lanes explicitly. CSS column balancing flows
+    // all blocks into the second column by height and cannot keep a right-
+    // column table at the top of the right lane. Each zone is the pair of
+    // lanes above the next full-width anchor (figure, wide caption/heading).
+    const nodes: React.ReactNode[] = []
+    let left: BilingualBlock[] = []
+    let right: BilingualBlock[] = []
+    let zone = 0
+    const renderZone = (): void => {
+      if (left.length === 0 && right.length === 0) return
+      nodes.push(
+        h(
+          'div',
+          {
+            key: `lane-zone-${zone++}`,
+            'data-rd-lanes': '2',
+            style: {
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)',
+              columnGap: `${gapPx}px`,
+              alignItems: 'start',
+            },
+          },
+          h(
+            'div',
+            { 'data-rd-lane': 'left', style: { minWidth: 0 } },
+            left.map((block) => renderProse(block)),
+          ),
+          h(
+            'div',
+            { 'data-rd-lane': 'right', style: { minWidth: 0 } },
+            right.map((block) => renderProse(block)),
+          ),
+        ),
+      )
+      left = []
+      right = []
+    }
+    for (const block of flow) {
+      if (block.lane === 'full') {
+        renderZone()
+        nodes.push(renderProse(block))
+      } else if (block.lane === 'left') left.push(block)
+      else right.push(block)
+    }
+    renderZone()
+    return nodes
   }
   let body: React.ReactNode
   if (extracting) {
@@ -832,10 +883,10 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         'div',
         {
           key: 'flow',
-          'data-rd-flow': displayModel?.columns === 2 ? 'columns' : 'single',
-          style: flowStyle,
+          'data-rd-flow': useTwoColumns ? 'lanes' : 'single',
+          'data-rd-source-columns': displayModel?.columns ?? 0,
         },
-        flow.map((block) => h(React.Fragment, { key: block.id }, renderProse(block))),
+        renderFlow(),
       ),
     ]
   }
@@ -846,7 +897,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       ref: rootRef,
       'data-rd-mirror-page': page,
       'data-rd-mirror-phase': phase,
-      'data-rd-columns': displayModel?.columns ?? 0,
+      'data-rd-columns': useTwoColumns ? 2 : displayModel === undefined ? 0 : 1,
       'data-rd-body-px': bodyPx,
       lang: 'zh-CN',
       style: {

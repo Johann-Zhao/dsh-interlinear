@@ -3,13 +3,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  EMPTY_TRANSLATION_STATE,
   applyTranslationFailure,
   applyTranslationResult,
+  EMPTY_TRANSLATION_STATE,
+  type PageTranslationState,
   translateInBatches,
   translationBatches,
   unfinishedUnitIds,
-  type PageTranslationState,
 } from '../../src/client/bilingual/translation.js'
 import { translateInlineUnits } from '../../src/host/translate/inline.js'
 import type { InlineSourceUnit, InlineTranslationResult } from '../../src/shared/translate.js'

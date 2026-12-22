@@ -359,6 +359,9 @@ function joinCaptionBands(lines: readonly WorkingLine[]): WorkingLine[] {
     if (consumed.has(line) || !CAPTION_START.test(line.text)) continue
     for (const candidate of ordered) {
       if (candidate === line || consumed.has(candidate)) continue
+      // Two narrow table/figure captions can share a baseline in different
+      // columns. Only join fragments; never swallow the other caption.
+      if (CAPTION_START.test(candidate.text)) continue
       if (
         Math.abs(candidate.baseline - line.baseline) >
         Math.max(line.fontSize, candidate.fontSize) * 0.3
@@ -654,7 +657,10 @@ export function buildBilingualModel(input: {
     if (!line.text) continue
     if (CAPTION_START.test(line.text)) {
       const mid = width / 2
-      if (line.right > mid + width * 0.055) line.lane = 'full'
+      // Only a caption that starts on the left half AND crosses the gutter is
+      // page-wide. A right-column table caption also ends beyond the gutter
+      // but must stay in the right column.
+      if (line.x < mid - width * 0.08 && line.right > mid + width * 0.055) line.lane = 'full'
     }
     // Glyph runs that belong to a figure's embedded labels are much smaller
     // than body copy; they stay in the original-art crop, not in the article.
@@ -894,15 +900,53 @@ export function attachMedia(
           box.right > caption.x - 4
         )
       })
-    let band = isTable
-      ? inBand(captionBottom - 2, nextTop + 2)
-      : inBand(previousBottom - 2, captionTop + 2)
+    // Ruled tables are delimited by their horizontal rules. Selecting those
+    // rules avoids mistake from table cells becoming ordinary text blocks:
+    // the union spans every row, including rows between two rules.
+    const tableRules: Array<{ left: number; top: number; right: number; bottom: number }> = []
+    if (isTable) {
+      const candidates = boxes
+        .filter((box) => {
+          const width = box.right - box.left
+          const height = box.bottom - box.top
+          return (
+            box.top >= captionBottom - 2 &&
+            width >= caption.width * 0.45 &&
+            width <= caption.width * 1.25 &&
+            height <= model.bodyFontSize * 1.2 &&
+            box.left < caption.x + caption.width + 8 &&
+            box.right > caption.x - 8
+          )
+        })
+        .sort((a, b) => a.top - b.top)
+      const cluster: Array<{ left: number; top: number; right: number; bottom: number }> = []
+      let clusterBottom = -Infinity
+      const maxGap = Math.max(48, model.bodyFontSize * 7)
+      for (const rule of candidates) {
+        if (cluster.length > 0 && rule.top - clusterBottom > maxGap) break
+        cluster.push(rule)
+        clusterBottom = Math.max(clusterBottom, rule.bottom)
+      }
+      if (cluster.length >= 2) tableRules.push(...cluster)
+    }
+    let band =
+      tableRules.length >= 2
+        ? tableRules
+        : isTable
+          ? inBand(captionBottom - 2, nextTop + 2)
+          : inBand(previousBottom - 2, captionTop + 2)
     let placement: 'before' | 'after' = isTable ? 'after' : 'before'
-    if (band.length === 0) {
-      band = isTable
-        ? inBand(previousBottom - 2, captionTop + 2)
-        : inBand(captionBottom - 2, nextTop + 2)
-      placement = isTable ? 'before' : 'after'
+    if (band.length === 0 || (tableRules.length >= 2 && tableRules === band)) {
+      // Ruled tables already have their exact region; only unruled tables need
+      // the generic look-above fallback.
+      if (tableRules.length >= 2) {
+        // keep band
+      } else {
+        band = isTable
+          ? inBand(previousBottom - 2, captionTop + 2)
+          : inBand(captionBottom - 2, nextTop + 2)
+        placement = isTable ? 'before' : 'after'
+      }
     }
     if (band.length === 0) continue
     const pad = 1.5

@@ -4,9 +4,9 @@ import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { describe, expect, it } from 'vitest'
 import {
   attachMedia,
-  buildBilingualModel,
-  bilingualSourceUnits,
   type BilingualRawItem,
+  bilingualSourceUnits,
+  buildBilingualModel,
 } from '../../src/client/bilingual/model.js'
 
 const util = (
@@ -190,6 +190,72 @@ describe('column-aware bilingual page model', () => {
     expect(figure.x).toBeLessThan(100)
     expect(figure.width).toBeGreaterThan(400)
     expect(figure.y + figure.height).toBeLessThanOrEqual(model.blocks[1]?.y ?? 0)
+  })
+
+  it('keeps two side-by-side table captions separate and crops both ruled tables', () => {
+    const items: BilingualRawItem[] = [
+      line('Table 1. Accuracy on the left benchmark suite.', 55, 82, 9, 236),
+      line('Table 2. Success rates on the right benchmark suite.', 307, 82, 9, 235),
+      line('and across all held-out real-world tasks.', 307, 92, 9, 180),
+      line('Model', 60, 117, 9, 28),
+      line('MMMU', 162, 117, 9, 32),
+      line('ERQA', 262, 117, 9, 24),
+      line('Qwen', 60, 129, 9, 35),
+      line('80.70', 172, 129, 9, 24),
+      line('68.50', 264, 129, 9, 24),
+      line('Fast-RUA', 60, 141, 9, 50),
+      line('84.10', 172, 141, 9, 24),
+      line('70.25', 264, 141, 9, 24),
+      line('Task', 324, 117, 9, 22),
+      line('Fast-RUA', 437, 117, 9, 40),
+      line('(C) Drawers', 324, 137, 9, 80),
+      line('50', 453, 137, 9, 10),
+      line('70', 502, 137, 9, 10),
+      line('(D) Sorting tubes', 324, 149, 9, 100),
+      line('30', 453, 149, 9, 10),
+      line('80', 502, 149, 9, 10),
+      line('Overall', 324, 187, 9, 35),
+      line('18', 453, 187, 9, 10),
+      line('70', 502, 187, 9, 10),
+    ]
+    const base = buildBilingualModel({ page: 8, width: 612, height: 792, items })
+    expect(base.columns).toBe(2)
+    const captions = base.blocks.filter((block) => block.kind === 'caption')
+    expect(captions).toHaveLength(2)
+    expect(captions.map((block) => block.lane).sort()).toEqual(['left', 'right'])
+    expect(captions.find((block) => block.lane === 'left')?.text).toContain('Accuracy')
+    expect(captions.find((block) => block.lane === 'right')?.text).toContain('Success rates')
+    expect(
+      captions.some(
+        (block) => block.text.includes('Accuracy') && block.text.includes('Success rates'),
+      ),
+    ).toBe(false)
+    const rect = (x: number, y: number, width: number, height: number) => ({
+      x: x / 612,
+      y: y / 792,
+      width: width / 612,
+      height: height / 792,
+    })
+    const model = attachMedia(base, [
+      rect(59.8, 92.8, 229.5, 6.2),
+      rect(59.8, 108.3, 229.5, 6.2),
+      rect(59.8, 142.3, 229.5, 6.2),
+      rect(322.7, 102.1, 205.6, 6.2),
+      rect(322.7, 126.8, 205.6, 6.2),
+      rect(322.7, 182.5, 205.6, 6.2),
+      rect(322.7, 198, 205.6, 6.2),
+    ])
+    const tables = model.blocks.filter((block) => block.kind === 'table')
+    expect(tables).toHaveLength(2)
+    expect(tables[0]?.lane).toBe('left')
+    expect(tables[1]?.lane).toBe('right')
+    expect(tables[0]?.height).toBeGreaterThan(50)
+    expect(tables[1]?.height).toBeGreaterThan(95)
+    // Dense table cells are described by the original art crop, not sent as
+    // disconnected "paragraphs" to a translator.
+    const units = bilingualSourceUnits(model)
+    expect(units.map((unit) => unit.kind)).toEqual(['caption', 'caption'])
+    expect(model.blocks.some((block) => block.kind === 'paragraph')).toBe(false)
   })
 })
 

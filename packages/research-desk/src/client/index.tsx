@@ -27,12 +27,12 @@ import type {
   StoredSummary,
   VaultInfo,
 } from '../shared/vault.js'
-import type { BilingualPageModel } from './bilingual/model.js'
 import {
-  BilingualMirrorPage,
   type BilingualMirrorMemo,
+  BilingualMirrorPage,
   type BilingualPageStatus,
 } from './bilingual/mirror-page.js'
+import type { BilingualPageModel } from './bilingual/model.js'
 import {
   buildCitationView,
   citationSearchQueries,
