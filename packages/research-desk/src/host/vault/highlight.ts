@@ -44,6 +44,8 @@ export interface AddHighlightInput {
   end?: number
   zhQuote?: string
   zhBlockId?: string
+  zhStart?: number
+  zhEnd?: number
   note?: string
 }
 
@@ -252,16 +254,37 @@ interface RawEntry {
   endLine: number
 }
 
-function decodeZhComment(token: string): { quote?: string; blockId?: string } {
+function decodeZhComment(token: string): {
+  quote?: string
+  blockId?: string
+  start?: number
+  end?: number
+} {
   try {
-    const payload = JSON.parse(decodeURIComponent(token)) as { quote?: unknown; blockId?: unknown }
-    const decoded: { quote?: string; blockId?: string } = {}
+    const payload = JSON.parse(decodeURIComponent(token)) as {
+      quote?: unknown
+      blockId?: unknown
+      start?: unknown
+      end?: unknown
+    }
+    const decoded: { quote?: string; blockId?: string; start?: number; end?: number } = {}
     if (typeof payload.quote === 'string' && payload.quote.trim() !== '') {
       // Never truncate user-visible translations; old long comments must round-trip verbatim.
       decoded.quote = payload.quote.trim()
     }
     if (typeof payload.blockId === 'string' && payload.blockId !== '')
       decoded.blockId = payload.blockId
+    if (
+      typeof payload.start === 'number' &&
+      typeof payload.end === 'number' &&
+      Number.isInteger(payload.start) &&
+      Number.isInteger(payload.end) &&
+      payload.start >= 0 &&
+      payload.end > payload.start
+    ) {
+      decoded.start = payload.start
+      decoded.end = payload.end
+    }
     return decoded
   } catch {
     // Malformed optional annotation: ignore it, keep the English highlight.
@@ -305,6 +328,10 @@ function parseEntriesInRange(
       const decoded = decodeZhComment(zhMatch[1] ?? '')
       if (decoded.quote !== undefined) entry.zhQuote = decoded.quote
       if (decoded.blockId !== undefined) entry.zhBlockId = decoded.blockId
+      if (decoded.start !== undefined && decoded.end !== undefined) {
+        entry.zhStart = decoded.start
+        entry.zhEnd = decoded.end
+      }
       cursor += 1
     }
     const noteMatch = NOTE_LINE.exec(textAt(cursor))
@@ -393,6 +420,9 @@ function highlightLines(entry: HighlightEntry): string[] {
         JSON.stringify({
           quote: entry.zhQuote,
           ...(entry.zhBlockId === undefined ? {} : { blockId: entry.zhBlockId }),
+          ...(entry.zhStart === undefined || entry.zhEnd === undefined
+            ? {}
+            : { start: entry.zhStart, end: entry.zhEnd }),
         }),
       )} -->`,
     )
@@ -448,6 +478,18 @@ function normalizedQuote(quote: string): string {
 
 function sameEntry(entry: HighlightEntry, input: AddHighlightInput, quote: string): boolean {
   if (entry.quote !== quote || entry.page !== input.page) return false
+  const inputZhQuote = input.zhQuote?.trim()
+  if (inputZhQuote !== undefined && inputZhQuote !== '') {
+    if (entry.zhQuote !== inputZhQuote) return false
+    if (input.zhBlockId !== undefined && entry.zhBlockId !== input.zhBlockId) return false
+    const hasInputSpan =
+      input.zhStart !== undefined &&
+      input.zhEnd !== undefined &&
+      Number.isInteger(input.zhStart) &&
+      Number.isInteger(input.zhEnd)
+    if (hasInputSpan) return entry.zhStart === input.zhStart && entry.zhEnd === input.zhEnd
+    return true
+  }
   // With offsets we can distinguish repeated phrases on the same page.
   if (input.start === undefined || input.end === undefined) return true
   return entry.start === input.start && entry.end === input.end
@@ -471,6 +513,22 @@ function validateAddInput(input: AddHighlightInput, quote: string): void {
       '请把想法中的换行改为空格后再保存。',
     )
   }
+  const hasZhStart = input.zhStart !== undefined
+  const hasZhEnd = input.zhEnd !== undefined
+  if (
+    hasZhStart !== hasZhEnd ||
+    (hasZhStart &&
+      (!Number.isInteger(input.zhStart) ||
+        !Number.isInteger(input.zhEnd) ||
+        (input.zhStart ?? -1) < 0 ||
+        (input.zhEnd ?? -1) <= (input.zhStart ?? -1)))
+  ) {
+    throw appError(
+      'ERR_VALIDATION',
+      '中文高亮偏移不合法，未写入任何内容。',
+      '请重新选中译文中的文字后再保存高亮。',
+    )
+  }
 }
 
 function buildHighlightEntry(
@@ -479,6 +537,8 @@ function buildHighlightEntry(
   quote: string,
 ): HighlightEntry {
   const zhQuote = input.zhQuote?.trim()
+  const zhStart = Number.isInteger(input.zhStart) ? input.zhStart : undefined
+  const zhEnd = Number.isInteger(input.zhEnd) ? input.zhEnd : undefined
   return {
     id: allocateHighlightId(entries),
     quote,
@@ -490,6 +550,7 @@ function buildHighlightEntry(
     ...(input.zhBlockId === undefined || input.zhBlockId === ''
       ? {}
       : { zhBlockId: input.zhBlockId }),
+    ...(zhStart === undefined || zhEnd === undefined ? {} : { zhStart, zhEnd }),
     ...(input.note === undefined ? {} : { note: input.note }),
   }
 }

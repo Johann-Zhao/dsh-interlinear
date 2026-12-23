@@ -1,5 +1,6 @@
 import * as React from 'react'
 import type { InlineTranslationRequest, InlineTranslationResult } from '../../shared/translate.js'
+import type { HighlightEntry } from '../../shared/vault.js'
 import {
   attachMedia,
   BILINGUAL_MODEL_VERSION,
@@ -15,6 +16,7 @@ import {
   type PageTranslationState,
   translateInBatches,
 } from './translation.js'
+import { paintZhHighlights } from './zh-text.js'
 
 const h = React.createElement
 
@@ -49,6 +51,8 @@ export interface BilingualMirrorPageProps {
   sourceCanvas?: HTMLCanvasElement
   sourceRevision: number
   graphics?: readonly BilingualGraphicBox[]
+  /** Saved highlights; only entries carrying a Chinese block selection paint here. */
+  highlights?: readonly HighlightEntry[]
   includeReferences: boolean
   forceToken: number
   rpc: <T>(endpoint: string, payload?: Record<string, unknown>) => Promise<T | undefined>
@@ -64,7 +68,35 @@ const MIRROR_CSS = `
 [data-rd-mirror-page] .rd-zh-retry { margin-top: .32em; padding: .18em .62em; border-radius: 6px; border: 1px solid #d0d7de; background: #fff; color: #344054; cursor: pointer; font: inherit; font-size: .78em; }
 @keyframes rdZhMirrorPulse { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 @media (prefers-reduced-motion: reduce) { [data-rd-mirror-page] .rd-zh-bar { animation: none; } }
+::highlight(rd-zh-highlights) { background-color: rgba(255, 208, 70, 0.58); color: inherit; }
 `
+
+const NO_HIGHLIGHTS: readonly HighlightEntry[] = []
+
+export interface BilingualTypeScale {
+  bodyPx: number
+  titlePx: number
+  headingPx: number
+  captionPx: number
+  metaPx: number
+}
+
+/**
+ * Chinese is denser than the source Latin text, so its independent page uses
+ * a smaller but still comfortable reading scale. Width changes are continuous;
+ * no font work depends on PDF extraction or translation state.
+ */
+export function bilingualTypeScale(displayWidth: number): BilingualTypeScale {
+  const width = Number.isFinite(displayWidth) ? Math.max(1, displayWidth) : 740
+  const bodyPx = Math.max(14, Math.min(18, width * 0.0185))
+  return {
+    bodyPx,
+    titlePx: Math.max(23, Math.round(bodyPx * 1.55)),
+    headingPx: Math.round(bodyPx * 1.27),
+    captionPx: Math.max(13, Math.round(bodyPx * 9) / 10),
+    metaPx: Math.max(12, Math.round(bodyPx * 8.2) / 10),
+  }
+}
 
 function blockGeometry(
   block: BilingualBlock,
@@ -94,10 +126,11 @@ function ArtBlock(props: {
   React.useEffect(() => {
     const destination = canvasRef.current
     if (destination === null || !hasSource) return
-    const sx = (block.x / modelWidth) * sourceCanvas.width
-    const sy = (block.y / modelWidth) * sourceCanvas.width
-    const sw = (block.width / modelWidth) * sourceCanvas.width
-    const sh = (block.height / modelWidth) * sourceCanvas.width
+    const pixelScale = sourceCanvas.width / modelWidth
+    const sx = Math.max(0, block.x * pixelScale)
+    const sy = Math.max(0, block.y * pixelScale)
+    const sw = Math.min(sourceCanvas.width - sx, block.width * pixelScale)
+    const sh = Math.min(sourceCanvas.height - sy, block.height * pixelScale)
     if (!(sw >= 1) || !(sh >= 1)) return
     destination.width = Math.max(1, Math.round(sw))
     destination.height = Math.max(1, Math.round(sh))
@@ -117,7 +150,11 @@ function ArtBlock(props: {
     sourceRevision,
     hasSource,
   ])
-  const widthPx = Math.max(40, (block.width / modelWidth) * displayWidth)
+  const isFormula = block.kind === 'formula'
+  const cropWidth = (block.width / modelWidth) * displayWidth
+  const widthPx = isFormula
+    ? Math.max(24, Math.min(displayWidth, cropWidth))
+    : Math.max(40, cropWidth)
   const style: React.CSSProperties = {
     margin: `${bodyPx * 0.55}px auto ${bodyPx * 0.55}px`,
     maxWidth: '100%',
@@ -139,8 +176,18 @@ function ArtBlock(props: {
           'data-rd-art-y': block.y.toFixed(2),
           'data-rd-art-width': block.width.toFixed(2),
           'data-rd-art-height': block.height.toFixed(2),
-          'aria-label': block.kind === 'table' ? '原论文表格（原文）' : '原论文插图（原文）',
-          style: { display: 'block', width: `${widthPx}px`, maxWidth: '100%', height: 'auto' },
+          'aria-label': isFormula
+            ? '原论文公式（原文）'
+            : block.kind === 'table'
+              ? '原论文表格（原文）'
+              : '原论文插图（原文）',
+          style: {
+            display: 'block',
+            width: `${widthPx}px`,
+            maxWidth: '100%',
+            height: 'auto',
+            ...(isFormula ? { margin: '0 auto' } : {}),
+          },
         })
       : h(
           'div',
@@ -158,9 +205,11 @@ function ArtBlock(props: {
               background: '#fbfcfd',
             },
           },
-          block.kind === 'table'
-            ? '原表见左页（本页暂无可裁剪的图形边界，表题译文见下）'
-            : '原图见左页（本页暂无可裁剪的图形边界）',
+          isFormula
+            ? '原公式见左页（以原始 PDF 为准）'
+            : block.kind === 'table'
+              ? '原表见左页（本页暂无可裁剪的图形边界，表题译文见下）'
+              : '原图见左页（本页暂无可裁剪的图形边界）',
         ),
     props.children,
   )
@@ -200,6 +249,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     sourceCanvas,
     sourceRevision,
     graphics,
+    highlights = NO_HIGHLIGHTS,
     includeReferences,
     forceToken,
     rpc,
@@ -364,8 +414,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
             ? 'error'
             : 'ready'
   const pageMinHeight = Math.round(displayWidth * (sourceHeight / Math.max(1, sourceWidth)))
-  const bodyPx = Math.max(16, Math.min(20, displayWidth * 0.021))
-  const titlePx = Math.round(Math.max(25, bodyPx * 1.55))
+  const { bodyPx, titlePx, headingPx, captionPx, metaPx } = bilingualTypeScale(displayWidth)
   const padX = Math.max(20, Math.round(displayWidth * 0.065))
   const gapPx = Math.max(18, Math.round(displayWidth * 0.04))
   // Below this page width a second Chinese column would fall under roughly
@@ -390,6 +439,14 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     observer.observe(element)
     return () => observer.disconnect()
   }, [onHeight, page])
+
+  // Saved Chinese highlights are native CSS Ranges, rebuilt after React
+  // commits new translation text. No text nodes are wrapped or mutated.
+  React.useEffect(() => {
+    const article = rootRef.current
+    if (article === null) return
+    return paintZhHighlights(article, paperId, page, highlights)
+  }, [paperId, page, highlights, translation, model, includeReferences])
 
   React.useEffect(() => {
     const status: BilingualPageStatus = {
@@ -419,7 +476,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     if (block.kind === 'paragraph' || block.kind === 'caption') {
       return {
         margin: `0 0 ${block.kind === 'caption' ? bodyPx * 0.78 : bodyPx * 0.82}px`,
-        fontSize: block.kind === 'caption' ? Math.max(14, bodyPx * 0.9) : bodyPx,
+        fontSize: block.kind === 'caption' ? captionPx : bodyPx,
         lineHeight: block.kind === 'caption' ? 1.62 : 1.72,
         color: block.kind === 'caption' ? '#445064' : '#202a36',
         textAlign: block.kind === 'caption' ? 'left' : 'justify',
@@ -431,7 +488,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     if (block.kind === 'heading') {
       return {
         margin: `${bodyPx * 0.42}px 0 ${bodyPx * 0.52}px`,
-        fontSize: Math.round(bodyPx * 1.27),
+        fontSize: headingPx,
         lineHeight: 1.42,
         fontWeight: 700,
         color: '#111827',
@@ -548,7 +605,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       breakInside: block.kind === 'paragraph' ? 'auto' : 'avoid',
     }
     let content: React.ReactElement
-    if (block.kind === 'figure' || block.kind === 'table') {
+    if (block.kind === 'figure' || block.kind === 'table' || block.kind === 'formula') {
       content = h(ArtBlock, {
         block,
         displayWidth,
@@ -562,7 +619,11 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
             'data-rd-art-caption': block.id,
             style: { display: 'none' },
           },
-          block.kind === 'table' ? '原表保留' : '原图保留',
+          block.kind === 'formula'
+            ? '原公式保留'
+            : block.kind === 'table'
+              ? '原表保留'
+              : '原图保留',
         ),
       })
       return h('div', { key: block.id, style: wrapperStyle }, content)
@@ -585,26 +646,6 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       content = renderSkeleton(block)
     } else if (allowed && active && translation.failed[block.id] !== undefined) {
       content = renderOriginalText(block, { failed: true })
-    } else if (block.kind === 'formula') {
-      content = h(
-        'div',
-        {
-          'data-rd-block': block.id,
-          'data-rd-kind': block.kind,
-          'data-rd-source-text': '1',
-          style: {
-            fontFamily: '"Cambria Math", "STIX Two Math", "Times New Roman", serif',
-            fontSize: Math.max(14, bodyPx * 0.88),
-            lineHeight: 1.7,
-            color: '#374151',
-            textAlign: 'center',
-            whiteSpace: 'pre-wrap',
-            overflowWrap: 'anywhere',
-            margin: `0 0 ${bodyPx * 0.6}px`,
-          },
-        },
-        block.text,
-      )
     } else if (block.reference && !includeReferences) {
       content = renderOriginalText({ ...block }, { muted: true })
     } else {
@@ -707,7 +748,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
             style: {
               textAlign: 'center',
               color: '#4b5563',
-              fontSize: Math.max(12.5, bodyPx * 0.8),
+              fontSize: metaPx,
               lineHeight: 1.55,
               margin: `0 0 ${bodyPx * 0.65}px`,
               overflowWrap: 'anywhere',

@@ -584,6 +584,14 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             typeof params.zhBlockId === 'string' && params.zhBlockId.trim().length > 0
               ? params.zhBlockId.trim()
               : undefined
+          const zhStart =
+            typeof params.zhStart === 'number' && Number.isInteger(params.zhStart)
+              ? params.zhStart
+              : undefined
+          const zhEnd =
+            typeof params.zhEnd === 'number' && Number.isInteger(params.zhEnd)
+              ? params.zhEnd
+              : undefined
           const note = typeof params.note === 'string' ? params.note.trim() : undefined
           return {
             ok: true,
@@ -593,6 +601,8 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               ...(validSpan ? { start: start as number, end: end as number } : {}),
               ...(zhQuote === undefined ? {} : { zhQuote }),
               ...(zhBlockId === undefined ? {} : { zhBlockId }),
+              ...(zhStart === undefined ? {} : { zhStart }),
+              ...(zhEnd === undefined ? {} : { zhEnd }),
               ...(note === undefined || note.length === 0 ? {} : { note }),
             }),
           }

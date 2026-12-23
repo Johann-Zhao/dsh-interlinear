@@ -11,7 +11,7 @@
  * furniture never enter translation requests or caches.
  */
 
-export const BILINGUAL_MODEL_VERSION = 'bilingual-page-v1'
+export const BILINGUAL_MODEL_VERSION = 'bilingual-page-v2'
 
 export type BilingualBlockKind =
   | 'title'
@@ -96,7 +96,14 @@ interface GlyphFragment {
 }
 
 interface DraftLine {
-  parts: Array<{ text: string; x: number; width: number; right: number; fontName: string }>
+  parts: Array<{
+    text: string
+    x: number
+    width: number
+    right: number
+    fontName: string
+    fontSize: number
+  }>
   sizes: number[]
   x: number
   right: number
@@ -124,7 +131,6 @@ const ALL_CAPS_HEADING = /^[A-Z][A-Z0-9\s,&:—-]{3,}$/
 const BULLET_START = /^(?:[•●▪◦‣–—-]|\d{1,2}[.)])\s+/
 const REFERENCE_ENTRY =
   /^(?:\[\d{1,3}\]|\d{1,3}\.\s|[A-Z][A-Za-z'’.-]+,\s+(?:[A-Z]\.|[A-Z][a-z]+)|[A-Z][A-Za-z'’.-]+\s+et al\.)/
-const MATH_SIGNAL = /[=+−×÷≈≤≥∑∏∫√∂∞±∈⊂∪∩→←↔α-ωΑ-Ω]/
 
 function median(values: readonly number[]): number {
   if (values.length === 0) return 0
@@ -160,16 +166,6 @@ function joinWrappedLines(parts: readonly string[]): string {
     else value += ` ${next}`
   }
   return value
-}
-
-function looksLikeFormula(text: string): boolean {
-  const compact = text.replace(/\s+/g, '')
-  if (compact.length === 0 || compact.length > 260) return false
-  const letters = (compact.match(/[A-Za-z]/g) ?? []).length
-  const digits = (compact.match(/\d/g) ?? []).length
-  const signs = (compact.match(/[=+−×÷≈≤≥∑∏∫√∂∞±∈⊂∪∩→←↔α-ωΑ-Ω^_]/g) ?? []).length
-  if (MATH_SIGNAL.test(compact) && letters <= compact.length * 0.22) return true
-  return letters + digits > 0 && letters / compact.length < 0.2 && signs > 0
 }
 
 /**
@@ -274,6 +270,7 @@ function mergeFragmentsIntoLines(fragments: readonly GlyphFragment[]): WorkingLi
               width: fragment.width,
               right: fragment.right,
               fontName: fragment.fontName,
+              fontSize: fragment.fontSize,
             },
           ],
           sizes: [fragment.fontSize],
@@ -294,6 +291,7 @@ function mergeFragmentsIntoLines(fragments: readonly GlyphFragment[]): WorkingLi
           width: fragment.width,
           right: fragment.right,
           fontName: fragment.fontName,
+          fontSize: fragment.fontSize,
         })
         target.sizes.push(fragment.fontSize)
         target.x = Math.min(target.x, fragment.x)
@@ -442,7 +440,6 @@ function makeBlock(
   lines: readonly WorkingLine[],
   text: string,
   bodyFontName: string,
-  bodySize: number,
 ): Omit<BilingualBlock, 'id' | 'order' | 'reference' | 'translatable'> {
   const left = Math.min(...lines.map((line) => line.x))
   const top = Math.min(...lines.map((line) => line.top))
@@ -537,6 +534,291 @@ function blocksForLane(
     else target.lines.push(line)
   }
   return paragraphs
+}
+
+interface FormulaRowEvidence {
+  total: number
+  bodyChars: number
+  bodyLetters: number
+  totalLetters: number
+  smallParts: number
+  smallChars: number
+}
+
+function formulaRowEvidence(
+  line: WorkingLine,
+  bodyFontName: string,
+  bodySize: number,
+): FormulaRowEvidence {
+  let total = 0
+  let bodyChars = 0
+  let bodyLetters = 0
+  let totalLetters = 0
+  let smallParts = 0
+  let smallChars = 0
+  for (const part of line.parts) {
+    const compact = part.text.replace(/\s+/g, '')
+    if (compact.length === 0) continue
+    const letters = (compact.match(/[A-Za-z]/g) ?? []).length
+    total += compact.length
+    totalLetters += letters
+    if (part.fontName === bodyFontName) {
+      bodyChars += compact.length
+      bodyLetters += letters
+    }
+    if (part.fontSize < bodySize * 0.86) {
+      smallChars += compact.length
+      smallParts += 1
+    }
+  }
+  return { total, bodyChars, bodyLetters, totalLetters, smallParts, smallChars }
+}
+
+/** Letter-based operators and relation signs used by typeset formulas. */
+const FORMULA_OPERATOR = /[=≈≃≤≥≠≡∝→←↔∑∏∫√∂∞±×÷·⋅∈∉⊂⊆∪∩^_|]/gu
+const FORMULA_RELATION = /[=≈≃≤≥≠≡∝→←↔]/gu
+
+function countSymbols(text: string, pattern: RegExp): number {
+  pattern.lastIndex = 0
+  let count = 0
+  while (pattern.exec(text) !== null) count += 1
+  return count
+}
+
+/**
+ * A visual row is a display-formula seed only when it contains an equation
+ * relation AND typeset mathematics is the dominant signal. Natural-language
+ * rows that merely contain an inline formula keep their body words/font and
+ * are deliberately rejected. No concrete PDF font names are hard-coded.
+ */
+function isFormulaSeed(line: WorkingLine, evidence: FormulaRowEvidence): boolean {
+  if (evidence.total === 0 || evidence.total > 260) return false
+  const compact = line.text.replace(/\s+/g, '')
+  const nonBodyRatio = (evidence.total - evidence.bodyChars) / evidence.total
+  const bodyCharsRatio = evidence.bodyChars / evidence.total
+  const bodyLetterRatio =
+    evidence.totalLetters === 0 ? 0 : evidence.bodyLetters / evidence.totalLetters
+  if (bodyLetterRatio > 0.18 || bodyCharsRatio > 0.58) return false
+  const relations = countSymbols(compact, FORMULA_RELATION)
+  const operators = countSymbols(compact, FORMULA_OPERATOR)
+  const mathTypography = nonBodyRatio >= 0.32 || evidence.smallChars >= 2
+  if (relations > 0 && mathTypography) return true
+  if (operators >= 2 && nonBodyRatio >= 0.55) return true
+  // A lone superscript such as the "−6" in 10^−6 is a fragment of an inline
+  // expression, not an independent display equation. Require a relation or
+  // multiple operators before treating a standalone row as a seed.
+  return false
+}
+
+/**
+ * Neighbouring fragments of one display equation (a numerator, a denominator,
+ * a limit, a lone summation) are often emitted as separate visual rows. They
+ * have little or no body-font prose and are joined geometrically below.
+ */
+function isFormulaFragment(line: WorkingLine, evidence: FormulaRowEvidence): boolean {
+  if (evidence.total === 0 || evidence.total > 260) return false
+  const compact = line.text.replace(/\s+/g, '')
+  const nonBodyRatio = (evidence.total - evidence.bodyChars) / evidence.total
+  const bodyCharsRatio = evidence.bodyChars / evidence.total
+  const bodyLetterRatio =
+    evidence.totalLetters === 0 ? 0 : evidence.bodyLetters / evidence.totalLetters
+  if (bodyLetterRatio > 0.18 || bodyCharsRatio > 0.58) return false
+  if (nonBodyRatio >= 0.62) return true
+  if (evidence.smallChars >= 1 && nonBodyRatio >= 0.35) return true
+  return countSymbols(compact, FORMULA_OPERATOR) >= 1 && nonBodyRatio >= 0.55
+}
+
+function formulasCanJoin(left: WorkingLine, right: WorkingLine, bodySize: number): boolean {
+  const baselineGap = Math.abs(left.baseline - right.baseline)
+  // Two-line display equations (for example sin on one line and cos below)
+  // are commonly separated by a little under two body lines.
+  const verticalLimit = Math.max(bodySize * 1.8, Math.min(left.fontSize, right.fontSize) * 1.8)
+  if (baselineGap > verticalLimit) return false
+  // PDF.js emits wide math spacing as separate "lines" on the same baseline
+  // (for example "log p..." begins ~60pt after the left-hand summand). Bridge
+  // small gaps; the gutter between real table/page columns is wider than this.
+  const gap = Math.max(left.x, right.x) - Math.min(left.right, right.right)
+  return gap <= bodySize * 1.2
+}
+
+const EQUATION_TAG = /^[（([]\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*[）)\]]$/i
+const EQUATION_TAG_END =
+  /(?:\(\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\)|（\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*）|\[\s*[A-Za-z]?\d+(?:\.\d+)?[a-z]?\s*\])\s*$/i
+
+/**
+ * Unnumbered display math sits in its own vertical band. A fragment extracted
+ * from an inline formula is still surrounded by normal prose lines within one
+ * line-height, even when PDF.js emitted it as a separate "line". Requiring
+ * extra separation on both sides rejects those inline fragments (and prose
+ * hyper-parameters) while keeping isolated equations; a right-aligned equation
+ * number is a separate strong anchor handled by the caller.
+ */
+function isVerticallyIsolatedMath(
+  line: WorkingLine,
+  lines: readonly WorkingLine[],
+  bodySize: number,
+  isMathRow: (candidate: WorkingLine) => boolean,
+): boolean {
+  let nearestAbove = Number.POSITIVE_INFINITY
+  let nearestBelow = Number.POSITIVE_INFINITY
+  for (const other of lines) {
+    if (other === line || isMathRow(other)) continue
+    if (other.text.trim() === '') continue
+    const overlap = Math.min(line.right, other.right) - Math.max(line.x, other.x)
+    const narrower = Math.max(1, Math.min(line.right - line.x, other.right - other.x))
+    if (overlap < narrower * 0.2) continue
+    if (other.baseline < line.baseline) {
+      nearestAbove = Math.min(nearestAbove, line.baseline - other.baseline)
+    } else if (other.baseline > line.baseline) {
+      nearestBelow = Math.min(nearestBelow, other.baseline - line.baseline)
+    } else {
+      return false
+    }
+  }
+  const minimumClearance = Math.max(bodySize * 1.35, line.fontSize * 1.35)
+  return nearestAbove > minimumClearance && nearestBelow > minimumClearance
+}
+
+interface DisplayFormulaGroup {
+  lines: WorkingLine[]
+  x: number
+  y: number
+  width: number
+  height: number
+  text: string
+}
+
+/**
+ * Detect whole display-equation regions before paragraphs are assembled.
+ * Seeds need a relation/operator plus math typography; connected fragments
+ * (numerators, denominators, scripts, equation tags) grow into the same group.
+ * Returns the groups and every row consumed, so no equation fragment can leak
+ * into a translated paragraph.
+ */
+function detectDisplayFormulaGroups(
+  lines: readonly WorkingLine[],
+  bodyFontName: string,
+  bodySize: number,
+  pageWidth: number,
+  pageHeight: number,
+): { groups: DisplayFormulaGroup[]; consumed: Set<WorkingLine> } {
+  const evidence = new Map<WorkingLine, FormulaRowEvidence>()
+  const seeds = new Set<WorkingLine>()
+  const candidates: WorkingLine[] = []
+  for (const line of lines) {
+    if (!line.text.trim() || CAPTION_START.test(line.text)) continue
+    evidence.set(line, formulaRowEvidence(line, bodyFontName, bodySize))
+  }
+  const isMathRow = (line: WorkingLine): boolean => {
+    const row = evidence.get(line)
+    if (row === undefined) return false
+    return (
+      (line.fontSize >= bodySize * 0.86 && isFormulaSeed(line, row)) || isFormulaFragment(line, row)
+    )
+  }
+  for (const line of lines) {
+    const row = evidence.get(line)
+    if (row === undefined) continue
+    // Tiny diagram labels/embedded code use math-like glyphs but are not a
+    // display equation of the article. A seed's main run must be body-sized.
+    const mathRow = line.fontSize >= bodySize * 0.86 && isFormulaSeed(line, row)
+    const anchor = EQUATION_TAG_END.test(line.text.trim())
+    const seed = mathRow && (anchor || isVerticallyIsolatedMath(line, lines, bodySize, isMathRow))
+    if (seed) seeds.add(line)
+    if (mathRow || isFormulaFragment(line, row)) candidates.push(line)
+  }
+  const consumed = new Set<WorkingLine>()
+  const groups: DisplayFormulaGroup[] = []
+  const visited = new Set<WorkingLine>()
+  const satellites = new Set<WorkingLine>()
+  for (const start of candidates) {
+    if (visited.has(start)) continue
+    const component: WorkingLine[] = []
+    const stack = [start]
+    visited.add(start)
+    let hasSeed = false
+    while (stack.length > 0) {
+      const current = stack.pop()!
+      component.push(current)
+      if (seeds.has(current)) hasSeed = true
+      for (const next of candidates) {
+        if (visited.has(next) || !formulasCanJoin(current, next, bodySize)) continue
+        visited.add(next)
+        stack.push(next)
+      }
+    }
+    if (!hasSeed) continue
+    const members = [...component]
+    const joined = new Set(component)
+    // Absorb tiny pieces that sit inside the assembled formula but have only
+    // body-font punctuation/digits (for example a trailing comma or equation
+    // number). Candidate rows from another seed are never stolen here.
+    let expanded = true
+    while (expanded) {
+      expanded = false
+      const left = Math.min(...members.map((line) => line.x))
+      const right = Math.max(...members.map((line) => line.right))
+      const firstBaseline = Math.min(...members.map((line) => line.baseline))
+      const lastBaseline = Math.max(...members.map((line) => line.baseline))
+      const verticalReach = bodySize * 0.55
+      const horizontalPad = bodySize * 0.65
+      for (const line of lines) {
+        // A non-seed fragment (for example a detached math ")" emitted as
+        // its own tiny candidate row) may sit just outside the graph bridge.
+        // Absorb it when it is punctuation of this formula; never steal a
+        // different seeded equation component.
+        if (joined.has(line) || satellites.has(line) || seeds.has(line)) continue
+        const compact = line.text.replace(/\s+/g, '')
+        if (compact.length === 0 || compact.length > 16) continue
+        if (
+          line.baseline < firstBaseline - verticalReach ||
+          line.baseline > lastBaseline + verticalReach
+        ) {
+          continue
+        }
+        const inside = line.x >= left - horizontalPad && line.right <= right + horizontalPad
+        const rightGap = line.x - right
+        const leftGap = left - line.right
+        const delimiterOnly = /^[()[\]{}|.,;:]+$/.test(compact) && compact.length <= 12
+        const delimiter =
+          delimiterOnly &&
+          ((rightGap >= -bodySize && rightGap <= bodySize * 3) ||
+            (leftGap >= -bodySize && leftGap <= bodySize * 3))
+        const tag =
+          EQUATION_TAG.test(compact) &&
+          rightGap >= -bodySize * 1.5 &&
+          rightGap <= pageWidth * 0.28 &&
+          line.x > (left + right) / 2
+        if (!inside && !delimiter && !tag) continue
+        members.push(line)
+        joined.add(line)
+        satellites.add(line)
+        expanded = true
+      }
+    }
+    const ordered = [...members].sort((a, b) => a.baseline - b.baseline || a.x - b.x)
+    const padX = Math.max(1.5, bodySize * 0.22)
+    const padY = Math.max(2, bodySize * 0.32)
+    const left = Math.min(...ordered.map((line) => line.x))
+    const right = Math.max(...ordered.map((line) => line.right))
+    const top = Math.min(...ordered.map((line) => line.top))
+    const bottom = Math.max(...ordered.map((line) => line.bottom))
+    const x = Math.max(0, left - padX)
+    const y = Math.max(0, top - padY)
+    const rightEdge = Math.min(pageWidth, right + padX)
+    const bottomEdge = Math.min(pageHeight, bottom + padY)
+    if (rightEdge - x < 2 || bottomEdge - y < 2) continue
+    for (const line of ordered) consumed.add(line)
+    groups.push({
+      lines: ordered,
+      x,
+      y,
+      width: Math.max(1, rightEdge - x),
+      height: Math.max(1, bottomEdge - y),
+      text: ordered.map((line) => line.text).join(' '),
+    })
+  }
+  return { groups, consumed }
 }
 
 /**
@@ -651,10 +933,21 @@ export function buildBilingualModel(input: {
     lane: bucketLane(fragment, twoColumns, width, page === 1 && fragment.top < frontLimit - 1),
   }))
   const mergedLines = joinCaptionBands(mergeFragmentsIntoLines(fragments))
+  // Display equations are a separate reading role. Identify the complete
+  // geometric group before paragraphs form, so fractions/limits/number tags
+  // cannot leak into prose translation as disconnected fragments.
+  const formulaDetection = detectDisplayFormulaGroups(
+    mergedLines,
+    bodyFontName,
+    bodyFontSize,
+    width,
+    height,
+  )
 
   const contentLines: WorkingLine[] = []
   for (const line of mergedLines) {
     if (!line.text) continue
+    if (formulaDetection.consumed.has(line)) continue
     if (CAPTION_START.test(line.text)) {
       const mid = width / 2
       // Only a caption that starts on the left half AND crosses the gutter is
@@ -697,7 +990,7 @@ export function buildBilingualModel(input: {
         .sort((a, b) => a.baseline - b.baseline || a.x - b.x)
       for (const line of titleLines) consumed.add(line)
       const text = joinWrappedLines(titleLines.map((line) => line.text))
-      bodyBlocks.push(makeBlock('title', 'full', titleLines, text, bodyFontName, bodyFontSize))
+      bodyBlocks.push(makeBlock('title', 'full', titleLines, text, bodyFontName))
     }
   }
 
@@ -716,7 +1009,7 @@ export function buildBilingualModel(input: {
     const metaLines = eligibleMeta
     for (const line of metaLines) {
       consumed.add(line)
-      bodyBlocks.push(makeBlock('meta', 'full', [line], line.text, bodyFontName, bodyFontSize))
+      bodyBlocks.push(makeBlock('meta', 'full', [line], line.text, bodyFontName))
     }
   }
 
@@ -747,7 +1040,7 @@ export function buildBilingualModel(input: {
         previous = next
       }
       const text = joinWrappedLines(caption.map((item) => item.text))
-      bodyBlocks.push(makeBlock('caption', lane, caption, text, bodyFontName, bodyFontSize))
+      bodyBlocks.push(makeBlock('caption', lane, caption, text, bodyFontName))
     }
   }
 
@@ -765,24 +1058,35 @@ export function buildBilingualModel(input: {
     }
     for (const group of blocksForLane(headingLines, 'heading')) {
       const line = group.lines[0]!
-      bodyBlocks.push(
-        makeBlock('heading', lane, [line], line.text.trim(), bodyFontName, bodyFontSize),
-      )
+      bodyBlocks.push(makeBlock('heading', lane, [line], line.text.trim(), bodyFontName))
     }
     for (const group of blocksForLane(proseLines, 'paragraph')) {
       const text = joinWrappedLines(group.lines.map((line) => line.text))
-      const formula = looksLikeFormula(text)
-      bodyBlocks.push(
-        makeBlock(
-          formula ? 'formula' : 'paragraph',
-          lane,
-          group.lines,
-          text,
-          bodyFontName,
-          bodyFontSize,
-        ),
-      )
+      bodyBlocks.push(makeBlock('paragraph', lane, group.lines, text, bodyFontName))
     }
+  }
+
+  // Display equations remain original page pixels. They are not sent to the
+  // translation model and never re-typeset from lossy PDF text operators.
+  for (const group of formulaDetection.groups) {
+    let lane: BilingualLane = 'full'
+    if (twoColumns) {
+      const mid = width / 2
+      const spansPage = group.x < mid - width * 0.08 && group.x + group.width > mid + width * 0.055
+      if (!spansPage) lane = group.x + group.width / 2 >= mid ? 'right' : 'left'
+    }
+    bodyBlocks.push({
+      kind: 'formula',
+      lane,
+      text: group.text,
+      x: group.x,
+      y: group.y,
+      width: group.width,
+      height: group.height,
+      fontSize: bodyFontSize,
+      fontWeight: 400,
+      reason: 'formula-or-data',
+    })
   }
 
   // Title precedes metadata on page 1; all other full-width top items retain y.
@@ -793,9 +1097,9 @@ export function buildBilingualModel(input: {
   if (twoColumns) {
     ordered = orderTwoColumns([...titleBlocks, ...metaBlocks], flow)
   } else {
-    ordered = [...titleBlocks, ...metaBlocks, ...flow].sort((a, b) =>
-      a.kind === b.kind ? a.y - b.y || a.x - b.x : 0,
-    )
+    // A single-column page reads top-to-bottom regardless of role; keeping
+    // role buckets would move equations/captions away from their context.
+    ordered = [...titleBlocks, ...metaBlocks, ...[...flow].sort((a, b) => a.y - b.y || a.x - b.x)]
   }
 
   // Reference continuation pages often omit the heading. Treat a page whose
@@ -807,6 +1111,7 @@ export function buildBilingualModel(input: {
       0.5
   let inReferences = false
   let charOffset = 0
+  let formulaIndex = 0
   const blocks: BilingualBlock[] = ordered.map((block, order) => {
     if (block.kind === 'heading' && REFERENCES_HEADING.test(block.text.trim())) {
       inReferences = true
@@ -820,8 +1125,12 @@ export function buildBilingualModel(input: {
         block.kind === 'paragraph' ||
         block.kind === 'caption'
       : true
-    const id = `p${page}-b${charOffset}`
-    charOffset += Math.max(1, charCount(block.text))
+    // Formula images get their own namespace and do not advance charOffset:
+    // every surviving prose block keeps the v1 id and can reuse its cached
+    // translation when only its neighbouring formula was removed from text.
+    const id =
+      block.kind === 'formula' ? `p${page}-formula-${++formulaIndex}` : `p${page}-b${charOffset}`
+    if (block.kind !== 'formula') charOffset += Math.max(1, charCount(block.text))
     return {
       ...block,
       id,
@@ -984,7 +1293,6 @@ export function attachMedia(
       },
     })
     for (const block of nonCaptions) {
-      if (block.kind === 'formula') continue
       const cx = block.x + block.width / 2
       const cy = block.y + block.height / 2
       if (cx >= left - 2 && cx <= right + 2 && cy >= top - 2 && cy <= bottom + 2) {

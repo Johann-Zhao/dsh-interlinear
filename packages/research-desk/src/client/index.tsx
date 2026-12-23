@@ -33,6 +33,7 @@ import {
   type BilingualPageStatus,
 } from './bilingual/mirror-page.js'
 import type { BilingualPageModel } from './bilingual/model.js'
+import { zhSelectionFromDom } from './bilingual/zh-text.js'
 import {
   buildCitationView,
   citationSearchQueries,
@@ -43,7 +44,7 @@ import {
   formatContextSummaryStatus,
   pickCitationMatch,
 } from './chat-evidence.js'
-import { findMatchingHighlight } from './highlight-match.js'
+import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
 import { LibraryWorkspace } from './library-workspace.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
@@ -412,9 +413,9 @@ function fixedFallbackAnchor(rect: DOMRect): { x: number; y: number } {
   return { x, y }
 }
 
-/** Small selection toolbar (高亮 / 翻译) next to the selected text. */
+/** Small selection toolbar (高亮 / 翻译 / 问 AI) next to the selected text. */
 function selectionMenuPlacement(rect: DOMRect): { left: number; top: number } {
-  const width = 190
+  const width = 224
   const height = 44
   const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
   let top = rect.bottom + 8
@@ -425,7 +426,7 @@ function selectionMenuPlacement(rect: DOMRect): { left: number; top: number } {
 interface SelectionMenuState {
   /** Text shown in the menu / quote chip (Chinese when selected in translation). */
   text: string
-  /** Original English source used for highlight persistence and AI quote. */
+  /** Original English block paired in the PDF for highlight persistence. */
   quote: string
   page: number
   rect: DOMRect
@@ -435,6 +436,9 @@ interface SelectionMenuState {
   /** Exact Chinese selection and its ink block, used for bilingual sync. */
   zhQuote?: string
   zhBlockId?: string
+  /** Exact UTF-16 offsets inside the rendered Chinese block. */
+  zhStart?: number
+  zhEnd?: number
   source: 'pdf' | 'translation'
   left: number
   top: number
@@ -442,7 +446,7 @@ interface SelectionMenuState {
   toggleId?: string
 }
 
-function Workbench(props: WorkbenchProps): React.ReactElement {
+export function Workbench(props: WorkbenchProps): React.ReactElement {
   const t = props.t ?? ((key: string) => key)
   React.useEffect(() => {
     ensureChatMarkdownStyle()
@@ -850,6 +854,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
   const pageLayoutRef = React.useRef<{ regions: MarginRegion[] } | undefined>(undefined)
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const chatInputRef = React.useRef<HTMLTextAreaElement | null>(null)
   const [currentPage, setCurrentPage] = React.useState(1)
   const currentPageRef = React.useRef(1)
   const chatAnchorRef = React.useRef<{ page: number; offset: number } | null>(null)
@@ -2846,6 +2851,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       end?: number
       zhQuote?: string
       zhBlockId?: string
+      zhStart?: number
+      zhEnd?: number
       source: 'pdf' | 'translation'
     }) => {
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
@@ -2853,7 +2860,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setQuoteChip({
           text: selection.text.trim().slice(0, MAX_QUOTE_CHARS),
           page: selection.page,
-          quoteText: selection.quote.slice(0, MAX_QUOTE_CHARS),
+          quoteText: selection.text.trim().slice(0, MAX_QUOTE_CHARS),
         })
         setSelectionMenu(undefined)
         return
@@ -2861,12 +2868,23 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
       const place = selectionMenuPlacement(selection.rect)
       // Same selection as a saved highlight → the toolbar offers "取消高亮".
       // Matching (offset overlap + token fallback) lives in highlight-match.ts.
-      const existing = findMatchingHighlight(highlightsRef.current, {
-        page: selection.page,
-        text: selection.quote,
-        ...(selection.start === undefined ? {} : { start: selection.start }),
-        ...(selection.end === undefined ? {} : { end: selection.end }),
-      })
+      const existing =
+        selection.source === 'translation'
+          ? selection.zhBlockId === undefined || selection.zhQuote === undefined
+            ? undefined
+            : findMatchingZhHighlight(highlightsRef.current, {
+                page: selection.page,
+                blockId: selection.zhBlockId,
+                quote: selection.zhQuote,
+                ...(selection.zhStart === undefined ? {} : { start: selection.zhStart }),
+                ...(selection.zhEnd === undefined ? {} : { end: selection.zhEnd }),
+              })
+          : findMatchingHighlight(highlightsRef.current, {
+              page: selection.page,
+              text: selection.quote,
+              ...(selection.start === undefined ? {} : { start: selection.start }),
+              ...(selection.end === undefined ? {} : { end: selection.end }),
+            })
       setSelectionMenu({
         ...selection,
         left: place.left,
@@ -2885,7 +2903,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
         setQuoteChip({
           text: current.text.trim().slice(0, MAX_QUOTE_CHARS),
           page: current.page,
-          quoteText: current.quote.slice(0, MAX_QUOTE_CHARS),
+          quoteText: current.text.trim().slice(0, MAX_QUOTE_CHARS),
         })
         setSelectionMenu(undefined)
       }
@@ -2981,6 +2999,20 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [chatInput, chatMessages, chatMode, chatPending, opened, pushDebug, quoteChip, rpc])
 
+  // Selecting text and choosing 问 AI opens the existing dock with the quote
+  // attached; put the caret in its input so the reader can ask immediately.
+  React.useEffect(() => {
+    if (!chatOpen || quoteChip === undefined) return
+    const input = chatInputRef.current
+    if (input === null) return
+    input.focus({ preventScroll: true })
+    try {
+      input.setSelectionRange(input.value.length, input.value.length)
+    } catch {
+      // focusing alone is enough if a browser rejects selection range writes
+    }
+  }, [chatOpen, quoteChip])
+
   const selectionTranslate = React.useCallback(() => {
     if (selectionMenu === undefined || selectionMenu.source === 'translation') return
     const { text, rect } = selectionMenu
@@ -3026,6 +3058,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
     try {
       const zhQuote = selectionMenu.zhQuote
       const zhBlockId = selectionMenu.zhBlockId
+      const zhStart = selectionMenu.zhStart
+      const zhEnd = selectionMenu.zhEnd
       const list = await rpc<HighlightEntry[]>('highlight.add', {
         id: paperId,
         quote,
@@ -3035,6 +3069,8 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           : { start: selectionMenu.start, end: selectionMenu.end }),
         ...(zhQuote === undefined ? {} : { zhQuote }),
         ...(zhBlockId === undefined ? {} : { zhBlockId }),
+        ...(zhStart === undefined ? {} : { zhStart }),
+        ...(zhEnd === undefined ? {} : { zhEnd }),
       })
       if (list !== undefined) {
         if (activePaperRef.current !== paperId) return
@@ -3157,6 +3193,35 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
           range.startContainer instanceof Element
             ? range.startContainer
             : range.startContainer.parentElement
+        // Right-hand Chinese page: selection endpoints must belong to one
+        // rendered translation block, so its id + local offsets are an exact
+        // anchor. The paired English block remains the original-page anchor.
+        const zhArticle = startNode?.closest<HTMLElement>('[data-rd-mirror-page]')
+        if (zhArticle !== null && zhArticle !== undefined) {
+          const zh = zhSelectionFromDom(selection, zhArticle)
+          const sourceBlock =
+            zh === undefined
+              ? undefined
+              : mirrorMemoCacheRef.current
+                  .get(zh.page)
+                  ?.model?.blocks.find((block) => block.id === zh.blockId)
+          if (zh === undefined || sourceBlock === undefined || sourceBlock.text.trim() === '') {
+            setSelectionMenu(undefined)
+            return
+          }
+          showSelectionMenu({
+            text: zh.text,
+            quote: sourceBlock.text,
+            page: zh.page,
+            rect: zh.rect,
+            zhQuote: zh.text,
+            zhBlockId: zh.blockId,
+            zhStart: zh.start,
+            zhEnd: zh.end,
+            source: 'translation',
+          })
+          return
+        }
         const pageEl = startNode?.closest<HTMLElement>('[data-rd-page]')
         const pageNumber = Number(pageEl?.dataset.rdPage ?? currentPageRef.current)
         const overlay = pageOverlayRefs.current.get(pageNumber)
@@ -3973,7 +4038,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             h(
               'span',
               { style: { fontSize: 12, color: colors.muted } },
-              'Ctrl+滚轮缩放 · 空格/中键拖动 · 选中文字→高亮/翻译',
+              'Ctrl+滚轮缩放 · 空格/中键拖动 · 选中文字→高亮/翻译/问 AI',
             ),
             h('span', { style: { flex: 1 } }),
             h('input', {
@@ -4430,7 +4495,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                               title: '跳到该页',
                               style: { cursor: 'pointer' },
                             },
-                            highlight.quote.slice(0, 60),
+                            (highlight.zhQuote ?? highlight.quote).slice(0, 60),
                           ),
                           h(
                             'button',
@@ -4537,6 +4602,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                         sourceHeight: size.height,
                         ...(sourceCanvas === undefined ? {} : { sourceCanvas }),
                         sourceRevision: pagePaintVersions[page] ?? 0,
+                        highlights,
                         includeReferences,
                         forceToken: inlineForceTokens[page] ?? 0,
                         ...(translationGraphicsByPage[page] === undefined
@@ -5630,6 +5696,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
               },
             },
             h('textarea', {
+              ref: chatInputRef,
               value: chatInput,
               onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) =>
                 setChatInput(event.target.value),
@@ -5707,6 +5774,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             'button',
             {
               type: 'button',
+              'data-rd-selection-action': 'highlight',
               onClick: () => {
                 void addHighlightFromSelection()
               },
@@ -5725,14 +5793,33 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
             },
             selectionMenu.toggleId === undefined ? '高亮' : '取消高亮',
           ),
+          selectionMenu.source === 'pdf'
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  'data-rd-selection-action': 'translate',
+                  title: '翻译选中的英文',
+                  onClick: selectionTranslate,
+                  style: {
+                    padding: '3px 12px',
+                    borderRadius: 6,
+                    border: `1px solid ${colors.border}`,
+                    background: 'transparent',
+                    color: colors.fg,
+                    cursor: 'pointer',
+                  },
+                },
+                '翻译',
+              )
+            : null,
           h(
             'button',
             {
               type: 'button',
-              onClick:
-                selectionMenu.source === 'translation'
-                  ? () => openChatPanel(selectionMenu)
-                  : selectionTranslate,
+              'data-rd-selection-action': 'ask-ai',
+              title: '带着所选文字问 AI，不必回到工作台首页',
+              onClick: () => openChatPanel(selectionMenu),
               style: {
                 padding: '3px 12px',
                 borderRadius: 6,
@@ -5742,7 +5829,7 @@ function Workbench(props: WorkbenchProps): React.ReactElement {
                 cursor: 'pointer',
               },
             },
-            selectionMenu.source === 'translation' ? '问 AI' : '翻译',
+            '问 AI',
           ),
           h(
             'button',

@@ -31,6 +31,9 @@ export interface HighlightEntry {
   zhQuote?: string
   /** Translation block id that owns zhQuote (validated when painting Chinese). */
   zhBlockId?: string
+  /** Exact selected UTF-16 offsets inside the rendered Chinese block text. */
+  zhStart?: number
+  zhEnd?: number
   note?: string
   /**
    * Annotation added only by the merged reader (`parseAllHighlights`); the

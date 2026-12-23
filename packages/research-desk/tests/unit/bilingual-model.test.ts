@@ -257,9 +257,184 @@ describe('column-aware bilingual page model', () => {
     expect(units.map((unit) => unit.kind)).toEqual(['caption', 'caption'])
     expect(model.blocks.some((block) => block.kind === 'paragraph')).toBe(false)
   })
+
+  it('groups a raised fraction, denominator and equation tag into one original-art formula', () => {
+    const items: BilingualRawItem[] = [
+      line(
+        'We minimize the following objective for every observed sample.',
+        72,
+        120,
+        10,
+        280,
+        'body',
+      ),
+      line('L ( x ) =', 100, 160, 10, 52, 'math'),
+      line('1', 126, 146, 8, 5, 'math'),
+      line('2', 126, 171, 8, 5, 'math'),
+      line('log p ( x )', 160, 160, 10, 54, 'math'),
+      line('(1)', 260, 160, 10, 18, 'body'),
+      line('where the denominator is positive in every experiment.', 72, 200, 10, 275, 'body'),
+    ]
+    const model = buildBilingualModel({ page: 2, width: 612, height: 792, items })
+    const formulas = model.blocks.filter((block) => block.kind === 'formula')
+    expect(formulas).toHaveLength(1)
+    const formula = formulas[0]!
+    expect(formula.text).toContain('L')
+    expect(formula.text).toContain('log')
+    expect(formula.text).toContain('(1)')
+    expect(formula.translatable).toBe(false)
+    expect(formula.reason).toBe('formula-or-data')
+    // The crop encloses the numerator above and denominator below the baseline.
+    expect(formula.y).toBeLessThan(146)
+    expect(formula.y + formula.height).toBeGreaterThan(171)
+    expect(formula.x).toBeLessThan(100)
+    expect(formula.x + formula.width).toBeGreaterThan(277)
+    const units = bilingualSourceUnits(model)
+    expect(units).toHaveLength(2)
+    expect(units.map((unit) => unit.text)).toEqual([
+      'We minimize the following objective for every observed sample.',
+      'where the denominator is positive in every experiment.',
+    ])
+    expect(units.some((unit) => unit.id.includes('formula'))).toBe(false)
+    // Reading order stays objective -> formula -> explanation.
+    const kinds = model.blocks.map((block) => block.kind)
+    expect(kinds).toEqual(['paragraph', 'formula', 'paragraph'])
+  })
+
+  it('keeps inline mathematics with surrounding prose instead of cropping it', () => {
+    const items: BilingualRawItem[] = [
+      line('In each round we minimize', 72, 120, 10, 126, 'body'),
+      line('x = y + z', 204, 120, 10, 53, 'math'),
+      line('over every observed sample in the batch.', 262, 120, 10, 176, 'body'),
+      line('The same identity is reused later in the appendix.', 72, 140, 10, 282, 'body'),
+    ]
+    const model = buildBilingualModel({ page: 2, width: 612, height: 792, items })
+    expect(model.blocks.some((block) => block.kind === 'formula')).toBe(false)
+    const units = bilingualSourceUnits(model)
+    const text = units.map((unit) => unit.text).join(' ')
+    expect(text).toContain('x = y + z')
+    expect(text).toContain('over every observed sample')
+    expect(text).toContain('reused later in the appendix')
+  })
+
+  it('rejects an extracted inline-equation fragment surrounded by normal line spacing', () => {
+    const items: BilingualRawItem[] = [
+      line(
+        'We first describe the complete experimental setup for each task.',
+        72,
+        100,
+        10,
+        280,
+        'body',
+      ),
+      line('x = y + z', 214, 112, 10, 48, 'math'),
+      line(
+        'Then all recorded trials are compared against the same baseline.',
+        72,
+        124,
+        10,
+        282,
+        'body',
+      ),
+      line(
+        'Every reader can inspect the resulting tables in the appendix.',
+        72,
+        136,
+        10,
+        280,
+        'body',
+      ),
+    ]
+    const model = buildBilingualModel({ page: 2, width: 612, height: 792, items })
+    // It is inline math even though PDF.js placed it in a separate text item;
+    // ordinary prose sits only one body line above and below it.
+    expect(model.blocks.some((block) => block.kind === 'formula')).toBe(false)
+    expect(bilingualSourceUnits(model).some((unit) => unit.text.includes('x = y + z'))).toBe(true)
+  })
+
+  it('joins two adjacent display lines and detached closing delimiters into one crop', () => {
+    const items: BilingualRawItem[] = [
+      line('We use sine and cosine functions of different frequencies:', 72, 100, 10, 260, 'body'),
+      line('PE ( pos, 2i ) = sin ( pos / 10000', 180, 130, 10, 111, 'math'),
+      line(')', 300, 130, 10, 4, 'math'),
+      line('PE ( pos, 2i + 1 ) = cos ( pos / 10000', 180, 147, 10, 111, 'math'),
+      line(')', 300, 147, 10, 4, 'math'),
+      line(
+        'where pos is the position and i is the dimension in each vector.',
+        72,
+        174,
+        10,
+        276,
+        'body',
+      ),
+    ]
+    const model = buildBilingualModel({ page: 6, width: 612, height: 792, items })
+    const formulas = model.blocks.filter((block) => block.kind === 'formula')
+    expect(formulas).toHaveLength(1)
+    const formula = formulas[0]
+    expect(formula?.text).toContain('sin')
+    expect(formula?.text).toContain('cos')
+    expect(formula?.height).toBeGreaterThanOrEqual(27)
+    expect(formula?.x).toBeLessThan(180)
+    // The detached ) on each line is inside the crop's horizontal span.
+    expect(formula?.x).toBeLessThanOrEqual(180)
+    expect((formula?.x ?? 0) + (formula?.width ?? 0)).toBeGreaterThan(304)
+    expect(
+      bilingualSourceUnits(model).some(
+        (unit) => unit.text === ')' || unit.text.includes('PE ( pos'),
+      ),
+    ).toBe(false)
+  })
+
+  it('does not crop tiny diagram labels or brace-only code as display equations', () => {
+    const items: BilingualRawItem[] = [
+      line('Harness Instruction { }', 120, 82, 4, 66, 'diagram'),
+      line('Tool call { } ···', 220, 82, 4, 50, 'diagram'),
+      line('A real paragraph explains the diagram in ordinary prose.', 72, 180, 10, 290, 'body'),
+      line(
+        'It continues with enough characters to establish the body font.',
+        72,
+        192,
+        10,
+        290,
+        'body',
+      ),
+    ]
+    const model = buildBilingualModel({ page: 2, width: 612, height: 792, items })
+    expect(model.blocks.some((block) => block.kind === 'formula')).toBe(false)
+    expect(bilingualSourceUnits(model)).toHaveLength(1)
+    expect(bilingualSourceUnits(model)[0]?.text).toContain('diagram')
+  })
 })
 
 describe('real-paper bilingual extraction regressions', () => {
+  it('lets original table art own formula-like cells instead of emitting a duplicate formula card', () => {
+    const items: BilingualRawItem[] = [
+      line('Table 1. Complexity values for each layer type.', 72, 100, 9, 270, 'body'),
+      line('O ( n ) = n + n', 140, 130, 10, 74, 'math'),
+      line(
+        'The table summarizes all measured cases in the following section.',
+        72,
+        180,
+        10,
+        280,
+        'body',
+      ),
+    ]
+    const base = buildBilingualModel({ page: 6, width: 612, height: 792, items })
+    expect(base.blocks.some((block) => block.kind === 'formula')).toBe(true)
+    const box = (x: number, y: number, width: number, height: number) => ({
+      x: x / 612,
+      y: y / 792,
+      width: width / 612,
+      height: height / 792,
+    })
+    const model = attachMedia(base, [box(72, 120, 250, 1), box(72, 150, 250, 1)])
+    expect(model.blocks.some((block) => block.kind === 'formula')).toBe(false)
+    expect(model.blocks.some((block) => block.kind === 'table')).toBe(true)
+    expect(bilingualSourceUnits(model).some((unit) => unit.text.includes('O ( n )'))).toBe(false)
+  })
+
   it.runIf(existsSync(keshav))(
     'puts the Keshav title before abstract/front matter and keeps body columns clean',
     async () => {
@@ -359,6 +534,56 @@ describe('real-paper bilingual extraction regressions', () => {
       expect(refs.length).toBeGreaterThanOrEqual(15)
       expect(bilingualSourceUnits(model)).toHaveLength(0)
       expect(bilingualSourceUnits(model, true).length).toBe(refs.length)
+    },
+  )
+
+  it.runIf(existsSync(fastRua))(
+    'keeps Fast-RUA page 5 display equations (2) and (3) as whole original-art regions, outside translation',
+    async () => {
+      const items = await rawPdfItems(fastRua, 5)
+      const model = buildBilingualModel({ page: 5, width: 612, height: 792, items })
+      const formulas = model.blocks.filter((block) => block.kind === 'formula')
+      expect(formulas).toHaveLength(2)
+      const [sft, grpo] = formulas
+      expect(sft?.id).toBe('p5-formula-1')
+      expect(sft?.text).toContain('SFT')
+      expect(sft?.text).toContain('log')
+      expect(sft?.text).toContain('(2)')
+      expect(sft?.text).toContain('Ts')
+      expect(sft?.x).toBeLessThan(83)
+      expect(sft?.width).toBeGreaterThan(200)
+      expect(sft?.height).toBeGreaterThan(30)
+      expect(grpo?.id).toBe('p5-formula-2')
+      expect(grpo?.text).toContain('=')
+      expect(grpo?.text).toContain('(3)')
+      expect(grpo?.width).toBeGreaterThan(155)
+      expect(grpo?.height).toBeGreaterThan(30)
+      expect(formulas.every((block) => !block.translatable)).toBe(true)
+
+      const units = bilingualSourceUnits(model)
+      expect(units.length).toBeGreaterThanOrEqual(10)
+      expect(units.some((unit) => unit.id.startsWith('p5-formula'))).toBe(false)
+      const beforeSft = units.find((unit) => unit.text.includes('We minimize'))
+      expect(beforeSft?.text).toBe(
+        'We sample equal numbers of robot-use and VQA examples. For the two sources S = {robot, VQA}, let Ts index the target tokens from source s in the current update. For token yt , ht contains the input and preceding response tokens from the same example. We minimize',
+      )
+      expect(units.some((unit) => /^1\s+1\s+LSFT|^1$|^\(3\)$|^,$/.test(unit.text))).toBe(false)
+      const afterSft = units.find((unit) => unit.text.startsWith('Normalizing within'))
+      expect(afterSft?.text).toBe(
+        'Normalizing within each source gives the two tasks equal weight even when VQA responses are longer than robot-use responses.',
+      )
+      const afterGrpo = units.find((unit) => unit.text.startsWith('where '))
+      expect(afterGrpo).toBeDefined()
+      expect(afterGrpo?.text).not.toContain('Ai,t')
+      // Each crop sits between the surrounding prose in reading order.
+      const beforeSftBlock = model.blocks.find((block) => block.text.includes('We minimize'))
+      const afterSftBlock = model.blocks.find((block) =>
+        block.text.startsWith('Normalizing within'),
+      )
+      const afterGrpoBlock = model.blocks.find((block) => block.text.startsWith('where '))
+      expect(sft?.order).toBeLessThan(afterSftBlock?.order ?? -1)
+      expect(grpo?.order).toBeGreaterThan(beforeSftBlock?.order ?? -1)
+      expect(grpo?.order).toBeLessThan(afterGrpoBlock?.order ?? -1)
     },
   )
 })

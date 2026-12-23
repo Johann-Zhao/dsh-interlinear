@@ -68,6 +68,88 @@ describe('highlight markdown', () => {
     expect(highlightSection(content)).toContain('<!-- zh:')
   })
 
+  it('keeps different Chinese sentences from one source block as distinct highlights', () => {
+    const original = renderNote(seed)
+    const quote = 'The same English paragraph anchors two different translated passages.'
+    const first = addHighlightToContent(original, {
+      quote,
+      page: 2,
+      zhQuote: '第一句译文同样重要。',
+      zhBlockId: 'p2-b7',
+      zhStart: 0,
+      zhEnd: 10,
+    })
+    expect(first.created).toBe(true)
+    const second = addHighlightToContent(first.content, {
+      quote,
+      page: 2,
+      zhQuote: '第二句译文给出另一个结论。',
+      zhBlockId: 'p2-b7',
+      zhStart: 12,
+      zhEnd: 25,
+    })
+    expect(second.created).toBe(true)
+    expect(second.entry.id).not.toBe(first.entry.id)
+    const parsed = parseHighlights(second.content)
+    expect(parsed).toHaveLength(2)
+    expect(parsed[0]).toMatchObject({
+      zhQuote: '第一句译文同样重要。',
+      zhBlockId: 'p2-b7',
+      zhStart: 0,
+      zhEnd: 10,
+    })
+    expect(parsed[1]).toMatchObject({
+      zhQuote: '第二句译文给出另一个结论。',
+      zhBlockId: 'p2-b7',
+      zhStart: 12,
+      zhEnd: 25,
+    })
+    // Re-adding the exact selection is idempotent.
+    const again = addHighlightToContent(second.content, {
+      quote,
+      page: 2,
+      zhQuote: '第一句译文同样重要。',
+      zhBlockId: 'p2-b7',
+      zhStart: 0,
+      zhEnd: 10,
+    })
+    expect(again.created).toBe(false)
+    expect(again.entry.id).toBe(first.entry.id)
+    expect(again.content).toBe(second.content)
+    // A shorter phrase inside the first highlight (different span) is a new
+    // highlight, never a reason to delete or reuse the whole first one.
+    const inner = addHighlightToContent(second.content, {
+      quote,
+      page: 2,
+      zhQuote: '译文',
+      zhBlockId: 'p2-b7',
+      zhStart: 3,
+      zhEnd: 5,
+    })
+    expect(inner.created).toBe(true)
+    expect(parseHighlights(inner.content)).toHaveLength(3)
+  })
+
+  it('rejects malformed Chinese offsets without changing bytes', () => {
+    const original = renderNote(seed)
+    const input = {
+      quote: 'The same English paragraph.',
+      page: 2,
+      zhQuote: '译文',
+      zhBlockId: 'p2-b1',
+    }
+    expect(() => addHighlightToContent(original, { ...input, zhStart: 5 })).toThrow(/偏移/)
+    expect(() => addHighlightToContent(original, { ...input, zhEnd: 5 })).toThrow(/偏移/)
+    expect(() => addHighlightToContent(original, { ...input, zhStart: 8, zhEnd: 3 })).toThrow(
+      /偏移/,
+    )
+    expect(() => addHighlightToContent(original, { ...input, zhStart: -1, zhEnd: 3 })).toThrow(
+      /偏移/,
+    )
+    expect(parseHighlights(original)).toHaveLength(0)
+    expect(highlightSection(original)).toBe(highlightSection(renderNote(seed)))
+  })
+
   it('is idempotent for the same quote+page and skips empty quotes', () => {
     const content = renderNote(seed)
     const once = addHighlightToContent(content, { quote: 'same sentence', page: 1 })

@@ -93,6 +93,9 @@ describe('workspace production highlight references', () => {
       start: 12,
       end: 21,
       zhQuote: '中文摘录也要往返',
+      zhBlockId: 'p3-b7',
+      zhStart: 4,
+      zhEnd: 12,
       note: '这是新想法',
     })
     const created = entries.find((entry) => entry.storage === 'reference')
@@ -102,6 +105,9 @@ describe('workspace production highlight references', () => {
       start: 12,
       end: 21,
       zhQuote: '中文摘录也要往返',
+      zhBlockId: 'p3-b7',
+      zhStart: 4,
+      zhEnd: 12,
       note: '这是新想法',
       storage: 'reference',
     })

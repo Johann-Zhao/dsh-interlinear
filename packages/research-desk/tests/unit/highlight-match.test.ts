@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   findMatchingHighlight,
+  findMatchingZhHighlight,
   HIGHLIGHT_TOGGLE_THRESHOLD,
   scoreHighlightMatch,
+  scoreZhHighlightMatch,
 } from '../../src/client/highlight-match.js'
 import type { HighlightEntry } from '../../src/shared/vault.js'
 
@@ -418,5 +420,82 @@ describe('findMatchingHighlight', () => {
         score >= HIGHLIGHT_TOGGLE_THRESHOLD,
       )
     }
+  })
+})
+
+describe('Chinese highlight identity inside a translated block', () => {
+  const ZH = '机器人从经验中学习。它随时间改进。'
+  const zhEntry = (patch: Partial<HighlightEntry> = {}): HighlightEntry => ({
+    id: 'hl-zh',
+    page: 2,
+    quote: 'The English source paragraph that owns this translation.',
+    zhQuote: ZH,
+    zhBlockId: 'p2-b7',
+    zhStart: 0,
+    zhEnd: ZH.length,
+    ...patch,
+  })
+  const zhSelection = {
+    page: 2,
+    blockId: 'p2-b7',
+    quote: ZH,
+    start: 0,
+    end: ZH.length,
+  }
+
+  it('matches the same page, block and offsets', () => {
+    expect(scoreZhHighlightMatch(zhEntry(), zhSelection)).toBe(1)
+    expect(findMatchingZhHighlight([zhEntry()], zhSelection)?.id).toBe('hl-zh')
+  })
+
+  it('does not reuse an English source anchor to collapse different Chinese sentences', () => {
+    const other = zhEntry({
+      id: 'hl-other',
+      zhQuote: '第二句结论。',
+      zhStart: ZH.length,
+      zhEnd: ZH.length + 6,
+    })
+    expect(scoreZhHighlightMatch(other, zhSelection)).toBe(0)
+    expect(findMatchingZhHighlight([other], zhSelection)).toBeUndefined()
+  })
+
+  it('distinguishes the same repeated phrase at different positions in the block', () => {
+    const repeated = zhEntry({ zhStart: 9, zhEnd: 11, zhQuote: '它随' })
+    expect(
+      scoreZhHighlightMatch(repeated, {
+        page: 2,
+        blockId: 'p2-b7',
+        quote: '它随',
+        start: 0,
+        end: 2,
+      }),
+    ).toBe(0)
+  })
+
+  it('never treats a contained phrase as the whole saved highlight', () => {
+    const inside = { ...zhSelection, quote: '机器人', start: 0, end: 3 }
+    expect(scoreZhHighlightMatch(zhEntry(), inside)).toBeLessThan(HIGHLIGHT_TOGGLE_THRESHOLD)
+    expect(findMatchingZhHighlight([zhEntry()], inside)).toBeUndefined()
+  })
+
+  it('supports legacy highlights without offsets by exact canonical Chinese text', () => {
+    const legacy = zhEntry({ id: 'hl-old', zhStart: undefined, zhEnd: undefined })
+    expect(findMatchingZhHighlight([legacy], zhSelection)?.id).toBe('hl-old')
+    expect(
+      findMatchingZhHighlight([legacy], { ...zhSelection, quote: '机器人从经验中学习' }),
+    ).toBeUndefined()
+  })
+
+  it('requires the owning block and rejects malformed spans instead of falling back', () => {
+    expect(findMatchingZhHighlight([zhEntry({ zhBlockId: 'p2-b8' })], zhSelection)).toBeUndefined()
+    expect(
+      findMatchingZhHighlight([zhEntry({ zhBlockId: undefined })], zhSelection),
+    ).toBeUndefined()
+    expect(findMatchingZhHighlight([zhEntry({ page: 3 })], zhSelection)).toBeUndefined()
+    expect(scoreZhHighlightMatch(zhEntry({ zhStart: 5, zhEnd: 3 }), zhSelection)).toBe(0)
+    expect(scoreZhHighlightMatch(zhEntry({ zhStart: 0, zhEnd: 999 }), zhSelection)).toBeLessThan(
+      HIGHLIGHT_TOGGLE_THRESHOLD,
+    )
+    expect(scoreZhHighlightMatch(zhEntry({ zhStart: Number.NaN }), zhSelection)).toBe(0)
   })
 })

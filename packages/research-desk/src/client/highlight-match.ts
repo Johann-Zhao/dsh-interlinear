@@ -8,6 +8,15 @@ export interface HighlightSelection {
   end?: number
 }
 
+/** Chinese selection inside one rendered translation block. */
+export interface ZhHighlightSelection {
+  page: number
+  blockId: string
+  quote: string
+  start?: number
+  end?: number
+}
+
 /**
  * Minimum score for treating a selection as the SAME highlight and offering
  * "取消高亮".
@@ -188,6 +197,56 @@ export function findMatchingHighlight(
   let best: { highlight: HighlightEntry; score: number } | undefined
   for (const highlight of highlights) {
     const score = scoreHighlightMatch(highlight, selection)
+    if (score < HIGHLIGHT_TOGGLE_THRESHOLD) continue
+    if (best === undefined || score > best.score) best = { highlight, score }
+  }
+  return best?.highlight
+}
+
+/**
+ * Safety score for toggling an existing Chinese selection. Unlike the PDF
+ * layer, offsets live in the rendered translation block and only make sense
+ * together with its block id. A different sentence in the same block is a new
+ * highlight; repeated identical phrases are disambiguated by stored offsets.
+ * Legacy entries without offsets fall back to exact canonical Chinese text.
+ */
+export function scoreZhHighlightMatch(
+  highlight: Pick<HighlightEntry, 'page' | 'zhQuote' | 'zhBlockId' | 'zhStart' | 'zhEnd'>,
+  selection: ZhHighlightSelection,
+): number {
+  if (highlight.page !== selection.page || highlight.zhBlockId !== selection.blockId) return 0
+  const highlightQuote = highlight.zhQuote ?? ''
+  if (highlightQuote.trim() === '' || selection.quote.trim() === '') return 0
+  const highlightHasOffsets = highlight.zhStart !== undefined && highlight.zhEnd !== undefined
+  const selectionHasOffsets = selection.start !== undefined && selection.end !== undefined
+  const highlightSpan = asSpan(highlight.zhStart, highlight.zhEnd)
+  const selectionSpan = asSpan(selection.start, selection.end)
+  if (
+    (highlightHasOffsets && highlightSpan === undefined) ||
+    (selectionHasOffsets && selectionSpan === undefined)
+  ) {
+    return 0
+  }
+  if (highlightSpan !== undefined && selectionSpan !== undefined) {
+    const overlap =
+      Math.min(highlightSpan.end, selectionSpan.end) -
+      Math.max(highlightSpan.start, selectionSpan.start)
+    if (overlap <= 0) return 0
+    const highlightLength = highlightSpan.end - highlightSpan.start
+    const selectionLength = selectionSpan.end - selectionSpan.start
+    return Math.min(overlap / highlightLength, overlap / selectionLength)
+  }
+  return scoreText(highlightQuote, selection.quote)
+}
+
+/** Existing Chinese highlight whose selection may be toggled off. */
+export function findMatchingZhHighlight(
+  highlights: readonly HighlightEntry[],
+  selection: ZhHighlightSelection,
+): HighlightEntry | undefined {
+  let best: { highlight: HighlightEntry; score: number } | undefined
+  for (const highlight of highlights) {
+    const score = scoreZhHighlightMatch(highlight, selection)
     if (score < HIGHLIGHT_TOGGLE_THRESHOLD) continue
     if (best === undefined || score > best.score) best = { highlight, score }
   }
