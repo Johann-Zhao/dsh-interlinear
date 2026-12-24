@@ -6,7 +6,13 @@
  * Passive deactivation stops launching batches after the in-flight one, while
  * an explicit cancel/refresh invalidates the active run immediately.
  */
-import type { InlineSourceUnit, InlineTranslationResult } from '../../shared/translate.js'
+import type {
+  InlineSourceUnit,
+  InlineTranslationAttemptResult,
+  InlineTranslationRepairRequest,
+  InlineTranslationRepairResult,
+  InlineTranslationResult,
+} from '../../shared/translate.js'
 import {
   applyTranslationFailure,
   applyTranslationResult,
@@ -19,6 +25,7 @@ export type PageTranslationPhase =
   | 'idle'
   | 'queued'
   | 'translating'
+  | 'repairing'
   | 'paused'
   | 'waitingRetry'
   | 'complete'
@@ -48,7 +55,11 @@ export interface PageTranslationSessionOptions {
 export type PageTranslationRequest = (
   units: readonly InlineSourceUnit[],
   options: { force: boolean },
-) => Promise<InlineTranslationResult>
+) => Promise<InlineTranslationAttemptResult | InlineTranslationResult>
+
+export type PageTranslationRepair = (
+  request: InlineTranslationRepairRequest,
+) => Promise<InlineTranslationRepairResult>
 
 const EMPTY_UNITS: readonly InlineSourceUnit[] = []
 
@@ -88,6 +99,8 @@ export class PageTranslationSession {
   private runner: Promise<void> | undefined
   private runnerRunId: number | undefined
   private request: PageTranslationRequest | undefined
+  private repair: PageTranslationRepair | undefined
+  private repairing = false
   private readonly listeners = new Set<() => void>()
   private snapshot: PageTranslationSnapshot
   private revision = 0
@@ -111,8 +124,9 @@ export class PageTranslationSession {
   }
 
   /** The closure may change after a component remount; in-flight work keeps its captured one. */
-  configure(request: PageTranslationRequest): void {
+  configure(request: PageTranslationRequest, repair?: PageTranslationRepair): void {
     this.request = request
+    this.repair = repair
   }
 
   /**
@@ -171,6 +185,7 @@ export class PageTranslationSession {
     this.refreshError = undefined
     this.runningIds = []
     this.running = 0
+    this.repairing = false
     this.emit()
     this.pump()
   }
@@ -182,6 +197,7 @@ export class PageTranslationSession {
     this.halted = false
     this.cancelled = false
     this.error = undefined
+    this.repairing = false
     if (this.refreshError !== undefined) {
       this.refreshError = undefined
       this.refreshing = true
@@ -201,6 +217,7 @@ export class PageTranslationSession {
     this.cancelled = true
     this.runningIds = []
     this.running = 0
+    this.repairing = false
     this.refreshing = false
     this.emit()
   }
@@ -222,6 +239,7 @@ export class PageTranslationSession {
     this.cancelled = true
     this.runningIds = []
     this.running = 0
+    this.repairing = false
     this.disposed = true
   }
 
@@ -245,8 +263,9 @@ export class PageTranslationSession {
     }
     const runId = this.runSequence
     const request = this.request
+    const repair = this.repair
     this.runnerRunId = runId
-    const runner = this.runLoop(runId, request).finally(() => {
+    const runner = this.runLoop(runId, request, repair).finally(() => {
       if (this.runner === runner) {
         this.runner = undefined
         this.runnerRunId = undefined
@@ -258,7 +277,11 @@ export class PageTranslationSession {
     this.runner = runner
   }
 
-  private async runLoop(runId: number, request: PageTranslationRequest): Promise<void> {
+  private async runLoop(
+    runId: number,
+    request: PageTranslationRequest,
+    repair: PageTranslationRepair | undefined,
+  ): Promise<void> {
     const attempted = new Set<string>()
     while (
       !this.disposed &&
@@ -296,17 +319,62 @@ export class PageTranslationSession {
       if (runId !== this.runSequence || this.disposed) return
       const safe = mergeAcceptedResponse(this.currentState(), batch, result)
       this.ingestState(safe)
-      const missing = batch.filter((unit) => (safe.zh[unit.id] ?? '').trim().length === 0)
+      let missing = batch.filter((unit) => (safe.zh[unit.id] ?? '').trim().length === 0)
+      // Publish passing blocks before the Host spends another model call on
+      // the rejected subset. A cancelled/timed-out repair keeps this snapshot.
+      this.emit()
+      let repairError: string | undefined
+      const attemptResult = result as Partial<InlineTranslationAttemptResult>
+      const repairToken =
+        typeof attemptResult.repairToken === 'string' ? attemptResult.repairToken : undefined
+      if (missing.length > 0 && repairToken !== undefined && repair !== undefined) {
+        this.repairing = true
+        this.emit()
+        try {
+          const repaired = await repair({
+            repairToken,
+            id: this.paperId,
+            page: this.page,
+          })
+          if (runId !== this.runSequence || this.disposed) return
+          const repairedState = mergeAcceptedResponse(this.currentState(), missing, repaired)
+          this.ingestState(repairedState)
+          missing = missing.filter((unit) => (repairedState.zh[unit.id] ?? '').trim().length === 0)
+          if (missing.length > 0) {
+            const rejection = repaired.rejected.find((item) =>
+              missing.some((unit) => unit.id === item.id),
+            )
+            repairError =
+              repaired.error?.message ?? rejection?.issues[0]?.message ?? '模型没有返回全部译文'
+          }
+        } catch (error) {
+          if (runId !== this.runSequence || this.disposed) return
+          repairError = errorMessageOf(error)
+        }
+        this.repairing = false
+      } else if (missing.length > 0) {
+        const rejection =
+          'rejected' in result && Array.isArray(result.rejected)
+            ? (result.rejected as InlineTranslationAttemptResult['rejected'])
+            : undefined
+        repairError = rejection?.[0]?.issues[0]?.message ?? '模型没有返回全部译文'
+      }
+      this.running = 0
+      this.runningIds = []
       if (missing.length > 0) {
-        this.error = '模型没有返回全部译文'
+        const failedState = applyTranslationFailure(
+          this.currentState(),
+          missing.map((unit) => unit.id),
+          repairError ?? '模型没有返回全部译文',
+        )
+        this.ingestState(failedState)
+        this.error = repairError ?? '模型没有返回全部译文'
         if (this.refreshing) {
           this.refreshError = this.error
           this.refreshing = false
         }
         this.halted = true
       }
-      this.running = 0
-      this.runningIds = []
       this.emit()
       if (missing.length > 0) return
     }
@@ -322,6 +390,7 @@ export class PageTranslationSession {
     if (runId === this.runSequence && this.running > 0) {
       this.running = 0
       this.runningIds = []
+      this.repairing = false
       this.emit()
     }
   }
@@ -409,7 +478,7 @@ export class PageTranslationSession {
     let phase: PageTranslationPhase = 'idle'
     if (this.units.length === 0) phase = 'empty'
     else if (this.cancelled) phase = 'cancelled'
-    else if (this.running > 0) phase = 'translating'
+    else if (this.running > 0) phase = this.repairing ? 'repairing' : 'translating'
     else if (pending === 0 && failedCount === 0) phase = 'complete'
     else if (this.halted || failedCount > 0 || this.error !== undefined) phase = 'waitingRetry'
     else if (this.active) phase = 'queued'

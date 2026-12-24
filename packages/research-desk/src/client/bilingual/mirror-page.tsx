@@ -1,5 +1,10 @@
 import * as React from 'react'
-import type { InlineTranslationRequest, InlineTranslationResult } from '../../shared/translate.js'
+import type {
+  InlineTranslationAttemptResult,
+  InlineTranslationRepairRequest,
+  InlineTranslationRepairResult,
+  InlineTranslationRequest,
+} from '../../shared/translate.js'
 import type { HighlightEntry } from '../../shared/vault.js'
 import {
   attachMedia,
@@ -357,24 +362,34 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       session.setActive(false)
       return
     }
-    session.configure(async (batch, options) => {
-      const context = translationContextForBatch(unitsRef.current, batch)
-      const payload: InlineTranslationRequest = {
-        id: paperId,
-        page,
-        extractionVersion: BILINGUAL_MODEL_VERSION,
-        includeReferences,
-        force: options.force,
-        ...(context === undefined ? {} : { context }),
-        units: [...batch],
-      }
-      const result = await rpc<InlineTranslationResult>(
-        'translate.inline',
-        payload as unknown as Record<string, unknown>,
-      )
-      if (result === undefined) throw new Error('翻译服务没有返回结果')
-      return result
-    })
+    session.configure(
+      async (batch, options) => {
+        const context = translationContextForBatch(unitsRef.current, batch)
+        const payload: InlineTranslationRequest = {
+          id: paperId,
+          page,
+          extractionVersion: BILINGUAL_MODEL_VERSION,
+          includeReferences,
+          force: options.force,
+          ...(context === undefined ? {} : { context }),
+          units: [...batch],
+        }
+        const result = await rpc<InlineTranslationAttemptResult>(
+          'translate.attempt',
+          payload as unknown as Record<string, unknown>,
+        )
+        if (result === undefined) throw new Error('翻译服务没有返回结果')
+        return result
+      },
+      async (request: InlineTranslationRepairRequest) => {
+        const result = await rpc<InlineTranslationRepairResult>(
+          'translate.repair',
+          request as unknown as Record<string, unknown>,
+        )
+        if (result === undefined) throw new Error('返修服务没有返回结果')
+        return result
+      },
+    )
     session.setUnits(units)
     session.setActive(active)
   }, [active, graphics, includeReferences, model, paperId, page, rpc, session, sourceCanvas, units])

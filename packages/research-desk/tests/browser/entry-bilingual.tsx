@@ -105,17 +105,20 @@ const rpc = async <T,>(
   payload: Record<string, unknown> = {},
 ): Promise<T | undefined> => {
   const seq = ++state.rpcSeq
+  // Keep the existing delay/failure fixture vocabulary while the product
+  // moves from the legacy single-call endpoint to staged translation.
+  const logicalEndpoint = endpoint === 'translate.attempt' ? 'translate.inline' : endpoint
   const log: RpcLogEntry = {
     seq,
-    endpoint,
+    endpoint: logicalEndpoint,
     payload,
     startedAt: performance.now(),
   }
   state.rpcLogs.push(log)
   try {
-    const delay = delays[endpoint] ?? 0
+    const delay = delays[logicalEndpoint] ?? 0
     if (delay > 0) await sleep(delay)
-    if (endpoint !== 'translate.inline') {
+    if (logicalEndpoint !== 'translate.inline') {
       log.finishedAt = performance.now()
       log.durationMs = log.finishedAt - log.startedAt
       log.ok = true

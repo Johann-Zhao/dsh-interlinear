@@ -3,7 +3,11 @@ import {
   mergeAcceptedResponse,
   PageTranslationSession,
 } from '../../src/client/bilingual/page-session'
-import type { InlineSourceUnit, InlineTranslationResult } from '../../src/shared/translate'
+import type {
+  InlineSourceUnit,
+  InlineTranslationRepairResult,
+  InlineTranslationResult,
+} from '../../src/shared/translate'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -190,5 +194,75 @@ describe('PageTranslationSession', () => {
     expect(state.zh).toEqual({ requested: '译文 requested' })
     expect(state.zh.foreign).toBeUndefined()
     expect(state.failed).toEqual({})
+  })
+
+  it('publishes accepted blocks before a delayed repair and then merges repaired blocks', async () => {
+    const session = new PageTranslationSession('paper', 4, { maxUnits: 6 })
+    const repairGate = deferred<InlineTranslationRepairResult>()
+    const repairRequests: Array<Record<string, unknown>> = []
+    session.configure(
+      async () => ({
+        page: 4,
+        units: [{ ...unit('a'), zh: '译文 a' }],
+        missingIds: ['b'],
+        rejected: [{ id: 'b', issues: [{ code: 'missing', message: '数字缺失' }] }],
+        repairToken: 'repair-1',
+        cached: false,
+      }),
+      async (request) => {
+        repairRequests.push({ ...request })
+        return repairGate.promise
+      },
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await turn()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'repairing',
+      translated: 1,
+      zh: { a: '译文 a' },
+      inFlight: 1,
+    })
+    expect(repairRequests).toEqual([{ repairToken: 'repair-1', id: 'paper', page: 4 }])
+    repairGate.resolve({
+      page: 4,
+      units: [{ ...unit('b'), zh: '返修 b' }],
+      missingIds: [],
+      rejected: [],
+      cached: false,
+    })
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      zh: { a: '译文 a', b: '返修 b' },
+    })
+  })
+
+  it('keeps first-pass accepted blocks when repair fails', async () => {
+    const session = new PageTranslationSession('paper', 4)
+    session.configure(
+      async () => ({
+        page: 4,
+        units: [{ ...unit('a'), zh: '译文 a' }],
+        missingIds: ['b'],
+        rejected: [{ id: 'b', issues: [] }],
+        repairToken: 'repair-1',
+        cached: false,
+      }),
+      async () => {
+        throw new Error('返修超时')
+      },
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      failedCount: 1,
+      zh: { a: '译文 a' },
+      error: '返修超时',
+    })
   })
 })
