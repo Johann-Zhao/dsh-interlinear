@@ -1,11 +1,11 @@
 /**
- * Host side of block translation for the bilingual mirror: plain text in,
- * plain text out. Geometry, fonts, boxes and layout never enter this module.
+ * Host side of quality-gated block translation for the bilingual mirror:
+ * plain text in, plain text out. Geometry, fonts, boxes and layout never enter
+ * this module.
  *
- * Each paper page owns one small cache file. Independent pages therefore
- * translate concurrently, while requests touching the same page serialize and
- * merge their successful blocks without overwriting each other. A request's
- * `force` flag is an operation option only; the Host stores no sticky token.
+ * Each page owns one versioned cache file. Independent pages may run at once;
+ * requests touching the same page serialize and merge successful blocks.
+ * Only blocks that pass deterministic checks are written as accepted output.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -14,18 +14,34 @@ import { appError } from '../../shared/errors.js'
 import type {
   InlineSourceUnit,
   InlineTranslatedUnit,
+  InlineTranslationContext,
   InlineTranslationResult,
+  TranslationBrief,
 } from '../../shared/translate.js'
 import { completeJson, type LlmTextPort } from '../llm/port.js'
-import { PAPER_INLINE_PROMPT_VERSION, PAPER_INLINE_SYSTEM } from '../llm/prompts.js'
+import {
+  buildInlineUserPrompt,
+  PAPER_INLINE_PROMPT_VERSION,
+  PAPER_INLINE_SYSTEM,
+} from '../llm/prompts.js'
+import {
+  type BlockQualityReport,
+  inspectTranslation,
+  type RepairTarget,
+  relevantTerms,
+  repairInstructions,
+  termDependency,
+} from './checks.js'
 
 const MAX_BATCH_CHARS = 3200
 const MAX_BATCH_UNITS = 28
 const CALL_TIMEOUT_MS = 60_000
-const CACHE_VERSION = 2
+const CACHE_VERSION = 3
 
 interface CacheEntry {
   sourceHash: string
+  /** Prompt + model + brief + only the terms relevant to this source block. */
+  qualityKey: string
   zh: string
 }
 
@@ -40,6 +56,8 @@ interface InlineCacheFile {
 export interface InlineTranslateDeps {
   llm?: LlmTextPort
   model?: string
+  brief?: TranslationBrief
+  context?: InlineTranslationContext
   timeoutMs?: number
   maxBatchChars?: number
   maxBatchUnits?: number
@@ -50,6 +68,24 @@ const running = new Map<string, Promise<unknown>>()
 
 function sourceHash(text: string): string {
   return createHash('sha256').update(text.normalize('NFKC')).digest('hex')
+}
+
+function qualityKey(
+  text: string,
+  model: string | undefined,
+  brief: TranslationBrief | undefined,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        PAPER_INLINE_PROMPT_VERSION,
+        model ?? '',
+        brief?.domain ?? '',
+        brief?.focus ?? '',
+        termDependency(text, brief?.terms),
+      ]),
+    )
+    .digest('hex')
 }
 
 function cachePath(vaultRoot: string, id: string, page: number): string {
@@ -91,11 +127,13 @@ function readCache(file: string, id: string, page: number): InlineCacheFile {
         typeof entry === 'object' &&
         entry !== null &&
         typeof (entry as CacheEntry).sourceHash === 'string' &&
+        typeof (entry as CacheEntry).qualityKey === 'string' &&
         typeof (entry as CacheEntry).zh === 'string' &&
         (entry as CacheEntry).zh.trim().length > 0
       ) {
         entries[unitId] = {
           sourceHash: (entry as CacheEntry).sourceHash,
+          qualityKey: (entry as CacheEntry).qualityKey,
           zh: (entry as CacheEntry).zh,
         }
       }
@@ -122,14 +160,29 @@ function writeCache(file: string, value: InlineCacheFile): void {
   }
 }
 
-function promptBatch(input: { title: string; page: number; units: readonly InlineSourceUnit[] }): {
-  system: string
-  user: string
-} {
-  const body = input.units.map((unit, index) => `[[b${index + 1}]] ${unit.text}`).join('\n\n')
+function promptBatch(
+  input: {
+    title: string
+    page: number
+    units: readonly InlineSourceUnit[]
+    brief?: TranslationBrief
+    context?: InlineTranslationContext
+  },
+  repair?: string,
+): { system: string; user: string } {
   return {
     system: PAPER_INLINE_SYSTEM,
-    user: `论文标题：${input.title}\n页码：${input.page}\n\n${body}\n\n只输出 JSON 对象。`,
+    user: buildInlineUserPrompt({
+      title: input.title,
+      page: input.page,
+      units: input.units,
+      ...(input.brief === undefined ? {} : { brief: input.brief }),
+      ...(input.brief === undefined
+        ? {}
+        : { terms: relevantTerms(input.units.map((u) => u.text).join('\n'), input.brief.terms) }),
+      ...(input.context === undefined ? {} : { context: input.context }),
+      ...(repair === undefined ? {} : { repair }),
+    }),
   }
 }
 
@@ -154,10 +207,16 @@ function timeoutError(timeoutMs: number) {
   )
 }
 
+function reportError(targets: readonly RepairTarget[]) {
+  const first = targets[0]
+  const message = first?.report.issues[0]?.message ?? '译文没有通过质量检查'
+  return appError('ERR_MODEL_RESPONSE_INVALID', `译文未通过质量检查：${message}`)
+}
+
 /**
- * Translate requested units, reusing only entries whose complete source text
- * still hashes to the same value. Successful blocks from a partial/failed call
- * are written before returning; the caller can retry only missing ids.
+ * Translate requested units, reusing accepted entries whose source and quality
+ * dependency still match. Successful blocks from a partial/failed call are
+ * persisted before returning; callers can retry only missing ids.
  */
 export async function translateInlineUnits(
   vaultRoot: string,
@@ -188,14 +247,20 @@ export async function translateInlineUnits(
       const missing: InlineSourceUnit[] = []
       for (const unit of units) {
         const entry = pageEntries[unit.id]
-        if (!options.force && entry !== undefined && entry.sourceHash === sourceHash(unit.text)) {
+        const dependency = qualityKey(unit.text, options.model, options.brief)
+        if (
+          !options.force &&
+          entry !== undefined &&
+          entry.sourceHash === sourceHash(unit.text) &&
+          entry.qualityKey === dependency
+        ) {
           result.set(unit.id, { ...unit, zh: entry.zh })
         } else {
           missing.push(unit)
         }
       }
       const cached = result.size > 0
-      const translatedNow = new Map<string, string>()
+      const translatedNow = new Map<string, { zh: string; qualityKey: string }>()
       let lastError: unknown
       if (missing.length > 0) {
         if (options.llm === undefined) {
@@ -225,8 +290,20 @@ export async function translateInlineUnits(
           let stop = false
           for (const group of batches) {
             let pending = group
+            let failedReports: RepairTarget[] = []
             for (let attempt = 0; attempt < 2 && pending.length > 0 && !stop; attempt += 1) {
-              const proposal = promptBatch({ title: context.title, page, units: pending })
+              const repair =
+                failedReports.length === 0 ? undefined : repairInstructions(failedReports)
+              const proposal = promptBatch(
+                {
+                  title: context.title,
+                  page,
+                  units: pending,
+                  ...(options.brief === undefined ? {} : { brief: options.brief }),
+                  ...(options.context === undefined ? {} : { context: options.context }),
+                },
+                repair,
+              )
               const signal = AbortSignal.timeout(timeoutMs)
               try {
                 const parsed = parseResponse(
@@ -235,17 +312,34 @@ export async function translateInlineUnits(
                     {
                       system: proposal.system,
                       user: proposal.user,
-                      temperature: 0.2,
+                      temperature: 0.1,
                       ...(options.model === undefined ? {} : { model: options.model }),
                     },
                     { signal, retries: 0 },
                   ),
                   pending.length,
                 )
+                const nextReports: RepairTarget[] = []
                 for (const [index, zh] of parsed) {
                   const unit = pending[index - 1]
-                  if (unit !== undefined) translatedNow.set(unit.id, zh)
+                  if (unit === undefined) continue
+                  const report: BlockQualityReport = inspectTranslation(
+                    unit.text,
+                    zh,
+                    options.brief?.terms ?? [],
+                    unit.kind,
+                  )
+                  if (report.ok) {
+                    translatedNow.set(unit.id, {
+                      zh,
+                      qualityKey: qualityKey(unit.text, options.model, options.brief),
+                    })
+                  } else {
+                    nextReports.push({ id: unit.id, source: unit.text, translation: zh, report })
+                  }
                 }
+                failedReports = nextReports
+                lastError = nextReports.length > 0 ? reportError(nextReports) : undefined
               } catch (error) {
                 lastError = error
                 if (signal.aborted) {
@@ -263,14 +357,22 @@ export async function translateInlineUnits(
       if (translatedNow.size > 0) {
         const nextEntries = { ...pageEntries }
         for (const unit of units) {
-          const zh = translatedNow.get(unit.id)
-          if (zh !== undefined) nextEntries[unit.id] = { sourceHash: sourceHash(unit.text), zh }
+          const accepted = translatedNow.get(unit.id)
+          if (accepted !== undefined) {
+            nextEntries[unit.id] = {
+              sourceHash: sourceHash(unit.text),
+              qualityKey: accepted.qualityKey,
+              zh: accepted.zh,
+            }
+          }
         }
         writeCache(file, { ...cache, entries: nextEntries })
       }
       for (const unit of units) {
-        const zh = translatedNow.get(unit.id)
-        if (zh !== undefined && !result.has(unit.id)) result.set(unit.id, { ...unit, zh })
+        const accepted = translatedNow.get(unit.id)
+        if (accepted !== undefined && !result.has(unit.id)) {
+          result.set(unit.id, { ...unit, zh: accepted.zh })
+        }
       }
       const missingIds = units.filter((unit) => !result.has(unit.id)).map((unit) => unit.id)
       if (result.size === 0 && lastError !== undefined) throw lastError

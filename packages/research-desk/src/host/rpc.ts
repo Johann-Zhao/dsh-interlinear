@@ -56,7 +56,7 @@ export interface LibraryGateway {
   open(id: string): Promise<unknown>
   openPage(id: string, page: number): Promise<unknown>
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
-  translate(input: { text: string; context?: string }): Promise<unknown>
+  translate(input: { text: string; context?: string; paperId?: string }): Promise<unknown>
   translateInline(id: string, request: InlineTranslationRequest): Promise<InlineTranslationResult>
   lookup(input: { term: string; context?: string }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
@@ -481,11 +481,20 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         case 'translate.selection': {
           const text = requireString(params, 'text')
           const context = typeof params.context === 'string' ? params.context : undefined
+          let paperId: string | undefined
+          if (params.paperId !== undefined) {
+            if (typeof params.paperId !== 'string' || !SAFE_PAPER_ID.test(params.paperId)) {
+              throw appError('ERR_VALIDATION', 'paperId 参数不合法')
+            }
+            paperId = params.paperId
+          }
           return {
             ok: true,
-            value: await requireLibrary(deps).translate(
-              context === undefined ? { text } : { text, context },
-            ),
+            value: await requireLibrary(deps).translate({
+              text,
+              ...(context === undefined ? {} : { context }),
+              ...(paperId === undefined ? {} : { paperId }),
+            }),
           }
         }
         case 'translate.inline': {
@@ -523,6 +532,42 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             }
           })
           if (total > 160_000) throw appError('ERR_VALIDATION', '本页送译文字超过上限')
+          let context: InlineTranslationRequest['context']
+          if (params.context !== undefined) {
+            if (
+              typeof params.context !== 'object' ||
+              params.context === null ||
+              Array.isArray(params.context)
+            ) {
+              throw appError('ERR_VALIDATION', 'context 参数不合法')
+            }
+            const raw = params.context as Record<string, unknown>
+            const readList = (value: unknown): string[] | undefined => {
+              if (value === undefined) return undefined
+              if (
+                !Array.isArray(value) ||
+                value.length > 3 ||
+                value.some((item) => typeof item !== 'string' || item.length > 3_000)
+              ) {
+                throw appError('ERR_VALIDATION', 'context 邻近文字不合法')
+              }
+              return value.map((item) => item.trim()).filter((item) => item.length > 0)
+            }
+            if (
+              raw.section !== undefined &&
+              (typeof raw.section !== 'string' || raw.section.length > 500)
+            ) {
+              throw appError('ERR_VALIDATION', 'context.section 不合法')
+            }
+            const section = typeof raw.section === 'string' ? raw.section.trim() : undefined
+            const before = readList(raw.before)
+            const after = readList(raw.after)
+            context = {
+              ...(section ? { section } : {}),
+              ...(before?.length ? { before } : {}),
+              ...(after?.length ? { after } : {}),
+            }
+          }
           return {
             ok: true,
             value: await requireLibrary(deps).translateInline(id, {
@@ -532,6 +577,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               units,
               ...(params.includeReferences === true ? { includeReferences: true } : {}),
               ...(params.force === true ? { force: true } : {}),
+              ...(context === undefined ? {} : { context }),
             }),
           }
         }

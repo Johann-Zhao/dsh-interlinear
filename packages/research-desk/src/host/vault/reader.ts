@@ -34,6 +34,8 @@ export interface VaultReader {
   info(id: string): VaultPaperInfo | undefined
   open(id: string): Promise<VaultOpenResult>
   page(id: string, pageNumber: number): Promise<{ page: ParsedPage; pageCount: number }>
+  /** Parsed plain text for host-side analysis such as a per-paper translation brief. */
+  fullText?(id: string): Promise<Array<{ page: number; text: string }>>
   pdfChunk(
     id: string,
     offset: number,
@@ -188,6 +190,11 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       const page = parsed.pages.find((candidate) => candidate.page === pageNumber)
       if (page === undefined) throw appError('ERR_NOT_FOUND', `第 ${pageNumber} 页不存在`)
       return { page, pageCount: parsed.pageCount }
+    },
+
+    async fullText(id) {
+      const parsed = await loadParsed(id)
+      return parsed.pages.map((page) => ({ page: page.page, text: page.text }))
     },
 
     async pdfChunk(id, offset, length) {

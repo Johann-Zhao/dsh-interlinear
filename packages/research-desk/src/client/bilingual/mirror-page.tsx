@@ -15,6 +15,7 @@ import {
   errorMessageOf,
   type PageTranslationState,
   translateInBatches,
+  translationContextForBatch,
 } from './translation.js'
 import { paintZhHighlights } from './zh-text.js'
 
@@ -342,12 +343,14 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     void translateInBatches(
       work,
       async (batch) => {
+        const context = translationContextForBatch(units, batch)
         const payload: InlineTranslationRequest = {
           id: paperId,
           page,
           extractionVersion: BILINGUAL_MODEL_VERSION,
           includeReferences,
           force,
+          ...(context === undefined ? {} : { context }),
           units: batch,
         }
         const result = await rpc<InlineTranslationResult>(

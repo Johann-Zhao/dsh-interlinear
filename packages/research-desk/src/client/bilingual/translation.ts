@@ -3,7 +3,11 @@
  * Network IO is injected so ordering, partial responses, failures and retries
  * are testable without a real model.
  */
-import type { InlineSourceUnit, InlineTranslationResult } from '../../shared/translate.js'
+import type {
+  InlineSourceUnit,
+  InlineTranslationContext,
+  InlineTranslationResult,
+} from '../../shared/translate.js'
 
 export interface PageTranslationState {
   /** Successful Chinese by block id. Never cleared by a failed retry. */
@@ -40,6 +44,49 @@ export function translationBatches(
   }
   if (batch.length > 0) result.push(batch)
   return result
+}
+
+/**
+ * Give one bounded batch just enough page order to resolve references:
+ * section heading, two neighbours before and two after. Neighbours are context
+ * only and are never part of the returned translation units.
+ */
+export function translationContextForBatch(
+  allUnits: readonly InlineSourceUnit[],
+  batch: readonly InlineSourceUnit[],
+): InlineTranslationContext | undefined {
+  const firstId = batch[0]?.id
+  const lastId = batch[batch.length - 1]?.id
+  if (firstId === undefined || lastId === undefined) return undefined
+  const start = allUnits.findIndex((unit) => unit.id === firstId)
+  const end = allUnits.findIndex((unit) => unit.id === lastId)
+  if (start < 0 || end < start) return undefined
+  let section: string | undefined
+  for (let index = start; index >= 0; index -= 1) {
+    const unit = allUnits[index]
+    if (unit !== undefined && (unit.kind === 'heading' || unit.kind === 'title')) {
+      const heading = unit.text.trim()
+      // A title on the same first page is page metadata, not a running section.
+      if (unit.kind === 'heading' || start > 0) section = heading.slice(0, 300)
+      break
+    }
+  }
+  const before = allUnits
+    .slice(Math.max(0, start - 2), start)
+    .filter((unit) => unit.kind === 'body' || unit.kind === 'caption')
+    .map((unit) => unit.text.trim().slice(-1_000))
+    .filter((text) => text.length > 0)
+  const after = allUnits
+    .slice(end + 1, end + 3)
+    .filter((unit) => unit.kind === 'body' || unit.kind === 'caption')
+    .map((unit) => unit.text.trim().slice(0, 1_000))
+    .filter((text) => text.length > 0)
+  if (section === undefined && before.length === 0 && after.length === 0) return undefined
+  return {
+    ...(section === undefined ? {} : { section }),
+    ...(before.length === 0 ? {} : { before }),
+    ...(after.length === 0 ? {} : { after }),
+  }
 }
 
 export function errorMessageOf(error: unknown): string {

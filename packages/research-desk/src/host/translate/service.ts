@@ -1,18 +1,26 @@
-/** Selection translation with glossary consistency, chunking and cache (FR-TRANS-02/03/04). */
+/**
+ * Selection translation with the same professional rules, scoped terms and
+ * deterministic checks as page translation. It keeps the legacy plain-text
+ * return shape because the selection popover renders plain Chinese.
+ */
 import { createHash } from 'node:crypto'
 import { appError } from '../../shared/errors.js'
 import type { LexiconEntry } from '../../shared/lexicon.js'
-import {
-  DEFAULT_PHM_GLOSSARY,
-  glossaryEntriesFor,
-  glossaryVersion,
-} from '../content/phm-glossary.js'
+import type { TranslationBrief, TranslationTerm } from '../../shared/translate.js'
+import { glossaryEntriesFor, glossaryVersion } from '../content/phm-glossary.js'
 import type { LlmTextPort } from '../llm/port.js'
 import {
   buildTranslateUserPrompt,
   TRANSLATE_PROMPT_VERSION,
   TRANSLATE_SYSTEM,
 } from '../llm/prompts.js'
+import {
+  type BlockQualityReport,
+  inspectTranslation,
+  type QualityIssue,
+  relevantTerms,
+  repairInstructions,
+} from './checks.js'
 
 export interface TranslationCache {
   get(key: string): string | undefined
@@ -22,7 +30,10 @@ export interface TranslationCache {
 export interface TranslateDeps {
   llm: LlmTextPort
   cache?: TranslationCache
+  /** Optional explicit glossary; only entries matching the text are applied. */
   glossary?: readonly LexiconEntry[]
+  /** Source-grounded per-paper brief/ledger. */
+  brief?: TranslationBrief
   model?: string
   /** Max characters per model call (default 1200). */
   chunkChars?: number
@@ -30,6 +41,7 @@ export interface TranslateDeps {
 
 export interface TranslateInput {
   text: string
+  /** Already-local source context; never translated as part of this selection. */
   context?: string
 }
 
@@ -38,18 +50,40 @@ export interface TranslateResult {
   cached: boolean
   termsUsed: string[]
   glossaryViolations: string[]
+  warnings?: string[]
+  qualityIssues?: QualityIssue[]
   chunks: number
   promptVersion: string
+}
+
+function legacyTerms(
+  text: string,
+  glossary: readonly LexiconEntry[] | undefined,
+): TranslationTerm[] {
+  if (glossary === undefined || glossary.length === 0) return []
+  return glossaryEntriesFor(text, glossary).map((entry) => ({
+    source: entry.term,
+    target: entry.zh,
+    policy: 'strict' as const,
+  }))
 }
 
 export function translationCacheKey(
   text: string,
   context: string | undefined,
   glossary: readonly LexiconEntry[],
+  options: { model?: string; brief?: TranslationBrief } = {},
 ): string {
   const digest = createHash('sha1')
     .update(
-      [TRANSLATE_PROMPT_VERSION, glossaryVersion(glossary), context ?? '', text]
+      [
+        TRANSLATE_PROMPT_VERSION,
+        glossaryVersion(glossary),
+        options.model ?? '',
+        options.brief === undefined ? '' : JSON.stringify(options.brief),
+        context ?? '',
+        text,
+      ]
         .map((part) => part.replace(/\r\n/g, '\n').trim())
         .join('\u0000'),
     )
@@ -88,73 +122,90 @@ export function splitSentences(text: string, maxChars: number): string[] {
   return chunks
 }
 
-function glossaryViolationsFor(
-  source: string,
-  translation: string,
-  glossary: readonly LexiconEntry[],
-): string[] {
-  const lowerSource = source.toLowerCase()
-  return glossary
-    .filter((entry) => lowerSource.includes(entry.term.toLowerCase()))
-    .filter((entry) => !translation.includes(entry.zh))
-    .map((entry) => entry.term)
-}
-
 async function translateChunk(
   deps: TranslateDeps,
   chunk: string,
-  glossary: readonly LexiconEntry[],
+  terms: readonly TranslationTerm[],
   context: string | undefined,
-): Promise<string> {
+): Promise<{ zh: string; report: BlockQualityReport; attempts: number }> {
+  const legacy = (terms ?? [])
+    .filter((term) => term.policy === 'strict')
+    .map((term) => ({ term: term.source, zh: term.target ?? '' }))
   const request = {
     system: TRANSLATE_SYSTEM,
     user: buildTranslateUserPrompt({
       text: chunk,
-      glossary: glossary.map((entry) => ({ term: entry.term, zh: entry.zh })),
+      glossary: legacy,
+      terms,
+      ...(deps.brief === undefined ? {} : { brief: deps.brief }),
       ...(context === undefined ? {} : { context }),
     }),
     ...(deps.model === undefined ? {} : { model: deps.model }),
   }
   const first = (await deps.llm.complete(request)).trim()
-  if (glossaryViolationsFor(chunk, first, glossary).length === 0) return first
-
-  // One stricter retry: repeat the required translations verbatim.
-  const required = glossary
-    .filter((entry) => chunk.toLowerCase().includes(entry.term.toLowerCase()))
-    .map((entry) => `${entry.term} => ${entry.zh}`)
-    .join('；')
+  const firstReport = inspectTranslation(chunk, first, terms, 'body')
+  if (firstReport.ok) return { zh: first, report: firstReport, attempts: 1 }
+  // One targeted repair only. No fixed draft→rewrite pipeline and no loop.
+  const repair = repairInstructions([
+    { id: 'selection', source: chunk, translation: first, report: firstReport },
+  ])
   const second = (
     await deps.llm.complete({
       ...request,
-      user: `${required}\n\n${request.user}\n\n注意：必须使用上面给出的术语译法，否则重写。`,
+      user: buildTranslateUserPrompt({
+        text: chunk,
+        glossary: legacy,
+        terms,
+        ...(deps.brief === undefined ? {} : { brief: deps.brief }),
+        ...(context === undefined ? {} : { context }),
+        repair,
+      }),
     })
   ).trim()
-  return second
+  const secondReport = inspectTranslation(chunk, second, terms, 'body')
+  return secondReport.issues.length <= firstReport.issues.length
+    ? { zh: second, report: secondReport, attempts: 2 }
+    : { zh: first, report: firstReport, attempts: 2 }
 }
 
 /**
- * Translate a selection to Chinese, enforcing the glossary and caching by
- * (text, context, glossary version, prompt version).
+ * Translate one selection. Cached entries contain only accepted translations;
+ * a block still violating a hard check after its one repair is returned with
+ * explicit issues for the popover but is never cached as accepted.
  */
 export async function translateSelection(
   deps: TranslateDeps,
   input: TranslateInput,
 ): Promise<TranslateResult> {
   const text = input.text.replace(/\r\n/g, '\n').trim()
-  if (text.length === 0) {
-    throw appError('ERR_VALIDATION', '没有选中任何文字')
-  }
-  const glossary = deps.glossary ?? DEFAULT_PHM_GLOSSARY
-  const relevant = glossaryEntriesFor(text, glossary)
-  const key = translationCacheKey(text, input.context, glossary)
+  if (text.length === 0) throw appError('ERR_VALIDATION', '没有选中任何文字')
+  const explicitGlossary = deps.glossary ?? []
+  const combined: TranslationTerm[] = [
+    ...legacyTerms(text, explicitGlossary),
+    ...relevantTerms(text, deps.brief?.terms),
+  ]
+  const seenTerms = new Set<string>()
+  const terms = combined.filter((term) => {
+    const key = `${term.source.toLowerCase()}\u0000${term.policy}\u0000${term.target ?? ''}`
+    if (seenTerms.has(key)) return false
+    seenTerms.add(key)
+    return true
+  })
+  const relevant = relevantTerms(text, terms)
+  const key = translationCacheKey(text, input.context, explicitGlossary, {
+    ...(deps.model === undefined ? {} : { model: deps.model }),
+    ...(deps.brief === undefined ? {} : { brief: deps.brief }),
+  })
 
   const hit = deps.cache?.get(key)
   if (hit !== undefined) {
     return {
       translation: hit,
       cached: true,
-      termsUsed: relevant.map((entry) => entry.term),
+      termsUsed: relevant.map((entry) => entry.source),
       glossaryViolations: [],
+      warnings: [],
+      qualityIssues: [],
       chunks: 0,
       promptVersion: TRANSLATE_PROMPT_VERSION,
     }
@@ -162,20 +213,30 @@ export async function translateSelection(
 
   const chunks = splitSentences(text, deps.chunkChars ?? 1200)
   const translated: string[] = []
-  const violations = new Set<string>()
+  const issues: QualityIssue[] = []
+  const warnings: string[] = []
   for (const chunk of chunks) {
-    const result = await translateChunk(deps, chunk, glossary, input.context)
-    translated.push(result)
-    for (const term of glossaryViolationsFor(chunk, result, glossary)) violations.add(term)
+    const result = await translateChunk(deps, chunk, terms, input.context)
+    translated.push(result.zh)
+    issues.push(...result.report.issues)
+    warnings.push(...result.report.warnings)
   }
+  const accepted = issues.length === 0
   const translation = translated.join('')
-  deps.cache?.set(key, translation)
-
+  if (accepted) deps.cache?.set(key, translation)
   return {
     translation,
     cached: false,
-    termsUsed: relevant.map((entry) => entry.term),
-    glossaryViolations: [...violations],
+    termsUsed: relevant.map((entry) => entry.source),
+    glossaryViolations: [
+      ...new Set(
+        issues
+          .filter((issue) => issue.code === 'missing_strict_term')
+          .flatMap((issue) => (issue.term === undefined ? [] : [issue.term])),
+      ),
+    ],
+    warnings: [...new Set(warnings)],
+    qualityIssues: issues,
     chunks: chunks.length,
     promptVersion: TRANSLATE_PROMPT_VERSION,
   }

@@ -9,6 +9,7 @@ import {
   type PageTranslationState,
   translateInBatches,
   translationBatches,
+  translationContextForBatch,
   unfinishedUnitIds,
 } from '../../src/client/bilingual/translation.js'
 import { translateInlineUnits } from '../../src/host/translate/inline.js'
@@ -103,9 +104,9 @@ describe('page-scoped Host translation', () => {
     expect(first.units.map((item) => item.zh)).toEqual(['译文-b1', '译文-b2'])
     expect(calls).toHaveLength(2)
     const folders = readdirSync(path.join(root, 'Research', '.research-desk', 'translations'))
-    expect(folders).toEqual(['paper-layout-v1'])
+    expect(folders).toEqual(['paper-quality-v1'])
     const files = readdirSync(
-      path.join(root, 'Research', '.research-desk', 'translations', 'paper-layout-v1'),
+      path.join(root, 'Research', '.research-desk', 'translations', 'paper-quality-v1'),
     )
     expect(files).toHaveLength(2)
     expect(files.every((file) => file.endsWith('.json'))).toBe(true)
@@ -210,6 +211,26 @@ describe('page-scoped Host translation', () => {
 const progressOptions = { maxChars: 120, maxUnits: 2 }
 
 describe('client progressive block state', () => {
+  it('supplies bounded neighbouring context without adding output units', () => {
+    const all = [
+      unit('p1-t', 'A Paper Title', 'title'),
+      unit('h1', '1 Introduction', 'heading'),
+      unit('a', 'First paragraph.'),
+      unit('b', 'Second paragraph.'),
+      unit('c', 'Third paragraph.'),
+      unit('h2', '2 Method', 'heading'),
+      unit('d', 'Method paragraph.'),
+    ]
+    const context = translationContextForBatch(all, [all[3]!])
+    expect(context).toEqual({
+      section: '1 Introduction',
+      before: ['First paragraph.'],
+      after: ['Third paragraph.'],
+    })
+    expect(translationContextForBatch([all[0]!], [all[0]!])).toBeUndefined()
+    expect(translationContextForBatch(all, [all[6]!])?.section).toBe('2 Method')
+  })
+
   it('cuts reading-order units into bounded batches without dropping long blocks', () => {
     const units = [
       unit('a', 'x'.repeat(70)),

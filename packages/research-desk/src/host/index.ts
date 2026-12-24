@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError, isAppError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
-import type { InlineTranslationRequest } from '../shared/translate.js'
+import type { InlineTranslationRequest, TranslationBrief } from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJobStatus,
@@ -27,6 +27,7 @@ import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
 import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
 import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
+import { preparePaperBrief } from './translate/brief.js'
 import { translateInlineUnits } from './translate/inline.js'
 import { createMemoryCache, translateSelection } from './translate/service.js'
 import {
@@ -99,6 +100,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   let llmModel = ''
   const provider = 'deepseek-account'
   const model = config.model
+  const translationModel = config.translationModel?.trim() || config.model
 
   /**
    * Resolve the LLM service lazily: Cordis may mount `llm` after this plugin's
@@ -133,12 +135,31 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   // not cover failed with "模型服务不可用".
   const selectionCache = createMemoryCache()
   const translationTools = {
-    translate: async (input: { text: string; context?: string }) => {
+    translate: async (input: { text: string; context?: string; paperId?: string }) => {
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
-      return translateSelection({ llm: activeLlm, cache: selectionCache }, input)
+      let brief: TranslationBrief | undefined
+      if (input.paperId !== undefined) {
+        const info = vaultReader().info(input.paperId)
+        if (info !== undefined) {
+          brief = await preparePaperBrief(
+            vaultState.vaultRoot,
+            { id: info.id, title: info.title },
+            { llm: activeLlm, model: translationModel },
+          )
+        }
+      }
+      return translateSelection(
+        {
+          llm: activeLlm,
+          cache: selectionCache,
+          model: translationModel,
+          ...(brief === undefined ? {} : { brief }),
+        },
+        input,
+      )
     },
     lookup: async (input: { term: string; context?: string }) => {
       const ports: LookupPorts = {
@@ -748,13 +769,22 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       return searchContext(prepared.context, query)
     },
-    translate: (input: { text: string; context?: string }) => translationTools.translate(input),
+    translate: (input: { text: string; context?: string; paperId?: string }) =>
+      translationTools.translate(input),
     translateInline: async (id: string, request: InlineTranslationRequest) => {
       await healVaultPdf(id)
       const reader = vaultReader()
       if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
       const activeLlm = getLlm()
       const info = reader.info(id)
+      const brief =
+        activeLlm === undefined
+          ? undefined
+          : await preparePaperBrief(
+              vaultState.vaultRoot,
+              { id, title: info?.title ?? id },
+              { llm: activeLlm, model: translationModel },
+            )
       return translateInlineUnits(
         vaultState.vaultRoot,
         { id, title: info?.title ?? id },
@@ -762,6 +792,9 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         request.units,
         {
           ...(activeLlm === undefined ? {} : { llm: activeLlm }),
+          ...(brief === undefined ? {} : { brief }),
+          ...(request.context === undefined ? {} : { context: request.context }),
+          model: translationModel,
           ...(request.force === true ? { force: true } : {}),
         },
       )

@@ -213,6 +213,83 @@ describe('host rpc', () => {
   })
 })
 
+describe('translation context RPC contract', () => {
+  it('forwards an optional paperId for scoped selection translation only when valid', async () => {
+    let seen: unknown
+    const scoped = handler({
+      library: {
+        ...gateway,
+        translate: async (input) => {
+          seen = input
+          return {
+            translation: '有上下文的译文',
+            cached: false,
+            termsUsed: [],
+            glossaryViolations: [],
+            chunks: 1,
+          }
+        },
+      },
+    })
+    const result = await scoped(
+      'translate.selection',
+      { text: 'The method works.', paperId: record.id },
+      signal,
+    )
+    expect(result.ok).toBe(true)
+    expect(seen).toEqual({ text: 'The method works.', paperId: record.id })
+    const invalid = await scoped(
+      'translate.selection',
+      { text: 'The method works.', paperId: '../outside' },
+      signal,
+    )
+    expect(invalid.ok).toBe(false)
+    if (!invalid.ok) expect(invalid.error.code).toBe('ERR_VALIDATION')
+  })
+
+  it('validates and forwards bounded page context without forwarding geometry', async () => {
+    let seenContext: unknown
+    const scoped = handler({
+      library: {
+        ...gateway,
+        translateInline: async (_id, request) => {
+          seenContext = request.context
+          return {
+            page: request.page,
+            units: request.units.map((unit) => ({ ...unit, zh: '译文' })),
+            missingIds: [],
+            cached: false,
+          }
+        },
+      },
+    })
+    const base = {
+      id: 'paper-one',
+      page: 2,
+      extractionVersion: 'bilingual-page-v2',
+      units: [{ id: 'p2-a', kind: 'body', text: 'A paragraph.' }],
+    }
+    const good = await scoped(
+      'translate.inline',
+      { ...base, context: { section: 'Methods', before: ['Prior text.'], after: ['Later text.'] } },
+      signal,
+    )
+    expect(good.ok).toBe(true)
+    expect(seenContext).toEqual({
+      section: 'Methods',
+      before: ['Prior text.'],
+      after: ['Later text.'],
+    })
+    const bad = await scoped(
+      'translate.inline',
+      { ...base, context: { before: 'not-a-list' } },
+      signal,
+    )
+    expect(bad.ok).toBe(false)
+    if (!bad.ok) expect(bad.error.code).toBe('ERR_VALIDATION')
+  })
+})
+
 describe('host config', () => {
   it('uses the row config when provided', () => {
     const resolved = resolveHostConfig({ dataRoot: ' D:/papers ', model: 'deepseek-v4-pro' })
@@ -224,6 +301,16 @@ describe('host config', () => {
     const resolved = resolveHostConfig(undefined)
     expect(resolved.dataRoot.endsWith('ResearchDesk')).toBe(true)
     expect(resolved.model).toBe('deepseek-flash')
+    expect(resolved.translationModel).toBe('deepseek-v4-pro')
+  })
+
+  it('keeps translation model independent from the general default', () => {
+    const resolved = resolveHostConfig({
+      model: 'deepseek-flash',
+      translationModel: ' quality-pro ',
+    })
+    expect(resolved.model).toBe('deepseek-flash')
+    expect(resolved.translationModel).toBe('quality-pro')
   })
 })
 

@@ -42,7 +42,7 @@ describe('translateSelection', () => {
   it('returns a compliant translation using the required terms', async () => {
     const llm = fakeLlm(() => '包络谱是分析剩余使用寿命的常用方法。')
     const result = await translateSelection(
-      { llm },
+      { llm, glossary: DEFAULT_PHM_GLOSSARY },
       { text: 'Envelope spectrum is commonly used for remaining useful life analysis.' },
     )
     expect(result.cached).toBe(false)
@@ -64,10 +64,15 @@ describe('translateSelection', () => {
 
   it('retries once when a required term is missing, then reports the violation', async () => {
     const llm = fakeLlm(() => '这是一个分析方法。')
-    const result = await translateSelection({ llm }, { text: 'Envelope spectrum analysis.' })
+    const result = await translateSelection(
+      { llm, glossary: DEFAULT_PHM_GLOSSARY },
+      { text: 'Envelope spectrum analysis.' },
+    )
     expect(result.glossaryViolations).toContain('envelope spectrum')
     expect(llm.calls).toHaveLength(2)
-    expect(llm.calls[1]).toContain('envelope spectrum => 包络谱')
+    expect(llm.calls[1]).toContain('envelope spectrum')
+    expect(llm.calls[1]).toContain('包络谱')
+    expect(result.qualityIssues?.some((issue) => issue.code === 'missing_strict_term')).toBe(true)
   })
 
   it('uses a stricter prompt on the retry', async () => {
@@ -76,7 +81,10 @@ describe('translateSelection', () => {
       attempt += 1
       return attempt === 1 ? '方法很好。' : '包络谱方法很好。'
     })
-    const result = await translateSelection({ llm }, { text: 'Envelope spectrum method is good.' })
+    const result = await translateSelection(
+      { llm, glossary: DEFAULT_PHM_GLOSSARY },
+      { text: 'Envelope spectrum method is good.' },
+    )
     expect(result.glossaryViolations).toEqual([])
     expect(llm.calls).toHaveLength(2)
   })

@@ -2819,8 +2819,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           translation: string
           termsUsed: string[]
           glossaryViolations: string[]
+          qualityIssues?: Array<{ message: string }>
           cached: boolean
-        }>('translate.selection', { text: trimmed })
+        }>('translate.selection', {
+          text: trimmed,
+          ...(activePaperRef.current === undefined ? {} : { paperId: activePaperRef.current }),
+        })
         if (result === undefined) {
           setPopover((current) =>
             current === undefined ? current : { ...current, body: '翻译失败：RPC 无响应' },
@@ -2834,6 +2838,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           `已翻译${result.cached ? '（缓存命中）' : ''} · 术语 ${result.termsUsed.length} 个${
             result.glossaryViolations.length > 0
               ? ` · 未按规定译法：${result.glossaryViolations.join('、')}`
+              : ''
+          }${
+            result.qualityIssues !== undefined && result.qualityIssues.length > 0
+              ? ` · 有 ${result.qualityIssues.length} 项待核对`
               : ''
           }`,
         )
