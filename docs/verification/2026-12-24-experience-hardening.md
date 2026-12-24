@@ -65,3 +65,11 @@
 - 首次干净导出 `npm run check` 失败：Windows `core.autocrlf=true` 使 197 个文本文件带 CRLF，Biome formatter 报 197 error；构建仍通过。仓库原先没有 `.gitattributes`，所以“全新检出可检查”此前并不成立。
 - 修复：新增 `.gitattributes`（`* text=auto eol=lf`，PDF/PNG/JPG/GIF/ICO/WOFF 标 binary），提交 `fe23798`；主干工作区不受影响。
 - 重新导出并复测：`crlf=0`、`npm ci` 0、`npm run check` 0（197 files checked，92 test files passed / 3 skipped，868 tests passed / 10 skipped）、`npm run build` 0（Host 393.9 KB / Client 947.7 KB / PDF chunk 2762.0 KB），与有本地样本环境的主工作区一致。核心测试不依赖本机论文；人工/真实论文测试需显式提供样本，缺失不算通过。
+
+## E01 全链路分段计时（2026-12-24 深夜，`ef3725d`）
+
+- 默认关闭的 Host 诊断升级为跨端阶段计时：页面翻译会话/划词各自生成随机 UUID，Host 记录 request/resolve、brief 状态、cache 命中/部分/未命中/强制、queue、model-start、first-delta、model-complete、check、repair、complete 及状态（成功/部分/失败/取消/超时）；客户端记录 request-start、layout-ready、queue-start、repair-sent、first-paint、page-end，划词记录 click/first-paint/selection-end，离线词典命中也在 lookup-attempt 中区分。
+- 开启状态只在挂载时经 ping 发现；关闭时客户端不增加 RPC、翻译 payload 不带 requestId。启用后客户端经单一 `diagnostics.record` 批量上报，按单请求 24 条/页面加载 300 条限额；Host 单批最多 32 条，每次配置最多 5000 条或约 1 MB，写满丢弃且挂起写入最多 200。
+- 隐私：仅接受白名单字段；requestId 只接受 UUIDv4，stage/status/errorCode 为短枚举样式字符串，标题、论文 ID、路径、选区、提示、回答和错误原文均不入日志。
+- 独立复验 `npm run -w @local/research-desk check` 通过：201 files checked、Biome 0 error，94 测试文件通过 / 3 skipped，885 条通过 / 10 skipped；同提交的 `test:browser` 为 10/10，新增真实 React 镜像页阶段回放（关闭静默 / 开启按同 requestId 关联）。
+- 残余边界：first-paint 是首个非标题译文块提交 DOM 的时间，不是严格视口可见时间；未进入终态就卸载/暂停的页面不补发 page-end；重挂载已完成页面可能没有新的 first-paint；开关运行中切换需重载；没有真实付费模型或桌面延迟基线。
