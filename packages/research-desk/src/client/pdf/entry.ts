@@ -18,7 +18,7 @@ import {
 import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
 import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
-import { canvasRenderRatio } from '../reader-layout.js'
+import { canvasRenderRatio, visualRectToLocal } from '../reader-layout.js'
 import { pacedTextContentStream } from '../text-layer-pacing.js'
 
 let workerUrl: string | undefined
@@ -707,12 +707,7 @@ export function findQuoteRects(container: HTMLElement, quote: string): LocalRect
   const base = container.getBoundingClientRect()
   return Array.from(range.getClientRects())
     .filter((rect) => rect.width > 0.5 && rect.height > 0.5)
-    .map((rect) => ({
-      x: rect.left - base.left,
-      y: rect.top - base.top,
-      width: rect.width,
-      height: rect.height,
-    }))
+    .map((rect) => visualRectToLocal(rect, base, container.offsetWidth, container.offsetHeight))
 }
 
 export interface PageGraphicBox {
@@ -746,12 +741,7 @@ export function rectsForRange(container: HTMLElement, start: number, end: number
   const base = container.getBoundingClientRect()
   return Array.from(range.getClientRects())
     .filter((rect) => rect.width > 0.5 && rect.height > 0.5)
-    .map((rect) => ({
-      x: rect.left - base.left,
-      y: rect.top - base.top,
-      width: rect.width,
-      height: rect.height,
-    }))
+    .map((rect) => visualRectToLocal(rect, base, container.offsetWidth, container.offsetHeight))
 }
 
 /** Global text-layer offsets of the current DOM selection (T4: element endpoints OK). */
@@ -906,13 +896,14 @@ export function paintSearchMatch(container: HTMLElement, quote: string, ordinal:
   let painted = 0
   for (const rect of Array.from(range.getClientRects())) {
     if (rect.width <= 0.5 || rect.height <= 0.5) continue
+    const local = visualRectToLocal(rect, base, container.offsetWidth, container.offsetHeight)
     const div = document.createElement('div')
     div.style.cssText = [
       'position:absolute',
-      `left:${rect.left - base.left}px`,
-      `top:${rect.top - base.top}px`,
-      `width:${rect.width}px`,
-      `height:${rect.height}px`,
+      `left:${local.x}px`,
+      `top:${local.y}px`,
+      `width:${local.width}px`,
+      `height:${local.height}px`,
       'background:rgba(255,140,0,0.50)',
       'border:1px solid rgba(230,110,0,0.9)',
       'border-radius:2px',

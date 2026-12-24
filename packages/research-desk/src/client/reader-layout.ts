@@ -85,3 +85,83 @@ export function canvasRenderRatio(
   const area = Math.max(1, viewportWidth * viewportHeight)
   return Math.max(0.5, Math.min(base, Math.sqrt(Math.max(1, maxPixels) / area)))
 }
+
+export interface PdfFaceLayout {
+  /** Local CSS width of the generated PDF face (canvas + text layer). */
+  width: number
+  /** Local CSS height of the generated PDF face. */
+  height: number
+  /** Transform that places the generated face into the target page slot. */
+  scaleX: number
+  scaleY: number
+  transformed: boolean
+}
+
+/**
+ * The continuous reader lays pages out at the target zoom immediately, while
+ * the raster bitmap and native text layer may still be from an earlier scale
+ * (smooth zoom preview). Keep that whole selectable face in its own materialized
+ * coordinate space and CSS-scale the face as one box into the target slot.
+ */
+export function pdfFaceLayout(input: {
+  pageWidth: number
+  pageHeight: number
+  faceScale: number
+  targetWidth: number
+  targetHeight: number
+}): PdfFaceLayout {
+  const pageWidth = Number.isFinite(input.pageWidth) ? Math.max(1, input.pageWidth) : 600
+  const pageHeight = Number.isFinite(input.pageHeight) ? Math.max(1, input.pageHeight) : 800
+  const faceScale = Number.isFinite(input.faceScale) && input.faceScale > 0 ? input.faceScale : 1
+  const targetWidth =
+    Number.isFinite(input.targetWidth) && input.targetWidth > 0 ? input.targetWidth : 80
+  const targetHeight =
+    Number.isFinite(input.targetHeight) && input.targetHeight > 0 ? input.targetHeight : 100
+  const width = Math.max(80, Math.round(pageWidth * faceScale))
+  const height = Math.max(100, Math.round(pageHeight * faceScale))
+  const scaleX = targetWidth / width
+  const scaleY = targetHeight / height
+  return {
+    width,
+    height,
+    scaleX,
+    scaleY,
+    transformed: Math.abs(scaleX - 1) >= 0.0001 || Math.abs(scaleY - 1) >= 0.0001,
+  }
+}
+
+export interface ClientRectLike {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+export interface LocalRectLike {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/**
+ * Convert a viewport `Range` rectangle into coordinates local to an overlay
+ * that will itself be CSS-scaled with its parent face. Both the range and the
+ * overlay base are expressed in viewport pixels, so their difference contains
+ * the face transform and must be divided out before positioning an inner div.
+ */
+export function visualRectToLocal(
+  rect: ClientRectLike,
+  base: ClientRectLike,
+  localWidth: number,
+  localHeight: number,
+): LocalRectLike {
+  const scaleX = base.width > 0 && localWidth > 0 ? base.width / localWidth : 1
+  const scaleY = base.height > 0 && localHeight > 0 ? base.height / localHeight : 1
+  return {
+    x: (rect.left - base.left) / scaleX,
+    y: (rect.top - base.top) / scaleY,
+    width: rect.width / scaleX,
+    height: rect.height / scaleY,
+  }
+}

@@ -47,7 +47,12 @@ import {
 import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
 import { LibraryWorkspace } from './library-workspace.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
-import { fitPageWidth, pageAtViewportY, visiblePageNumbers } from './reader-layout.js'
+import {
+  fitPageWidth,
+  pageAtViewportY,
+  pdfFaceLayout,
+  visiblePageNumbers,
+} from './reader-layout.js'
 import {
   anchoredScrollPosition,
   clampRenderScale,
@@ -868,8 +873,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const readerScaleRef = React.useRef(1)
   /** Visual layout scale; changes immediately during smooth zoom previews. */
   const displayScaleRef = React.useRef(1)
-  /** Scale at which each page DOM/textLayer was last rasterized (old bitmaps stay sharp-ish while zooming). */
+  /**
+   * Page-local scale of each PDF face (canvas + selectable text layer + links).
+   * During a zoom preview the face keeps this scale and is CSS-transformed as a
+   * whole into the target page slot. A bitmap-only placeholder is promoted to
+   * the target scale before a new text layer is generated.
+   */
   const pageRenderScaleRef = React.useRef(new Map<number, number>())
+  /** Re-render page faces after their committed local scale is promoted. */
+  const [, refreshPageFaces] = React.useReducer((value: number) => value + 1, 0)
   const zoomPreviewRef = React.useRef(false)
   const zoomCommitTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const zoomAnchorRef = React.useRef<ZoomAnchor | undefined>(undefined)
@@ -1709,6 +1721,32 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     })
   }, [])
 
+  /**
+   * Leave only unselectable stretched bitmaps while pages are re-rendered at a
+   * new scale. Text layers, links and scheduled work from the old geometry are
+   * removed before the bitmap placeholder is promoted, so a new-scale text
+   * layer can never appear inside an old-scale transformed face.
+   */
+  const retargetPaintedFaces = React.useCallback(
+    (targetScale: number) => {
+      const pages = new Set<number>([...renderedPagesRef.current, ...pageCanvasRefs.current.keys()])
+      for (const pageNumber of pages) {
+        const canvas = pageCanvasRefs.current.get(pageNumber)
+        if (canvas?.dataset.painted === '1') {
+          clearPageDom(pageNumber, true)
+          canvas.style.width = '100%'
+          canvas.style.height = '100%'
+          pageRenderScaleRef.current.set(pageNumber, targetScale)
+        } else {
+          clearPageDom(pageNumber, false)
+        }
+      }
+      setSelectionMenu(undefined)
+      refreshPageFaces()
+    },
+    [clearPageDom],
+  )
+
   const loadPageData = React.useCallback(
     (paperId: string, pageNumber: number): Promise<ParsedPage | undefined> => {
       const cached = pageDataRefs.current.get(pageNumber)
@@ -1790,7 +1828,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             // while pdf.js paints into a detached canvas.
             staging = canvas.dataset.painted ? document.createElement('canvas') : canvas
             const surface = staging
-            const targetScale = readerScaleRef.current
+            // A face with no live text layer may be generated at the current
+            // target even during a zoom preview. Record that local scale before
+            // layout so canvas, text layer and hit geometry are one box.
+            const targetScale = displayScaleRef.current
+            if (pageRenderScaleRef.current.get(pageNumber) !== targetScale) {
+              pageRenderScaleRef.current.set(pageNumber, targetScale)
+              refreshPageFaces()
+            }
             const rendered = await chunk.renderPage({
               bytes,
               pageNumber,
@@ -1807,18 +1852,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 // canvas is copied below. Text-dependent features still wait
                 // for the full renderPage promise / renderedPagesRef.
                 if (!relevant() || surface !== canvas || canvas.dataset.painted) return
-                if (targetScale !== readerScaleRef.current) return
+                if (targetScale !== pageRenderScaleRef.current.get(pageNumber)) return
                 canvas.style.width = '100%'
-                canvas.style.height = `${Math.max(100, Math.round(page.height * targetScale))}px`
+                canvas.style.height = '100%'
                 canvas.dataset.painted = '1'
-                pageRenderScaleRef.current.set(pageNumber, targetScale)
                 reportPagePaint(pageNumber)
-                const inner = pageInnerRefs.current.get(pageNumber)
-                if (inner !== undefined) {
-                  inner.style.width = `${Math.max(80, Math.round(page.width * targetScale))}px`
-                  inner.style.height = `${Math.max(100, Math.round(page.height * targetScale))}px`
-                  inner.style.transform = 'none'
-                }
               },
               onLinks: (links) => {
                 if (
@@ -1848,18 +1886,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               staging = undefined
             }
             canvas.style.width = '100%'
-            canvas.style.height = `${Math.max(100, Math.round(page.height * targetScale))}px`
+            canvas.style.height = '100%'
             canvas.dataset.painted = '1'
-            // Commit the new DOM geometry before painting highlights/translation
-            // boxes so their client-rect measurements use the new scale even
-            // though React's next commit has not run yet.
+            // The face was promoted to this scale when its old overlay was
+            // removed. React owns its width/height/transform, so a completed
+            // raster only records the scale; it never moves the DOM under a
+            // live selection.
             pageRenderScaleRef.current.set(pageNumber, targetScale)
-            const inner = pageInnerRefs.current.get(pageNumber)
-            if (inner !== undefined) {
-              inner.style.width = `${Math.max(80, Math.round(page.width * targetScale))}px`
-              inner.style.height = `${Math.max(100, Math.round(page.height * targetScale))}px`
-              inner.style.transform = 'none'
-            }
             renderedPagesRef.current.add(pageNumber)
             reportPagePaint(pageNumber)
             setPageLinksByPage((current) => ({ ...current, [pageNumber]: rendered.links ?? [] }))
@@ -2157,9 +2190,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     neededPagesRef.current.clear()
     const generation = ++renderEpochRef.current
     // Keep the old bitmap on screen while the new scale renders: clearing all
-    // canvases here caused a white flash when the AI dock opened/closed.
-    for (const page of [...renderedPagesRef.current]) clearPageDom(page, true)
-    updateReaderScale()
+    // canvases here caused a white flash when the AI dock opened/closed. The
+    // old text layer/links are removed synchronously before the placeholder is
+    // promoted, so selectable geometry and the bitmap never use two scales.
+    const nextScale = updateReaderScale()
+    retargetPaintedFaces(nextScale)
     currentPageRef.current = target
     setCurrentPage(target)
     window.requestAnimationFrame(() => {
@@ -2178,6 +2213,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     opened,
     pageSizes,
     readerPaneWidth,
+    retargetPaintedFaces,
     updateReaderScale,
   ])
 
@@ -2275,12 +2311,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     const generation = ++renderEpochRef.current
     // Keep the stretched bitmap on screen; it is replaced as soon as the
     // higher/lower-resolution canvas is ready (no white flash, no blank page).
-    for (const page of [...renderedPagesRef.current]) clearPageDom(page, true)
+    // Before promoting it, drop all selectable old-geometry DOM.
+    retargetPaintedFaces(target)
     window.requestAnimationFrame(() => {
       if (generation !== renderEpochRef.current) return
       updateVisiblePages()
     })
-  }, [clearPageDom, updateVisiblePages])
+  }, [retargetPaintedFaces, updateVisiblePages])
 
   const applyZoom = React.useCallback(
     (next: number, anchorPoint?: { clientX: number; clientY: number }): void => {
@@ -2894,6 +2931,31 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     },
     [chatOpen],
   )
+
+  // The PDF face is CSS-scaled as a whole during a zoom preview. Native
+  // selection ranges follow that transform automatically, but the toolbar is
+  // position:fixed, so re-anchor it to the live (already transformed) rect.
+  React.useLayoutEffect(() => {
+    if (selectionMenu === undefined || selectionMenu.source !== 'pdf') return
+    const overlay = pageOverlayRefs.current.get(selectionMenu.page)
+    const info = overlay === undefined ? undefined : chunkRef.current?.selectionInfo?.(overlay)
+    if (info === undefined) {
+      setSelectionMenu(undefined)
+      return
+    }
+    const place = selectionMenuPlacement(info.rect)
+    if (
+      Math.abs(selectionMenu.left - place.left) < 0.5 &&
+      Math.abs(selectionMenu.top - place.top) < 0.5
+    ) {
+      return
+    }
+    setSelectionMenu((current) =>
+      current === undefined || current.source !== 'pdf'
+        ? current
+        : { ...current, rect: info.rect, left: place.left, top: place.top },
+    )
+  }, [readerScale, inlineMode, focusReading, selectionMenu])
 
   const openChatPanel = React.useCallback(
     (selection?: SelectionMenuState) => {
@@ -4557,12 +4619,20 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               const size = pageSizeOf(page)
               const width = Math.max(80, Math.round(size.width * readerScale))
               const height = Math.max(100, Math.round(size.height * readerScale))
-              // Layout always follows the TARGET zoom. The old bitmap may still
-              // have the previous resolution during a gesture, but its CSS box
-              // is the target page box; staged repaint replaces only pixels.
-              // This removes the stale-geometry double transform on zoom.
+              // The outer slot always follows the target zoom. The generated
+              // PDF face keeps its own local scale and is transformed as one
+              // box (canvas + native text layer + highlights + links), so a
+              // live browser selection scales together with its glyphs.
               const contentWidth = width
               const contentHeight = height
+              const faceScale = pageRenderScaleRef.current.get(page) ?? readerScale
+              const faceLayout = pdfFaceLayout({
+                pageWidth: size.width,
+                pageHeight: size.height,
+                faceScale,
+                targetWidth: width,
+                targetHeight: height,
+              })
               const rendered =
                 renderedPagesRef.current.has(page) ||
                 Boolean(pageCanvasRefs.current.get(page)?.dataset.painted)
@@ -4641,12 +4711,18 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                     'div',
                     {
                       'data-rd-page-inner': page,
+                      'data-rd-face-scale': faceScale,
+                      'data-rd-face-transformed': faceLayout.transformed ? '1' : '0',
                       style: {
                         position: 'absolute',
                         left: 0,
                         top: 0,
-                        width: contentWidth,
-                        height: contentHeight,
+                        width: faceLayout.width,
+                        height: faceLayout.height,
+                        transform: faceLayout.transformed
+                          ? `scale(${faceLayout.scaleX}, ${faceLayout.scaleY})`
+                          : undefined,
+                        transformOrigin: '0 0',
                         background: '#fff',
                         boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
                       },
