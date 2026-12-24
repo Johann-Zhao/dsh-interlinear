@@ -68,6 +68,7 @@ import {
   zoomFromWheel,
 } from './reader-zoom.js'
 import { RenderScheduler, shouldCancelActiveRender } from './render-scheduler.js'
+import { type SummaryEditDraft, SummaryEditDraftStore } from './summary-edit-draft.js'
 
 const h = React.createElement
 
@@ -791,6 +792,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [summaryEditing, setSummaryEditing] = React.useState(false)
   const [summaryDraft, setSummaryDraft] = React.useState('')
   const [summaryDraftId, setSummaryDraftId] = React.useState<string | undefined>(undefined)
+  const [summaryDraftPaperId, setSummaryDraftPaperId] = React.useState<string | undefined>(
+    undefined,
+  )
+  const summaryDraftsRef = React.useRef(new SummaryEditDraftStore())
+  const summaryEditRef = React.useRef<SummaryEditDraft | undefined>(undefined)
   const [summaryStatus, setSummaryStatus] = React.useState('')
   const [notePreview, setNotePreview] = React.useState<string | undefined>(undefined)
 
@@ -1242,13 +1248,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   /** Load the stored summary (note `## 摘要`) into state. */
   const refreshSummary = React.useCallback(
     async (paperId: string): Promise<void> => {
+      if (activePaperRef.current !== paperId) return
       try {
         const stored = await rpc<StoredSummary>('summary.get', { id: paperId })
-        if (stored !== undefined) {
-          setSummary(stored)
-          setSummaryDraftId(undefined)
-        }
+        if (stored === undefined || activePaperRef.current !== paperId) return
+        setSummary(stored)
       } catch (error) {
+        if (activePaperRef.current !== paperId) return
         setSummaryStatus(`读取摘要失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
@@ -1257,6 +1263,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const generateSummaryForPaper = React.useCallback(async () => {
     if (opened === undefined) return
+    const paperId = opened.record.id
     const highlightHint =
       highlights.length === 0 ? '（未划高亮，基于全文生成；先划几句关键句会更贴合你的关注点）' : ''
     setSummaryPending(true)
@@ -1264,9 +1271,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     try {
       const draft = await rpc<{ draftId: string; markdown: string; notice?: string }>(
         'summary.draft',
-        { id: opened.record.id },
+        { id: paperId },
       )
-      if (draft !== undefined) {
+      if (draft !== undefined && activePaperRef.current === paperId) {
         setSummaryDraftId(draft.draftId)
         setSummary({
           markdown: draft.markdown,
@@ -1279,11 +1286,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         pushDebug('summary.draft ok')
       }
     } catch (error) {
+      if (activePaperRef.current !== paperId) return
       const message = `生成摘要失败：${error instanceof Error ? error.message : String(error)}`
       setSummaryStatus(message)
       pushDebug(message)
     } finally {
-      setSummaryPending(false)
+      if (activePaperRef.current === paperId) setSummaryPending(false)
     }
   }, [highlights.length, opened, pushDebug, rpc])
 
@@ -1373,9 +1381,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [noteMeta, opened, refreshVault, rpc, tagsInput])
 
   const saveSummaryEdit = React.useCallback(async () => {
-    if (opened === undefined) return
+    const edit = summaryEditRef.current
+    if (edit === undefined || activePaperRef.current !== edit.paperId) return
+    const latest = summaryDraftsRef.current.get(edit.paperId) ?? edit
+    const paperId = edit.paperId
+    const baseSignature = edit.baseSignature
+    const markdown = latest.markdown
+    const targetStillActive = (): boolean => activePaperRef.current === paperId
     try {
-      const baseSignature = summary?.signature ?? ''
       const result = await rpc<
         | { status: 'saved'; summary: StoredSummary }
         | {
@@ -1388,45 +1401,53 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             }
           }
       >('summary.saveEdit', {
-        id: opened.record.id,
-        markdown: summaryDraft,
+        id: paperId,
+        markdown,
         baseSignature,
       })
-      if (result === undefined) return
+      if (result === undefined || !targetStillActive()) return
       if (result.status === 'conflict') {
+        summaryDraftsRef.current.save({ paperId, baseSignature, markdown })
         setSummary(result.conflict.current)
         setSummaryStatus('摘要已被外部修改，你的编辑仍保留在输入框中。可比较后明确覆盖。')
         if (
           window.confirm(
-            `摘要已被外部修改，本次没有写入。\n\n当前磁盘摘要：\n${result.conflict.current.markdown || '（空）'}\n\n你的编辑：\n${summaryDraft}\n\n确认覆盖当前摘要吗？`,
+            `摘要已被外部修改，本次没有写入。\n\n当前磁盘摘要：\n${result.conflict.current.markdown || '（空）'}\n\n你的编辑：\n${markdown}\n\n确认覆盖当前摘要吗？`,
           )
         ) {
           const forced = await rpc<{ status: 'saved'; summary: StoredSummary }>(
             'summary.saveEdit',
             {
-              id: opened.record.id,
-              markdown: summaryDraft,
+              id: paperId,
+              markdown,
               baseSignature: result.conflict.current.signature ?? '',
               override: true,
             },
           )
-          if (forced?.status === 'saved') {
+          if (forced?.status === 'saved' && targetStillActive()) {
+            summaryDraftsRef.current.discard(paperId)
+            summaryEditRef.current = undefined
             setSummary(forced.summary)
             setSummaryEditing(false)
+            setSummaryDraftPaperId(undefined)
             setSummaryStatus('已覆盖并保存你的修改')
           }
         }
         return
       }
       if (result.status === 'saved') {
+        summaryDraftsRef.current.discard(paperId)
+        summaryEditRef.current = undefined
         setSummary(result.summary)
         setSummaryEditing(false)
+        setSummaryDraftPaperId(undefined)
         setSummaryStatus('已保存你的修改')
       }
     } catch (error) {
+      if (!targetStillActive()) return
       setSummaryStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [opened, rpc, summary?.signature, summaryDraft])
+  }, [rpc])
 
   /** Preheat the whole-paper context so the first question is instant. */
   const prepareChatContext = React.useCallback(
@@ -1568,6 +1589,18 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         setOpened(result)
         activePaperRef.current = result.record.id
+        setSummary(undefined)
+        setSummaryEditing(false)
+        setSummaryDraft('')
+        setSummaryDraftId(undefined)
+        setSummaryPending(false)
+        setSummaryStatus('')
+        summaryEditRef.current = undefined
+        setSummaryDraftPaperId(
+          summaryDraftsRef.current.get(result.record.id) === undefined
+            ? undefined
+            : result.record.id,
+        )
         renderEpochRef.current += 1
         renderSchedulerRef.current?.cancelAll()
         if (renderIdleTimerRef.current !== undefined) {
@@ -4380,13 +4413,24 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         {
                           type: 'button',
                           onClick: () => {
+                            const paperId = opened?.record.id
+                            if (paperId === undefined || paperId !== activePaperRef.current) return
                             // For an empty summary the note body holds a helper placeholder, not user text.
-                            setSummaryDraft(
+                            const text =
                               summary.hasContent === false ||
-                                (summary.hasContent === undefined && summary.state === 'none')
+                              (summary.hasContent === undefined && summary.state === 'none')
                                 ? ''
-                                : summary.markdown,
-                            )
+                                : summary.markdown
+                            const draft: SummaryEditDraft = {
+                              paperId,
+                              baseSignature: summary.signature ?? '',
+                              markdown: text,
+                            }
+                            summaryEditRef.current = draft
+                            summaryDraftsRef.current.save(draft)
+                            setSummaryDraft(text)
+                            setSummaryDraftPaperId(undefined)
+                            setSummaryDraftId(undefined)
                             setSummaryEditing(true)
                             setSummaryStatus('')
                           },
@@ -4430,14 +4474,91 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                             : '重新生成',
                       ),
                 ),
+                summaryDraftPaperId !== undefined &&
+                  summaryDraftPaperId === opened?.record.id &&
+                  !summaryEditing &&
+                  summaryDraftsRef.current.get(summaryDraftPaperId) !== undefined
+                  ? h(
+                      'div',
+                      {
+                        'data-rd-summary-draft': summaryDraftPaperId,
+                        role: 'status',
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          marginBottom: 6,
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          background: '#fff8dd',
+                          color: '#6b4e00',
+                        },
+                      },
+                      h('span', { style: { flex: 1 } }, '这篇论文有一份未保存的摘要草稿。'),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          onClick: () => {
+                            const paperId = opened?.record.id
+                            if (paperId === undefined || paperId !== activePaperRef.current) return
+                            const draft = summaryDraftsRef.current.get(paperId)
+                            if (draft === undefined) return
+                            summaryEditRef.current = draft
+                            setSummaryDraft(draft.markdown)
+                            setSummaryDraftPaperId(undefined)
+                            setSummaryDraftId(undefined)
+                            setSummaryEditing(true)
+                            setSummaryStatus('已恢复草稿；保存前不会写入笔记。')
+                          },
+                          style: {
+                            padding: '2px 8px',
+                            borderRadius: 6,
+                            border: `1px solid ${colors.border}`,
+                            background: '#fff',
+                            cursor: 'pointer',
+                          },
+                        },
+                        '恢复草稿',
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          onClick: () => {
+                            const paperId = opened?.record.id
+                            if (paperId === undefined || paperId !== activePaperRef.current) return
+                            summaryDraftsRef.current.discard(paperId)
+                            setSummaryDraftPaperId(undefined)
+                            setSummaryDraft('')
+                            setSummaryStatus('已丢弃未保存的摘要草稿，笔记未变化。')
+                          },
+                          style: {
+                            padding: '2px 8px',
+                            borderRadius: 6,
+                            border: `1px solid ${colors.border}`,
+                            background: 'transparent',
+                            cursor: 'pointer',
+                          },
+                        },
+                        '丢弃草稿',
+                      ),
+                    )
+                  : null,
                 summaryEditing
                   ? h(
                       'div',
                       null,
                       h('textarea', {
                         value: summaryDraft,
-                        onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) =>
-                          setSummaryDraft(event.target.value),
+                        onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+                          const text = event.target.value
+                          setSummaryDraft(text)
+                          const edit = summaryEditRef.current
+                          if (edit === undefined) return
+                          summaryDraftsRef.current.update(edit.paperId, text)
+                          setSummaryDraftPaperId(edit.paperId)
+                        },
                         rows: 10,
                         style: {
                           width: '100%',
@@ -4475,7 +4596,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                           'button',
                           {
                             type: 'button',
-                            onClick: () => setSummaryEditing(false),
+                            onClick: () => {
+                              const edit = summaryEditRef.current
+                              if (edit !== undefined) {
+                                summaryDraftsRef.current.update(edit.paperId, summaryDraft)
+                                setSummaryDraftPaperId(edit.paperId)
+                              }
+                              summaryEditRef.current = undefined
+                              setSummaryEditing(false)
+                              setSummaryStatus('草稿已暂存，可稍后恢复或丢弃。')
+                            },
                             style: {
                               padding: '2px 10px',
                               borderRadius: 6,
