@@ -47,6 +47,11 @@ import {
   formatContextSummaryStatus,
   pickCitationMatch,
 } from './chat-evidence.js'
+import {
+  type AssistantMessageStatus,
+  canSaveAssistantMessage,
+  classifyChatPoll,
+} from './chat-session.js'
 import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
 import { shouldSubmitOnEnter } from './ime.js'
 import { LibraryWorkspace } from './library-workspace.js'
@@ -73,6 +78,23 @@ import { RenderScheduler, shouldCancelActiveRender } from './render-scheduler.js
 import { type SummaryEditDraft, SummaryEditDraftStore } from './summary-edit-draft.js'
 
 const h = React.createElement
+
+/** Wait between chat polls, waking promptly when the conversation changes. */
+function waitForChatPoll(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve()
+      return
+    }
+    const finish = (): void => {
+      window.clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = window.setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
 
 /** Display name / panel id; `main.key` must equal `sidebar.panellist.id`. */
 const NS = 'research-desk'
@@ -585,8 +607,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       content: string
       citations?: EvidenceCitation[]
       mode?: ChatMode
+      messageId?: string
+      status?: AssistantMessageStatus
+      error?: string
+      paperId?: string
     }>
   >([])
+  const chatGenerationRef = React.useRef(0)
+  const chatAbortRef = React.useRef<AbortController | undefined>(undefined)
+  const chatMessageSeqRef = React.useRef(0)
+  const chatJobIdRef = React.useRef<string | undefined>(undefined)
   /** Latest citation jump only: an older in-flight jump must not repaint. */
   const citationJumpRef = React.useRef(0)
   const [globalError, setGlobalError] = React.useState('')
@@ -1638,6 +1668,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const openPaper = React.useCallback(
     async (id: string, target?: { page: number; highlightId?: string }) => {
       openTargetRef.current = target
+      // Any answer still arriving belongs to the previous open session. Stop
+      // its polling and detach its UI updates before the first await so a
+      // fast B cannot receive A's streaming text or completion.
+      chatGenerationRef.current += 1
+      chatAbortRef.current?.abort()
+      chatAbortRef.current = undefined
+      chatJobIdRef.current = undefined
+      chatSubmittingRef.current = false
+      setChatPending(false)
       pushDebug(`openPaper(${id}) 开始`)
       setReaderStatus('正在打开 PDF…')
       setLibraryStatus(`正在打开：${id}…`)
@@ -1766,8 +1805,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         setHighlightStatus(saved.length > 0 ? `已恢复 ${saved.length} 条高亮` : '')
         setChatMessages([])
+        setChatInput('')
         setChatMode('explain')
         setQuoteChip(undefined)
+        setChatStatus('')
         setContextSummary(undefined)
         void prepareChatContext(result.record.id)
         void refreshSummary(result.record.id)
@@ -3119,15 +3160,31 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     if (opened === undefined) return
     const question = chatInput.trim()
     if (question.length === 0 || chatPending || chatSubmittingRef.current) return
+    const paperId = opened.record.id
+    if (activePaperRef.current !== paperId) return
     chatSubmittingRef.current = true
+    const generation = chatGenerationRef.current
+    if (chatAbortRef.current === undefined || chatAbortRef.current.signal.aborted) {
+      chatAbortRef.current = new AbortController()
+    }
+    const controller = chatAbortRef.current
+    const isCurrent = (): boolean =>
+      generation === chatGenerationRef.current && activePaperRef.current === paperId
     const quote = quoteChip
     const displayContent =
       quote === undefined ? question : `引用 p.${quote.page}：${quote.text}\n\n${question}`
-    const assistantIndex = chatMessages.length + 1
+    const assistantId = `assistant-${chatGenerationRef.current}-${++chatMessageSeqRef.current}`
+    const userId = `user-${chatGenerationRef.current}-${++chatMessageSeqRef.current}`
     setChatMessages((current) => [
       ...current,
-      { role: 'user', content: displayContent },
-      { role: 'assistant', content: '' },
+      { role: 'user', content: displayContent, messageId: userId, status: 'completed', paperId },
+      {
+        role: 'assistant',
+        content: '',
+        messageId: assistantId,
+        status: 'streaming',
+        paperId,
+      },
     ])
     setChatInput('')
     setQuoteChip(undefined)
@@ -3137,20 +3194,26 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       content: string
       citations?: ChatAnswer['citations']
       mode?: ChatMode
+      status?: AssistantMessageStatus
+      error?: string
     }) => {
+      if (!isCurrent()) return
       setChatMessages((current) =>
         current.map((message, index) =>
-          index === assistantIndex ? { role: 'assistant', ...patch } : message,
+          message.messageId === assistantId ? { ...message, ...patch } : message,
         ),
       )
     }
     try {
-      const history = chatMessages.slice(-6).map((message) => ({
-        role: message.role,
-        content: message.content,
-      }))
+      const history = chatMessages
+        .filter((message) => message.role === 'user' || message.status === 'completed')
+        .slice(-6)
+        .map((message) => ({
+          role: message.role,
+          content: message.content,
+        }))
       const job = await rpc<{ jobId: string }>('chat.start', {
-        id: opened.record.id,
+        id: paperId,
         question,
         mode: chatMode,
         ...(quote === undefined
@@ -3158,47 +3221,100 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           : { quoteText: quote.quoteText ?? quote.text, quotePage: quote.page }),
         ...(history.length === 0 ? {} : { history }),
       })
+      if (!isCurrent()) return
       if (job === undefined) throw new Error('无法创建问答任务')
+      chatJobIdRef.current = job.jobId
       let streamed = ''
+      let terminal = false
       for (let attempt = 0; attempt < 900; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 400))
+        await waitForChatPoll(400, controller.signal)
+        if (!isCurrent() || controller.signal.aborted) return
         const status = await rpc<ChatJobStatus>('chat.poll', { jobId: job.jobId })
-        if (status === undefined) break
+        if (!isCurrent() || controller.signal.aborted) return
+        if (status === undefined) {
+          terminal = true
+          const message = '无法读取问答状态，请稍后重试。'
+          updateAssistant({ content: streamed, status: 'failed', error: message })
+          setChatStatus(message)
+          break
+        }
         if (status.text !== streamed) {
           streamed = status.text
           updateAssistant({
             content: streamed,
+            status: 'streaming',
             ...(status.mode === undefined ? {} : { mode: status.mode }),
           })
           setChatStatus(
             `${status.mode === 'explain' ? '正在讲解' : '正在生成'}…（${streamed.length} 字符）`,
           )
         }
-        if (!status.done) continue
-        if (status.error !== undefined) {
-          updateAssistant({ content: `出错了：${status.error}` })
-          setChatStatus(status.error)
-        } else if (status.answer !== undefined) {
+        const outcome = classifyChatPoll(status)
+        if (outcome.kind === 'stream') continue
+        terminal = true
+        if (outcome.kind === 'failed') {
+          updateAssistant({ content: streamed, status: 'failed', error: outcome.message })
+          setChatStatus(outcome.message)
+          pushDebug(outcome.message)
+        } else {
+          const answer = outcome.answer
           updateAssistant({
-            content: status.answer.answer,
-            citations: status.answer.citations,
-            ...(status.answer.mode === undefined ? {} : { mode: status.answer.mode }),
+            content: answer.answer,
+            citations: answer.citations,
+            status: 'completed',
+            ...(answer.mode === undefined ? {} : { mode: answer.mode }),
           })
-          setChatStatus(formatAnswerStatus(status.answer))
-          pushDebug(`chat.stream ok：${status.answer.citations.length} cites`)
+          setChatStatus(formatAnswerStatus(answer))
+          pushDebug(`chat.stream ok：${answer.citations.length} cites`)
         }
         break
       }
+      if (!terminal && isCurrent()) {
+        const message = '等待回答超时，未完成的回答不能保存为 AI 摘录；可以重试。'
+        updateAssistant({ content: streamed, status: 'failed', error: message })
+        setChatStatus(message)
+      }
     } catch (error) {
+      if (!isCurrent()) return
       const message = `提问失败：${error instanceof Error ? error.message : String(error)}`
-      updateAssistant({ content: message })
+      updateAssistant({ content: '', status: 'failed', error: message })
       setChatStatus(message)
       pushDebug(message)
     } finally {
-      chatSubmittingRef.current = false
-      setChatPending(false)
+      if (generation === chatGenerationRef.current) {
+        chatSubmittingRef.current = false
+        setChatPending(false)
+        chatJobIdRef.current = undefined
+        if (chatAbortRef.current === controller) chatAbortRef.current = undefined
+      }
     }
   }, [chatInput, chatMessages, chatMode, chatPending, opened, pushDebug, quoteChip, rpc])
+
+  const stopChatGeneration = React.useCallback(() => {
+    if (!chatPending) return
+    chatGenerationRef.current += 1
+    chatAbortRef.current?.abort()
+    chatAbortRef.current = undefined
+    chatSubmittingRef.current = false
+    const jobId = chatJobIdRef.current
+    chatJobIdRef.current = undefined
+    setChatPending(false)
+    setChatMessages((current) =>
+      current.map((message) =>
+        message.role === 'assistant' && message.status === 'streaming'
+          ? {
+              ...message,
+              status: 'cancelled',
+              error: '已停止生成。这份未完成的回答不能保存为 AI 摘录。',
+            }
+          : message,
+      ),
+    )
+    setChatStatus('已停止生成。')
+    if (jobId !== undefined) {
+      void rpc('chat.cancel', { jobId }).catch(() => undefined)
+    }
+  }, [chatPending, rpc])
 
   // Selecting text and choosing 问 AI opens the existing dock with the quote
   // attached; put the caret in its input so the reader can ask immediately.
@@ -4261,6 +4377,25 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 accentColor: colors.accent,
               },
             }),
+            chatPending
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    'data-rd-chat-stop': '1',
+                    onClick: () => stopChatGeneration(),
+                    style: {
+                      padding: '6px 10px',
+                      borderRadius: 8,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.fg,
+                      cursor: 'pointer',
+                    },
+                  },
+                  '停止',
+                )
+              : null,
             h(
               'button',
               {
@@ -5688,6 +5823,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               : null,
             ...chatMessages.map((message, index) => {
               const isAssistant = message.role === 'assistant'
+              const canSaveExcerpt = canSaveAssistantMessage(
+                message,
+                activePaperRef.current ?? '',
+                message.paperId ?? activePaperRef.current ?? '',
+              )
               const citations = message.citations ?? []
               // Streaming placeholder (content === '') and error replies show no evidence area.
               const showEvidence =
@@ -5738,13 +5878,37 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         { className: 'rd-chat-md' },
                         h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, message.content),
                       ),
-                      message.content.trim().length > 0 &&
-                        !(chatPending && index === chatMessages.length - 1)
+                      message.error !== undefined
+                        ? h(
+                            'div',
+                            {
+                              role: 'alert',
+                              'data-rd-chat-error': message.status ?? 'failed',
+                              style: {
+                                marginTop: 4,
+                                color: '#b42318',
+                                fontSize: 12,
+                              },
+                            },
+                            message.error,
+                          )
+                        : null,
+                      canSaveExcerpt
                         ? h(
                             'button',
                             {
                               type: 'button',
+                              'data-rd-save-excerpt': message.messageId,
                               onClick: () => {
+                                const paperId = opened?.record.id
+                                if (
+                                  paperId === undefined ||
+                                  paperId !== message.paperId ||
+                                  activePaperRef.current !== paperId ||
+                                  message.status !== 'completed'
+                                ) {
+                                  return
+                                }
                                 const question =
                                   chatMessages
                                     .slice(0, index)
@@ -5755,13 +5919,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                   return
                                 }
                                 void rpc('aiExcerpt.save', {
-                                  id: opened?.record.id,
+                                  id: paperId,
                                   question,
                                   answer: message.content,
+                                  messageId: message.messageId,
                                   mode: message.mode ?? 'explain',
                                   citations: message.citations ?? [],
                                 })
                                   .then((saved) => {
+                                    if (activePaperRef.current !== paperId) return
                                     const result = saved as { created?: boolean } | undefined
                                     setChatStatus(
                                       result?.created === false
@@ -5769,11 +5935,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                         : '已由你主动保存到笔记的「AI 摘录」；不会混入论文原文或高亮。',
                                     )
                                   })
-                                  .catch((error) =>
+                                  .catch((error) => {
+                                    if (activePaperRef.current !== paperId) return
                                     setChatStatus(
                                       `保存 AI 摘录失败：${error instanceof Error ? error.message : String(error)}`,
-                                    ),
-                                  )
+                                    )
+                                  })
                               },
                               style: {
                                 marginTop: 6,
