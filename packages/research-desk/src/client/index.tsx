@@ -32,6 +32,7 @@ import {
   clearBilingualMemoCache,
 } from './bilingual/mirror-page.js'
 import type { BilingualPageModel } from './bilingual/model.js'
+import { inlineToolbarModel } from './bilingual/toolbar-status.js'
 import { zhSelectionFromDom } from './bilingual/zh-text.js'
 import {
   buildCitationView,
@@ -499,6 +500,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   )
   const [inlineForceTokens, setInlineForceTokens] = React.useState<Record<number, number>>({})
   const [inlineRetryTokens, setInlineRetryTokens] = React.useState<Record<number, number>>({})
+  const [inlineCancelTokens, setInlineCancelTokens] = React.useState<Record<number, number>>({})
   const [pagePaintVersions, setPagePaintVersions] = React.useState<Record<number, number>>({})
   /** Model/translation survives page unload, zoom and React remounts for this paper. */
   const mirrorMemoCacheRef = React.useRef(new Map<number, BilingualMirrorMemo>())
@@ -1149,7 +1151,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         return { total: 0, files: [] }
       }
       const outcomes: ImportFileOutcome[] = []
-      let stopped = false
+      const stopped = false
       for (const file of pdfs) {
         if (stopped) {
           outcomes.push({ name: file.name, state: 'notProcessed', message: '前一步已中断' })
@@ -3681,39 +3683,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const renderInlineToolbar = (inFocus: boolean) => {
     if (!inlineMode) return null
     const status = inlineStatuses[currentPage]
-    const pending = status?.pending ?? 0
-    const translated = status?.translated ?? 0
-    const failed = status?.failed ?? 0
-    const total = status?.total ?? 0
-    const remaining = pending + failed
-    const state = status?.state
-    const canRetry =
-      status !== undefined &&
-      total > 0 &&
-      !status.refreshing &&
-      ((remaining > 0 &&
-        (state === 'waitingRetry' || state === 'paused' || state === 'cancelled')) ||
-        (translated === total && failed === 0 && status.error !== undefined))
-    const label =
-      status === undefined
-        ? '正在准备右页…'
-        : status.phase === 'extracting'
-          ? '正在整理右页版式…'
-          : status.refreshing === true
-            ? `正在重译本页 · 旧稿仍保留 ${translated}/${total} 段`
-            : status.phase === 'error' && status.error !== undefined
-              ? `右页未完成 · ${status.error}`
-              : total === 0
-                ? '本页没有可译正文（可能是扫描图片）'
-                : state === 'repairing'
-                  ? `正在核对并返修 · 已通过 ${translated}/${total} 段`
-                  : state === 'translating' || state === 'queued'
-                    ? `正在翻译右页 · 已完成 ${translated}/${total} 段`
-                    : remaining > 0
-                      ? translated > 0
-                        ? `已保留 ${translated} 段 · 还有 ${remaining} 段`
-                        : `重译未完成 · 旧稿已保留 · 还差 ${remaining} 段`
-                      : `右页已译 ${translated}/${total} 段 · 可读中文版式`
+    const model = inlineToolbarModel(status)
+    const statusColor =
+      model.tone === 'error'
+        ? '#b42318'
+        : model.tone === 'busy'
+          ? '#1f4f99'
+          : model.tone === 'muted'
+            ? colors.muted
+            : '#1a7f37'
     return h(
       'div',
       {
@@ -3747,18 +3725,40 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             status?.error ??
             '左页为原始 PDF；右页按原阅读顺序重排为可读中文，图、表和公式保留原页图形。点击「重译本页」会重新请求本页全部译文。',
           'aria-live': 'polite',
+          'aria-busy': model.busy ? true : undefined,
           style: {
-            color:
-              status?.error !== undefined || failed > 0
-                ? '#b42318'
-                : remaining > 0 || status?.phase === 'extracting'
-                  ? '#1f4f99'
-                  : '#1a7f37',
+            color: statusColor,
             fontWeight: 600,
           },
         },
-        label,
+        model.label,
       ),
+      model.canStop
+        ? h(
+            'button',
+            {
+              type: 'button',
+              'data-rd-inline-stop': currentPage,
+              title: '停止继续发送本页批次；已经通过的译文会保留',
+              onClick: () =>
+                setInlineCancelTokens((current) => ({
+                  ...current,
+                  [currentPage]: (current[currentPage] ?? 0) + 1,
+                })),
+              style: {
+                padding: '3px 9px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: '#fff',
+                color: '#24292f',
+                cursor: 'pointer',
+                fontSize: 12,
+                whiteSpace: 'nowrap',
+              },
+            },
+            '停止',
+          )
+        : null,
       status?.hasReferences === true
         ? h(
             'label',
@@ -3772,13 +3772,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             '也翻译参考文献正文',
           )
         : null,
-      canRetry
+      model.canRetry
         ? h(
             'button',
             {
               type: 'button',
               'data-rd-inline-retry': currentPage,
-              title: status.error ?? '只补译尚未完成的段落；已通过检查的译文不会重发',
+              title: model.detail ?? '只补译尚未完成的段落；已通过检查的译文不会重发',
               onClick: () =>
                 setInlineRetryTokens((current) => ({
                   ...current,
@@ -3795,14 +3795,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 whiteSpace: 'nowrap',
               },
             },
-            translated === total && failed === 0 ? '重试重译' : `补译剩余 ${remaining} 段`,
+            model.retryLabel ?? '补译剩余未完成段落',
           )
         : null,
-      status?.phase === 'ready' &&
-        status.refreshing !== true &&
-        total > 0 &&
-        pending === 0 &&
-        failed === 0
+      model.canRedo
         ? h(
             'button',
             {
@@ -5281,6 +5277,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         includeReferences,
                         forceToken: inlineForceTokens[page] ?? 0,
                         retryToken: inlineRetryTokens[page] ?? 0,
+                        cancelToken: inlineCancelTokens[page] ?? 0,
                         ...(translationGraphicsByPage[page] === undefined
                           ? {}
                           : { graphics: translationGraphicsByPage[page] }),

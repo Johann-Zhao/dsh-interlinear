@@ -960,7 +960,141 @@ test('bilingual: leaving during a batch keeps accepted text and returning skips 
 })
 
 // ---------------------------------------------------------------------------
-// Test 6: L03 — returning from the reader restores loaded pages, scroll,
+// Test 6: T03 toolbar — real in-flight count, a working Stop control, and
+// refill of only unfinished blocks in the real Workbench + mirror page.
+// ---------------------------------------------------------------------------
+test('workbench: inline translation toolbar shows real progress and stops safely', async () => {
+  await withPage('workbench-inline-toolbar', async (page) => {
+    await page.goto(
+      `${origin}/workbench.html?delay=translate.attempt:650,paper.open:60,paper.pdfChunk:60`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await poll(
+      page,
+      (title) => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true && document.body.innerText.includes(title)
+      },
+      TITLE,
+      { message: 'library loaded', timeout: 15000 },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => Boolean(document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')),
+      undefined,
+      { message: 'first page painted', timeout: 30000 },
+    )
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    const running = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const stop = document.querySelector('[data-rd-inline-stop="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !stop || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!/正在翻译 1 段 · 已完成 0\/\d+ 段/.test(label)) return null
+        if (status.getAttribute('aria-busy') !== 'true') return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length !== 1 || calls[0].finishedAt !== undefined) return null
+        return {
+          label,
+          busy: status.getAttribute('aria-busy'),
+          statusHtml: document.querySelector('[data-rd-inline-toolbar]')?.textContent ?? '',
+        }
+      },
+      undefined,
+      { message: 'toolbar reports the actual in-flight batch', timeout: 10000 },
+    )
+    assert.match(running.label, /正在翻译 1 段 · 已完成 0\/\d+ 段/)
+    assert.equal(running.busy, 'true')
+
+    await page.locator('[data-rd-inline-stop="1"]').click()
+    const stopped = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!/^已停止 · 还有 \d+ 段$/.test(label)) return null
+        if (document.querySelector('[data-rd-inline-stop="1"]') !== null) return null
+        if (status.getAttribute('aria-busy') !== null) return null
+        if (document.querySelector('[data-rd-inline-retry="1"]') === null) return null
+        return { label, snapshot, zhCount: document.querySelectorAll('[data-rd-zh="1"]').length }
+      },
+      undefined,
+      { message: 'stop leaves a non-busy stopped status with refill action', timeout: 5000 },
+    )
+    assert.match(stopped.label, /已停止 · 还有 \d+ 段/)
+    assert.equal(stopped.zhCount, 0)
+    await poll(
+      page,
+      () => {
+        const calls =
+          window.__RD_TEST__?.snapshot().logs.filter((log) => log.method === 'translate.attempt') ??
+          []
+        return calls.length === 1 && calls[0].finishedAt !== undefined && calls[0].ok === true
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'cancelled in-flight response finishes', timeout: 5000 },
+    )
+    // The late response from the stopped run must not appear as accepted text.
+    const afterLate = await page.evaluate(() => ({
+      zh: document.querySelectorAll('[data-rd-zh="1"]').length,
+      label: document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? '',
+      html: document.querySelector('[data-rd-inline-toolbar]')?.textContent ?? '',
+    }))
+    assert.equal(afterLate.zh, 0, 'late cancelled batch was not published')
+    assert.match(afterLate.label, /^已停止/)
+
+    const retryButton = page.locator('[data-rd-inline-retry="1"]')
+    assert.match(
+      (await retryButton.textContent()) ?? '',
+      /^补译剩余 \d+ 段$/,
+      'the stopped toolbar offers refill of the missing blocks',
+    )
+    await retryButton.click()
+    const finished = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!/^右页已译 (\d+)\/\1 段 · 可读中文版式$/.test(label)) return null
+        if (status.getAttribute('aria-busy') !== null) return null
+        if (document.querySelector('[data-rd-inline-stop="1"]') !== null) return null
+        if (document.querySelector('[data-rd-inline-retry="1"]') !== null) return null
+        if (document.querySelector('[data-rd-inline-redo="1"]') === null) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.some((call) => call.finishedAt === undefined)) return null
+        return {
+          label,
+          calls,
+          zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'refill completes all blocks with a non-busy done state', timeout: 20000 },
+    )
+    assert.match(finished.label, /^右页已译 (\d+)\/\1 段/)
+    assert.equal(finished.zhCount, 10)
+    assert.ok(finished.calls.length >= 3, 'cancelled batch plus refill batches were requested')
+    assert.ok(
+      finished.calls.every((call) => call.ok === true),
+      'mock translation RPCs completed',
+    )
+    assert.deepEqual(finished.errors, [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Test 7: L03 — returning from the reader restores loaded pages, scroll,
 // selection and an unsaved property draft before quiet server validation.
 // ---------------------------------------------------------------------------
 test('library: returning keeps loaded pages, scroll, selection and property draft', async () => {

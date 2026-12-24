@@ -37,6 +37,8 @@ export interface BilingualPageStatus {
   total: number
   hasReferences: boolean
   refreshing?: boolean
+  /** Requests currently awaiting the Host; drives busy/stop affordances (T03). */
+  inFlight?: number
   error?: string
   /** T07: ready/missing/failed paper-brief state; absent on legacy replies. */
   briefStatus?: TranslationBriefStatus
@@ -73,6 +75,8 @@ export interface BilingualMirrorPageProps {
   includeReferences: boolean
   forceToken: number
   retryToken?: number
+  /** Increment to stop the current run; accepted blocks stay visible (T03). */
+  cancelToken?: number
   rpc: <T>(endpoint: string, payload?: Record<string, unknown>) => Promise<T | undefined>
   extract: (input: { bytes: Uint8Array; pageNumber: number }) => Promise<BilingualPageModel>
   onHeight: (page: number, height: number) => void
@@ -295,6 +299,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     includeReferences,
     forceToken,
     retryToken,
+    cancelToken,
     rpc,
     extract,
     onHeight,
@@ -327,6 +332,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   }, [memo, page, paperId])
   const lastForceToken = React.useRef(forceToken)
   const lastRetryToken = React.useRef(retryToken)
+  const lastCancelToken = React.useRef(cancelToken)
   const displayModel = React.useMemo(
     () => (model === undefined ? undefined : attachMedia(model, graphics)),
     [model, graphics],
@@ -448,6 +454,12 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     session.retry()
   }, [model, retryToken, session])
 
+  React.useEffect(() => {
+    if (cancelToken === undefined || cancelToken === lastCancelToken.current) return
+    lastCancelToken.current = cancelToken
+    session.cancel()
+  }, [cancelToken, session])
+
   const translatedCount = translation.translated
   const failedCount = translation.failedCount
   const pendingCount = translation.pending
@@ -553,6 +565,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       total: units.length,
       hasReferences,
       refreshing: translation.refreshing,
+      inFlight: translation.inFlight,
       ...(error === undefined ? {} : { error }),
       ...(translation.briefStatus === undefined ? {} : { briefStatus: translation.briefStatus }),
     }
@@ -570,6 +583,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     displayModel,
     translation.phase,
     translation.refreshing,
+    translation.inFlight,
     translation.briefStatus,
   ])
 

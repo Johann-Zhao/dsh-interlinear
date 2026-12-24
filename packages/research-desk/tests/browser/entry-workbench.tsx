@@ -258,6 +258,25 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       const requested = Number(payload.page ?? 1)
       return ok({ page: parsedPage(Number.isFinite(requested) ? requested : 1) })
     }
+    case 'translate.attempt': {
+      const page = Number(payload.page ?? 1)
+      const units = Array.isArray(payload.units)
+        ? (payload.units as Array<Record<string, unknown>>)
+        : []
+      return ok({
+        page: Number.isFinite(page) ? page : 1,
+        units: units.map((unit) => ({
+          ...unit,
+          zh: `〔测试占位译文〕${String(unit.text ?? '')}`,
+        })),
+        missingIds: [],
+        rejected: [],
+        cached: false,
+        briefStatus: 'ready',
+      })
+    }
+    case 'translate.repair':
+      return ok({ page: 1, units: [], missingIds: [], rejected: [], cached: false })
     case 'paper.pdfChunk': {
       const offset = Number(payload.offset ?? 0)
       const length = Number(payload.length ?? 1024 * 1024)

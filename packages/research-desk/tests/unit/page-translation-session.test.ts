@@ -265,4 +265,57 @@ describe('PageTranslationSession', () => {
       error: '返修超时',
     })
   })
+
+  it('stops further batches on cancel, keeps accepted blocks, and retries only the missing ones', async () => {
+    const session = new PageTranslationSession('paper', 1, { maxUnits: 1 })
+    const batches: string[][] = []
+    const inFlightB = deferred<InlineTranslationResult>()
+    session.configure(async (batch) => {
+      batches.push(batch.map((item) => item.id))
+      if (batch[0]?.id === 'b' && batches.length === 2) return inFlightB.promise
+      return resultFor(batch)
+    })
+    session.setUnits([unit('a'), unit('b'), unit('c')])
+    session.setActive(true)
+    await turn()
+    expect(batches).toEqual([['a'], ['b']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'translating',
+      translated: 1,
+      pending: 2,
+      inFlight: 1,
+      runningIds: ['b'],
+    })
+
+    session.cancel()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'cancelled',
+      translated: 1,
+      pending: 2,
+      inFlight: 0,
+      runningIds: [],
+      zh: { a: '译文 a' },
+    })
+    // A late response from the cancelled request must not be published or
+    // start the next batch; only the explicitly accepted block remains.
+    inFlightB.resolve(resultFor([unit('b')], '迟到译文'))
+    await session.idle()
+    expect(batches).toEqual([['a'], ['b']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'cancelled',
+      translated: 1,
+      zh: { a: '译文 a' },
+    })
+
+    session.retry()
+    await session.idle()
+    expect(batches).toEqual([['a'], ['b'], ['b'], ['c']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 3,
+      pending: 0,
+      failedCount: 0,
+    })
+    expect(session.getSnapshot().error).toBeUndefined()
+  })
 })
