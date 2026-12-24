@@ -12,6 +12,7 @@ import type {
   WorkspacePageResult,
   WorkspacePaper,
 } from '../../shared/workspace.js'
+import { PropertyDraftRegistry } from './property-drafts.js'
 import { createDefaultQueryState, type LibraryQueryState } from './query.js'
 import { emptySelection, type LibrarySelection } from './selection.js'
 
@@ -28,8 +29,12 @@ export interface LibrarySession {
   scrollTop: number
   /** Last successful page (possibly stale after returning from the reader). */
   result: WorkspacePageResult | null
+  /** First page of the currently accumulated list, used for silent revalidation. */
+  firstPage?: WorkspacePageResult
   /** Accumulated pages matching `query`. */
   items: WorkspacePaper[]
+  /** Unsaved property form drafts keyed by paper id for this connection. */
+  drafts: PropertyDraftRegistry
   detail: WorkspaceDetail | null
   detailId?: string
 }
@@ -42,6 +47,7 @@ export function createLibrarySession(): LibrarySession {
     scrollTop: 0,
     result: null,
     items: [],
+    drafts: new PropertyDraftRegistry(),
     detail: null,
   }
 }

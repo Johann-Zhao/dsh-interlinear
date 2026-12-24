@@ -135,8 +135,17 @@ function startServer() {
         response.end()
         return
       }
-      if (url.pathname === '/workbench.html' || url.pathname === '/bilingual.html') {
-        const suite = url.pathname === '/workbench.html' ? 'workbench' : 'bilingual'
+      if (
+        url.pathname === '/workbench.html' ||
+        url.pathname === '/bilingual.html' ||
+        url.pathname === '/library.html'
+      ) {
+        const suite =
+          url.pathname === '/workbench.html'
+            ? 'workbench'
+            : url.pathname === '/bilingual.html'
+              ? 'bilingual'
+              : 'library'
         response.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' })
         response.end(htmlDocument(suite))
         return
@@ -148,7 +157,7 @@ function startServer() {
       }
       if (url.pathname.startsWith('/dist/')) {
         const name = path.basename(url.pathname)
-        if (name !== 'workbench.js' && name !== 'bilingual.js') {
+        if (name !== 'workbench.js' && name !== 'bilingual.js' && name !== 'library.js') {
           response.writeHead(404, headers)
           response.end('not found')
           return
@@ -182,6 +191,7 @@ async function buildSuites() {
   for (const suite of [
     { name: 'workbench', entry: 'entry-workbench.tsx' },
     { name: 'bilingual', entry: 'entry-bilingual.tsx' },
+    { name: 'library', entry: 'entry-library.tsx' },
   ]) {
     const result = await build({
       entryPoints: [path.join(here, suite.entry)],
@@ -946,6 +956,168 @@ test('bilingual: leaving during a batch keeps accepted text and returning skips 
     assert.equal(resumed.length, 2)
     assert.equal(new Set([...resumed[0], ...resumed[1]]).size, 10)
     assert.equal(resumed[0].filter((id) => resumed[1].includes(id)).length, 0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Test 6: L03 — returning from the reader restores loaded pages, scroll,
+// selection and an unsaved property draft before quiet server validation.
+// ---------------------------------------------------------------------------
+test('library: returning keeps loaded pages, scroll, selection and property draft', async () => {
+  await withPage('library-return', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    const loaded = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 50 || snapshot.queryCalls.length < 1) return null
+        if (!document.getElementById('lib-row-p120')) return null
+        return snapshot
+      },
+      undefined,
+      { message: 'first library page loaded (50 rows)', timeout: 10000 },
+    )
+    assert.deepEqual(loaded.errors, [], 'no in-page runtime errors on first load')
+    assert.match(loaded.bodyText, /已显示 50 \/ 共 120 篇/, 'first page reports loaded/total')
+
+    await page.getByRole('button', { name: '加载更多' }).click()
+    const twoPages = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot?.rows === 100 ? snapshot : null
+      },
+      undefined,
+      { message: 'second page appended (100 rows)', timeout: 10000 },
+    )
+    assert.match(twoPages.bodyText, /已显示 100 \/ 共 120 篇/, 'both loaded pages remain visible')
+
+    const row = page.locator('#lib-row-p051')
+    await row.scrollIntoViewIfNeeded()
+    await row.click()
+    await poll(
+      page,
+      () => {
+        const focused = document.querySelector('#lib-row-p051')?.getAttribute('data-focused')
+        return focused === 'true' && document.getElementById('lib-tab-properties') !== null
+      },
+      undefined,
+      { message: 'paper p051 selected and its detail loaded', timeout: 10000 },
+    )
+    await page.locator('#lib-tab-properties').click()
+    const titleInput = page.locator('#lib-prop-title')
+    await titleInput.waitFor({ state: 'visible', timeout: 10000 })
+    await poll(
+      page,
+      () => {
+        const input = document.getElementById('lib-prop-title')
+        return input instanceof HTMLInputElement && !input.disabled && input.value ? true : null
+      },
+      undefined,
+      { message: 'property form ready', timeout: 10000 },
+    )
+    await titleInput.fill('Reader draft title')
+
+    const before = await page.evaluate(() => {
+      const list = document.getElementById('lib-paper-list')
+      if (list === null) throw new Error('missing list')
+      list.scrollTop = Math.max(360, list.scrollTop)
+      list.dispatchEvent(new Event('scroll'))
+      return {
+        scrollTop: list.scrollTop,
+        queries: window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+      }
+    })
+    assert.ok(before.scrollTop > 100, 'list is scrolled before leaving the library')
+    await poll(
+      page,
+      (target) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot.titleValue === 'Reader draft title' &&
+          Math.abs(snapshot.scrollTop - target) <= 1
+          ? snapshot
+          : null
+      },
+      before.scrollTop,
+      { message: 'draft and scroll position saved in the session', timeout: 5000 },
+    )
+
+    // Simulate opening the reader: unmount the library, then come back.
+    await page.evaluate(() => window.__RD_LIB_TEST__.unmount())
+    await poll(page, () => document.getElementById('lib-paper-list') === null, undefined, {
+      message: 'library unmounted',
+      timeout: 5000,
+    })
+    await page.evaluate(() => window.__RD_LIB_TEST__.mount())
+    const returned = await poll(
+      page,
+      (expectedQueries) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        const tab = document.getElementById('lib-tab-properties')
+        if (!snapshot || snapshot.rows !== 100) return null
+        if (tab?.getAttribute('aria-selected') !== 'true') return null
+        if (snapshot.titleValue !== 'Reader draft title') return null
+        if (snapshot.queryCalls.length <= expectedQueries) return null
+        return snapshot
+      },
+      before.queries,
+      { message: 'cached library restored with 100 rows and draft', timeout: 10000 },
+    )
+    assert.ok(
+      Math.abs(returned.scrollTop - before.scrollTop) <= 2,
+      `scroll restored (${returned.scrollTop} vs ${before.scrollTop})`,
+    )
+    assert.equal(returned.updateCalls, 0, 'returning does not write anything')
+    const validation = returned.queryCalls[returned.queryCalls.length - 1]
+    assert.equal(validation.payload.cursor, undefined, 'validation queries the first page')
+    assert.equal(validation.payload.focusId, 'p051', 'validation asks about the focused paper')
+    assert.equal(returned.titleValue, 'Reader draft title', 'unsaved draft text is in the form')
+
+    // A real external change on both pages forces the background refresh path;
+    // it must keep all 100 rows, the draft and the scroll position.
+    await page.evaluate(() => {
+      const api = window.__RD_LIB_TEST__
+      api.unmount()
+      api.rename('p120', 'External first-page title')
+      api.rename('p051', 'External focused title')
+      api.mount()
+    })
+    const refreshed = await poll(
+      page,
+      (expectedQueries) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 100) return null
+        if (snapshot.queryCalls.length < expectedQueries + 2) return null
+        if (snapshot.titleValue !== 'Reader draft title') return null
+        const rowText = document.getElementById('lib-row-p120')?.innerText ?? ''
+        if (!rowText.includes('External first-page title')) return null
+        const detailText = document.getElementById('lib-detail-pane')?.innerText ?? ''
+        if (!detailText.includes('External focused title')) return null
+        return snapshot
+      },
+      returned.queryCalls.length,
+      { message: 'background refresh applied server title without dropping draft', timeout: 10000 },
+    )
+    assert.match(refreshed.bodyText, /检测到论文库有更新/, 'user is told why the list refreshed')
+    assert.ok(
+      Math.abs(refreshed.scrollTop - before.scrollTop) <= 2,
+      `scroll still restored after refresh (${refreshed.scrollTop} vs ${before.scrollTop})`,
+    )
+    assert.equal(refreshed.updateCalls, 0, 'background refresh does not save the draft')
+    await poll(
+      page,
+      () => document.querySelector('#lib-row-p051')?.getAttribute('data-focused') === 'true',
+      undefined,
+      { message: 'p051 still focused after refresh', timeout: 5000 },
+    )
+    assert.deepEqual(refreshed.errors, [], 'no runtime errors across return/refresh')
+    // Keep the server-side detail refresh (triggered by the external title)
+    // from overwriting the draft: the form must still show the typed value.
+    assert.equal(refreshed.titleValue, 'Reader draft title')
+
+    const focusedText = await page.locator('#lib-detail-pane').innerText()
+    assert.match(focusedText, /External focused title/, 'server detail shows the external title')
+    assert.equal(refreshed.titleValue, 'Reader draft title', 'the form keeps the user draft')
   })
 })
 

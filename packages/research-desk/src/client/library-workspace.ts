@@ -77,6 +77,13 @@ import {
   summarizeUpdateResult,
 } from './library/properties.js'
 import {
+  createPropertyDraft,
+  type PropertyDraft,
+  type PropertyFormState,
+  propertyDetailFormState,
+  reconcilePropertyForm,
+} from './library/property-drafts.js'
+import {
   appendUniquePapers,
   clearAllCriteria,
   clearWorklistFilters,
@@ -104,6 +111,11 @@ import {
   toWorkspaceQuery,
   worklistCounts,
 } from './library/query.js'
+import {
+  planCachedRevalidation,
+  reconcileRevalidatedSelection,
+  sameWorkspaceDetail,
+} from './library/revalidate.js'
 import { callLibraryRpc, errorMessage } from './library/rpc.js'
 import {
   applyFocusOutcome,
@@ -260,6 +272,8 @@ interface UiState {
   formInitial: PropertyFormValues | null
   formBase: Record<string, unknown> | null
   formId: string | null
+  /** True once the user edits any field in the current form draft. */
+  formEdited: boolean
   formErrors: PropertyFormErrors
   formError: string | null
   formBusy: boolean
@@ -305,6 +319,7 @@ function createInitialUi(loading: boolean): UiState {
     formInitial: null,
     formBase: null,
     formId: null,
+    formEdited: false,
     formErrors: {},
     formError: null,
     formBusy: false,
@@ -443,12 +458,39 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     }
   }
 
-  function clearSelectionScopedUi(): void {
+  function currentFormState(): PropertyFormState {
+    const current = uiRef.current
+    return {
+      formId: current.formId,
+      form: current.form,
+      formInitial: current.formInitial,
+      formBase: current.formBase,
+      formEdited: current.formEdited,
+    }
+  }
+
+  /** Keep edited/dirty form fields for the paper they belong to before leaving it. */
+  function snapshotFormDraft(target: LibrarySession = sessionRef.current): void {
+    const state = currentFormState()
+    if (
+      state.formId === null ||
+      state.form === null ||
+      state.formInitial === null ||
+      state.formBase === null
+    ) {
+      return
+    }
+    target.drafts.capture(state)
+  }
+
+  function clearSelectionScopedUi(target: LibrarySession = sessionRef.current): void {
+    snapshotFormDraft(target)
     updateUi({
       form: null,
       formInitial: null,
       formBase: null,
       formId: null,
+      formEdited: false,
       formErrors: {},
       formError: null,
       conflicts: null,
@@ -461,20 +503,30 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     })
   }
 
-  function syncFormFromDetail(detail: WorkspaceDetail, force: boolean): void {
-    const current = uiRef.current
-    const sameId =
-      current.formId === detail.id && current.form !== null && current.formInitial !== null
-    const clean =
-      sameId &&
-      sameFormValues(current.form as PropertyFormValues, current.formInitial as PropertyFormValues)
-    if (!force && sameId && !clean) return
-    const initial = propertyFormFromDetail(detail)
+  function syncFormFromDetail(
+    target: LibrarySession,
+    detail: WorkspaceDetail,
+    force = false,
+  ): void {
+    const state = currentFormState()
+    const decision = reconcilePropertyForm({
+      detail,
+      current: state,
+      draft: target.drafts.get(detail.id),
+      force,
+    })
+    if (decision.source === 'current') {
+      // External detail refreshes must never overwrite an edited/dirty draft.
+      target.drafts.capture(state)
+      return
+    }
+    if (decision.source === 'detail') target.drafts.discard(detail.id)
     updateUi({
-      form: initial,
-      formInitial: initial,
-      formBase: { ...detail.bases },
-      formId: detail.id,
+      form: decision.state.form,
+      formInitial: decision.state.formInitial,
+      formBase: decision.state.formBase,
+      formId: decision.state.formId,
+      formEdited: decision.state.formEdited,
       formErrors: {},
       formError: null,
       conflicts: null,
@@ -509,7 +561,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         return
       target.detail = detail
       target.detailId = detail.id
-      syncFormFromDetail(detail, options.forceFormReset === true)
+      syncFormFromDetail(target, detail, options.forceFormReset === true)
       updateUi({ detailLoading: false, detailError: null })
     } catch (error) {
       if (
@@ -543,6 +595,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return false
       const previous = target.selection
       target.result = result
+      target.firstPage = result
       target.items = [...result.items]
       target.query = { ...target.query, cursor: result.nextCursor ?? undefined }
 
@@ -586,7 +639,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         target.detail = null
         target.detailId = undefined
       }
-      if (selectionChanged) clearSelectionScopedUi()
+      if (selectionChanged) clearSelectionScopedUi(target)
       updateUi({
         queryLoading: false,
         queryError: null,
@@ -681,7 +734,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     if (next.focusedId !== undefined) target.lastViewedId = next.focusedId
     const focusedChanged = previous.focusedId !== next.focusedId
     if (focusedChanged) {
-      clearSelectionScopedUi()
+      clearSelectionScopedUi(target)
       if (next.focusedId === undefined) {
         target.detail = null
         target.detailId = undefined
@@ -711,7 +764,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     if (target.selection.focusedId !== id) return false
     target.detail = detail
     target.detailId = detail.id
-    syncFormFromDetail(detail, forceFormReset)
+    syncFormFromDetail(target, detail, forceFormReset)
     return true
   }
 
@@ -808,6 +861,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
             target.detail = result.detail
             target.detailId = result.detail.id
           }
+          // Keep the draft and its original baselines. The conflict panel lets
+          // the user copy values, keep editing, or explicitly reload to discard.
+          snapshotFormDraft(target)
           updateUi({
             formBusy: false,
             conflicts: result.conflicts ?? [],
@@ -821,6 +877,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         bump()
         return
       }
+      // The server accepted the write for `id`: that paper's draft is done even
+      // if the user has already switched to another paper while waiting.
+      target.drafts.discard(id)
       if (target.selection.focusedId !== id) {
         updateUi({
           formBusy: false,
@@ -836,28 +895,32 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       if (result.detail !== undefined) {
         target.detail = result.detail
         target.detailId = result.detail.id
-        syncFormFromDetail(result.detail, true)
-        updateUi({
-          formBusy: false,
-          conflicts: null,
-          formErrors: {},
-          formError: null,
-          pendingReset: null,
-        })
+        syncFormFromDetail(target, result.detail, true)
       } else {
-        updateUi({
-          formBusy: false,
-          conflicts: null,
-          formErrors: {},
-          formError: null,
-          pendingReset: null,
-        })
+        // Success without a returned detail: take the submitted patch as the
+        // new saved baseline so a cleared draft cannot be recreated as dirty.
+        const current = uiRef.current
+        if (current.formId === id && current.form !== null && current.formBase !== null) {
+          updateUi({
+            formInitial: current.form,
+            formBase: { ...current.formBase, ...patch },
+            formEdited: false,
+          })
+        }
       }
+      updateUi({
+        formBusy: false,
+        conflicts: null,
+        formErrors: {},
+        formError: null,
+        pendingReset: null,
+      })
       bump()
       pushNotice('success', result.status === 'saved' ? '属性已保存' : '没有需要保存的更改')
       await loadFirstPage(target, { refreshDetail: result.detail === undefined })
     } catch (error) {
       if (!isCurrentSession(target)) return
+      // Failed writes leave the draft and its baselines untouched.
       updateUi({ formBusy: false, formError: `保存失败：${errorMessage(error)}` })
     }
   }
@@ -881,7 +944,13 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       return
     }
     if (plan.kind === 'unchanged') {
-      updateUi({ formErrors: {}, formError: null })
+      target.drafts.discard(detail.id)
+      updateUi({
+        formInitial: current.form,
+        formEdited: false,
+        formErrors: {},
+        formError: null,
+      })
       pushNotice('info', '没有需要保存的属性更改')
       return
     }
@@ -905,12 +974,14 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const target = sessionRef.current
     const detail = target.detail
     if (detail === null || uiRef.current.formBusy) return
-    const initial = propertyFormFromDetail(detail)
+    target.drafts.discard(detail.id)
+    const state = propertyDetailFormState(detail)
     updateUi({
-      form: initial,
-      formInitial: initial,
-      formBase: { ...detail.bases },
-      formId: detail.id,
+      formId: state.formId,
+      form: state.form,
+      formInitial: state.formInitial,
+      formBase: state.formBase,
+      formEdited: false,
       formErrors: {},
       formError: null,
       conflicts: null,
@@ -924,6 +995,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     if (id === undefined || uiRef.current.formBusy) return
     const tracker = detailTrackerRef.current as RequestTracker
     const ticket = tracker.begin()
+    snapshotFormDraft(target)
     updateUi({ formBusy: true, formError: null, conflicts: null })
     try {
       const detail = await callLibraryRpc<WorkspaceDetail>(
@@ -939,7 +1011,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         return
       target.detail = detail
       target.detailId = detail.id
-      syncFormFromDetail(detail, true)
+      target.drafts.discard(id)
+      syncFormFromDetail(target, detail, true)
       updateUi({
         formBusy: false,
         conflicts: null,
@@ -1001,6 +1074,20 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         target.detailId = first.detail.id
       }
       if (!stillSelected) {
+        if (pending.patch === undefined) {
+          target.drafts.discard(id)
+        } else {
+          // The status/page part is saved, but the remaining fields are not:
+          // keep that paper's draft and record the new saved status baseline.
+          const savedDraft = target.drafts.get(id)
+          if (savedDraft !== undefined) {
+            target.drafts.save({
+              ...savedDraft,
+              formInitial: { ...savedDraft.formInitial, status: '待读' },
+              formBase: { ...savedDraft.formBase, status: '待读' },
+            })
+          }
+        }
         updateUi({ formBusy: false })
         await loadFirstPage(target, { refreshDetail: true })
         return
@@ -1012,6 +1099,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           formBase: { ...current.formBase, status: '待读' },
           formInitial: { ...current.formInitial, status: '待读' as ReadingStatus },
         })
+        snapshotFormDraft(target)
       }
       if (pending.patch !== undefined && pending.base !== undefined) {
         const second = await callLibraryRpc<PropertyUpdateResult>(
@@ -1021,6 +1109,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         )
         if (!isCurrentSession(target)) return
         if (target.selection.focusedId !== id) {
+          if (second.status !== 'conflict') target.drafts.discard(id)
           updateUi({ formBusy: false })
           await loadFirstPage(target, { refreshDetail: true })
           return
@@ -1030,15 +1119,26 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
             target.detail = second.detail
             target.detailId = second.detail.id
           }
+          snapshotFormDraft(target)
           updateUi({ formBusy: false, conflicts: second.conflicts ?? [], formError: null })
           bump()
           await loadFirstPage(target, { refreshDetail: false })
           return
         }
+        target.drafts.discard(id)
         if (second.detail !== undefined) {
           target.detail = second.detail
           target.detailId = second.detail.id
-          syncFormFromDetail(second.detail, true)
+          syncFormFromDetail(target, second.detail, true)
+        } else {
+          const currentForm = uiRef.current
+          if (currentForm.formId === id && currentForm.form !== null) {
+            updateUi({
+              formInitial: currentForm.form,
+              formBase: { ...(currentForm.formBase ?? {}), ...pending.patch },
+              formEdited: false,
+            })
+          }
         }
         updateUi({
           formBusy: false,
@@ -1055,7 +1155,15 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         await loadFirstPage(target, { refreshDetail: false })
         return
       }
-      if (first.detail !== undefined) syncFormFromDetail(first.detail, true)
+      target.drafts.discard(id)
+      if (first.detail !== undefined) {
+        syncFormFromDetail(target, first.detail, true)
+      } else {
+        const currentForm = uiRef.current
+        if (currentForm.formId === id && currentForm.form !== null) {
+          updateUi({ formInitial: currentForm.form, formEdited: false })
+        }
+      }
       updateUi({
         formBusy: false,
         conflicts: null,
@@ -1071,6 +1179,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       await loadFirstPage(target, { refreshDetail: false })
     } catch (error) {
       if (!isCurrentSession(target)) return
+      snapshotFormDraft(target)
       updateUi({ formBusy: false, formError: `保存失败：${errorMessage(error)}` })
       if (deltaApplied) void loadFirstPage(target, { refreshDetail: false })
     }
@@ -1800,15 +1909,18 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     if (current === null) return
     updateUi({
       form: { ...current, [field]: value } as PropertyFormValues,
+      formEdited: true,
       formErrors: {},
       formError: null,
     })
+    snapshotFormDraft()
   }
 
   function updateFormStatus(status: ReadingStatus): void {
     const current = uiRef.current.form
     if (current === null) return
-    updateUi({ form: { ...current, status }, formErrors: {}, formError: null })
+    updateUi({ form: { ...current, status }, formEdited: true, formErrors: {}, formError: null })
+    snapshotFormDraft()
   }
 
   function toggleFormProject(key: string): void {
@@ -1822,9 +1934,159 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           ? current.projects.filter((item) => item !== key)
           : [...current.projects, key],
       },
+      formEdited: true,
       formErrors: {},
       formError: null,
     })
+    snapshotFormDraft()
+  }
+
+  // --- silent cache revalidation (returning from the reader) ----------------
+  async function refreshDetailSilently(target: LibrarySession, id: string): Promise<void> {
+    const tracker = detailTrackerRef.current as RequestTracker
+    const ticket = tracker.begin()
+    try {
+      const detail = await callLibraryRpc<WorkspaceDetail>(
+        propsRef.current.connection,
+        'library.detail',
+        { id },
+      )
+      if (
+        !isCurrentSession(target) ||
+        !tracker.isCurrent(ticket) ||
+        target.selection.focusedId !== id
+      )
+        return
+      const cached = target.detail
+      if (cached !== null && cached.id === id && sameWorkspaceDetail(cached, detail)) return
+      target.detail = detail
+      target.detailId = detail.id
+      syncFormFromDetail(target, detail, false)
+      updateUi({ detailError: null })
+    } catch {
+      // Background validation never replaces cached detail or a draft with an error.
+    }
+  }
+
+  /**
+   * Show the cached pages immediately, then quietly ask the server for the
+   * first page (and focused detail). Identical answers keep every cached page,
+   * scroll offset, selection and draft. A proven difference refreshes enough
+   * pages to cover what was loaded before swapping, preserving the scroll
+   * offset and still-valid drafts/selections.
+   */
+  async function validateCachedSession(target: LibrarySession): Promise<void> {
+    const tracker = queryTrackerRef.current as RequestTracker
+    const ticket = tracker.begin()
+    const initialFocus = target.selection.focusedId
+    const hadCachedDetail =
+      initialFocus !== undefined && target.detail !== null && target.detail.id === initialFocus
+    const focusCandidate = initialFocus ?? target.lastViewedId
+    const payload = toWorkspaceQuery(
+      target.query,
+      focusCandidate !== undefined ? { focusId: focusCandidate } : {},
+    )
+    let firstPage: WorkspacePageResult
+    try {
+      firstPage = await callLibraryRpc<WorkspacePageResult>(
+        propsRef.current.connection,
+        'library.query',
+        payload,
+      )
+    } catch {
+      return
+    }
+    if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
+    const plan = planCachedRevalidation(
+      {
+        firstPage: target.firstPage ?? null,
+        items: target.items,
+        nextCursor: target.query.cursor,
+      },
+      firstPage,
+    )
+    let skipDetailValidation = false
+    if (plan.kind === 'unchanged') {
+      if (!plan.hasExtraPages) {
+        // Same first page: adopt the fresh snapshot cursor/metadata so a later
+        // "load more" uses a live cursor. Visible items, scroll, selection and
+        // drafts are untouched.
+        target.firstPage = firstPage
+        target.result = firstPage
+        target.query = { ...target.query, cursor: firstPage.nextCursor ?? undefined }
+      }
+    } else {
+      let refreshedItems: WorkspacePaper[] = [...firstPage.items]
+      let lastResult = firstPage
+      let cursor = firstPage.nextCursor ?? undefined
+      let guard = 0
+      while (cursor !== undefined && refreshedItems.length < plan.targetItems && guard < 200) {
+        guard += 1
+        let page: WorkspacePageResult
+        try {
+          page = await callLibraryRpc<WorkspacePageResult>(
+            propsRef.current.connection,
+            'library.query',
+            toWorkspaceQuery(target.query, { cursor }),
+          )
+        } catch {
+          // Never replace already loaded pages with a partial refresh.
+          return
+        }
+        if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
+        if (target.selection.focusedId !== initialFocus) return
+        refreshedItems = appendUniquePapers(refreshedItems, page.items)
+        lastResult = page
+        cursor = page.nextCursor ?? undefined
+      }
+      if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
+      if (target.selection.focusedId !== initialFocus) return
+      const previous = target.selection
+      const reconciled = reconcileRevalidatedSelection(
+        previous,
+        firstPage.focus,
+        refreshedItems,
+        cursor === undefined,
+      )
+      target.items = refreshedItems
+      target.firstPage = firstPage
+      target.result = lastResult
+      target.query = { ...target.query, cursor }
+      target.selection = reconciled.selection
+      if (reconciled.selection.focusedId !== undefined) {
+        target.lastViewedId = reconciled.selection.focusedId
+      }
+      const focused = reconciled.selection.focusedId
+      if (focused === undefined || target.detailId !== focused) {
+        target.detail = null
+        target.detailId = undefined
+      }
+      if (reconciled.selectionChanged && reconciled.focusedChanged) {
+        clearSelectionScopedUi(target)
+      }
+      updateUi({
+        queryLoading: false,
+        queryError: null,
+        loadingMore: false,
+        rowMenu: null,
+        focusNotice: reconciled.notice ?? uiRef.current.focusNotice,
+      })
+      pushNotice('info', '检测到论文库有更新，已刷新列表并保留阅读位置与未保存的草稿。')
+      if (reconciled.focusedChanged) {
+        skipDetailValidation = true
+        if (focused !== undefined) void loadDetail(target, focused)
+      }
+    }
+    if (skipDetailValidation) return
+    if (
+      hadCachedDetail &&
+      initialFocus !== undefined &&
+      target.selection.focusedId === initialFocus &&
+      target.detail !== null &&
+      target.detail.id === initialFocus
+    ) {
+      await refreshDetailSilently(target, initialFocus)
+    }
   }
 
   // --- effects -------------------------------------------------------------
@@ -1849,10 +2111,22 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       // Returning from the reader must not replace accumulated pages with a
       // fresh first page before the saved scroll offset is restored.
       updateUi({ queryLoading: false })
+      const focused = target.selection.focusedId
+      if (focused !== undefined) {
+        if (target.detail !== null && target.detail.id === focused) {
+          // Restore the cached form/draft immediately so fields are editable
+          // on the very first pass; background validation may refresh later.
+          syncFormFromDetail(target, target.detail, false)
+        } else {
+          void loadDetail(target, focused)
+        }
+      }
+      void validateCachedSession(target)
     } else {
       void loadFirstPage(target, { refreshDetail: true })
     }
     return () => {
+      snapshotFormDraft(target)
       aliveRef.current = false
       ;(queryTrackerRef.current as RequestTracker).invalidate()
       ;(detailTrackerRef.current as RequestTracker).invalidate()
