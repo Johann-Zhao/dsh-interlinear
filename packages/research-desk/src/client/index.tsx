@@ -18,10 +18,6 @@ import type {
   ContextSummary,
   EvidenceCitation,
   HighlightEntry,
-  LibraryCollection,
-  LibraryCounts,
-  LibraryItem,
-  LibrarySort,
   NoteMeta,
   ReadingStatus,
   SearchHit,
@@ -105,7 +101,6 @@ const MAX_QUOTE_CHARS = 12000
 /** Opt-in developer diagnostics; normal users never see logs, bridge internals or UI self-test. */
 const DEVELOPER_MODE_STORAGE_KEY = 'research-desk.developerMode'
 /** Typing in the library search should narrow the list without requiring Enter. */
-const LIBRARY_SEARCH_DEBOUNCE_MS = 220
 /** Wait until scrolling has settled before eagerly painting neighbouring pages. */
 const RENDER_IDLE_DELAY_MS = 120
 /** Keep at most this many painted pages; the nearest to the current page win. */
@@ -490,33 +485,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const pdfChunkPromiseRef = React.useRef<Promise<PdfChunk> | undefined>(undefined)
   const [libraryStatus, setLibraryStatus] = React.useState<string>('')
   // --- Library view (M7: Zotero-style three-pane) ------------------------
-  const [libraryItems, setLibraryItems] = React.useState<LibraryItem[]>([])
-  const [libraryCounts, setLibraryCounts] = React.useState<LibraryCounts>({
-    all: 0,
-    pending: 0,
-    reading: 0,
-    read: 0,
-    withSummary: 0,
-    withHighlights: 0,
-  })
-  const [libraryCollection, setLibraryCollection] = React.useState<LibraryCollection>('all')
-  const [librarySearch, setLibrarySearch] = React.useState('')
-  const [libraryQueryText, setLibraryQueryText] = React.useState('')
-  const [librarySort, setLibrarySort] = React.useState<LibrarySort>('added')
-  const [libraryOrder, setLibraryOrder] = React.useState<'asc' | 'desc'>('desc')
-  const [activeTag, setActiveTag] = React.useState<string | undefined>(undefined)
-  const [selectedPaperId, setSelectedPaperId] = React.useState<string | undefined>(undefined)
   const [importProgress, setImportProgress] = React.useState('')
-  const [dragging, setDragging] = React.useState(false)
-  const fileInputRef = React.useRef<HTMLInputElement | null>(null)
-  // Type-to-filter, with Enter / the Search button still applying immediately.
-  React.useEffect(() => {
-    const timer = window.setTimeout(
-      () => setLibraryQueryText(librarySearch),
-      LIBRARY_SEARCH_DEBOUNCE_MS,
-    )
-    return () => window.clearTimeout(timer)
-  }, [librarySearch])
   const [vault, setVault] = React.useState<VaultInfo | undefined>(undefined)
   const [vaultStatus, setVaultStatus] = React.useState('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
@@ -1057,35 +1026,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [props.connection],
   )
 
-  const loadLibrary = React.useCallback(async () => {
-    try {
-      const page = await rpc<{
-        items: LibraryItem[]
-        total: number
-        counts: LibraryCounts
-      }>('library.page', {
-        collection: libraryCollection,
-        sort: librarySort,
-        order: libraryOrder,
-        ...(libraryQueryText.trim().length === 0 ? {} : { q: libraryQueryText.trim() }),
-        ...(activeTag === undefined ? {} : { tag: activeTag }),
-        limit: 200,
-      })
-      if (page !== undefined) {
-        setLibraryItems(page.items)
-        setLibraryCounts(page.counts)
-      }
-    } catch (error) {
-      setLibraryStatus(
-        `${t('library.listLoadFailed')}：${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
-  }, [activeTag, libraryCollection, libraryOrder, libraryQueryText, librarySort, rpc, t])
-
-  React.useEffect(() => {
-    void loadLibrary()
-  }, [loadLibrary])
-
   const refreshVault = React.useCallback(async () => {
     try {
       const info = await rpc<VaultInfo>('vault.get')
@@ -1094,10 +1034,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       setVaultStatus(`读取 vault 失败：${error instanceof Error ? error.message : String(error)}`)
     }
   }, [rpc])
-
-  React.useEffect(() => {
-    void refreshVault()
-  }, [refreshVault])
 
   /** Upload one PDF in 4MB chunks (renderer cannot read local paths on Electron 44). */
   const uploadPdfFile = React.useCallback(
@@ -1135,11 +1071,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             ? `已在库中：${result.record.title}`
             : `已导入：${result.record.title}（${result.pageCount ?? '?'} 页）`,
       )
-      await loadLibrary()
-      await refreshVault()
       return result
     },
-    [loadLibrary, refreshVault, rpc],
+    [rpc],
   )
 
   const importFiles = React.useCallback(
@@ -1177,7 +1111,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             ? `已在库中：${result.record.title}（${labels}）`
             : `已入库：${result.record.title} · ${labels} · ${result.pageCount ?? '?'} 页 · 解析 ${result.quality ?? '?'}`,
         )
-        await refreshVault()
       } catch (error) {
         setImportProgress(
           `${t('library.importFailed')}：${error instanceof Error ? error.message : String(error)}`,
@@ -1185,7 +1118,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         throw error
       }
     },
-    [refreshVault, rpc, t],
+    [rpc, t],
   )
 
   /** Scale at which one page column exactly fits the available reader width. */
@@ -1620,7 +1553,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   React.useEffect(() => {
     if (
       opened !== undefined ||
-      libraryItems.length === 0 ||
+      props.connection === undefined ||
       chunkRef.current !== undefined ||
       pdfChunkPromiseRef.current !== undefined
     ) {
@@ -1635,7 +1568,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     }
     const timer = window.setTimeout(warm, 300)
     return () => window.clearTimeout(timer)
-  }, [ensurePdfChunk, libraryItems.length, opened])
+  }, [ensurePdfChunk, opened, props.connection])
 
   const importFolder = React.useCallback(
     async (targetFolder: string) => {
@@ -1658,14 +1591,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               : ''
           }`,
         )
-        await loadLibrary()
-        await refreshVault()
       } catch (error) {
         setImportProgress(`批量导入失败：${error instanceof Error ? error.message : String(error)}`)
         throw error
       }
     },
-    [loadLibrary, refreshVault, rpc],
+    [rpc],
   )
 
   const openPaper = React.useCallback(
@@ -3606,13 +3537,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               ? `右页未完成 · ${status.error}`
               : total === 0
                 ? '本页没有可译正文（可能是扫描图片）'
-                : state === 'translating' || state === 'queued'
-                  ? `正在翻译右页 · 已完成 ${translated}/${total} 段`
-                  : remaining > 0
-                    ? translated > 0
-                      ? `已保留 ${translated} 段 · 还有 ${remaining} 段`
-                      : `重译未完成 · 旧稿已保留 · 还差 ${remaining} 段`
-                    : `右页已译 ${translated}/${total} 段 · 可读中文版式`
+                : state === 'repairing'
+                  ? `正在核对并返修 · 已通过 ${translated}/${total} 段`
+                  : state === 'translating' || state === 'queued'
+                    ? `正在翻译右页 · 已完成 ${translated}/${total} 段`
+                    : remaining > 0
+                      ? translated > 0
+                        ? `已保留 ${translated} 段 · 还有 ${remaining} 段`
+                        : `重译未完成 · 旧稿已保留 · 还差 ${remaining} 段`
+                      : `右页已译 ${translated}/${total} 段 · 可读中文版式`
     return h(
       'div',
       {
