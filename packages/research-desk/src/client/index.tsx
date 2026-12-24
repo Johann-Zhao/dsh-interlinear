@@ -65,7 +65,11 @@ import {
   pdfFaceLayout,
   visiblePageNumbers,
 } from './reader-layout.js'
-import { planReaderLayout, READER_THUMB_RAIL_WIDTH } from './reader-layout-plan.js'
+import {
+  planInlineReadingView,
+  planReaderLayout,
+  READER_THUMB_RAIL_WIDTH,
+} from './reader-layout-plan.js'
 import {
   anchoredScrollPosition,
   clampRenderScale,
@@ -501,6 +505,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [inlineForceTokens, setInlineForceTokens] = React.useState<Record<number, number>>({})
   const [inlineRetryTokens, setInlineRetryTokens] = React.useState<Record<number, number>>({})
   const [inlineCancelTokens, setInlineCancelTokens] = React.useState<Record<number, number>>({})
+  /** R03: explicit single-page choice in narrow bilingual reading (persists across resizes). */
+  const [inlineReadingSide, setInlineReadingSide] = React.useState<'source' | 'zh'>('zh')
   const [pagePaintVersions, setPagePaintVersions] = React.useState<Record<number, number>>({})
   /** Model/translation survives page unload, zoom and React remounts for this paper. */
   const mirrorMemoCacheRef = React.useRef(new Map<number, BilingualMirrorMemo>())
@@ -975,6 +981,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }),
     [chatOpen, focusRect?.width, inlineMode, readerPaneWidth, thumbsOpen],
   )
+  const inlineReadingPlan = React.useMemo(
+    () => planInlineReadingView(inlineMode, readerPaneWidth),
+    [inlineMode, readerPaneWidth],
+  )
+  const narrowInline = inlineReadingPlan.single
   const [thumbs, setThumbs] = React.useState<Record<number, string>>({})
   const [thumbsLoading, setThumbsLoading] = React.useState(false)
   const thumbsLoadedRef = React.useRef<Set<number>>(new Set())
@@ -1001,6 +1012,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     setPopover(undefined)
     setSelectionMenu(undefined)
   }, [captureLayoutTransition])
+
+  const chooseInlineReadingSide = React.useCallback(
+    (side: 'source' | 'zh') => {
+      captureLayoutTransition()
+      setInlineReadingSide(side)
+      setPopover(undefined)
+      setSelectionMenu(undefined)
+    },
+    [captureLayoutTransition],
+  )
 
   const updateFocusReading = React.useCallback(
     (next: boolean) => {
@@ -1068,6 +1089,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     chatOpen,
     focusReading,
     inlineMode,
+    inlineReadingPlan.single,
+    inlineReadingSide,
     readerLayout.reservedRight,
     readerPaneWidth,
     readerScale,
@@ -1210,13 +1233,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     const pageWidthPx = fitPageWidth({
       availableWidth: width,
       maxPageWidth,
-      // Bilingual mode fits the original and its translated page together;
-      // ordinary reading uses the full reader width for one page.
-      pagesPerRow: inlineMode ? 2 : 1,
+      // Wide bilingual mode fits the original and its translated page
+      // together; narrow bilingual mode and ordinary reading use one page.
+      pagesPerRow: inlineReadingPlan.pagesPerRow,
       zoom: 1,
     })
     return clampRenderScale(pageWidthPx / maxPageWidth)
-  }, [opened, pageSizes, inlineMode])
+  }, [inlineReadingPlan.pagesPerRow, opened, pageSizes])
 
   /** Fit-to-width baseline multiplied by the reader's continuous relative zoom. */
   const computeScale = React.useCallback(
@@ -3680,6 +3703,61 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     return () => document.removeEventListener('selectionchange', onChange)
   }, [opened, showSelectionMenu])
 
+  /**
+   * R03: in narrow bilingual reading only one page is shown at a time. The
+   * switch sits in the sticky reader chrome during normal reading, and in the
+   * sticky inline toolbar during focus reading (where that chrome is hidden).
+   */
+  const renderInlineReadingSwitch = (placement: 'sticky' | 'inline'): React.ReactNode => {
+    if (!inlineMode || !narrowInline) return null
+    const item = (side: 'source' | 'zh', label: string): React.ReactElement => {
+      const active = inlineReadingSide === side
+      return h(
+        'button',
+        {
+          key: side,
+          type: 'button',
+          'data-rd-inline-view': side,
+          'data-rd-inline-view-placement': placement,
+          'aria-pressed': active,
+          onClick: () => chooseInlineReadingSide(side),
+          style: {
+            border: 'none',
+            borderRadius: 4,
+            padding: '3px 9px',
+            background: active ? colors.accent : 'transparent',
+            color: active ? '#fff' : colors.fg,
+            cursor: 'pointer',
+            fontSize: 12,
+            fontWeight: active ? 600 : 400,
+            whiteSpace: 'nowrap',
+          },
+        },
+        label,
+      )
+    }
+    return h(
+      'div',
+      {
+        role: 'group',
+        'aria-label': '对照显示内容',
+        'data-rd-inline-view-switch': placement,
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 2,
+          padding: 2,
+          borderRadius: 6,
+          border: `1px solid ${colors.border}`,
+          background: '#fff',
+          flexShrink: 0,
+        },
+      },
+      item('source', '原文'),
+      item('zh', '中文'),
+    )
+  }
+
   const renderInlineToolbar = (inFocus: boolean) => {
     if (!inlineMode) return null
     const status = inlineStatuses[currentPage]
@@ -3733,6 +3811,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         },
         model.label,
       ),
+      inFocus ? renderInlineReadingSwitch('inline') : null,
       model.canStop
         ? h(
             'button',
@@ -4227,6 +4306,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               inlineMode ? '退出对照' : '中英对照',
             ),
+            renderInlineReadingSwitch('sticky'),
             h(
               'button',
               {
@@ -5192,6 +5272,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             {
               ref: readerPaneRef,
               className: `rd-reader-pane${panning ? ' rd-reader-panning' : panMode || spacePan ? ' rd-reader-pan' : ''}`,
+              'data-rd-inline-view-mode': inlineMode
+                ? narrowInline
+                  ? 'single'
+                  : 'bilingual'
+                : 'source',
+              ...(narrowInline ? { 'data-rd-inline-side': inlineReadingSide } : {}),
               onScroll: handleReaderScroll,
               onPointerDown: onReaderPointerDown,
               onPointerMove: onReaderPointerMove,
@@ -5241,12 +5327,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               const inlineChunk = chunkRef.current
               const extractBilingual = inlineChunk?.extractBilingualPage
               const sourceCanvas = pageCanvasRefs.current.get(page)
-              const mirrorHeight = inlineMode
+              const twoColumns = inlineMode && !narrowInline
+              const showTranslatedSide = inlineMode && (twoColumns || inlineReadingSide === 'zh')
+              const hideSourceSide = narrowInline && inlineReadingSide === 'zh'
+              const mirrorHeight = showTranslatedSide
                 ? Math.max(contentHeight, inlineHeights[page] ?? contentHeight)
                 : contentHeight
-              const bilingualWidth = inlineMode ? contentWidth * 2 + 12 : contentWidth
+              const bilingualWidth = twoColumns ? contentWidth * 2 + 12 : contentWidth
               const translatedFace =
-                inlineMode &&
+                showTranslatedSide &&
                 rendered &&
                 inlineBytes !== undefined &&
                 extractBilingual !== undefined
@@ -5257,7 +5346,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         'data-rd-zh-pane': page,
                         style: {
                           position: 'absolute',
-                          left: contentWidth + 12,
+                          left: twoColumns ? contentWidth + 12 : 0,
                           top: 0,
                           width: contentWidth,
                         },
@@ -5297,6 +5386,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   key: page,
                   'data-rd-page': page,
                   'data-rd-row-height': rowHeight,
+                  'data-rd-inline-view': inlineMode
+                    ? twoColumns
+                      ? 'bilingual'
+                      : inlineReadingSide === 'zh'
+                        ? 'single-zh'
+                        : 'single-source'
+                    : 'source',
                   ref: pageRefSetter('wrapper', page),
                   style: { margin: '0 auto', width: bilingualWidth, flex: '0 0 auto' },
                 },
@@ -5328,6 +5424,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         transformOrigin: '0 0',
                         background: '#fff',
                         boxShadow: '0 1px 4px rgba(0,0,0,0.18)',
+                        display: hideSourceSide ? 'none' : undefined,
                       },
                       ref: pageRefSetter('inner', page),
                     },

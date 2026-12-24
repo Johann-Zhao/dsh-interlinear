@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { planReaderLayout } from '../../src/client/reader-layout-plan'
+import {
+  planInlineReadingView,
+  planReaderLayout,
+  READER_INLINE_TWO_COLUMN_MIN_WIDTH,
+} from '../../src/client/reader-layout-plan'
 
 describe('reader layout planning from measured width', () => {
   it('docks AI only when enough readable width remains', () => {
@@ -44,5 +48,27 @@ describe('reader layout planning from measured width', () => {
     expect(plan.chatInFlow).toBe(false)
     expect(plan.thumbsInFlow).toBe(false)
     expect(plan.reservedRight).toBe(0)
+  })
+})
+
+describe('R03 narrow inline reading view', () => {
+  it('uses one full-width page below the measured threshold and two columns above it', () => {
+    expect(planInlineReadingView(true, 0)).toEqual({ single: false, pagesPerRow: 2 })
+    expect(planInlineReadingView(true, 560)).toEqual({ single: true, pagesPerRow: 1 })
+    expect(planInlineReadingView(true, 840)).toEqual({ single: true, pagesPerRow: 1 })
+    expect(planInlineReadingView(true, READER_INLINE_TWO_COLUMN_MIN_WIDTH - 1)).toEqual({
+      single: true,
+      pagesPerRow: 1,
+    })
+    expect(planInlineReadingView(true, READER_INLINE_TWO_COLUMN_MIN_WIDTH)).toEqual({
+      single: false,
+      pagesPerRow: 2,
+    })
+    expect(planInlineReadingView(true, 1366)).toEqual({ single: false, pagesPerRow: 2 })
+  })
+
+  it('keeps ordinary single-column reading and unmeasured widths unchanged', () => {
+    expect(planInlineReadingView(false, 560)).toEqual({ single: false, pagesPerRow: 1 })
+    expect(planInlineReadingView(false, 1366)).toEqual({ single: false, pagesPerRow: 1 })
   })
 })

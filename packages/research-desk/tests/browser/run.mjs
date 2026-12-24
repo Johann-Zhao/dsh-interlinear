@@ -1094,7 +1094,147 @@ test('workbench: inline translation toolbar shows real progress and stops safely
 })
 
 // ---------------------------------------------------------------------------
-// Test 7: L03 — returning from the reader restores loaded pages, scroll,
+// Test 7: R03 — a narrow reader shows one full-width page with an explicit
+// 原文 / 中文 switch instead of squeezing two columns; the user's choice
+// survives widening and narrowing again.
+// ---------------------------------------------------------------------------
+test('workbench: narrow bilingual reading switches between one full-width page', async () => {
+  await withPage('workbench-narrow-inline', async (page) => {
+    await page.setViewportSize({ width: 900, height: 900 })
+    await page.goto(`${origin}/workbench.html?delay=translate.attempt:500`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      (title) => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true && document.body.innerText.includes(title)
+      },
+      TITLE,
+      { message: 'library loaded at narrow width', timeout: 15000 },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => Boolean(document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')),
+      undefined,
+      { message: 'first page painted at narrow width', timeout: 30000 },
+    )
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    const narrowZh = await poll(
+      page,
+      () => {
+        const pane = document.querySelector('.rd-reader-pane')
+        const pageOne = document.querySelector('[data-rd-page="1"]')
+        const inner = document.querySelector('[data-rd-page-inner="1"]')
+        const paneWidth = pane?.clientWidth ?? 0
+        if (pane?.getAttribute('data-rd-inline-view-mode') !== 'single') return null
+        if (pageOne?.getAttribute('data-rd-inline-view') !== 'single-zh') return null
+        if (!inner || getComputedStyle(inner).display !== 'none') return null
+        if (document.querySelector('[data-rd-zh-pane="1"]') === null) return null
+        const sourceButton = document.querySelector(
+          '[data-rd-inline-view="source"][data-rd-inline-view-placement="sticky"]',
+        )
+        const zhButton = document.querySelector(
+          '[data-rd-inline-view="zh"][data-rd-inline-view-placement="sticky"]',
+        )
+        if (sourceButton === null || zhButton === null) return null
+        if (sourceButton.getAttribute('aria-pressed') !== 'false') return null
+        if (zhButton.getAttribute('aria-pressed') !== 'true') return null
+        if (pageOne === null) return null
+        return { paneWidth, rowWidth: pageOne.getBoundingClientRect().width }
+      },
+      undefined,
+      { message: 'narrow reader shows one translated page with 原文/中文 toggle', timeout: 15000 },
+    )
+    assert.ok(narrowZh.paneWidth > 0 && narrowZh.paneWidth < 960, 'test viewport is narrow')
+    assert.ok(
+      narrowZh.rowWidth > narrowZh.paneWidth * 0.6,
+      `single page uses the reader width (${narrowZh.rowWidth}/${narrowZh.paneWidth})`,
+    )
+
+    await page
+      .locator('[data-rd-inline-view="source"][data-rd-inline-view-placement="sticky"]')
+      .click()
+    const narrowSource = await poll(
+      page,
+      () => {
+        const pageOne = document.querySelector('[data-rd-page="1"]')
+        const inner = document.querySelector('[data-rd-page-inner="1"]')
+        if (pageOne?.getAttribute('data-rd-inline-view') !== 'single-source') return null
+        if (!inner || getComputedStyle(inner).display === 'none') return null
+        if (document.querySelector('[data-rd-zh-pane="1"]') !== null) return null
+        const sourceButton = document.querySelector(
+          '[data-rd-inline-view="source"][data-rd-inline-view-placement="sticky"]',
+        )
+        if (sourceButton?.getAttribute('aria-pressed') !== 'true') return null
+        return { view: pageOne.getAttribute('data-rd-inline-view') }
+      },
+      undefined,
+      { message: '原文 shows the original page and unmounts the translated column', timeout: 8000 },
+    )
+    assert.equal(narrowSource.view, 'single-source')
+
+    // Widening returns to two side-by-side pages; narrowing again must keep the
+    // user's explicit 原文 choice rather than silently resetting to 中文.
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    const wide = await poll(
+      page,
+      () => {
+        const pane = document.querySelector('.rd-reader-pane')
+        const pageOne = document.querySelector('[data-rd-page="1"]')
+        if (pane?.getAttribute('data-rd-inline-view-mode') !== 'bilingual') return null
+        if (pageOne?.getAttribute('data-rd-inline-view') !== 'bilingual') return null
+        if (document.querySelector('[data-rd-zh-pane="1"]') === null) return null
+        const inner = document.querySelector('[data-rd-page-inner="1"]')
+        if (!inner || getComputedStyle(inner).display === 'none') return null
+        return { paneWidth: pane.clientWidth }
+      },
+      undefined,
+      { message: 'wide reader returns to two side-by-side pages', timeout: 15000 },
+    )
+    assert.ok(wide.paneWidth >= 960, 'wide viewport reaches the two-column threshold')
+    await page.setViewportSize({ width: 900, height: 900 })
+    const narrowAgain = await poll(
+      page,
+      () => {
+        const pane = document.querySelector('.rd-reader-pane')
+        const pageOne = document.querySelector('[data-rd-page="1"]')
+        const sourceButton = document.querySelector(
+          '[data-rd-inline-view="source"][data-rd-inline-view-placement="sticky"]',
+        )
+        if (pane?.getAttribute('data-rd-inline-view-mode') !== 'single') return null
+        if (pageOne?.getAttribute('data-rd-inline-view') !== 'single-source') return null
+        if (sourceButton?.getAttribute('aria-pressed') !== 'true') return null
+        return pane.getAttribute('data-rd-inline-side')
+      },
+      undefined,
+      { message: 'narrowing again keeps the explicit 原文 choice', timeout: 15000 },
+    )
+    assert.equal(narrowAgain, 'source')
+    const errors = await page.evaluate(() => window.__RD_TEST__?.snapshot().errors ?? [])
+    assert.deepEqual(errors, [], 'no runtime errors while switching narrow/wide views')
+
+    await page.locator('[data-rd-inline-view="zh"][data-rd-inline-view-placement="sticky"]').click()
+    const switchedZh = await poll(
+      page,
+      () => {
+        const pageOne = document.querySelector('[data-rd-page="1"]')
+        const inner = document.querySelector('[data-rd-page-inner="1"]')
+        if (pageOne?.getAttribute('data-rd-inline-view') !== 'single-zh') return null
+        if (!inner || getComputedStyle(inner).display !== 'none') return null
+        if (document.querySelector('[data-rd-zh-pane="1"]') === null) return null
+        return true
+      },
+      undefined,
+      { message: '中文 returns to the single translated page', timeout: 15000 },
+    )
+    assert.equal(switchedZh, true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Test 8: L03 — returning from the reader restores loaded pages, scroll,
 // selection and an unsaved property draft before quiet server validation.
 // ---------------------------------------------------------------------------
 test('library: returning keeps loaded pages, scroll, selection and property draft', async () => {

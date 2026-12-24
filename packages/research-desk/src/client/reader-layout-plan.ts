@@ -39,3 +39,27 @@ export function planReaderLayout(input: ReaderLayoutInput): ReaderLayoutPlan {
 }
 
 export const READER_THUMB_RAIL_WIDTH = THUMB_RAIL_WIDTH
+
+/**
+ * Below this measured reader width, fitting two side-by-side pages would shrink
+ * both below a readable body size. The reader keeps one full-width page and
+ * offers an explicit 原文 / 中文 toggle instead of continuously shrinking text.
+ */
+export const READER_INLINE_TWO_COLUMN_MIN_WIDTH = 960
+
+export interface InlineReadingViewPlan {
+  /** True only after the reader has been measured and is too narrow for two columns. */
+  single: boolean
+  pagesPerRow: 1 | 2
+}
+
+export function planInlineReadingView(
+  inlineMode: boolean,
+  measuredReaderWidth: number,
+): InlineReadingViewPlan {
+  const single =
+    inlineMode &&
+    measuredReaderWidth > 0 &&
+    measuredReaderWidth < READER_INLINE_TWO_COLUMN_MIN_WIDTH
+  return { single, pagesPerRow: inlineMode && !single ? 2 : 1 }
+}
