@@ -6,6 +6,12 @@ export interface LlmTextRequest {
   user: string
   model?: string
   temperature?: number
+  /**
+   * In-process observer for opt-in timing diagnostics only. Never forwarded to
+   * the model provider; called once with the length of the first non-empty
+   * text delta.
+   */
+  onFirstDelta?: (chars: number) => void
 }
 
 /** Injected adapter (production wraps DSH `llm.stream`; tests use fakes). */
@@ -18,6 +24,8 @@ export interface JsonCompletionOptions {
   retries?: number
   /** Optional cancellation/timeout forwarded to the provider stream. */
   signal?: AbortSignal
+  /** In-process diagnostics observer for the complete raw response text. */
+  onResponse?: (text: string) => void
 }
 
 /** Remove ```json fences and surrounding prose before brace matching. */
@@ -86,6 +94,7 @@ export async function completeJson(
   let lastError: unknown
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const text = await port.complete(request, options.signal)
+    options.onResponse?.(text)
     try {
       return parseJsonObject(text)
     } catch (error) {

@@ -1,6 +1,7 @@
 import * as React from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { newDiagnosticRequestId } from '../shared/diagnostics.js'
 import type { ParsedPage } from '../shared/documents.js'
 import {
   type ClientConnection,
@@ -49,6 +50,7 @@ import {
   canSaveAssistantMessage,
   classifyChatPoll,
 } from './chat-session.js'
+import { createClientDiagnostics } from './client-diagnostics.js'
 import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
 import { shouldSubmitOnEnter } from './ime.js'
 import {
@@ -473,6 +475,20 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     ensureChatMarkdownStyle()
   }, [])
   const bridge = useBridge(props.connection, t)
+  const diagnostics = React.useMemo(
+    () =>
+      createClientDiagnostics({
+        send: (event) => {
+          const connection = props.connection
+          if (connection === undefined || typeof connection.rpc?.call !== 'function') return
+          void connection.rpc
+            .call(RPC_CHANNEL, 'diagnostics.record', { events: [event] })
+            .catch(() => undefined)
+        },
+      }),
+    [props.connection],
+  )
+  diagnostics.setEnabled(bridge.status === 'ok' && bridge.ping.diagnostics === true)
   const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
   /** Shared one-shot PDF module load: reused by idle warm-up and the open path. */
   const pdfChunkPromiseRef = React.useRef<Promise<PdfChunk> | undefined>(undefined)
@@ -3100,6 +3116,18 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       const place = placeForSelection(rect)
       const requestSeq = ++popoverRequestSeqRef.current
       const current = (): boolean => requestSeq === popoverRequestSeqRef.current
+      const diagOn = diagnostics.isEnabled
+      const requestId = diagOn ? newDiagnosticRequestId() : undefined
+      const startedAt = diagOn ? Date.now() : 0
+      const report = (data: Record<string, unknown>): void => {
+        if (!diagOn || requestId === undefined) return
+        diagnostics.report('selection-attempt', {
+          requestId,
+          elapsedMs: Date.now() - startedAt,
+          ...data,
+        })
+      }
+      if (diagOn) report({ stage: 'click', chars: trimmed.length })
 
       // Single words are answered by the bundled offline dictionary: no model call.
       if (isWordLikeSelection(trimmed)) {
@@ -3108,13 +3136,26 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           const hit = await rpc<{
             layer: string
             entry: { zh: string; oneLine: string }
-          } | null>('lookup.term', { term: trimmed, localOnly: true })
-          if (!current()) return
+          } | null>('lookup.term', {
+            term: trimmed,
+            localOnly: true,
+            ...(requestId === undefined ? {} : { requestId }),
+          })
+          if (!current()) {
+            report({ stage: 'selection-end', status: 'cancelled' })
+            return
+          }
           if (hit !== null && hit !== undefined && hit.layer !== 'model') {
             setPopover((current) =>
               current === undefined ? current : { ...current, body: hit.entry.zh },
             )
             setReaderStatus(`词典命中（${hit.layer}）· 未调用模型`)
+            report({
+              stage: 'first-paint',
+              status: 'offline-dictionary',
+              chars: hit.entry.zh.length,
+            })
+            report({ stage: 'selection-end', status: 'ok', cacheHit: true })
             return
           }
         } catch {
@@ -3122,7 +3163,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         }
       }
 
-      if (!current()) return
+      if (!current()) {
+        report({ stage: 'selection-end', status: 'cancelled' })
+        return
+      }
       setPopover({ text: trimmed, body: '翻译中…', place })
       try {
         const result = await rpc<{
@@ -3134,12 +3178,17 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         }>('translate.selection', {
           text: trimmed,
           ...(activePaperRef.current === undefined ? {} : { paperId: activePaperRef.current }),
+          ...(requestId === undefined ? {} : { requestId }),
         })
-        if (!current()) return
+        if (!current()) {
+          report({ stage: 'selection-end', status: 'cancelled' })
+          return
+        }
         if (result === undefined) {
           setPopover((current) =>
             current === undefined ? current : { ...current, body: '翻译失败：RPC 无响应' },
           )
+          report({ stage: 'selection-end', status: 'failed' })
           return
         }
         setPopover((current) =>
@@ -3156,8 +3205,18 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               : ''
           }`,
         )
+        report({ stage: 'first-paint', status: 'ok', chars: result.translation.length })
+        report({
+          stage: 'selection-end',
+          status: 'ok',
+          cacheHit: result.cached,
+          chars: result.translation.length,
+        })
       } catch (error) {
-        if (!current()) return
+        if (!current()) {
+          report({ stage: 'selection-end', status: 'cancelled' })
+          return
+        }
         setPopover((current) =>
           current === undefined
             ? current
@@ -3166,9 +3225,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 body: `翻译失败：${error instanceof Error ? error.message : String(error)}`,
               },
         )
+        report({ stage: 'selection-end', status: 'failed' })
       }
     },
-    [placeForSelection, rpc],
+    [diagnostics, placeForSelection, rpc],
   )
 
   // Dismiss the translation panel when clicking any blank area.
@@ -5409,6 +5469,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         onHeight: reportInlineHeight,
                         onStatus: reportInlineStatus,
                         memoCache: mirrorMemoCacheRef.current,
+                        diagnostics,
                       }),
                     )
                   : null

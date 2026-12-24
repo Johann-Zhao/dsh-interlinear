@@ -538,6 +538,105 @@ test('workbench: opening the fixture uses real PDF.js for the painted canvas and
 // ---------------------------------------------------------------------------
 // Test 3: real BilingualMirrorPage — two-column extraction + progressive RPC.
 // ---------------------------------------------------------------------------
+test('bilingual: opt-in diagnostics correlate client stages and stay silent when off', async () => {
+  await withPage('bilingual-diagnostics', async (page) => {
+    await page.goto(`${origin}/bilingual.html?diag=1`, { waitUntil: 'domcontentloaded' })
+    const captured = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        const attempts = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        const ended = snapshot.diagEvents.some((event) => event.stage === 'page-end')
+        if (attempts.length === 0 || !ended) return null
+        return {
+          diagEvents: snapshot.diagEvents,
+          attempts: attempts.map((log) => log.payload),
+        }
+      },
+      undefined,
+      { message: 'diagnostics page-end after translation', timeout: 15000 },
+    )
+    const requestId = captured.attempts[0]?.requestId
+    assert.match(
+      String(requestId),
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      'client generates a random UUID request id',
+    )
+    assert.ok(
+      captured.attempts.every((payload) => payload.requestId === requestId),
+      'all batches of one page attempt share the request id',
+    )
+    const stages = captured.diagEvents
+      .filter((event) => event.requestId === requestId)
+      .map((event) => event.stage)
+    for (const stage of [
+      'request-start',
+      'layout-ready',
+      'queue-start',
+      'first-paint',
+      'page-end',
+    ]) {
+      assert.ok(stages.includes(stage), `missing client stage ${stage}: ${stages.join(',')}`)
+    }
+    assert.ok(stages.indexOf('request-start') < stages.indexOf('layout-ready'))
+    assert.ok(stages.indexOf('layout-ready') < stages.indexOf('queue-start'))
+    assert.ok(stages.indexOf('queue-start') < stages.indexOf('first-paint'))
+    assert.ok(stages.indexOf('first-paint') < stages.indexOf('page-end'))
+    const end = captured.diagEvents.find((event) => event.stage === 'page-end')
+    assert.equal(end.status, 'complete')
+    assert.ok(end.translatedBlocks > 0 && end.blocks >= end.translatedBlocks)
+    const allowed = new Set([
+      'event',
+      'requestId',
+      'stage',
+      'elapsedMs',
+      'blocks',
+      'chars',
+      'batch',
+      'page',
+      'status',
+      'cacheHit',
+      'translatedBlocks',
+      'failedBlocks',
+      'missingBlocks',
+      'durationMs',
+    ])
+    for (const event of captured.diagEvents) {
+      for (const key of Object.keys(event)) {
+        assert.ok(allowed.has(key), `unexpected diagnostic key ${key}`)
+      }
+      assert.equal(event.event, 'page-attempt')
+    }
+    const serialized = JSON.stringify(captured.diagEvents)
+    assert.ok(!serialized.includes('fixture-paper'))
+    assert.ok(!serialized.includes(TITLE))
+    assert.ok(!serialized.includes('测试占位译文'))
+
+    await page.goto(`${origin}/bilingual.html`, { waitUntil: 'domcontentloaded' })
+    const off = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        const attempts = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        const done = document.querySelector('[data-rd-mirror-phase="ready"]') !== null
+        if (attempts.length === 0 || !done) return null
+        return { diagEvents: snapshot.diagEvents, attempts: attempts.map((log) => log.payload) }
+      },
+      undefined,
+      { message: 'translation done with diagnostics off', timeout: 15000 },
+    )
+    assert.equal(off.diagEvents.length, 0)
+    assert.ok(
+      off.attempts.every((payload) => !('requestId' in payload)),
+      'disabled client adds no diagnostic fields to translation RPCs',
+    )
+  })
+})
+
 test('bilingual: real extraction keeps lanes/formula and renders delayed batches progressively', async () => {
   await withPage('bilingual-progressive', async (page) => {
     await page.goto(`${origin}/bilingual.html?delay=translate.inline:700`, {

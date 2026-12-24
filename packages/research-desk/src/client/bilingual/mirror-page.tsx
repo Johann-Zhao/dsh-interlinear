@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { newDiagnosticRequestId } from '../../shared/diagnostics.js'
 import type {
   InlineTranslationAttemptResult,
   InlineTranslationRepairRequest,
@@ -7,6 +8,7 @@ import type {
   TranslationBriefStatus,
 } from '../../shared/translate.js'
 import type { HighlightEntry } from '../../shared/vault.js'
+import type { ClientDiagnostics } from '../client-diagnostics.js'
 import { prioritizeFirstPageUnits } from './first-page-priority.js'
 import {
   attachMedia,
@@ -82,6 +84,8 @@ export interface BilingualMirrorPageProps {
   onHeight: (page: number, height: number) => void
   onStatus: (status: BilingualPageStatus) => void
   memoCache: Map<number, BilingualMirrorMemo>
+  /** Opt-in timing reporter; undefined or disabled keeps this component silent. */
+  diagnostics?: ClientDiagnostics
 }
 
 const MIRROR_CSS = `
@@ -305,6 +309,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     onHeight,
     onStatus,
     memoCache,
+    diagnostics,
   } = props
   const memoRef = React.useRef<BilingualMirrorMemo | undefined>(undefined)
   if (memoRef.current === undefined) {
@@ -349,6 +354,68 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     session.getSnapshot,
     session.getSnapshot,
   )
+  const diagnosticsRef = React.useRef(diagnostics)
+  diagnosticsRef.current = diagnostics
+  const layoutReadyRef = React.useRef(false)
+  const attemptRef = React.useRef<{
+    id?: string
+    startedAt?: number
+    layoutLogged?: boolean
+    firstPainted?: boolean
+    ended?: boolean
+    batchCount?: number
+  }>({})
+
+  const diagReport = React.useCallback(
+    (data: Record<string, unknown>): void => {
+      const reporter = diagnosticsRef.current
+      const attempt = attemptRef.current
+      if (reporter === undefined || !reporter.isEnabled) return
+      if (attempt.id === undefined || attempt.startedAt === undefined) return
+      reporter.report('page-attempt', {
+        requestId: attempt.id,
+        page,
+        elapsedMs: Date.now() - attempt.startedAt,
+        ...data,
+      })
+    },
+    [page],
+  )
+
+  const beginAttempt = React.useCallback(
+    (nextId: string): void => {
+      const attempt = attemptRef.current
+      attempt.id = nextId
+      attempt.startedAt = Date.now()
+      attempt.layoutLogged = false
+      // A refresh/retry keeps already accepted text visible. Do not report
+      // that old paint as the new attempt's first painted paragraph.
+      attempt.firstPainted =
+        rootRef.current?.querySelector('[data-rd-flow-item] [data-rd-zh="1"]') !== null &&
+        rootRef.current !== null
+      attempt.ended = false
+      attempt.batchCount = 0
+      diagReport({ stage: 'request-start', elapsedMs: 0 })
+      if (layoutReadyRef.current) {
+        attempt.layoutLogged = true
+        const current = unitsRef.current
+        diagReport({
+          stage: 'layout-ready',
+          blocks: current.length,
+          chars: current.reduce((sum, unit) => sum + unit.text.length, 0),
+        })
+      }
+    },
+    [diagReport],
+  )
+
+  // Start a new timing attempt when the page first becomes active or after
+  // refresh/retry rotated the session's correlation id.
+  React.useEffect(() => {
+    if (!active) return
+    if (attemptRef.current.id === translation.attemptId) return
+    beginAttempt(translation.attemptId)
+  }, [active, beginAttempt, translation.attemptId])
 
   React.useEffect(() => {
     if (memo.model !== undefined) {
@@ -396,13 +463,26 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       session.setActive(false)
       return
     }
+    layoutReadyRef.current = true
     session.configure(
       async (batch, options) => {
+        const attempt = attemptRef.current
+        if (attempt.id !== options.requestId || attempt.startedAt === undefined) {
+          beginAttempt(options.requestId)
+        }
+        attempt.batchCount = (attempt.batchCount ?? 0) + 1
+        diagReport({
+          stage: 'queue-start',
+          batch: attempt.batchCount,
+          blocks: batch.length,
+          chars: batch.reduce((sum, unit) => sum + unit.text.length, 0),
+        })
         const context = translationContextForBatch(unitsRef.current, batch)
         const payload: InlineTranslationRequest = {
           id: paperId,
           page,
           extractionVersion: BILINGUAL_MODEL_VERSION,
+          ...(diagnosticsRef.current?.isEnabled === true ? { requestId: options.requestId } : {}),
           includeReferences,
           force: options.force,
           ...(context === undefined ? {} : { context }),
@@ -415,15 +495,31 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         if (result === undefined) throw new Error('翻译服务没有返回结果')
         return result
       },
-      async (request: InlineTranslationRepairRequest) => {
+      async (request: InlineTranslationRepairRequest, options) => {
+        diagReport({ stage: 'repair-sent' })
+        const payload: InlineTranslationRepairRequest = {
+          ...request,
+          ...(diagnosticsRef.current?.isEnabled === true ? { requestId: options.requestId } : {}),
+        }
         const result = await rpc<InlineTranslationRepairResult>(
           'translate.repair',
-          request as unknown as Record<string, unknown>,
+          payload as unknown as Record<string, unknown>,
         )
         if (result === undefined) throw new Error('返修服务没有返回结果')
         return result
       },
     )
+    if (active) {
+      const attempt = attemptRef.current
+      if (attempt.id !== undefined && attempt.layoutLogged !== true) {
+        attempt.layoutLogged = true
+        diagReport({
+          stage: 'layout-ready',
+          blocks: units.length,
+          chars: units.reduce((sum, unit) => sum + unit.text.length, 0),
+        })
+      }
+    }
     const visibleIds = visibleTranslationIds(rootRef.current)
     session.setUnits(
       prioritizeFirstPageUnits(units, {
@@ -431,7 +527,20 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       }),
     )
     session.setActive(active)
-  }, [active, graphics, includeReferences, model, paperId, page, rpc, session, sourceCanvas, units])
+  }, [
+    active,
+    beginAttempt,
+    diagReport,
+    graphics,
+    includeReferences,
+    model,
+    paperId,
+    page,
+    rpc,
+    session,
+    sourceCanvas,
+    units,
+  ])
 
   React.useEffect(
     () => () => {
@@ -445,14 +554,26 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   React.useEffect(() => {
     if (model === undefined || forceToken === lastForceToken.current) return
     lastForceToken.current = forceToken
-    session.refresh()
-  }, [forceToken, model, session])
+    const nextId = diagnosticsRef.current?.isEnabled === true ? newDiagnosticRequestId() : undefined
+    if (nextId === undefined) {
+      session.refresh()
+      return
+    }
+    beginAttempt(nextId)
+    session.refresh(nextId)
+  }, [beginAttempt, forceToken, model, session])
 
   React.useEffect(() => {
     if (model === undefined || retryToken === lastRetryToken.current) return
     lastRetryToken.current = retryToken
-    session.retry()
-  }, [model, retryToken, session])
+    const nextId = diagnosticsRef.current?.isEnabled === true ? newDiagnosticRequestId() : undefined
+    if (nextId === undefined) {
+      session.retry()
+      return
+    }
+    beginAttempt(nextId)
+    session.retry(nextId)
+  }, [beginAttempt, model, retryToken, session])
 
   React.useEffect(() => {
     if (cancelToken === undefined || cancelToken === lastCancelToken.current) return
@@ -586,6 +707,67 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     translation.inFlight,
     translation.briefStatus,
   ])
+
+  // Client-side milestones for opt-in timing only. When diagnostics are off
+  // (or disabled) these effects return before touching the DOM or clocks.
+  React.useEffect(() => {
+    const reporter = diagnosticsRef.current
+    const attempt = attemptRef.current
+    if (reporter === undefined || !reporter.isEnabled) return
+    if (
+      attempt.id === undefined ||
+      attempt.startedAt === undefined ||
+      attempt.firstPainted === true
+    ) {
+      return
+    }
+    const root = rootRef.current
+    if (root === null) return
+    const painted = root.querySelectorAll('[data-rd-flow-item] [data-rd-zh="1"]')
+    if (painted.length === 0) return
+    attempt.firstPainted = true
+    reporter.report('page-attempt', {
+      requestId: attempt.id,
+      page,
+      stage: 'first-paint',
+      elapsedMs: Date.now() - attempt.startedAt,
+      blocks: painted.length,
+    })
+  })
+
+  React.useEffect(() => {
+    const reporter = diagnosticsRef.current
+    const attempt = attemptRef.current
+    if (reporter === undefined || !reporter.isEnabled) return
+    if (attempt.id === undefined || attempt.startedAt === undefined || attempt.ended === true)
+      return
+    if (translation.attemptId !== attempt.id) return
+    if (translation.inFlight > 0 || translation.refreshing) return
+    const phase = translation.phase
+    if (phase !== 'complete' && phase !== 'waitingRetry' && phase !== 'cancelled') {
+      return
+    }
+    attempt.ended = true
+    const status =
+      translation.refreshError !== undefined
+        ? 'failed'
+        : phase === 'complete'
+          ? 'complete'
+          : phase === 'cancelled'
+            ? 'cancelled'
+            : 'failed'
+    reporter.report('page-attempt', {
+      requestId: attempt.id,
+      page,
+      stage: 'page-end',
+      status,
+      elapsedMs: Date.now() - attempt.startedAt,
+      blocks: translation.total,
+      translatedBlocks: translation.translated,
+      failedBlocks: translation.failedCount,
+      missingBlocks: translation.pending,
+    })
+  })
 
   const textStyle = (block: BilingualBlock): React.CSSProperties => {
     if (block.kind === 'paragraph' || block.kind === 'caption') {

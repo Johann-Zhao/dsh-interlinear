@@ -58,6 +58,8 @@ export interface InlineTranslationRequest {
   id: string
   page: number
   extractionVersion: string
+  /** Optional random correlation id for opt-in timing diagnostics only. */
+  requestId?: string
   includeReferences?: boolean
   force?: boolean
   context?: InlineTranslationContext
@@ -133,4 +135,6 @@ export interface InlineTranslationRepairRequest {
   repairToken: string
   id?: string
   page?: number
+  /** Random id of the page attempt this repair belongs to (diagnostics only). */
+  requestId?: string
 }

@@ -84,6 +84,7 @@ export const RPC_METHODS = [
   'projects.create',
   'obsidian.base.status',
   'obsidian.base.install',
+  'diagnostics.record',
 ] as const
 
 export type RpcMethod = (typeof RPC_METHODS)[number]
@@ -98,6 +99,8 @@ export interface PingResult {
   version: string
   dataRoot: string
   time: string
+  /** Present and true only when opt-in timing diagnostics are enabled. */
+  diagnostics?: boolean
 }
 
 export interface LibraryImportResult {
@@ -159,6 +162,7 @@ export interface RpcResults {
   'obsidian.base.install': ObsidianBaseStatus
   'paper.lastPage.get': number | null
   'paper.lastPage.set': number
+  'diagnostics.record': { accepted: number }
   'translate.inline': InlineTranslationResult
   'translate.attempt': InlineTranslationAttemptResult
   'translate.repair': InlineTranslationRepairResult

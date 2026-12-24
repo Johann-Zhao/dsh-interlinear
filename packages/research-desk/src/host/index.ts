@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { isDiagnosticRequestId, newDiagnosticRequestId } from '../shared/diagnostics.js'
 import { appError, isAppError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
 import type {
+  InlineSourceUnit,
   InlineTranslationAttemptResult,
   InlineTranslationRepairRequest,
   InlineTranslationRepairResult,
   InlineTranslationRequest,
+  InlineTranslationResult,
   TranslationBrief,
   TranslationBriefStatus,
 } from '../shared/translate.js'
@@ -27,7 +30,7 @@ import type {
 import { PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from './config.js'
 import { DEFAULT_PHM_GLOSSARY } from './content/phm-glossary.js'
-import { configureDiagnostics, diag } from './diagnostics.js'
+import { configureDiagnostics, diag, diagnosticsEnabled } from './diagnostics.js'
 import type { HttpClient } from './ingest/metadata.js'
 import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
 import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
@@ -163,105 +166,355 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         throw unavailableModel()
       },
     }
-  const translationTools = {
-    translate: async (input: { text: string; context?: string; paperId?: string }) => {
-      const activeLlm = getLlm()
-      if (input.paperId === undefined) {
-        if (activeLlm === undefined) throw unavailableModel()
-        return translateSelection(
-          { llm: activeLlm, cache: selectionCache, model: translationModel },
-          input,
-        )
-      }
-      const root = vaultState.vaultRoot
-      const docReader = createVaultReader(root)
-      const document = await identifyWith(docReader, input.paperId)
-      const info = docReader.info(input.paperId)
-      const title = info?.title ?? input.paperId
-      const sourceIdentity = document.contentKey
-      // T07: read only an existing valid brief; never start model work before
-      // checking whether the selection cache already holds this exact recipe.
-      const cachedBrief = await loadCachedPaperBrief(
-        root,
-        { id: input.paperId, title },
-        {
-          model: translationModel,
-          reader: docReader,
-          document,
-          expectedContentKey: document.contentKey,
-        },
-      )
-      const selectionDeps = (
-        brief: TranslationBrief | undefined,
-        llm: ReturnType<typeof getLlm>,
-      ) => ({
-        llm: selectionLlm(llm),
-        cache: selectionCache,
-        model: translationModel,
-        ...(brief === undefined ? {} : { brief }),
-        sourceIdentity,
+
+  const inlineDiagnosticId = (candidate: unknown): string | undefined => {
+    if (!diagnosticsEnabled()) return undefined
+    return isDiagnosticRequestId(candidate) ? candidate : newDiagnosticRequestId()
+  }
+
+  /** Correlate one page RPC by a random id; disabled -> exact original path. */
+  const runPageAttempt = async <T extends InlineTranslationResult>(
+    input: {
+      requestId?: string
+      page: number
+      force?: boolean
+      units: readonly InlineSourceUnit[]
+    },
+    signal: AbortSignal | undefined,
+    run: (
+      requestId: string | undefined,
+      emit: (data: Record<string, unknown>) => void,
+      startedAt: number | undefined,
+    ) => Promise<T>,
+  ): Promise<T> => {
+    if (!diagnosticsEnabled()) return run(undefined, () => undefined, undefined)
+    const requestId = inlineDiagnosticId(input.requestId) ?? newDiagnosticRequestId()
+    const startedAt = Date.now()
+    const emit = (data: Record<string, unknown>): void => {
+      diag('page-attempt', {
+        requestId,
+        page: input.page,
+        elapsedMs: Date.now() - startedAt,
+        ...data,
       })
-      const normalized = input.text.replace(/\r\n/g, '\n').trim()
-      if (normalized.length > 0) {
-        const probeKey = translationCacheKey(normalized, input.context, [], {
-          model: translationModel,
-          ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
-          sourceIdentity,
+    }
+    let totalChars = 0
+    for (const unit of input.units) {
+      if (typeof unit.text === 'string') totalChars += unit.text.length
+    }
+    emit({
+      stage: 'request',
+      attempt: 1,
+      blocks: input.units.length,
+      chars: totalChars,
+      ...(input.force === true ? { status: 'forced' } : {}),
+    })
+    const runId = requestId
+    try {
+      const result = await run(runId, emit, startedAt)
+      const needsRepair =
+        'repairToken' in result &&
+        typeof (result as { repairToken?: unknown }).repairToken === 'string'
+      emit({
+        stage: 'complete',
+        attempt: 1,
+        status:
+          result.missingIds.length === 0
+            ? 'ok'
+            : result.units.length > 0 || needsRepair
+              ? 'partial'
+              : 'failed',
+        blocks: input.units.length,
+        translatedBlocks: result.units.length,
+        missingBlocks: result.missingIds.length,
+        cacheHit: result.cached,
+      })
+      return result
+    } catch (error) {
+      emit({
+        stage: 'complete',
+        attempt: 1,
+        status: signal?.aborted === true ? 'cancelled' : 'failed',
+        errorCode: isAppError(error) ? error.code : 'ERR_INTERNAL',
+      })
+      throw error
+    }
+  }
+
+  const runRepairAttempt = async (
+    request: InlineTranslationRepairRequest,
+    signal: AbortSignal | undefined,
+    run: (
+      requestId: string | undefined,
+      startedAt: number | undefined,
+    ) => Promise<InlineTranslationRepairResult>,
+  ): Promise<InlineTranslationRepairResult> => {
+    if (!diagnosticsEnabled()) return run(undefined, undefined)
+    const requestId = inlineDiagnosticId(request.requestId) ?? newDiagnosticRequestId()
+    const startedAt = Date.now()
+    const emit = (data: Record<string, unknown>): void => {
+      diag('page-attempt', {
+        requestId,
+        ...(request.page === undefined ? {} : { page: request.page }),
+        elapsedMs: Date.now() - startedAt,
+        ...data,
+      })
+    }
+    emit({ stage: 'repair-request', attempt: 2 })
+    const runId = requestId
+    try {
+      const result = await run(runId, startedAt)
+      emit({
+        stage: 'complete',
+        attempt: 2,
+        status:
+          result.error !== undefined ? 'failed' : result.missingIds.length === 0 ? 'ok' : 'partial',
+        blocks: result.units.length + result.missingIds.length,
+        translatedBlocks: result.units.length,
+        missingBlocks: result.missingIds.length,
+        rejectedBlocks: result.rejected.length,
+        cacheHit: false,
+        ...(result.error === undefined ? {} : { errorCode: result.error.code }),
+      })
+      return result
+    } catch (error) {
+      emit({
+        stage: 'complete',
+        attempt: 2,
+        status: signal?.aborted === true ? 'cancelled' : 'failed',
+        errorCode: isAppError(error) ? error.code : 'ERR_INTERNAL',
+      })
+      throw error
+    }
+  }
+
+  const lookupDiagnosticStatus = (
+    result: Awaited<ReturnType<typeof lookupTerm>>,
+    localOnly: boolean,
+  ): string => {
+    if (result === undefined) return localOnly ? 'local-miss' : 'miss'
+    if (result.layer === 'model') return 'model'
+    if (result.layer === 'dictionary' || result.layer === 'domain') return 'offline-dictionary'
+    return 'local'
+  }
+
+  const translationTools = {
+    translate: async (input: {
+      text: string
+      context?: string
+      paperId?: string
+      requestId?: string
+    }) => {
+      const diagOn = diagnosticsEnabled()
+      const requestId = diagOn
+        ? isDiagnosticRequestId(input.requestId)
+          ? input.requestId
+          : newDiagnosticRequestId()
+        : undefined
+      const startedAt = diagOn ? Date.now() : 0
+      const emit = (data: Record<string, unknown>): void => {
+        if (!diagOn || requestId === undefined) return
+        diag('selection-attempt', {
+          requestId,
+          elapsedMs: Date.now() - startedAt,
+          ...data,
         })
-        if (selectionCache.get(probeKey) !== undefined) {
-          const hit = await translateSelection(selectionDeps(cachedBrief, activeLlm), input)
-          return {
-            ...hit,
-            briefStatus: cachedBrief === undefined ? ('missing' as const) : ('ready' as const),
-          }
-        }
       }
-      if (activeLlm === undefined) throw unavailableModel()
-      let brief = cachedBrief
-      let briefStatus: TranslationBriefStatus = brief === undefined ? 'failed' : 'ready'
-      if (brief === undefined) {
-        brief = await preparePaperBrief(
+      if (diagOn) emit({ stage: 'request', chars: input.text.length })
+      try {
+        const activeLlm = getLlm()
+        if (input.paperId === undefined) {
+          if (activeLlm === undefined) throw unavailableModel()
+          const result = await translateSelection(
+            {
+              llm: activeLlm,
+              cache: selectionCache,
+              model: translationModel,
+              ...(requestId === undefined ? {} : { requestId }),
+            },
+            input,
+          )
+          emit({
+            stage: 'complete',
+            status: 'ok',
+            cacheHit: result.cached,
+            blocks: result.chunks,
+            chars: result.translation.length,
+          })
+          return result
+        }
+        const root = vaultState.vaultRoot
+        const docReader = createVaultReader(root)
+        const resolveStartedAt = diagOn ? Date.now() : 0
+        const document = await identifyWith(docReader, input.paperId)
+        const info = docReader.info(input.paperId)
+        const title = info?.title ?? input.paperId
+        const sourceIdentity = document.contentKey
+        if (diagOn) emit({ stage: 'resolve', durationMs: Date.now() - resolveStartedAt })
+        // T07: read only an existing valid brief; never start model work before
+        // checking whether the selection cache already holds this exact recipe.
+        const briefStartedAt = diagOn ? Date.now() : 0
+        const cachedBrief = await loadCachedPaperBrief(
           root,
           { id: input.paperId, title },
           {
-            llm: activeLlm,
             model: translationModel,
             reader: docReader,
+            document,
             expectedContentKey: document.contentKey,
           },
         )
-        briefStatus = brief === undefined ? 'failed' : 'ready'
+        if (diagOn) {
+          emit({
+            stage: 'brief',
+            status: cachedBrief === undefined ? 'missing' : 'ready',
+            cacheHit: cachedBrief !== undefined,
+            durationMs: Date.now() - briefStartedAt,
+          })
+        }
+        const selectionDeps = (
+          brief: TranslationBrief | undefined,
+          llm: ReturnType<typeof getLlm>,
+        ) => ({
+          llm: selectionLlm(llm),
+          cache: selectionCache,
+          model: translationModel,
+          ...(brief === undefined ? {} : { brief }),
+          sourceIdentity,
+          ...(requestId === undefined ? {} : { requestId }),
+        })
+        const normalized = input.text.replace(/\r\n/g, '\n').trim()
+        if (normalized.length > 0) {
+          const probeKey = translationCacheKey(normalized, input.context, [], {
+            model: translationModel,
+            ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
+            sourceIdentity,
+          })
+          if (selectionCache.get(probeKey) !== undefined) {
+            const hit = await translateSelection(selectionDeps(cachedBrief, activeLlm), input)
+            emit({
+              stage: 'complete',
+              status: 'ok',
+              cacheHit: true,
+              blocks: hit.chunks,
+              chars: hit.translation.length,
+            })
+            return {
+              ...hit,
+              briefStatus: cachedBrief === undefined ? ('missing' as const) : ('ready' as const),
+            }
+          }
+        }
+        if (activeLlm === undefined) throw unavailableModel()
+        let brief = cachedBrief
+        let briefStatus: TranslationBriefStatus = brief === undefined ? 'failed' : 'ready'
+        if (brief === undefined) {
+          const prepareStartedAt = diagOn ? Date.now() : 0
+          brief = await preparePaperBrief(
+            root,
+            { id: input.paperId, title },
+            {
+              llm: activeLlm,
+              model: translationModel,
+              reader: docReader,
+              expectedContentKey: document.contentKey,
+            },
+          )
+          briefStatus = brief === undefined ? 'failed' : 'ready'
+          if (diagOn) {
+            emit({
+              stage: 'brief',
+              status: briefStatus,
+              cacheHit: false,
+              durationMs: Date.now() - prepareStartedAt,
+            })
+          }
+        }
+        const result = await translateSelection(selectionDeps(brief, activeLlm), input)
+        emit({
+          stage: 'complete',
+          status: 'ok',
+          cacheHit: result.cached,
+          blocks: result.chunks,
+          chars: result.translation.length,
+        })
+        return { ...result, briefStatus }
+      } catch (error) {
+        emit({
+          stage: 'complete',
+          status: 'failed',
+          errorCode: isAppError(error) ? error.code : 'ERR_INTERNAL',
+        })
+        throw error
       }
-      const result = await translateSelection(selectionDeps(brief, activeLlm), input)
-      return { ...result, briefStatus }
     },
-    lookup: async (input: { term: string; context?: string; localOnly?: boolean }) => {
+    lookup: async (input: {
+      term: string
+      context?: string
+      localOnly?: boolean
+      requestId?: string
+    }) => {
+      const diagOn = diagnosticsEnabled()
+      const requestId = diagOn
+        ? isDiagnosticRequestId(input.requestId)
+          ? input.requestId
+          : newDiagnosticRequestId()
+        : undefined
+      const startedAt = diagOn ? Date.now() : 0
+      const finish = (result: Awaited<ReturnType<typeof lookupTerm>>) => {
+        if (diagOn && requestId !== undefined) {
+          const elapsed = Date.now() - startedAt
+          diag('lookup-attempt', {
+            requestId,
+            elapsedMs: elapsed,
+            stage: 'complete',
+            status: lookupDiagnosticStatus(result, input.localOnly === true),
+            durationMs: elapsed,
+          })
+        }
+        return result
+      }
       const ports: LookupPorts = {
         domain: DEFAULT_PHM_GLOSSARY,
         dictionary: (term) => lookupOfflineDictionary(term),
       }
-      if (input.localOnly === true) {
-        return lookupTerm(input.term, ports, input.context, { localOnly: true })
-      }
-      const activeLlm = getLlm()
-      if (activeLlm !== undefined) {
-        ports.model = async (term, context) => {
-          const raw = await activeLlm.complete({
-            system: LOOKUP_SYSTEM,
-            user: buildLookupUserPrompt({
-              term,
-              ...(context === undefined ? {} : { context }),
-            }),
-          })
-          try {
-            const parsed = JSON.parse(raw) as { explanation?: string; oneLine?: string }
-            return parsed.explanation ?? parsed.oneLine ?? raw
-          } catch {
-            return raw
+      try {
+        if (input.localOnly === true) {
+          return finish(await lookupTerm(input.term, ports, input.context, { localOnly: true }))
+        }
+        const activeLlm = getLlm()
+        if (activeLlm !== undefined) {
+          ports.model = async (term, context) => {
+            const raw = await activeLlm.complete({
+              system: LOOKUP_SYSTEM,
+              user: buildLookupUserPrompt({
+                term,
+                ...(context === undefined ? {} : { context }),
+              }),
+            })
+            try {
+              const parsed = JSON.parse(raw) as { explanation?: string; oneLine?: string }
+              return parsed.explanation ?? parsed.oneLine ?? raw
+            } catch {
+              return raw
+            }
           }
         }
+        return finish(await lookupTerm(input.term, ports, input.context))
+      } catch (error) {
+        if (diagOn && requestId !== undefined) {
+          const elapsed = Date.now() - startedAt
+          diag('lookup-attempt', {
+            requestId,
+            elapsedMs: elapsed,
+            stage: 'complete',
+            status: 'failed',
+            durationMs: elapsed,
+            errorCode: isAppError(error) ? error.code : 'ERR_INTERNAL',
+          })
+        }
+        throw error
       }
-      return lookupTerm(input.term, ports, input.context)
     },
   }
 
@@ -1046,118 +1299,184 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       return searchContext(prepared.context, query)
     },
-    translate: (input: { text: string; context?: string; paperId?: string }) =>
+    translate: (input: { text: string; context?: string; paperId?: string; requestId?: string }) =>
       translationTools.translate(input),
-    translateInline: async (
+    translateInline: (
       id: string,
       request: InlineTranslationRequest,
       options: { signal?: AbortSignal } = {},
-    ) => {
-      const paper = await resolveInlinePaper(id)
-      const cachedBrief = await loadInlineCachedBrief(paper, id)
-      const hotStatus: TranslationBriefStatus = cachedBrief === undefined ? 'missing' : 'ready'
-      // T07: a complete cache hit never waits for brief generation or a model.
-      if (request.force !== true) {
-        try {
-          const hot = await translateInlineUnits(
-            paper.root,
-            { id, title: paper.title },
-            request.page,
-            request.units,
-            {
-              model: translationModel,
-              ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
-              document: paper.document,
-              briefStatus: hotStatus,
-              ...(request.context === undefined ? {} : { context: request.context }),
-              ...(options.signal === undefined ? {} : { signal: options.signal }),
-            },
-          )
-          if (hot.missingIds.length === 0) return hot
-        } catch {
-          // Cache miss/partial hit; continue with the normal staged path.
+    ) =>
+      runPageAttempt(request, options.signal, async (requestId, emit, startedAt) => {
+        const diagOn = diagnosticsEnabled()
+        const extra = {
+          ...(requestId === undefined ? {} : { requestId }),
+          ...(startedAt === undefined ? {} : { diagnosticStartedAt: startedAt }),
         }
-      }
-      const resolved = await resolveInlineBrief(paper, id, cachedBrief)
-      return translateInlineUnits(
-        paper.root,
-        { id, title: paper.title },
-        request.page,
-        request.units,
-        {
-          ...(paper.activeLlm === undefined ? {} : { llm: paper.activeLlm }),
-          ...(resolved.brief === undefined ? {} : { brief: resolved.brief }),
-          document: paper.document,
-          briefStatus: resolved.briefStatus,
-          ...(request.context === undefined ? {} : { context: request.context }),
-          model: translationModel,
-          ...(request.force === true ? { force: true } : {}),
-          ...(options.signal === undefined ? {} : { signal: options.signal }),
-        },
-      )
-    },
-    translateInlineAttempt: async (
+        const resolveStartedAt = diagOn ? Date.now() : 0
+        const paper = await resolveInlinePaper(id)
+        if (diagOn)
+          emit({ stage: 'resolve', attempt: 1, durationMs: Date.now() - resolveStartedAt })
+        const briefStartedAt = diagOn ? Date.now() : 0
+        const cachedBrief = await loadInlineCachedBrief(paper, id)
+        const hotStatus: TranslationBriefStatus = cachedBrief === undefined ? 'missing' : 'ready'
+        if (diagOn) {
+          emit({
+            stage: 'brief',
+            attempt: 1,
+            status: hotStatus,
+            cacheHit: cachedBrief !== undefined,
+            durationMs: Date.now() - briefStartedAt,
+          })
+        }
+        // T07: a complete cache hit never waits for brief generation or a model.
+        if (request.force !== true) {
+          try {
+            const hot = await translateInlineUnits(
+              paper.root,
+              { id, title: paper.title },
+              request.page,
+              request.units,
+              {
+                model: translationModel,
+                ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
+                document: paper.document,
+                briefStatus: hotStatus,
+                ...(request.context === undefined ? {} : { context: request.context }),
+                ...extra,
+                ...(options.signal === undefined ? {} : { signal: options.signal }),
+              },
+            )
+            if (hot.missingIds.length === 0) return hot
+          } catch {
+            // Cache miss/partial hit; continue with the normal staged path.
+          }
+        }
+        const prepareStartedAt = diagOn ? Date.now() : 0
+        const resolved = await resolveInlineBrief(paper, id, cachedBrief)
+        if (diagOn && cachedBrief === undefined) {
+          emit({
+            stage: 'brief',
+            attempt: 1,
+            status: resolved.briefStatus,
+            cacheHit: false,
+            durationMs: Date.now() - prepareStartedAt,
+          })
+        }
+        return translateInlineUnits(
+          paper.root,
+          { id, title: paper.title },
+          request.page,
+          request.units,
+          {
+            ...(paper.activeLlm === undefined ? {} : { llm: paper.activeLlm }),
+            ...(resolved.brief === undefined ? {} : { brief: resolved.brief }),
+            document: paper.document,
+            briefStatus: resolved.briefStatus,
+            ...(request.context === undefined ? {} : { context: request.context }),
+            model: translationModel,
+            ...(request.force === true ? { force: true } : {}),
+            ...extra,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+          },
+        )
+      }),
+    translateInlineAttempt: (
       id: string,
       request: InlineTranslationRequest,
       options: { signal?: AbortSignal } = {},
-    ): Promise<InlineTranslationAttemptResult> => {
-      const paper = await resolveInlinePaper(id)
-      const cachedBrief = await loadInlineCachedBrief(paper, id)
-      const hotStatus: TranslationBriefStatus = cachedBrief === undefined ? 'missing' : 'ready'
-      // T07: serve a complete cached page (with its cached brief if present)
-      // before `preparePaperBrief` can reach the model.
-      if (request.force !== true) {
-        try {
-          const hot = await translateInlineAttempt(
-            paper.root,
-            { id, title: paper.title },
-            request.page,
-            request.units,
-            {
-              model: translationModel,
-              ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
-              document: paper.document,
-              briefStatus: hotStatus,
-              ...(request.context === undefined ? {} : { context: request.context }),
-              ...(options.signal === undefined ? {} : { signal: options.signal }),
-            },
-          )
-          if (hot.missingIds.length === 0) return hot
-        } catch {
-          // Cache miss/partial hit; continue with the normal staged path.
+    ): Promise<InlineTranslationAttemptResult> =>
+      runPageAttempt(request, options.signal, async (requestId, emit, startedAt) => {
+        const diagOn = diagnosticsEnabled()
+        const extra = {
+          ...(requestId === undefined ? {} : { requestId }),
+          ...(startedAt === undefined ? {} : { diagnosticStartedAt: startedAt }),
         }
-      }
-      const resolved = await resolveInlineBrief(paper, id, cachedBrief)
-      return translateInlineAttempt(
-        paper.root,
-        { id, title: paper.title },
-        request.page,
-        request.units,
-        {
-          ...(paper.activeLlm === undefined ? {} : { llm: paper.activeLlm }),
-          ...(resolved.brief === undefined ? {} : { brief: resolved.brief }),
-          document: paper.document,
-          briefStatus: resolved.briefStatus,
-          ...(request.context === undefined ? {} : { context: request.context }),
-          model: translationModel,
-          ...(request.force === true ? { force: true } : {}),
-          ...(options.signal === undefined ? {} : { signal: options.signal }),
-        },
-      )
-    },
-    translateInlineRepair: async (
+        const resolveStartedAt = diagOn ? Date.now() : 0
+        const paper = await resolveInlinePaper(id)
+        if (diagOn)
+          emit({ stage: 'resolve', attempt: 1, durationMs: Date.now() - resolveStartedAt })
+        const briefStartedAt = diagOn ? Date.now() : 0
+        const cachedBrief = await loadInlineCachedBrief(paper, id)
+        const hotStatus: TranslationBriefStatus = cachedBrief === undefined ? 'missing' : 'ready'
+        if (diagOn) {
+          emit({
+            stage: 'brief',
+            attempt: 1,
+            status: hotStatus,
+            cacheHit: cachedBrief !== undefined,
+            durationMs: Date.now() - briefStartedAt,
+          })
+        }
+        // T07: serve a complete cached page (with its cached brief if present)
+        // before `preparePaperBrief` can reach the model.
+        if (request.force !== true) {
+          try {
+            const hot = await translateInlineAttempt(
+              paper.root,
+              { id, title: paper.title },
+              request.page,
+              request.units,
+              {
+                model: translationModel,
+                ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
+                document: paper.document,
+                briefStatus: hotStatus,
+                ...(request.context === undefined ? {} : { context: request.context }),
+                ...extra,
+                ...(options.signal === undefined ? {} : { signal: options.signal }),
+              },
+            )
+            if (hot.missingIds.length === 0) return hot
+          } catch {
+            // Cache miss/partial hit; continue with the normal staged path.
+          }
+        }
+        const prepareStartedAt = diagOn ? Date.now() : 0
+        const resolved = await resolveInlineBrief(paper, id, cachedBrief)
+        if (diagOn && cachedBrief === undefined) {
+          emit({
+            stage: 'brief',
+            attempt: 1,
+            status: resolved.briefStatus,
+            cacheHit: false,
+            durationMs: Date.now() - prepareStartedAt,
+          })
+        }
+        return translateInlineAttempt(
+          paper.root,
+          { id, title: paper.title },
+          request.page,
+          request.units,
+          {
+            ...(paper.activeLlm === undefined ? {} : { llm: paper.activeLlm }),
+            ...(resolved.brief === undefined ? {} : { brief: resolved.brief }),
+            document: paper.document,
+            briefStatus: resolved.briefStatus,
+            ...(request.context === undefined ? {} : { context: request.context }),
+            model: translationModel,
+            ...(request.force === true ? { force: true } : {}),
+            ...extra,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+          },
+        )
+      }),
+    translateInlineRepair: (
       request: InlineTranslationRepairRequest,
       options: { signal?: AbortSignal } = {},
-    ): Promise<InlineTranslationRepairResult> => {
-      return repairInlineTranslation(request.repairToken, {
-        vaultRoot: vaultState.vaultRoot,
-        model: translationModel,
-        ...(request.id === undefined ? {} : { id: request.id }),
-        ...(request.page === undefined ? {} : { page: request.page }),
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-      })
-    },
-    lookup: (input: { term: string; context?: string }) => translationTools.lookup(input),
+    ): Promise<InlineTranslationRepairResult> =>
+      runRepairAttempt(request, options.signal, (requestId, startedAt) =>
+        repairInlineTranslation(request.repairToken, {
+          vaultRoot: vaultState.vaultRoot,
+          model: translationModel,
+          ...(request.id === undefined ? {} : { id: request.id }),
+          ...(request.page === undefined ? {} : { page: request.page }),
+          ...(requestId === undefined ? {} : { requestId }),
+          ...(startedAt === undefined ? {} : { diagnosticStartedAt: startedAt }),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        }),
+      ),
+    lookup: (input: { term: string; context?: string; localOnly?: boolean; requestId?: string }) =>
+      translationTools.lookup(input),
   }
 }
 

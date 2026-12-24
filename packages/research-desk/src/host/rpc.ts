@@ -1,3 +1,8 @@
+import {
+  isDiagnosticRequestId,
+  MAX_CLIENT_DIAGNOSTIC_BATCH,
+  sanitizeClientDiagnosticEvent,
+} from '../shared/diagnostics.js'
 import { appError, toFailure } from '../shared/errors.js'
 import type { PaperRecord, PaperSummary } from '../shared/library.js'
 import {
@@ -39,7 +44,7 @@ import type {
   PropertyUpdateRequest,
   WorkspaceQuery,
 } from '../shared/workspace.js'
-import { diag } from './diagnostics.js'
+import { diag, diagnosticsEnabled } from './diagnostics.js'
 import type { WorkspaceService } from './vault/workspace.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
@@ -62,7 +67,12 @@ export interface LibraryGateway {
   open(id: string): Promise<unknown>
   openPage(id: string, page: number): Promise<unknown>
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
-  translate(input: { text: string; context?: string; paperId?: string }): Promise<unknown>
+  translate(input: {
+    text: string
+    context?: string
+    paperId?: string
+    requestId?: string
+  }): Promise<unknown>
   translateInline(
     id: string,
     request: InlineTranslationRequest,
@@ -77,7 +87,12 @@ export interface LibraryGateway {
     request: InlineTranslationRepairRequest,
     options?: { signal?: AbortSignal },
   ): Promise<InlineTranslationRepairResult>
-  lookup(input: { term: string; context?: string; localOnly?: boolean }): Promise<unknown>
+  lookup(input: {
+    term: string
+    context?: string
+    localOnly?: boolean
+    requestId?: string
+  }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(
     id: string,
@@ -271,6 +286,12 @@ function requireString(params: Record<string, unknown>, field: string): string {
   return value
 }
 
+/** Correlation ids are random UUIDs only; anything else is ignored, never logged. */
+function readDiagnosticRequestId(params: Record<string, unknown>): string | undefined {
+  const value = params.requestId
+  return isDiagnosticRequestId(value) ? value : undefined
+}
+
 /** Paper ids become directory names under the vault; never trust them as paths. */
 const SAFE_PAPER_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/
 
@@ -403,11 +424,13 @@ function parseInlineTranslationRequest(params: Record<string, unknown>): InlineT
       ...(after?.length ? { after } : {}),
     }
   }
+  const requestId = readDiagnosticRequestId(params)
   return {
     id,
     page,
     extractionVersion,
     units,
+    ...(requestId === undefined ? {} : { requestId }),
     ...(params.includeReferences === true ? { includeReferences: true } : {}),
     ...(params.force === true ? { force: true } : {}),
     ...(context === undefined ? {} : { context }),
@@ -434,8 +457,27 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               version: deps.version,
               dataRoot: deps.dataRoot,
               time: now().toISOString(),
+              ...(diagnosticsEnabled() ? { diagnostics: true } : {}),
             } satisfies PingResult,
           }
+        case 'diagnostics.record': {
+          if (!diagnosticsEnabled()) return { ok: true, value: { accepted: 0 } }
+          if (
+            !Array.isArray(params.events) ||
+            params.events.length === 0 ||
+            params.events.length > MAX_CLIENT_DIAGNOSTIC_BATCH
+          ) {
+            throw appError('ERR_VALIDATION', 'events 参数不合法')
+          }
+          let accepted = 0
+          for (const raw of params.events) {
+            const parsed = sanitizeClientDiagnosticEvent(raw)
+            if (parsed === undefined) continue
+            diag(parsed.event, parsed.data)
+            accepted += 1
+          }
+          return { ok: true, value: { accepted } }
+        }
         case 'settings.get':
           return {
             ok: true,
@@ -584,6 +626,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         case 'translate.selection': {
           const text = requireString(params, 'text')
           const context = typeof params.context === 'string' ? params.context : undefined
+          const requestId = readDiagnosticRequestId(params)
           let paperId: string | undefined
           if (params.paperId !== undefined) {
             if (typeof params.paperId !== 'string' || !SAFE_PAPER_ID.test(params.paperId)) {
@@ -597,6 +640,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               text,
               ...(context === undefined ? {} : { context }),
               ...(paperId === undefined ? {} : { paperId }),
+              ...(requestId === undefined ? {} : { requestId }),
             }),
           }
         }
@@ -620,6 +664,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         }
         case 'translate.repair': {
           const repairToken = requireString(params, 'repairToken')
+          const requestId = readDiagnosticRequestId(params)
           if (repairToken.length > 200) {
             throw appError('ERR_VALIDATION', 'repairToken 参数不合法')
           }
@@ -652,6 +697,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
                 repairToken,
                 ...(id === undefined ? {} : { id }),
                 ...(page === undefined ? {} : { page }),
+                ...(requestId === undefined ? {} : { requestId }),
               },
               { signal },
             ),
@@ -661,12 +707,22 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           const term = requireString(params, 'term')
           const context = typeof params.context === 'string' ? params.context : undefined
           const localOnly = params.localOnly === true
+          const requestId = readDiagnosticRequestId(params)
           return {
             ok: true,
             value: await requireLibrary(deps).lookup(
               context === undefined
-                ? { term, ...(localOnly ? { localOnly: true } : {}) }
-                : { term, context, ...(localOnly ? { localOnly: true } : {}) },
+                ? {
+                    term,
+                    ...(localOnly ? { localOnly: true } : {}),
+                    ...(requestId === undefined ? {} : { requestId }),
+                  }
+                : {
+                    term,
+                    context,
+                    ...(localOnly ? { localOnly: true } : {}),
+                    ...(requestId === undefined ? {} : { requestId }),
+                  },
             ),
           }
         }

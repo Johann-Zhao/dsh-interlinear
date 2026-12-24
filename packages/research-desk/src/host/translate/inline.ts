@@ -19,6 +19,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { isDiagnosticRequestId, newDiagnosticRequestId } from '../../shared/diagnostics.js'
 import { appError, type ErrorCode, isAppError } from '../../shared/errors.js'
 import type {
   InlineRejectedUnit,
@@ -31,6 +32,7 @@ import type {
   TranslationBrief,
   TranslationBriefStatus,
 } from '../../shared/translate.js'
+import { diag, diagnosticsEnabled } from '../diagnostics.js'
 import { completeJson, type LlmTextPort, type LlmTextRequest } from '../llm/port.js'
 import {
   buildInlineUserPrompt,
@@ -91,6 +93,10 @@ export interface InlineTranslateDeps {
   repairTtlMs?: number
   /** Test clock; defaults to Date.now. */
   now?: () => number
+  /** Random id correlating opt-in timing diagnostics (never part of any key). */
+  requestId?: string
+  /** Host RPC arrival in epoch ms, shared by all diagnostic events of this call. */
+  diagnosticStartedAt?: number
 }
 
 /** Expected binding assertions for redeeming a repair token. */
@@ -104,6 +110,10 @@ export interface InlineRepairOptions {
   timeoutMs?: number
   /** Test clock; defaults to the attempt clock or Date.now. */
   now?: () => number
+  /** Random id correlating opt-in timing diagnostics (never part of any key). */
+  requestId?: string
+  /** Host RPC arrival in epoch ms for diagnostic elapsed time. */
+  diagnosticStartedAt?: number
 }
 
 interface PendingFailure {
@@ -132,6 +142,8 @@ interface RepairRecord {
   failures: PendingFailure[]
   expiresAt: number
   now?: () => number
+  requestId?: string
+  diagnosticStartedAt?: number
 }
 
 /** Keyed by the page cache file, so a slow page never queues another page. */
@@ -300,6 +312,36 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
 }
 
+interface InlineDiagnosticContext {
+  requestId: string
+  emit: (data: Record<string, unknown>) => void
+}
+
+/**
+ * Opt-in timing correlation. Disabled -> undefined and no clock/random work.
+ * Only random request ids, stage/status names and block/char counts are logged.
+ */
+function beginInlineDiagnostic(
+  candidate: unknown,
+  page: number,
+  startedAt?: number,
+): InlineDiagnosticContext | undefined {
+  if (!diagnosticsEnabled()) return undefined
+  const requestId = isDiagnosticRequestId(candidate) ? candidate : newDiagnosticRequestId()
+  const origin = startedAt ?? Date.now()
+  return {
+    requestId,
+    emit: (data) => {
+      diag('page-attempt', {
+        requestId,
+        page,
+        elapsedMs: Date.now() - origin,
+        ...data,
+      })
+    },
+  }
+}
+
 function validUnits(requested: readonly InlineSourceUnit[]): InlineSourceUnit[] {
   return requested.filter(
     (unit) =>
@@ -352,6 +394,7 @@ async function completeWithBudget(
   request: LlmTextRequest,
   timeoutMs: number,
   outerSignal?: AbortSignal,
+  onResponse?: (text: string) => void,
 ): Promise<unknown> {
   if (outerSignal?.aborted === true) throw abortError()
   const controller = new AbortController()
@@ -369,11 +412,81 @@ async function completeWithBudget(
   onOuterAbort = () => interrupt(abortError())
   outerSignal?.addEventListener('abort', onOuterAbort, { once: true })
   try {
-    const call = completeJson(llm, request, { signal: controller.signal, retries: 0 })
+    const call = completeJson(llm, request, {
+      signal: controller.signal,
+      retries: 0,
+      ...(onResponse === undefined ? {} : { onResponse }),
+    })
     return await Promise.race([call, aborted])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
     if (onOuterAbort !== undefined) outerSignal?.removeEventListener('abort', onOuterAbort)
+  }
+}
+
+/**
+ * Run one observable model call for a staged pass. Disabled diagnostics take
+ * the exact original path without creating callbacks, reading clocks or
+ * attaching observer fields to the request.
+ */
+async function completeObserved(
+  llm: LlmTextPort,
+  request: LlmTextRequest,
+  timeoutMs: number,
+  outerSignal: AbortSignal | undefined,
+  diagnostics: InlineDiagnosticContext | undefined,
+  meta: { attempt: 1 | 2; batch: number; blocks: number; chars: number },
+): Promise<unknown> {
+  if (diagnostics === undefined) {
+    return completeWithBudget(llm, request, timeoutMs, outerSignal)
+  }
+  diagnostics.emit({ stage: 'model-start', ...meta })
+  const modelStartedAt = Date.now()
+  let sawDelta = false
+  let hasResponse = false
+  let rawChars = 0
+  const onFirstDelta = (chars: number): void => {
+    if (sawDelta) return
+    sawDelta = true
+    diagnostics.emit({
+      stage: 'first-delta',
+      ...meta,
+      chars,
+      durationMs: Date.now() - modelStartedAt,
+    })
+  }
+  try {
+    const result = await completeWithBudget(
+      llm,
+      { ...request, onFirstDelta },
+      timeoutMs,
+      outerSignal,
+      (text) => {
+        hasResponse = true
+        rawChars = text.length
+      },
+    )
+    diagnostics.emit({
+      stage: 'model-complete',
+      ...meta,
+      status: 'ok',
+      ...(hasResponse ? { chars: rawChars } : {}),
+      durationMs: Date.now() - modelStartedAt,
+    })
+    return result
+  } catch (error) {
+    const cancelled = isAborted(outerSignal)
+    const timedOut =
+      !cancelled && typeof error === 'object' && error !== null && timeoutErrors.has(error)
+    diagnostics.emit({
+      stage: 'model-complete',
+      ...meta,
+      status: cancelled ? 'cancelled' : timedOut ? 'timeout' : 'failed',
+      ...(hasResponse ? { chars: rawChars } : {}),
+      durationMs: Date.now() - modelStartedAt,
+      ...(cancelled ? {} : { errorCode: isAppError(error) ? error.code : 'ERR_INTERNAL' }),
+    })
+    throw error
   }
 }
 
@@ -488,7 +601,9 @@ export async function translateInlineAttempt(
   options: InlineTranslateDeps & { force?: boolean } = {},
 ): Promise<InlineTranslationAttemptResult> {
   const units = validUnits(requested)
+  const diagnostics = beginInlineDiagnostic(options.requestId, page, options.diagnosticStartedAt)
   if (units.length === 0) {
+    diagnostics?.emit({ stage: 'empty', attempt: 1, status: 'skipped', blocks: requested.length })
     return {
       page,
       units: [],
@@ -501,7 +616,16 @@ export async function translateInlineAttempt(
   }
   const documentKey = options.document?.contentKey
   const file = cachePath(vaultRoot, context.id, page, documentKey)
+  const requestedAt = diagnostics === undefined ? 0 : Date.now()
   return serializePage(file, async () => {
+    if (diagnostics !== undefined) {
+      diagnostics.emit({
+        stage: 'queue',
+        attempt: 1,
+        durationMs: Date.now() - requestedAt,
+      })
+    }
+    const cacheStartedAt = diagnostics === undefined ? 0 : Date.now()
     const cache = readCache(file, context.id, page, documentKey)
     const result = new Map<string, InlineTranslatedUnit>()
     const missing: InlineSourceUnit[] = []
@@ -520,6 +644,24 @@ export async function translateInlineAttempt(
       }
     }
     const cached = result.size > 0
+    if (diagnostics !== undefined) {
+      diagnostics.emit({
+        stage: 'cache',
+        attempt: 1,
+        status: options.force
+          ? 'forced'
+          : missing.length === 0
+            ? 'hit'
+            : result.size > 0
+              ? 'partial'
+              : 'miss',
+        cacheHit: result.size > 0,
+        blocks: units.length,
+        cachedBlocks: result.size,
+        missingBlocks: missing.length,
+        durationMs: Date.now() - cacheStartedAt,
+      })
+    }
     const translatedNow = new Map<string, { zh: string; qualityKey: string }>()
     const failures = new Map<string, PendingFailure>()
     let lastError: unknown
@@ -533,11 +675,14 @@ export async function translateInlineAttempt(
         const maxUnits = Math.max(1, options.maxBatchUnits ?? MAX_BATCH_UNITS)
         const batches = batchUnits(missing, maxChars, maxUnits)
         const timeoutMs = Math.max(20, options.timeoutMs ?? CALL_TIMEOUT_MS)
+        let batchIndex = 0
         for (const batch of batches) {
           if (isAborted(options.signal)) {
             lastError = abortError()
             break
           }
+          batchIndex += 1
+          const batchChars = batch.reduce((sum, unit) => sum + unit.text.length, 0)
           const proposal = promptBatch({
             title: context.title,
             page,
@@ -547,7 +692,7 @@ export async function translateInlineAttempt(
           })
           let raw: unknown
           try {
-            raw = await completeWithBudget(
+            raw = await completeObserved(
               options.llm,
               {
                 system: proposal.system,
@@ -557,13 +702,17 @@ export async function translateInlineAttempt(
               },
               timeoutMs,
               options.signal,
+              diagnostics,
+              { attempt: 1, batch: batchIndex, blocks: batch.length, chars: batchChars },
             )
           } catch (error) {
             lastError = error
             break
           }
+          const checkStartedAt = diagnostics === undefined ? 0 : Date.now()
           const parsed = parseResponse(raw, batch.length)
           let batchAccepted = false
+          let acceptedCount = 0
           for (let index = 0; index < batch.length; index += 1) {
             const unit = batch[index]
             if (unit === undefined) continue
@@ -587,6 +736,7 @@ export async function translateInlineAttempt(
                 qualityKey: qualityKey(unit.text, options.model, options.brief),
               })
               batchAccepted = true
+              acceptedCount += 1
             } else {
               failures.set(unit.id, {
                 unit: { ...unit },
@@ -594,6 +744,22 @@ export async function translateInlineAttempt(
                 summary: { id: unit.id, issues: report.issues, attempts: 1 },
               })
             }
+          }
+          if (diagnostics !== undefined) {
+            diagnostics.emit({
+              stage: 'check',
+              attempt: 1,
+              batch: batchIndex,
+              status:
+                acceptedCount === batch.length
+                  ? 'accepted'
+                  : acceptedCount === 0
+                    ? 'rejected'
+                    : 'partial',
+              blocks: batch.length,
+              rejectedBlocks: batch.length - acceptedCount,
+              durationMs: Date.now() - checkStartedAt,
+            })
           }
           // Publish accepted blocks before the next batch starts or the call fails.
           if (batchAccepted) persistAccepted(file, cache, units, translatedNow)
@@ -643,6 +809,12 @@ export async function translateInlineAttempt(
         failures: pendingFailures,
         expiresAt: issuedAt + ttl,
         ...(options.now === undefined ? {} : { now: options.now }),
+        ...(diagnostics === undefined
+          ? {}
+          : {
+              requestId: diagnostics.requestId,
+              diagnosticStartedAt: options.diagnosticStartedAt ?? requestedAt,
+            }),
       })
       repairToken = token
     }
@@ -682,6 +854,11 @@ export async function repairInlineTranslation(
   if (record === undefined) {
     throw appError('ERR_NOT_FOUND', '返修令牌不存在或已被使用，请重新翻译。')
   }
+  const diagnostics = beginInlineDiagnostic(
+    options.requestId ?? record.requestId,
+    record.page,
+    options.diagnosticStartedAt ?? record.diagnosticStartedAt,
+  )
   const now = options.now ?? record.now ?? Date.now
   if (now() >= record.expiresAt) {
     repairRecords.delete(repairToken)
@@ -721,7 +898,15 @@ export async function repairInlineTranslation(
   repairRecords.delete(repairToken)
 
   const file = cachePath(record.vaultRoot, record.id, record.page, record.documentKey)
+  const requestedAt = diagnostics === undefined ? 0 : Date.now()
   return serializePage(file, async () => {
+    if (diagnostics !== undefined) {
+      diagnostics.emit({
+        stage: 'queue',
+        attempt: 2,
+        durationMs: Date.now() - requestedAt,
+      })
+    }
     const cache = readCache(file, record.id, record.page, record.documentKey)
     const acceptedNow = new Map<string, { zh: string; qualityKey: string }>()
     const pending = record.failures
@@ -733,6 +918,7 @@ export async function repairInlineTranslation(
     const remaining: PendingFailure[] = []
     let error: { code: string; message: string } | undefined
     let cursor = 0
+    let batchIndex = 0
     for (const batch of batches) {
       const start = cursor
       const groupFailures = pending.slice(start, start + batch.length)
@@ -742,6 +928,8 @@ export async function repairInlineTranslation(
         error = { code: 'ERR_MODEL_TIMEOUT', message: '翻译请求已取消，已保留通过的段落。' }
         break
       }
+      batchIndex += 1
+      const batchChars = batch.reduce((sum, unit) => sum + unit.text.length, 0)
       const targets = groupFailures.flatMap((failure) =>
         failure.target === undefined ? [] : [failure.target],
       )
@@ -759,7 +947,7 @@ export async function repairInlineTranslation(
       const timeoutMs = Math.max(20, options.timeoutMs ?? record.timeoutMs)
       let raw: unknown
       try {
-        raw = await completeWithBudget(
+        raw = await completeObserved(
           record.llm,
           {
             system: proposal.system,
@@ -769,6 +957,8 @@ export async function repairInlineTranslation(
           },
           timeoutMs,
           options.signal,
+          diagnostics,
+          { attempt: 2, batch: batchIndex, blocks: batch.length, chars: batchChars },
         )
       } catch (caught) {
         remaining.push(...pending.slice(start))
@@ -783,7 +973,9 @@ export async function repairInlineTranslation(
         )
         break
       }
+      const checkStartedAt = diagnostics === undefined ? 0 : Date.now()
       const parsed = parseResponse(raw, batch.length)
+      let acceptedCount = 0
       for (let index = 0; index < batch.length; index += 1) {
         const unit = batch[index]
         const failure = groupFailures[index]
@@ -807,6 +999,7 @@ export async function repairInlineTranslation(
             zh,
             qualityKey: qualityKey(unit.text, record.model, record.brief),
           })
+          acceptedCount += 1
         } else {
           remaining.push({
             unit,
@@ -814,6 +1007,22 @@ export async function repairInlineTranslation(
             summary: { id: unit.id, issues: report.issues, attempts: 2 },
           })
         }
+      }
+      if (diagnostics !== undefined) {
+        diagnostics.emit({
+          stage: 'check',
+          attempt: 2,
+          batch: batchIndex,
+          status:
+            acceptedCount === batch.length
+              ? 'accepted'
+              : acceptedCount === 0
+                ? 'rejected'
+                : 'partial',
+          blocks: batch.length,
+          rejectedBlocks: batch.length - acceptedCount,
+          durationMs: Date.now() - checkStartedAt,
+        })
       }
     }
     if (acceptedNow.size > 0) {
@@ -828,6 +1037,25 @@ export async function repairInlineTranslation(
       const accepted = acceptedNow.get(failure.unit.id)
       return accepted === undefined ? [] : [{ ...failure.unit, zh: accepted.zh }]
     })
+    if (diagnostics !== undefined) {
+      diagnostics.emit({
+        stage: 'repair-done',
+        attempt: 2,
+        status:
+          error === undefined
+            ? remaining.length === 0
+              ? 'ok'
+              : 'partial'
+            : isAborted(options.signal)
+              ? 'cancelled'
+              : 'failed',
+        blocks: pending.length,
+        translatedBlocks: acceptedNow.size,
+        rejectedBlocks: remaining.length,
+        durationMs: Date.now() - requestedAt,
+        ...(error === undefined ? {} : { errorCode: error.code }),
+      })
+    }
     return {
       id: record.id,
       page: record.page,
@@ -882,6 +1110,10 @@ export async function translateInlineUnits(
       ...(options.model === undefined ? {} : { model: options.model }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.requestId === undefined ? {} : { requestId: options.requestId }),
+      ...(options.diagnosticStartedAt === undefined
+        ? {}
+        : { diagnosticStartedAt: options.diagnosticStartedAt }),
     })
     if (repaired.units.length > 0) {
       const accepted = new Map<string, InlineTranslatedUnit>()

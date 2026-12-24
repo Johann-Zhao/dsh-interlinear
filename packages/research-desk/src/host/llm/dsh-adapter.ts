@@ -22,11 +22,23 @@ function userMessage(text: string): Record<string, unknown> {
 }
 
 /** Collect one text-only completion from the chunk stream. */
-export async function collectText(stream: AsyncIterable<Record<string, unknown>>): Promise<string> {
+export async function collectText(
+  stream: AsyncIterable<Record<string, unknown>>,
+  onFirstDelta?: (chars: number) => void,
+): Promise<string> {
   let text = ''
+  let sawFirstDelta = false
   for await (const chunk of stream) {
     const type = chunk.type
     if (type === 'text-delta' && typeof chunk.text === 'string') {
+      if (!sawFirstDelta && chunk.text.length > 0) {
+        sawFirstDelta = true
+        try {
+          onFirstDelta?.(chunk.text.length)
+        } catch {
+          // A timing observer must never break the model call.
+        }
+      }
       text += chunk.text
       continue
     }
@@ -54,7 +66,7 @@ export function createDshLlmPort(options: DshLlmAdapterOptions): LlmTextPort {
         ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
         ...(signal === undefined ? {} : { signal }),
       })
-      const text = await collectText(stream)
+      const text = await collectText(stream, request.onFirstDelta)
       if (text.trim().length === 0) {
         throw appError('ERR_MODEL_RESPONSE_INVALID', '模型返回为空')
       }

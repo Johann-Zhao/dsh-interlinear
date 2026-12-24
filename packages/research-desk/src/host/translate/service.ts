@@ -4,7 +4,8 @@
  * return shape because the selection popover renders plain Chinese.
  */
 import { createHash } from 'node:crypto'
-import { appError } from '../../shared/errors.js'
+import { isDiagnosticRequestId, newDiagnosticRequestId } from '../../shared/diagnostics.js'
+import { appError, isAppError } from '../../shared/errors.js'
 import type { LexiconEntry } from '../../shared/lexicon.js'
 import type {
   TranslationBrief,
@@ -12,7 +13,8 @@ import type {
   TranslationTerm,
 } from '../../shared/translate.js'
 import { glossaryEntriesFor, glossaryVersion } from '../content/phm-glossary.js'
-import type { LlmTextPort } from '../llm/port.js'
+import { diag, diagnosticsEnabled } from '../diagnostics.js'
+import type { LlmTextPort, LlmTextRequest } from '../llm/port.js'
 import {
   buildTranslateUserPrompt,
   TRANSLATE_PROMPT_VERSION,
@@ -43,6 +45,8 @@ export interface TranslateDeps {
   model?: string
   /** Max characters per model call (default 1200). */
   chunkChars?: number
+  /** Random id correlating opt-in timing diagnostics (never part of any key). */
+  requestId?: string
 }
 
 export interface TranslateInput {
@@ -74,6 +78,28 @@ function legacyTerms(
     target: entry.zh,
     policy: 'strict' as const,
   }))
+}
+
+interface SelectionDiagnostic {
+  requestId: string
+  emit: (data: Record<string, unknown>) => void
+}
+
+/** Opt-in timing correlation; disabled -> undefined and no clock/random work. */
+function beginSelectionDiagnostic(candidate: unknown): SelectionDiagnostic | undefined {
+  if (!diagnosticsEnabled()) return undefined
+  const requestId = isDiagnosticRequestId(candidate) ? candidate : newDiagnosticRequestId()
+  const origin = Date.now()
+  return {
+    requestId,
+    emit: (data) => {
+      diag('selection-attempt', {
+        requestId,
+        elapsedMs: Date.now() - origin,
+        ...data,
+      })
+    },
+  }
 }
 
 export function translationCacheKey(
@@ -136,6 +162,8 @@ async function translateChunk(
   chunk: string,
   terms: readonly TranslationTerm[],
   context: string | undefined,
+  diagnostics: SelectionDiagnostic | undefined,
+  chunkIndex: number,
 ): Promise<{ zh: string; report: BlockQualityReport; attempts: number }> {
   const legacy = (terms ?? [])
     .filter((term) => term.policy === 'strict')
@@ -151,27 +179,87 @@ async function translateChunk(
     }),
     ...(deps.model === undefined ? {} : { model: deps.model }),
   }
-  const first = (await deps.llm.complete(request)).trim()
+  const callModel = async (input: LlmTextRequest, attempt: 1 | 2): Promise<string> => {
+    if (diagnostics === undefined) return deps.llm.complete(input)
+    const meta = { attempt, batch: chunkIndex, blocks: 1, chars: chunk.length }
+    diagnostics.emit({ stage: 'model-start', ...meta })
+    const modelStartedAt = Date.now()
+    let sawDelta = false
+    const onFirstDelta = (chars: number): void => {
+      if (sawDelta) return
+      sawDelta = true
+      diagnostics.emit({
+        stage: 'first-delta',
+        ...meta,
+        chars,
+        durationMs: Date.now() - modelStartedAt,
+      })
+    }
+    try {
+      const text = await deps.llm.complete({ ...input, onFirstDelta })
+      diagnostics.emit({
+        stage: 'model-complete',
+        ...meta,
+        status: 'ok',
+        chars: text.length,
+        durationMs: Date.now() - modelStartedAt,
+      })
+      return text
+    } catch (error) {
+      diagnostics.emit({
+        stage: 'model-complete',
+        ...meta,
+        status: 'failed',
+        errorCode: isAppError(error) ? error.code : 'ERR_INTERNAL',
+        durationMs: Date.now() - modelStartedAt,
+      })
+      throw error
+    }
+  }
+  const first = (await callModel(request, 1)).trim()
+  const firstCheckStartedAt = diagnostics === undefined ? 0 : Date.now()
   const firstReport = inspectTranslation(chunk, first, terms, 'body')
+  diagnostics?.emit({
+    stage: 'check',
+    attempt: 1,
+    batch: chunkIndex,
+    status: firstReport.ok ? 'accepted' : 'rejected',
+    blocks: 1,
+    rejectedBlocks: firstReport.ok ? 0 : 1,
+    durationMs: Date.now() - firstCheckStartedAt,
+  })
   if (firstReport.ok) return { zh: first, report: firstReport, attempts: 1 }
   // One targeted repair only. No fixed draft→rewrite pipeline and no loop.
   const repair = repairInstructions([
     { id: 'selection', source: chunk, translation: first, report: firstReport },
   ])
   const second = (
-    await deps.llm.complete({
-      ...request,
-      user: buildTranslateUserPrompt({
-        text: chunk,
-        glossary: legacy,
-        terms,
-        ...(deps.brief === undefined ? {} : { brief: deps.brief }),
-        ...(context === undefined ? {} : { context }),
-        repair,
-      }),
-    })
+    await callModel(
+      {
+        ...request,
+        user: buildTranslateUserPrompt({
+          text: chunk,
+          glossary: legacy,
+          terms,
+          ...(deps.brief === undefined ? {} : { brief: deps.brief }),
+          ...(context === undefined ? {} : { context }),
+          repair,
+        }),
+      },
+      2,
+    )
   ).trim()
+  const secondCheckStartedAt = diagnostics === undefined ? 0 : Date.now()
   const secondReport = inspectTranslation(chunk, second, terms, 'body')
+  diagnostics?.emit({
+    stage: 'check',
+    attempt: 2,
+    batch: chunkIndex,
+    status: secondReport.ok ? 'accepted' : 'rejected',
+    blocks: 1,
+    rejectedBlocks: secondReport.ok ? 0 : 1,
+    durationMs: Date.now() - secondCheckStartedAt,
+  })
   return secondReport.issues.length <= firstReport.issues.length
     ? { zh: second, report: secondReport, attempts: 2 }
     : { zh: first, report: firstReport, attempts: 2 }
@@ -188,6 +276,7 @@ export async function translateSelection(
 ): Promise<TranslateResult> {
   const text = input.text.replace(/\r\n/g, '\n').trim()
   if (text.length === 0) throw appError('ERR_VALIDATION', '没有选中任何文字')
+  const diagnostics = beginSelectionDiagnostic(deps.requestId)
   const explicitGlossary = deps.glossary ?? []
   const combined: TranslationTerm[] = [
     ...legacyTerms(text, explicitGlossary),
@@ -207,8 +296,16 @@ export async function translateSelection(
     ...(deps.sourceIdentity === undefined ? {} : { sourceIdentity: deps.sourceIdentity }),
   })
 
+  const cacheStartedAt = diagnostics === undefined ? 0 : Date.now()
   const hit = deps.cache?.get(key)
   if (hit !== undefined) {
+    diagnostics?.emit({
+      stage: 'cache',
+      status: 'hit',
+      cacheHit: true,
+      chars: text.length,
+      durationMs: Date.now() - cacheStartedAt,
+    })
     return {
       translation: hit,
       cached: true,
@@ -220,13 +317,22 @@ export async function translateSelection(
       promptVersion: TRANSLATE_PROMPT_VERSION,
     }
   }
+  diagnostics?.emit({
+    stage: 'cache',
+    status: 'miss',
+    cacheHit: false,
+    chars: text.length,
+    durationMs: Date.now() - cacheStartedAt,
+  })
 
   const chunks = splitSentences(text, deps.chunkChars ?? 1200)
   const translated: string[] = []
   const issues: QualityIssue[] = []
   const warnings: string[] = []
+  let chunkIndex = 0
   for (const chunk of chunks) {
-    const result = await translateChunk(deps, chunk, terms, input.context)
+    chunkIndex += 1
+    const result = await translateChunk(deps, chunk, terms, input.context, diagnostics, chunkIndex)
     translated.push(result.zh)
     issues.push(...result.report.issues)
     warnings.push(...result.report.warnings)

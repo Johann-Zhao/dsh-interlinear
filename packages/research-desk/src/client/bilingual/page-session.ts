@@ -6,6 +6,8 @@
  * Passive deactivation stops launching batches after the in-flight one, while
  * an explicit cancel/refresh invalidates the active run immediately.
  */
+
+import { newDiagnosticRequestId } from '../../shared/diagnostics.js'
 import type {
   InlineSourceUnit,
   InlineTranslationAttemptResult,
@@ -47,21 +49,26 @@ export interface PageTranslationSnapshot extends PageTranslationState {
   readonly refreshError?: string
   /** Optional Host brief status; absent for legacy responses (T07). */
   readonly briefStatus?: TranslationBriefStatus
+  /** Random id correlating opt-in timing diagnostics for the current run. */
+  readonly attemptId: string
   readonly revision: number
 }
 
 export interface PageTranslationSessionOptions {
   maxChars?: number
   maxUnits?: number
+  /** Test hook; defaults to a random UUID. */
+  createRequestId?: () => string
 }
 
 export type PageTranslationRequest = (
   units: readonly InlineSourceUnit[],
-  options: { force: boolean },
+  options: { force: boolean; requestId: string },
 ) => Promise<InlineTranslationAttemptResult | InlineTranslationResult>
 
 export type PageTranslationRepair = (
   request: InlineTranslationRepairRequest,
+  options: { requestId: string },
 ) => Promise<InlineTranslationRepairResult>
 
 const EMPTY_UNITS: readonly InlineSourceUnit[] = []
@@ -113,12 +120,16 @@ export class PageTranslationSession {
   private snapshot: PageTranslationSnapshot
   private revision = 0
   private disposed = false
+  private readonly createRequestId: () => string
+  private attemptId: string
 
   constructor(
     readonly paperId: string,
     readonly page: number,
     private readonly options: PageTranslationSessionOptions = {},
   ) {
+    this.createRequestId = options.createRequestId ?? newDiagnosticRequestId
+    this.attemptId = this.createRequestId()
     this.snapshot = this.buildSnapshot()
   }
 
@@ -182,8 +193,9 @@ export class PageTranslationSession {
   }
 
   /** One-shot redo: old accepted text stays visible until replacements pass checks. */
-  refresh(): void {
+  refresh(requestId?: string): void {
     if (this.disposed) return
+    this.attemptId = requestId ?? this.createRequestId()
     this.runSequence += 1
     this.failed = {}
     this.halted = false
@@ -199,8 +211,9 @@ export class PageTranslationSession {
   }
 
   /** Explicitly retry only blocks that do not have an accepted translation. */
-  retry(): void {
+  retry(requestId?: string): void {
     if (this.disposed) return
+    this.attemptId = requestId ?? this.createRequestId()
     this.runSequence += 1
     this.halted = false
     this.cancelled = false
@@ -272,8 +285,9 @@ export class PageTranslationSession {
     const runId = this.runSequence
     const request = this.request
     const repair = this.repair
+    const attemptId = this.attemptId
     this.runnerRunId = runId
-    const runner = this.runLoop(runId, request, repair).finally(() => {
+    const runner = this.runLoop(runId, request, repair, attemptId).finally(() => {
       if (this.runner === runner) {
         this.runner = undefined
         this.runnerRunId = undefined
@@ -289,6 +303,7 @@ export class PageTranslationSession {
     runId: number,
     request: PageTranslationRequest,
     repair: PageTranslationRepair | undefined,
+    attemptId: string,
   ): Promise<void> {
     const attempted = new Set<string>()
     while (
@@ -308,7 +323,7 @@ export class PageTranslationSession {
       this.emit()
       let result: InlineTranslationResult
       try {
-        result = await request(batch, { force })
+        result = await request(batch, { force, requestId: attemptId })
       } catch (error) {
         if (runId !== this.runSequence || this.disposed) return
         const message = errorMessageOf(error)
@@ -340,11 +355,14 @@ export class PageTranslationSession {
         this.repairing = true
         this.emit()
         try {
-          const repaired = await repair({
-            repairToken,
-            id: this.paperId,
-            page: this.page,
-          })
+          const repaired = await repair(
+            {
+              repairToken,
+              id: this.paperId,
+              page: this.page,
+            },
+            { requestId: attemptId },
+          )
           if (runId !== this.runSequence || this.disposed) return
           const repairedState = mergeAcceptedResponse(this.currentState(), missing, repaired)
           this.ingestState(repairedState)
@@ -508,6 +526,7 @@ export class PageTranslationSession {
       refreshing: this.refreshing,
       ...(this.refreshError === undefined ? {} : { refreshError: this.refreshError }),
       ...(this.briefStatus === undefined ? {} : { briefStatus: this.briefStatus }),
+      attemptId: this.attemptId,
       revision: this.revision,
     }
   }

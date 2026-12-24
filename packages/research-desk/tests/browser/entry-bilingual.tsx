@@ -12,6 +12,10 @@ import {
 } from '../../src/client/bilingual/mirror-page'
 import { BILINGUAL_MODEL_VERSION } from '../../src/client/bilingual/model'
 import {
+  type ClientDiagnosticEvent,
+  createClientDiagnostics,
+} from '../../src/client/client-diagnostics'
+import {
   extractBilingualPage,
   pdfStats,
   renderPage,
@@ -45,6 +49,7 @@ interface BilingualTestApi {
     statuses: BilingualPageStatus[]
     heights: Record<number, number>
     errors: string[]
+    diagEvents: ClientDiagnosticEvent[]
     pdfStats: { documentLoads: number; pageRenders: number }
     graphicBoxes: number
     graphics: Array<{ x: number; y: number; width: number; height: number }>
@@ -87,7 +92,15 @@ const state = {
   statuses: [] as BilingualPageStatus[],
   heights: {} as Record<number, number>,
   errors: [] as string[],
+  diagEvents: [] as ClientDiagnosticEvent[],
 }
+
+const diagnostics = createClientDiagnostics({
+  enabled: params.get('diag') === '1',
+  send: (event) => {
+    state.diagEvents.push({ ...event })
+  },
+})
 
 let setActiveExternal: ((active: boolean) => void) | undefined
 
@@ -198,6 +211,7 @@ function App(): React.ReactElement {
         onHeight,
         onStatus,
         memoCache: memoCacheRef.current,
+        diagnostics,
       }),
     ),
   )
@@ -217,6 +231,7 @@ const api: BilingualTestApi = {
     statuses: state.statuses.map((status) => ({ ...status })),
     heights: { ...state.heights },
     errors: [...state.errors],
+    diagEvents: state.diagEvents.map((event) => ({ ...event })),
     pdfStats: pdfStats(),
     graphicBoxes: state.graphics.length,
     graphics: state.graphics.map((box) => ({ ...box })),
