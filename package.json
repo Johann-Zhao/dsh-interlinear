@@ -12,6 +12,7 @@
     "check": "npm run -w @local/research-desk check",
     "build": "npm run -w @local/research-desk build",
     "test": "npm run -w @local/research-desk test",
+    "test:browser": "npm run -w @local/research-desk test:browser",
     "lint": "npm run -w @local/research-desk lint",
     "typecheck": "npm run -w @local/research-desk typecheck",
     "licenses": "npm run -w @local/research-desk licenses",

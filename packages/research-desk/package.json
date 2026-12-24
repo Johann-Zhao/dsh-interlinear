@@ -42,6 +42,7 @@
     "format": "biome format --write src tests scripts",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:browser": "node tests/browser/run.mjs",
     "licenses": "license-checker-rseidelsohn --summary",
     "check": "npm run typecheck && npm run lint && npm run test"
   },
@@ -49,8 +50,12 @@
     "@biomejs/biome": "2.5.15",
     "@types/node": "^24.0.0",
     "@types/react": "^18.3.0",
+    "@types/react-dom": "18.3.7",
     "esbuild": "0.28.2",
     "license-checker-rseidelsohn": "5.0.1",
+    "playwright": "1.66.1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
     "typescript": "7.0.2",
     "vitest": "5.0.5"
   },
