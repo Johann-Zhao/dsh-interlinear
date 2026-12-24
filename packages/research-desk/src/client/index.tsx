@@ -58,6 +58,7 @@ import {
   pdfFaceLayout,
   visiblePageNumbers,
 } from './reader-layout.js'
+import { planReaderLayout, READER_THUMB_RAIL_WIDTH } from './reader-layout-plan.js'
 import {
   anchoredScrollPosition,
   clampRenderScale,
@@ -96,7 +97,6 @@ function waitForChatPoll(ms: number, signal: AbortSignal): Promise<void> {
 /** Display name / panel id; `main.key` must equal `sidebar.panellist.id`. */
 const NS = 'research-desk'
 const PANEL_ID = 'research-desk'
-const CHAT_DOCK_WIDTH = 420
 const MAX_QUOTE_CHARS = 12000
 /** Opt-in developer diagnostics; normal users never see logs, bridge internals or UI self-test. */
 const DEVELOPER_MODE_STORAGE_KEY = 'research-desk.developerMode'
@@ -1005,6 +1005,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   >(undefined)
   // PDF page links + page-list thumbnails (M8 reading aids).
   const [thumbsOpen, setThumbsOpen] = React.useState(false)
+  const readerLayout = React.useMemo(
+    () =>
+      planReaderLayout({
+        availableWidth: focusRect?.width ?? readerPaneWidth,
+        inlineMode,
+        chatOpen,
+        thumbsOpen,
+      }),
+    [chatOpen, focusRect?.width, inlineMode, readerPaneWidth, thumbsOpen],
+  )
   const [thumbs, setThumbs] = React.useState<Record<number, string>>({})
   const [thumbsLoading, setThumbsLoading] = React.useState(false)
   const thumbsLoadedRef = React.useRef<Set<number>>(new Set())
@@ -3835,10 +3845,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   position: 'fixed',
                   left: focusRect?.left ?? 0,
                   top: focusRect?.top ?? 0,
-                  width:
-                    (focusRect?.width ?? window.innerWidth) -
-                    (chatOpen ? CHAT_DOCK_WIDTH : 0) -
-                    (thumbsOpen ? 216 : 0),
+                  width: (focusRect?.width ?? window.innerWidth) - readerLayout.reservedRight,
                   height: focusRect?.height ?? '100vh',
                   zIndex: 60,
                   margin: 0,
@@ -3857,7 +3864,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   marginBottom: 24,
                   scrollMarginTop: 12,
                   // Reserve room for the chat panel so the PDF refits instead of being covered.
-                  marginRight: (chatOpen ? CHAT_DOCK_WIDTH : 0) + (thumbsOpen ? 216 : 0),
+                  marginRight: readerLayout.reservedRight,
                   transition: 'margin-right 0.2s ease',
                 },
           },
@@ -5393,7 +5400,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             'data-rd-thumbs': '1',
             style: {
               position: 'fixed',
-              right: chatOpen ? CHAT_DOCK_WIDTH + 12 : 16,
+              right: chatOpen ? readerLayout.chatDockWidth + 12 : 16,
               top: 72,
               bottom: 16,
               width: 204,
@@ -5596,7 +5603,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             'data-rd-self-test': '1',
             style: {
               position: 'fixed',
-              right: chatOpen ? CHAT_DOCK_WIDTH + 12 : 16,
+              right: chatOpen ? readerLayout.chatDockWidth + 12 : 16,
               bottom: 16,
               zIndex: 80,
               width: 360,
@@ -5655,7 +5662,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               ? (readerSectionRef.current ?? undefined)
               : (pageRootRef.current ?? undefined)),
           focus: focusReading,
-          rightOffset: chatOpen ? CHAT_DOCK_WIDTH + 24 : thumbsOpen ? 228 : 30,
+          rightOffset: chatOpen
+            ? readerLayout.chatDockWidth + 24
+            : thumbsOpen
+              ? READER_THUMB_RAIL_WIDTH + 12
+              : 30,
         })
       : null,
     // Legacy floating bubble is kept only inside opt-in developer mode for the UI
@@ -5668,8 +5679,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           pageCount: opened.pageCount,
           translateMode: inlineMode,
           chatOpen,
-          rightOffset: chatOpen ? CHAT_DOCK_WIDTH + 34 : thumbsOpen ? 238 : 26,
-          reservedRight: chatOpen ? CHAT_DOCK_WIDTH : thumbsOpen ? 216 : 0,
+          rightOffset: chatOpen
+            ? readerLayout.chatDockWidth + 34
+            : thumbsOpen
+              ? READER_THUMB_RAIL_WIDTH + 22
+              : 26,
+          reservedRight: readerLayout.reservedRight,
           resetKey: readerToolsResetKey,
           onToggle: () => setReaderToolsOpen((value) => !value),
           onJumpPage: (page: number) => scrollToPage(page, true),
@@ -5693,7 +5708,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               right: 0,
               top: focusRect?.top ?? 0,
               bottom: 0,
-              width: CHAT_DOCK_WIDTH,
+              width: readerLayout.chatDockWidth,
               maxWidth: '45vw',
               minWidth: 340,
               zIndex: 65,
