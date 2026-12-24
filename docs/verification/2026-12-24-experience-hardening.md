@@ -85,3 +85,10 @@
 - 新增 `inline-status-bar.ts`（176 行）：把状态标签、停止、参考文献开关、补译/重译与专注态切换整块移至显式 props 的 `inlineStatusBar`，`index.tsx` 净减约 120 行；`inlineToolbarModel` 与普通阅读的 `inlineReadingSwitch` 仍保留原调用关系，无重复控件。
 - 行为等价：新增 `inline-status-bar.test.ts` 7 条；子代理用临时差分工具对 1344 组状态/模式矩阵比较旧新输出（元素类型/顺序、样式、aria、文案、2208 个处理器副作用完全一致）。独立 `npm run check` 通过：205 files checked、Biome 0 error、96 测试文件通过 / 3 skipped、899 条通过 / 10 skipped；同提交 browser 10/10。
 - E06 仍**未整项完成**：Workbench 约 6.6k 行与 library-workspace 等文件仍有查询、草稿与聊天任务待拆；本轮只做行为等价抽离，未删任何旧入口。
+
+## E06 论文库剪贴板抽离与验收收口（2026-12-24 深夜，`49e1295`）
+
+- 将 `library-workspace.ts` 的私有 `copyTextToClipboard` 原样移到 `src/client/library/clipboard.ts`（字节级一致），仅加一行 import；4 个调用点保留，公共导出面不变，未改 JSX/CSS/state。新增 `library-clipboard.test.ts` 9 条，覆盖 Clipboard API 优先与无 navigator/无 writeText/拒绝/execCommand 失败等降级路径和 textarea 清理。
+- 独立复验 `npm run -w @local/research-desk check` 通过：207 files checked、Biome 95 warnings / 137 infos（与基线相同，无新增）、97 测试文件通过 / 3 skipped、908 条通过 / 10 skipped；同提交 browser 10/10。
+- **E06 验收收口**：结合此前 `page-session`、`property-drafts`、`revalidate`、`toolbar-status`、`diagnostics`、`reader-toolbar-controls`、`inline-status-bar` 的逐次行为等价提取，验收条件（每次提取行为等价回放、警告不新增、文档/测试基线与当前一致）已满足并记录。Workbench/library-workspace 主体仍较大，后续可按同一方式继续渐进拆分，不再作为本轮阻塞项。
+- **真实桌面/模型验收仍未完成**：没有在已登录真实 DSH 桌面或付费模型上抽检；E05 干净检出与 E01 诊断关闭时零额外请求已在自动/合成环境验证，不能替代真实验收。
