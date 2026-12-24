@@ -1094,7 +1094,162 @@ test('workbench: inline translation toolbar shows real progress and stops safely
 })
 
 // ---------------------------------------------------------------------------
-// Test 7: R03 — a narrow reader shows one full-width page with an explicit
+// Test 7: R02 — one sticky command bar keeps back, page/zoom, 对照, AI and
+// live translation progress reachable while the document is scrolled far.
+// ---------------------------------------------------------------------------
+test('workbench: sticky reader bar keeps primary actions in view on a scrolled page', async () => {
+  await withPage('workbench-sticky-bar', async (page) => {
+    await page.goto(
+      `${origin}/workbench.html?delay=translate.attempt:1200,paper.open:60,paper.pdfChunk:60`,
+      {
+        waitUntil: 'domcontentloaded',
+      },
+    )
+    await poll(
+      page,
+      (title) => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true && document.body.innerText.includes(title)
+      },
+      TITLE,
+      { message: 'library loaded', timeout: 15000 },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => Boolean(document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')),
+      undefined,
+      { message: 'first page painted', timeout: 30000 },
+    )
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller !== null) scroller.scrollTop = 900
+    })
+    const scrolled = await poll(
+      page,
+      () => {
+        const bar = document.querySelector('[data-rd-reader-topbar="reader"]')
+        const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+        if (!bar || !scroller || scroller.scrollTop < 400) return null
+        const rootBox = scroller.getBoundingClientRect()
+        const box = bar.getBoundingClientRect()
+        if (box.top < rootBox.top - 2 || box.top > rootBox.top + 30 || box.bottom <= 30) return null
+        const inView = (selector) => {
+          const el = bar.querySelector(selector)
+          if (!el) return false
+          const rect = el.getBoundingClientRect()
+          return rect.bottom > 0 && rect.top < window.innerHeight && rect.width > 0
+        }
+        const labels = [...bar.querySelectorAll('button')].map((button) =>
+          (button.textContent ?? '').trim(),
+        )
+        for (const required of ['← 论文库', '中英对照', '问 AI']) {
+          if (!labels.some((label) => label.includes(required))) return null
+        }
+        if (!inView('[data-rd-page-jump="1"]') || !inView('[data-rd-zoom="fit"]')) return null
+        if (!inView('[data-rd-zoom-slider="1"]')) return null
+        if (document.querySelectorAll('[data-rd-reader-topbar]').length !== 1) return null
+        if (document.querySelectorAll('[data-rd-zoom="in"]').length !== 1) return null
+        if (bar.querySelector('[data-rd-zoom="in"]') === null) return null
+        return { top: box.top, rootTop: rootBox.top, scrollTop: scroller.scrollTop }
+      },
+      undefined,
+      {
+        message: 'sticky bar stays at viewport top with page, zoom, back, compare and AI',
+        timeout: 10000,
+      },
+    )
+    assert.ok(scrolled.scrollTop > 400)
+    assert.ok(scrolled.top >= scrolled.rootTop - 2 && scrolled.top <= scrolled.rootTop + 30)
+
+    // Enter 对照 from the sticky bar while scrolled; its live progress and
+    // Stop control join the same sticky bar instead of scrolling away.
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '中英对照', exact: true })
+      .click()
+    const inlineSticky = await poll(
+      page,
+      () => {
+        const bar = document.querySelector('[data-rd-reader-topbar="reader"]')
+        const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+        if (!bar || !scroller || scroller.scrollTop < 400) return null
+        const stickyRow = bar.querySelector('[data-rd-sticky-inline="1"]')
+        const status = bar.querySelector('[data-rd-inline-status="1"]')
+        const stop = bar.querySelector('[data-rd-inline-stop="1"]')
+        if (!stickyRow || !status || !stop) return null
+        const statusRect = status.getBoundingClientRect()
+        const stopRect = stop.getBoundingClientRect()
+        if (statusRect.top < 0 || statusRect.bottom > window.innerHeight) return null
+        if (stopRect.top < 0 || stopRect.bottom > window.innerHeight) return null
+        const label = (status.textContent ?? '').trim()
+        if (!label.startsWith('正在翻译')) return null
+        return { label, scrollTop: scroller.scrollTop }
+      },
+      undefined,
+      {
+        message: 'translation progress and Stop are visible inside the sticky bar',
+        timeout: 10000,
+      },
+    )
+    assert.ok(inlineSticky.scrollTop > 400, 'entering 对照 does not lose the long-scroll context')
+    assert.match(inlineSticky.label, /^正在翻译 1 段/)
+
+    // Exit 对照 is reachable without returning to the top of the page.
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '退出对照', exact: true })
+      .click()
+    await poll(
+      page,
+      () => {
+        if (document.querySelector('[data-rd-inline-status="1"]') !== null) return null
+        const pane = document.querySelector('.rd-reader-pane')
+        return pane?.getAttribute('data-rd-inline-view-mode') === 'source' ? true : null
+      },
+      undefined,
+      { message: '退出对照 works from the sticky bar', timeout: 8000 },
+    )
+
+    // At a narrow width the primary actions remain visible (wrapping as needed).
+    await page.setViewportSize({ width: 900, height: 900 })
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller !== null) scroller.scrollTop = 700
+    })
+    await poll(
+      page,
+      () => {
+        const bar = document.querySelector('[data-rd-reader-topbar="reader"]')
+        const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+        if (!bar || !scroller || scroller.scrollTop < 200) return null
+        const rootBox = scroller.getBoundingClientRect()
+        const box = bar.getBoundingClientRect()
+        if (box.top < rootBox.top - 2 || box.top > rootBox.top + 30) return null
+        for (const selector of ['button[data-rd-reader-back]', '[data-rd-zoom="fit"]']) {
+          const el = bar.querySelector(selector)
+          if (!el) return null
+          const rect = el.getBoundingClientRect()
+          if (rect.width <= 0 || rect.bottom <= 0 || rect.top >= window.innerHeight) return null
+        }
+        const labels = [...bar.querySelectorAll('button')].map((item) =>
+          (item.textContent ?? '').trim(),
+        )
+        for (const required of ['中英对照', '问 AI']) {
+          if (!labels.some((label) => label.includes(required))) return null
+        }
+        return true
+      },
+      undefined,
+      { message: 'narrow sticky bar keeps back, zoom, 对照 and AI reachable', timeout: 10000 },
+    )
+    const errors = await page.evaluate(() => window.__RD_TEST__?.snapshot().errors ?? [])
+    assert.deepEqual(errors, [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Test 8: R03 — a narrow reader shows one full-width page with an explicit
 // 原文 / 中文 switch instead of squeezing two columns; the user's choice
 // survives widening and narrowing again.
 // ---------------------------------------------------------------------------
@@ -1234,7 +1389,7 @@ test('workbench: narrow bilingual reading switches between one full-width page',
 })
 
 // ---------------------------------------------------------------------------
-// Test 8: L03 — returning from the reader restores loaded pages, scroll,
+// Test 9: L03 — returning from the reader restores loaded pages, scroll,
 // selection and an unsaved property draft before quiet server validation.
 // ---------------------------------------------------------------------------
 test('library: returning keeps loaded pages, scroll, selection and property draft', async () => {

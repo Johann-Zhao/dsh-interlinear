@@ -145,6 +145,24 @@ export interface LocalRectLike {
 }
 
 /**
+ * Scroll offset that brings the captured reading anchor (a fraction `offset`
+ * down the page) back to `paneTop`. `pageTop` is the wrapper's current
+ * viewport top and `scrollTop` the pane's current offset.
+ */
+export function restoreAnchorScrollTop(input: {
+  scrollTop: number
+  pageTop: number
+  paneTop: number
+  offset: number
+  pageHeight: number
+}): number {
+  return Math.max(
+    0,
+    input.scrollTop + input.pageTop - input.paneTop + input.offset * Math.max(1, input.pageHeight),
+  )
+}
+
+/**
  * Convert a viewport `Range` rectangle into coordinates local to an overlay
  * that will itself be CSS-scaled with its parent face. Both the range and the
  * overlay base are expressed in viewport pixels, so their difference contains

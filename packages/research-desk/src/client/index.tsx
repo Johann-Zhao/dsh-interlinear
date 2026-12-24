@@ -63,6 +63,7 @@ import {
   fitPageWidth,
   pageAtViewportY,
   pdfFaceLayout,
+  restoreAnchorScrollTop,
   visiblePageNumbers,
 } from './reader-layout.js'
 import {
@@ -958,10 +959,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       if (pane === null || wrapper === undefined) return
       const paneTop = pane.getBoundingClientRect().top + 8
       const rect = wrapper.getBoundingClientRect()
-      pane.scrollTop = Math.max(
-        0,
-        pane.scrollTop + rect.top - paneTop - anchor.offset * Math.max(1, rect.height),
-      )
+      pane.scrollTop = restoreAnchorScrollTop({
+        scrollTop: pane.scrollTop,
+        pageTop: rect.top,
+        paneTop,
+        offset: anchor.offset,
+        pageHeight: rect.height,
+      })
     },
     [focusReading],
   )
@@ -3704,6 +3708,122 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [opened, showSelectionMenu])
 
   /**
+   * R02: page navigation and zoom live in the single sticky reader bar so long
+   * pages keep return / 对照 / AI / translation controls beside them.
+   */
+  const renderReaderZoomControls = (): React.ReactNode => [
+    h(
+      'button',
+      {
+        key: 'page',
+        type: 'button',
+        'data-rd-page-jump': '1',
+        onClick: toggleThumbsOpen,
+        title: '打开页面缩略图列表',
+        style: {
+          padding: '3px 10px',
+          borderRadius: 6,
+          border: `1px solid ${colors.border}`,
+          background: thumbsOpen ? colors.surface : 'transparent',
+          color: colors.fg,
+          cursor: 'pointer',
+          fontSize: 12,
+          whiteSpace: 'nowrap',
+        },
+      },
+      `第 ${currentPage} / ${opened?.pageCount ?? 0} 页 ${thumbsOpen ? '▴' : '▾'}`,
+    ),
+    h(
+      'button',
+      {
+        key: 'zoom-out',
+        type: 'button',
+        'data-rd-zoom': 'out',
+        onClick: () => applyZoom(nextZoomPreset(zoomRef.current, -1)),
+        title: '缩小（Ctrl+-）',
+        style: {
+          padding: '3px 10px',
+          borderRadius: 6,
+          border: `1px solid ${colors.border}`,
+          background: 'transparent',
+          color: colors.fg,
+          cursor: 'pointer',
+        },
+      },
+      '−',
+    ),
+    h(
+      'span',
+      {
+        key: 'zoom-label',
+        'data-rd-zoom-label': '1',
+        title: '缩放比例（相对适配宽度）；Ctrl+滚轮或拖动右侧滑块可连续缩放',
+        style: { fontSize: 12, color: colors.muted, minWidth: 44, textAlign: 'center' },
+      },
+      `${zoomLabel}%`,
+    ),
+    h(
+      'button',
+      {
+        key: 'zoom-in',
+        type: 'button',
+        'data-rd-zoom': 'in',
+        onClick: () => applyZoom(nextZoomPreset(zoomRef.current, 1)),
+        title: '放大（Ctrl++）',
+        style: {
+          padding: '3px 10px',
+          borderRadius: 6,
+          border: `1px solid ${colors.border}`,
+          background: 'transparent',
+          color: colors.fg,
+          cursor: 'pointer',
+        },
+      },
+      '+',
+    ),
+    h(
+      'button',
+      {
+        key: 'zoom-fit',
+        type: 'button',
+        'data-rd-zoom': 'fit',
+        onClick: () => applyZoom(1),
+        title: '适配宽度并居中（Ctrl+0）',
+        style: {
+          padding: '3px 10px',
+          borderRadius: 6,
+          border: `1px solid ${colors.border}`,
+          background: 'transparent',
+          color: colors.muted,
+          cursor: 'pointer',
+          fontSize: 12,
+        },
+      },
+      '适配',
+    ),
+    h('input', {
+      key: 'zoom-slider',
+      type: 'range',
+      'data-rd-zoom-slider': '1',
+      min: Math.round(MIN_ZOOM * 100),
+      max: Math.round(MAX_ZOOM * 100),
+      step: 1,
+      value: zoomLabel,
+      'aria-label': '缩放比例（拖动调整）',
+      title: '拖动滑块缩放（50%–300%）',
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+        scheduleZoom(Number(event.target.value) / 100)
+      },
+      style: {
+        width: 92,
+        margin: 0,
+        cursor: 'pointer',
+        accentColor: colors.accent,
+      },
+    }),
+  ]
+
+  /**
    * R03: in narrow bilingual reading only one page is shown at a time. The
    * switch sits in the sticky reader chrome during normal reading, and in the
    * sticky inline toolbar during focus reading (where that chrome is hidden).
@@ -4104,6 +4224,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           h(
             'div',
             {
+              'data-rd-reader-topbar': inFocus ? 'focus' : 'reader',
               style: inFocus
                 ? {
                     display: 'flex',
@@ -4121,9 +4242,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 : {
                     display: 'flex',
                     alignItems: 'center',
-                    gap: 12,
-                    margin: '0 -20px 8px',
-                    padding: '10px 20px',
+                    gap: 8,
+                    margin: '0 -20px 6px',
+                    padding: '8px 20px',
                     position: 'sticky',
                     top: 0,
                     zIndex: 6,
@@ -4138,6 +4259,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   'button',
                   {
                     type: 'button',
+                    'data-rd-reader-back': '1',
                     onClick: () => {
                       const paperId = opened.record.id
                       const page = currentPageRef.current
@@ -4230,17 +4352,22 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               'h2',
               {
                 style: {
-                  fontSize: inFocus ? 15 : 16,
+                  fontSize: inFocus ? 15 : 14,
                   margin: 0,
-                  flex: '1 1 180px',
+                  flex: '0 1 220px',
                   minWidth: 0,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
+                  // Narrow readers keep every primary control on one line and
+                  // rely on the library/notes for the full title.
+                  display:
+                    !inFocus && readerPaneWidth > 0 && readerPaneWidth < 1150 ? 'none' : undefined,
                 },
               },
               `阅读：${opened.record.title}`,
             ),
+            inFocus ? null : renderReaderZoomControls(),
             inFocus
               ? null
               : h(
@@ -4306,7 +4433,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               inlineMode ? '退出对照' : '中英对照',
             ),
-            renderInlineReadingSwitch('sticky'),
+            inFocus ? null : renderInlineReadingSwitch('sticky'),
             h(
               'button',
               {
@@ -4439,6 +4566,17 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                       )
                     : null,
                 ),
+            !inFocus && inlineMode
+              ? h(
+                  'div',
+                  {
+                    key: 'sticky-inline-toolbar',
+                    'data-rd-sticky-inline': '1',
+                    style: { flexBasis: '100%', minWidth: 0 },
+                  },
+                  renderInlineToolbar(false),
+                )
+              : null,
           ),
           readerStatus.length > 0
             ? h(
@@ -4470,111 +4608,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 marginBottom: 8,
                 flexWrap: 'wrap',
                 rowGap: 6,
-                // Zoom/navigation chrome stays reachable while the document
-                // scrolls (and while anchored zoom-in shifts content upward).
-                position: 'sticky',
-                top: 0,
-                zIndex: 6,
-                padding: '6px 2px',
-                background: 'var(--dsw-alias-bg-base, #fff)',
+                // R02: secondary search/hand controls. Page navigation, zoom,
+                // 对照, AI and translation progress live in the sticky bar now;
+                // only search and the hand tool remain in this quiet row.
+                padding: '2px 2px 4px',
               },
             },
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: toggleThumbsOpen,
-                title: '打开页面缩略图列表',
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: thumbsOpen ? colors.surface : 'transparent',
-                  color: colors.fg,
-                  cursor: 'pointer',
-                  fontSize: 13,
-                },
-              },
-              `第 ${currentPage} / ${opened.pageCount} 页 ${thumbsOpen ? '▴' : '▾'}`,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => applyZoom(nextZoomPreset(zoomRef.current, -1)),
-                title: '缩小（Ctrl+-）',
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: 'pointer',
-                },
-              },
-              '−',
-            ),
-            h(
-              'span',
-              {
-                title: '缩放比例（相对适配宽度）；Ctrl+滚轮或拖动右侧滑块可连续缩放',
-                style: { fontSize: 12, color: colors.muted, minWidth: 44, textAlign: 'center' },
-              },
-              `${zoomLabel}%`,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => applyZoom(nextZoomPreset(zoomRef.current, 1)),
-                title: '放大（Ctrl++）',
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.fg,
-                  cursor: 'pointer',
-                },
-              },
-              '+',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => applyZoom(1),
-                title: '适配宽度并居中（Ctrl+0）',
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: 'transparent',
-                  color: colors.muted,
-                  cursor: 'pointer',
-                  fontSize: 12,
-                },
-              },
-              '适配',
-            ),
-            h('input', {
-              type: 'range',
-              min: Math.round(MIN_ZOOM * 100),
-              max: Math.round(MAX_ZOOM * 100),
-              step: 1,
-              value: zoomLabel,
-              'aria-label': '缩放比例（拖动调整）',
-              title: '拖动滑块缩放（50%–300%）',
-              onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
-                scheduleZoom(Number(event.target.value) / 100)
-              },
-              style: {
-                width: 92,
-                margin: 0,
-                cursor: 'pointer',
-                accentColor: colors.accent,
-              },
-            }),
             chatPending
               ? h(
                   'button',
@@ -4612,11 +4651,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 },
               },
               '✋ 抓手',
-            ),
-            h(
-              'span',
-              { style: { fontSize: 12, color: colors.muted } },
-              'Ctrl+滚轮缩放 · 空格/中键拖动 · 选中文字→高亮/翻译/问 AI',
             ),
             h('span', { style: { flex: 1 } }),
             h('input', {
@@ -5300,7 +5334,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 userSelect: panning ? 'none' : undefined,
               },
             },
-            renderInlineToolbar(inFocus),
+            inFocus ? renderInlineToolbar(true) : null,
             ...Array.from({ length: opened.pageCount }, (_, index) => {
               const page = index + 1
               const size = pageSizeOf(page)

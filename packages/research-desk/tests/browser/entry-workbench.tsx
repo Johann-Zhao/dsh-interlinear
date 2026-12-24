@@ -384,7 +384,10 @@ function App(): React.ReactElement {
     'div',
     {
       id: 'wb-root',
-      style: { width: '100%', minHeight: '100vh', background: '#f6f7f9' },
+      // Mirror the real DSH panel: a fixed-height host gives Workbench's own
+      // [data-rd-scroll-root="page"] the viewport height it expects, so its
+      // sticky command bar can be verified against the real scroll container.
+      style: { width: '100%', height: '100vh', overflow: 'hidden', background: '#f6f7f9' },
     },
     React.createElement(Workbench, { connection, t: translate }),
   )
