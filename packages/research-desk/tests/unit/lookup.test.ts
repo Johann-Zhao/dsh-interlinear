@@ -68,6 +68,42 @@ describe('lookupTerm layers', () => {
     expect(calls[0]?.context).toBeUndefined()
   })
 
+  it('can resolve only local layers for selection translation', async () => {
+    let modelCalls = 0
+    const result = await lookupTerm(
+      'order tracking',
+      {
+        domain: [],
+        model: async () => {
+          modelCalls += 1
+          return '不应被调用'
+        },
+      },
+      'bearing order tracking',
+      { localOnly: true },
+    )
+    expect(result).toBeUndefined()
+    expect(modelCalls).toBe(0)
+  })
+
+  it('still returns local matches in local-only mode without consulting the model', async () => {
+    let modelCalls = 0
+    const result = await lookupTerm(
+      'remaining useful life',
+      {
+        domain: DEFAULT_PHM_GLOSSARY,
+        model: async () => {
+          modelCalls += 1
+          return '不应被调用'
+        },
+      },
+      undefined,
+      { localOnly: true },
+    )
+    expect(result?.layer).toBe('domain')
+    expect(modelCalls).toBe(0)
+  })
+
   it('returns undefined when every layer misses and no model is configured', async () => {
     expect(await lookupTerm('unknown terminology', ports({ domain: [] }))).toBeUndefined()
   })

@@ -2800,7 +2800,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           const hit = await rpc<{
             layer: string
             entry: { zh: string; oneLine: string }
-          } | null>('lookup.term', { term: trimmed })
+          } | null>('lookup.term', { term: trimmed, localOnly: true })
           if (hit !== null && hit !== undefined && hit.layer !== 'model') {
             setPopover((current) =>
               current === undefined ? current : { ...current, body: hit.entry.zh },

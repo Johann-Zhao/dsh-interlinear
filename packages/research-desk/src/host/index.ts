@@ -161,10 +161,13 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         input,
       )
     },
-    lookup: async (input: { term: string; context?: string }) => {
+    lookup: async (input: { term: string; context?: string; localOnly?: boolean }) => {
       const ports: LookupPorts = {
         domain: DEFAULT_PHM_GLOSSARY,
         dictionary: (term) => lookupOfflineDictionary(term),
+      }
+      if (input.localOnly === true) {
+        return lookupTerm(input.term, ports, input.context, { localOnly: true })
       }
       const activeLlm = getLlm()
       if (activeLlm !== undefined) {

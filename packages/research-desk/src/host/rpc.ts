@@ -58,7 +58,7 @@ export interface LibraryGateway {
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
   translate(input: { text: string; context?: string; paperId?: string }): Promise<unknown>
   translateInline(id: string, request: InlineTranslationRequest): Promise<InlineTranslationResult>
-  lookup(input: { term: string; context?: string }): Promise<unknown>
+  lookup(input: { term: string; context?: string; localOnly?: boolean }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(
     id: string,
@@ -584,10 +584,13 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         case 'lookup.term': {
           const term = requireString(params, 'term')
           const context = typeof params.context === 'string' ? params.context : undefined
+          const localOnly = params.localOnly === true
           return {
             ok: true,
             value: await requireLibrary(deps).lookup(
-              context === undefined ? { term } : { term, context },
+              context === undefined
+                ? { term, ...(localOnly ? { localOnly: true } : {}) }
+                : { term, context, ...(localOnly ? { localOnly: true } : {}) },
             ),
           }
         }

@@ -14,6 +14,14 @@ export interface LookupPorts {
   model?: (term: string, context?: string) => Promise<string>
 }
 
+export interface LookupOptions {
+  /**
+   * Selection translation must not spend a model call on a term explanation
+   * before the translation itself. Local dictionary layers only.
+   */
+  localOnly?: boolean
+}
+
 export function normalizeTerm(term: string): string {
   return term.toLowerCase().replace(/\s+/g, ' ').trim()
 }
@@ -39,6 +47,7 @@ export async function lookupTerm(
   term: string,
   ports: LookupPorts,
   context?: string,
+  options: LookupOptions = {},
 ): Promise<LookupResult | undefined> {
   const key = normalizeTerm(term)
   if (key.length === 0) return undefined
@@ -55,7 +64,7 @@ export async function lookupTerm(
   const dictionary = ports.dictionary?.(key)
   if (dictionary !== undefined) return { term, layer: 'dictionary', entry: dictionary }
 
-  if (ports.model === undefined) return undefined
+  if (options.localOnly === true || ports.model === undefined) return undefined
   try {
     const explanation = await ports.model(term, context)
     if (explanation.trim().length === 0) return undefined
