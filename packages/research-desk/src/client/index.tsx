@@ -56,6 +56,7 @@ import {
   summarizeImportBatch,
 } from './import-feedback.js'
 import { LibraryWorkspace } from './library-workspace.js'
+import { placeSelectionToolbar, placeTranslationPopover } from './popover-placement.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import {
   fitPageWidth,
@@ -426,7 +427,7 @@ interface SelectionPopover {
   /** Page-margin placement (CSS space relative to the page container). */
   place?:
     | { kind: 'page'; x: number; y: number; width: number; maxHeight: number }
-    | { kind: 'fixed'; x: number; y: number; width: number }
+    | { kind: 'fixed'; x: number; y: number; width: number; maxHeight?: number }
 }
 
 /** Current DOM selection rect in viewport coordinates. */
@@ -435,25 +436,6 @@ function currentSelectionRect(): DOMRect | undefined {
   if (selection === null || selection.rangeCount === 0) return undefined
   const rect = selection.getRangeAt(0).getBoundingClientRect()
   return rect.width > 0 || rect.height > 0 ? rect : undefined
-}
-
-function fixedFallbackAnchor(rect: DOMRect): { x: number; y: number } {
-  const width = 300
-  const gap = 10
-  let x = rect.right + gap
-  if (x + width > window.innerWidth - 12) x = Math.max(12, rect.left - width - gap)
-  const y = Math.max(12, Math.min(rect.top - 8, window.innerHeight - 200))
-  return { x, y }
-}
-
-/** Small selection toolbar (高亮 / 翻译 / 问 AI) next to the selected text. */
-function selectionMenuPlacement(rect: DOMRect): { left: number; top: number } {
-  const width = 224
-  const height = 44
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
-  let top = rect.bottom + 8
-  if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 8)
-  return { left, top }
 }
 
 interface SelectionMenuState {
@@ -3060,15 +3042,26 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [thumbsOpen, opened])
 
+  const selectionBounds = React.useCallback(() => {
+    const right = Math.max(240, window.innerWidth - (chatOpen ? readerLayout.chatDockWidth : 0) - 8)
+    return { left: 8, right, top: 72, bottom: Math.max(240, window.innerHeight - 8) }
+  }, [chatOpen, readerLayout.chatDockWidth])
+
   const placeForSelection = React.useCallback(
     (rect: DOMRect | undefined): SelectionPopover['place'] => {
       if (rect !== undefined) {
-        const fixed = fixedFallbackAnchor(rect)
-        return { kind: 'fixed', x: fixed.x, y: fixed.y, width: 300 }
+        const fixed = placeTranslationPopover(rect, selectionBounds(), 300)
+        return {
+          kind: 'fixed',
+          x: fixed.x,
+          y: fixed.y,
+          width: fixed.width,
+          maxHeight: fixed.maxHeight,
+        }
       }
       return { kind: 'fixed', x: 16, y: 80, width: 300 }
     },
-    [],
+    [selectionBounds],
   )
 
   const autoTranslate = React.useCallback(
@@ -3200,7 +3193,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setSelectionMenu(undefined)
         return
       }
-      const place = selectionMenuPlacement(selection.rect)
+      const place = placeSelectionToolbar(selection.rect, selectionBounds())
       // Same selection as a saved highlight → the toolbar offers "取消高亮".
       // Matching (offset overlap + token fallback) lives in highlight-match.ts.
       const existing =
@@ -3227,7 +3220,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         ...(existing === undefined ? {} : { toggleId: existing.id }),
       })
     },
-    [chatOpen],
+    [chatOpen, selectionBounds],
   )
 
   // The PDF face is CSS-scaled as a whole during a zoom preview. Native
@@ -3241,7 +3234,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       setSelectionMenu(undefined)
       return
     }
-    const place = selectionMenuPlacement(info.rect)
+    const place = placeSelectionToolbar(info.rect, selectionBounds())
     if (
       Math.abs(selectionMenu.left - place.left) < 0.5 &&
       Math.abs(selectionMenu.top - place.top) < 0.5
@@ -3253,7 +3246,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         ? current
         : { ...current, rect: info.rect, left: place.left, top: place.top },
     )
-  }, [readerScale, inlineMode, focusReading, selectionMenu])
+  }, [readerScale, inlineMode, focusReading, selectionBounds, selectionMenu])
 
   const openChatPanel = React.useCallback(
     (selection?: SelectionMenuState) => {
@@ -6564,7 +6557,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               top: popover.place.y,
               width: popover.place.width,
               maxWidth: 'calc(100vw - 24px)',
-              maxHeight: '40vh',
+              maxHeight: popover.place.maxHeight ?? '40vh',
               overflowY: 'auto',
               zIndex: 60,
               background: 'rgba(255,255,255,0.96)',
