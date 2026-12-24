@@ -1,0 +1,529 @@
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createGateway } from '../../src/host/index'
+import type { DshLlmService } from '../../src/host/llm/dsh-adapter'
+import type { LlmTextPort } from '../../src/host/llm/port'
+import { loadCachedPaperBrief, preparePaperBrief } from '../../src/host/translate/brief'
+import { translateInlineAttempt } from '../../src/host/translate/inline'
+import { noteFilePath, pdfFilePath } from '../../src/host/vault/config'
+import { renderNote } from '../../src/host/vault/note'
+import { createVaultReader } from '../../src/host/vault/reader'
+import type { ParsedPage, ParsedPaper } from '../../src/shared/documents'
+import type {
+  InlineSourceUnit,
+  InlineTranslationAttemptResult,
+  InlineTranslationRequest,
+} from '../../src/shared/translate'
+
+vi.mock('../../src/host/ingest/parse', () => {
+  const buildParsed = (raw: string): ParsedPaper => {
+    const rect = { x: 0, y: 0, width: 100, height: 12 }
+    const pages: ParsedPage[] = raw.split('\f').map((text, index) => {
+      const page = index + 1
+      return {
+        page,
+        width: 600 + page,
+        height: 800 + page,
+        text,
+        lines: [{ page, text, start: 0, end: text.length, rect, fontSize: 10 }],
+        blocks: [{ id: `p${page}-b0`, page, start: 0, end: text.length, text, rect }],
+      }
+    })
+    return {
+      pageCount: pages.length,
+      pages,
+      blocks: pages.flatMap((page) => page.blocks),
+      outline: [],
+      metadata: {},
+      quality: {
+        level: 'high',
+        pagesWithText: pages.length,
+        averageCharsPerPage: 100,
+        reasons: [],
+      },
+    }
+  }
+  return {
+    PARSER_VERSION: 'parse-test-v1',
+    parsePdf: async (bytes: Uint8Array): Promise<ParsedPaper> =>
+      buildParsed(Buffer.from(bytes).toString('utf8')),
+  }
+})
+
+const PAPER_ID = 't07-paper'
+const PAPER_TITLE = 'T07 Paper'
+const MODEL = 'tm-a'
+const BRIEF_JSON = JSON.stringify({
+  domain: '科研方法',
+  focus: 'method 在本页指实验方法。',
+  terms: [{ source: 'method', target: '方法', policy: 'strict' }],
+})
+const NEW_BRIEF_JSON = JSON.stringify({
+  domain: '新内容领域',
+  focus: 'OMEGA 指新内容的标记。',
+  terms: [{ source: 'method', target: '方法', policy: 'strict' }],
+})
+const UNIT_A: InlineSourceUnit = { id: 'p1-a', text: 'The method works.', kind: 'body' }
+
+let root: string
+let vault: string
+
+beforeEach(() => {
+  root = mkdtempSync(path.join(os.tmpdir(), 'rd-t07-hot-'))
+  vault = path.join(root, 'vault')
+  createVaultReader(vault)
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  rmSync(root, { recursive: true, force: true })
+})
+
+function seed(id: string, raw: string, title = PAPER_TITLE): string {
+  const pdf = pdfFilePath(vault, id)
+  mkdirSync(path.dirname(pdf), { recursive: true })
+  writeFileSync(pdf, raw, 'utf8')
+  const note = noteFilePath(vault, id)
+  mkdirSync(path.dirname(note), { recursive: true })
+  writeFileSync(note, renderNote({ id, title, authors: ['Ada'] }), 'utf8')
+  return pdf
+}
+
+function requestFor(
+  id: string,
+  units: readonly InlineSourceUnit[],
+  force = false,
+): InlineTranslationRequest {
+  return {
+    id,
+    page: 1,
+    extractionVersion: 'test-extract',
+    includeReferences: false,
+    units: [...units],
+    ...(force ? { force: true } : {}),
+  }
+}
+
+function inlineReply(user: string, zh: (id: string) => string = () => '该方法有效。'): string {
+  const ids = [...user.matchAll(/\[\[(b\d+)\]\]/g)].flatMap((match) =>
+    match[1] === undefined ? [] : [match[1]],
+  )
+  return JSON.stringify(Object.fromEntries(ids.map((id) => [id, zh(id)])))
+}
+
+type ModelKind = 'brief' | 'inline' | 'selection'
+interface ModelCall {
+  kind: ModelKind
+  model: string
+  system: string
+  user: string
+}
+
+function fakeModel(handler: (call: ModelCall) => string | 'hang') {
+  const calls: ModelCall[] = []
+  const service: DshLlmService = {
+    stream(options: Record<string, unknown>) {
+      const messages = options.messages as Array<{ content?: Array<{ text?: string }> }> | undefined
+      const user = messages?.[0]?.content?.[0]?.text ?? ''
+      const system = typeof options.system === 'string' ? options.system : ''
+      const model = typeof options.model === 'string' ? options.model : ''
+      const kind: ModelKind = system.includes('项目术语负责人')
+        ? 'brief'
+        : system.includes('只输出译文本身')
+          ? 'selection'
+          : 'inline'
+      const call: ModelCall = { kind, model, system, user }
+      calls.push(call)
+      const reply = handler(call)
+      return (async function* () {
+        if (reply === 'hang') {
+          await new Promise<void>(() => {})
+          return
+        }
+        yield { type: 'text-delta', text: reply }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  return { service, calls }
+}
+
+function gatewayWith(
+  service: DshLlmService | undefined,
+  translationModel = MODEL,
+  model = 'test-model',
+) {
+  const ctx = {
+    get(name: string): unknown {
+      return name === 'llm' ? service : undefined
+    },
+    inject() {},
+  }
+  return createGateway(ctx, {
+    dataRoot: path.join(root, 'data'),
+    vaultPath: vault,
+    model,
+    translationModel,
+  })
+}
+
+async function within<T>(promise: Promise<T>, ms = 800): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function warmBrief(domain = '科研方法', id = PAPER_ID, title = PAPER_TITLE): Promise<void> {
+  const brief: LlmTextPort = {
+    async complete() {
+      return domain === '科研方法' ? BRIEF_JSON : NEW_BRIEF_JSON
+    },
+  }
+  const prepared = await preparePaperBrief(vault, { id, title }, { llm: brief, model: MODEL })
+  expect(prepared?.domain).toBe(domain)
+}
+
+describe('T07 hot page translation before brief preparation', () => {
+  it('serves a complete cache hit with a cached brief while the model never resolves', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const warm = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const gateway = gatewayWith(warm.service)
+    const first = await gateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A]))
+    expect(first).toMatchObject({ briefStatus: 'ready', cached: false })
+    expect(first.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(warm.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+
+    const hung = fakeModel(() => 'hang')
+    const hotGateway = gatewayWith(hung.service)
+    const cached = await within(
+      hotGateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A])),
+    )
+    expect(cached).toMatchObject({ cached: true, briefStatus: 'ready', missingIds: [] })
+    expect(cached.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(hung.calls).toHaveLength(0)
+  })
+
+  it('serves a complete briefless cache hit without waiting for brief generation and reports missing', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    // D04: real-paper caches are keyed by content identity, so seed the
+    // briefless entry with the same DocumentRef the gateway will resolve.
+    const document = await createVaultReader(vault).identify?.(PAPER_ID)
+    if (document === undefined) throw new Error('the seeded paper has no document identity')
+    let directCalls = 0
+    const direct: LlmTextPort = {
+      async complete() {
+        directCalls += 1
+        return JSON.stringify({ b1: '该方法有效。' })
+      },
+    }
+    const wrote = await translateInlineAttempt(
+      vault,
+      { id: PAPER_ID, title: PAPER_TITLE },
+      1,
+      [UNIT_A],
+      { llm: direct, model: MODEL, document },
+    )
+    expect(wrote.cached).toBe(false)
+    expect(directCalls).toBe(1)
+
+    const hung = fakeModel(() => 'hang')
+    const gateway = gatewayWith(hung.service)
+    const cached = await within(
+      gateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A])),
+    )
+    expect(cached).toMatchObject({ cached: true, briefStatus: 'missing', missingIds: [] })
+    expect(cached.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(hung.calls).toHaveLength(0)
+  })
+
+  it('never reuses a briefless cache entry under the brief-ready recipe', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const briefless = await translateInlineAttempt(
+      vault,
+      { id: PAPER_ID, title: PAPER_TITLE },
+      1,
+      [UNIT_A],
+      {
+        llm: {
+          async complete() {
+            return JSON.stringify({ b1: '旧通用译文。' })
+          },
+        },
+        model: MODEL,
+      },
+    )
+    expect(briefless.units[0]?.zh).toBe('旧通用译文。')
+    await warmBrief()
+
+    const model = fakeModel((call) =>
+      call.kind === 'brief' ? '{}' : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const gateway = gatewayWith(model.service)
+    const result = await gateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A]))
+    expect(result).toMatchObject({ cached: false, briefStatus: 'ready' })
+    expect(result.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(model.calls.map((call) => call.kind)).toEqual(['inline'])
+    expect(model.calls[0]?.user).toContain('领域：科研方法')
+    expect(model.calls[0]?.user).not.toContain('未提供论文简报')
+  })
+
+  it('marks failed brief preparation explicitly, falls back to the briefless key and cools down', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const model = fakeModel((call) => {
+      if (call.kind === 'brief') return '{}'
+      if (call.user.includes('The method works.')) {
+        return JSON.stringify({ b1: '该方法有效。' })
+      }
+      return JSON.stringify({ b1: '第二段已译。' })
+    })
+    const gateway = gatewayWith(model.service)
+    const first = await gateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A]))
+    expect(first).toMatchObject({ briefStatus: 'failed', cached: false })
+    expect(first.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+
+    const secondUnit: InlineSourceUnit = {
+      id: 'p1-b',
+      text: 'A second block appears.',
+      kind: 'body',
+    }
+    const second = await gateway.translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [UNIT_A, secondUnit]),
+    )
+    expect(second.briefStatus).toBe('failed')
+    expect(second.units).toEqual([
+      { ...UNIT_A, zh: '该方法有效。' },
+      { ...secondUnit, zh: '第二段已译。' },
+    ])
+    expect(model.calls.filter((call) => call.kind === 'brief')).toHaveLength(1)
+    const secondInline = model.calls[2]
+    expect(secondInline?.kind).toBe('inline')
+    expect(secondInline?.user).toContain('未提供论文简报')
+    expect(secondInline?.user).not.toContain('领域：科研方法')
+  })
+
+  it('invalidates cached brief and translations when the translation model changes', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const modelA = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '模型甲译文：方法。'),
+    )
+    const first = await gatewayWith(modelA.service, 'tm-a').translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [UNIT_A]),
+    )
+    expect(first).toMatchObject({ briefStatus: 'ready', cached: false })
+    expect(first.units[0]?.zh).toBe('模型甲译文：方法。')
+
+    const modelB = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '模型乙译文：方法。'),
+    )
+    const second = await gatewayWith(modelB.service, 'tm-b').translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [UNIT_A]),
+    )
+    expect(second).toMatchObject({ briefStatus: 'ready', cached: false })
+    expect(second.units[0]?.zh).toBe('模型乙译文：方法。')
+    expect(modelB.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+    expect(modelB.calls.every((call) => call.model === 'tm-b')).toBe(true)
+    // A page cache stores one accepted quality-keyed entry per block; switching
+    // away from tm-a overwrites it, and switching to tm-b never reuses tm-a's
+    // brief or translation. (Switching back re-generates instead of serving a
+    // wrong-model result.)
+  })
+
+  it('invalidates the cached page entry when the requested source text changes', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const warm = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const first = await gatewayWith(warm.service).translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [UNIT_A]),
+    )
+    expect(first.cached).toBe(false)
+
+    const changed: InlineSourceUnit = { id: 'p1-a', text: 'The method works well.', kind: 'body' }
+    const changes = fakeModel((call) => inlineReply(call.user, () => '这个方法效果很好。'))
+    const second = await gatewayWith(changes.service).translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [changed]),
+    )
+    expect(second).toMatchObject({ briefStatus: 'ready', cached: false })
+    expect(second.units).toEqual([{ ...changed, zh: '这个方法效果很好。' }])
+    expect(changes.calls.map((call) => call.kind)).toEqual(['inline'])
+    expect(changes.calls[0]?.user).toContain('领域：科研方法')
+  })
+
+  it('invalidates cached brief and translations after PDF content changes at the same size and mtime', async () => {
+    const id = 't07-identity'
+    const oldRaw = 'The method works. ALPHA'
+    const newRaw = 'The method works. OMEGA'
+    expect(newRaw.length).toBe(oldRaw.length)
+    const pdf = seed(id, oldRaw)
+    const pinned = Math.floor(statSync(pdf).mtimeMs / 1000) * 1000
+    utimesSync(pdf, new Date(pinned), new Date(pinned))
+
+    const warm = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '旧内容译文该方法有效。'),
+    )
+    const first = await gatewayWith(warm.service).translateInlineAttempt(
+      id,
+      requestFor(id, [UNIT_A]),
+    )
+    expect(first).toMatchObject({ briefStatus: 'ready', cached: false })
+    expect(first.units[0]?.zh).toBe('旧内容译文该方法有效。')
+
+    writeFileSync(pdf, newRaw, 'utf8')
+    utimesSync(pdf, new Date(pinned), new Date(pinned))
+
+    const fresh = fakeModel((call) =>
+      call.kind === 'brief'
+        ? NEW_BRIEF_JSON
+        : inlineReply(call.user, () => '新内容译文该方法有效。'),
+    )
+    const second = await gatewayWith(fresh.service).translateInlineAttempt(
+      id,
+      requestFor(id, [UNIT_A]),
+    )
+    expect(second).toMatchObject({ briefStatus: 'ready', cached: false })
+    expect(second.units[0]?.zh).toBe('新内容译文该方法有效。')
+    expect(fresh.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+    expect(fresh.calls[0]?.user).toContain('OMEGA')
+    expect(fresh.calls[1]?.user).toContain('领域：新内容领域')
+  })
+})
+
+describe('T07 hot selection translation before brief preparation', () => {
+  it('serves a cached selection with its cached brief while the model never resolves', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    let mode: 'warm' | 'hang' = 'warm'
+    const model = fakeModel((call) => {
+      if (mode === 'hang') return 'hang'
+      return call.kind === 'brief' ? BRIEF_JSON : '该方法有效。'
+    })
+    const gateway = gatewayWith(model.service)
+    const first = await gateway.translate({ text: 'The method works.', paperId: PAPER_ID })
+    expect(first).toMatchObject({
+      cached: false,
+      briefStatus: 'ready',
+      translation: '该方法有效。',
+    })
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'selection'])
+
+    mode = 'hang'
+    const before = model.calls.length
+    const cached = await within(gateway.translate({ text: 'The method works.', paperId: PAPER_ID }))
+    expect(cached).toMatchObject({
+      cached: true,
+      briefStatus: 'ready',
+      translation: '该方法有效。',
+    })
+    expect(model.calls).toHaveLength(before)
+  })
+
+  it('serves a briefless cached selection before any brief generation and reports missing', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    let hang = false
+    let briefCalls = 0
+    const model = fakeModel((call) => {
+      if (hang) return 'hang'
+      if (call.kind === 'brief') {
+        briefCalls += 1
+        return '{}'
+      }
+      return '该方法有效。'
+    })
+    const gateway = gatewayWith(model.service)
+    const first = await gateway.translate({ text: 'The method works.', paperId: PAPER_ID })
+    expect(first).toMatchObject({
+      cached: false,
+      briefStatus: 'failed',
+      translation: '该方法有效。',
+    })
+    expect(briefCalls).toBe(1)
+
+    hang = true
+    const before = model.calls.length
+    const cached = await within(gateway.translate({ text: 'The method works.', paperId: PAPER_ID }))
+    expect(cached).toMatchObject({
+      cached: true,
+      briefStatus: 'missing',
+      translation: '该方法有效。',
+    })
+    expect(model.calls).toHaveLength(before)
+  })
+})
+
+describe('T07 loadCachedPaperBrief', () => {
+  it('reads only a matching model/title/source brief without touching a model', async () => {
+    const id = 't07-load'
+    const pdf = seed(id, 'The method works. paper source body.')
+    await warmBrief('科研方法', id)
+    const prepared = await loadCachedPaperBrief(vault, { id, title: PAPER_TITLE }, { model: MODEL })
+    expect(prepared?.domain).toBe('科研方法')
+    expect(
+      await loadCachedPaperBrief(vault, { id, title: PAPER_TITLE }, { model: 'tm-b' }),
+    ).toBeUndefined()
+    expect(
+      await loadCachedPaperBrief(vault, { id, title: 'Different Title' }, { model: MODEL }),
+    ).toBeUndefined()
+    writeFileSync(pdf, 'The method works? Changed paper source body.', 'utf8')
+    expect(
+      await loadCachedPaperBrief(vault, { id, title: PAPER_TITLE }, { model: MODEL }),
+    ).toBeUndefined()
+  })
+
+  it('does not read paper text when no cached brief file exists', async () => {
+    const id = 't07-nofile'
+    seed(id, 'The method works. paper source body.')
+    const base = createVaultReader(vault)
+    const document = await base.identify?.(id)
+    let readTextCalls = 0
+    const reader = {
+      ...base,
+      readText: async (paperId: string) => {
+        readTextCalls += 1
+        if (base.readText === undefined) throw new Error('missing reader.readText')
+        return base.readText(paperId)
+      },
+    }
+    const brief = await loadCachedPaperBrief(
+      vault,
+      { id, title: PAPER_TITLE },
+      {
+        model: MODEL,
+        reader,
+        ...(document === undefined ? {} : { document }),
+        ...(document === undefined ? {} : { expectedContentKey: document.contentKey }),
+      },
+    )
+    expect(brief).toBeUndefined()
+    expect(readTextCalls).toBe(0)
+  })
+})
+
+describe('T07 protocol compatibility', () => {
+  it('keeps old attempt results without briefStatus assignable', () => {
+    const legacy: InlineTranslationAttemptResult = {
+      page: 1,
+      units: [],
+      missingIds: ['a'],
+      cached: false,
+      rejected: [],
+    }
+    expect(legacy.briefStatus).toBeUndefined()
+  })
+})

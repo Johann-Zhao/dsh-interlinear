@@ -4,6 +4,7 @@ import type {
   InlineTranslationRepairRequest,
   InlineTranslationRepairResult,
   InlineTranslationRequest,
+  TranslationBriefStatus,
 } from '../../shared/translate.js'
 import type { HighlightEntry } from '../../shared/vault.js'
 import { prioritizeFirstPageUnits } from './first-page-priority.js'
@@ -37,6 +38,8 @@ export interface BilingualPageStatus {
   hasReferences: boolean
   refreshing?: boolean
   error?: string
+  /** T07: ready/missing/failed paper-brief state; absent on legacy replies. */
+  briefStatus?: TranslationBriefStatus
 }
 
 /** Per-paper work retained across zoom and temporary page unmounts. */
@@ -111,6 +114,13 @@ export interface BilingualTypeScale {
   headingPx: number
   captionPx: number
   metaPx: number
+}
+
+/** Short page-level note describing which quality recipe the Host used. */
+export function briefStatusLabel(status: TranslationBriefStatus | undefined): string | undefined {
+  if (status === 'missing') return '无可用论文简报 · 按通用学术规则翻译'
+  if (status === 'failed') return '论文简报准备失败 · 按通用学术规则翻译'
+  return undefined
 }
 
 /**
@@ -467,6 +477,38 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
             : 'ready'
   const pageMinHeight = Math.round(displayWidth * (sourceHeight / Math.max(1, sourceWidth)))
   const { bodyPx, titlePx, headingPx, captionPx, metaPx } = bilingualTypeScale(displayWidth)
+  // Only flag a degraded recipe. A ready brief is the quiet, expected state and
+  // needs no banner on every page; retrying happens through the existing
+  // "重译本页" action (subject to the Host's brief-failure cooldown).
+  const briefLabel = briefStatusLabel(translation.briefStatus)
+  const briefNotice =
+    briefLabel === undefined
+      ? null
+      : h(
+          'div',
+          {
+            key: 'brief-status',
+            'data-rd-brief-status': translation.briefStatus,
+            role: 'status',
+            title:
+              translation.briefStatus === 'failed'
+                ? '论文简报暂时不可用；稍后可点上方「重译本页」重新尝试术语简报。'
+                : '本次直接使用了已有译文缓存；重译本页时会准备论文简报。',
+            style: {
+              margin: `0 0 ${Math.max(10, bodyPx * 0.6)}px`,
+              padding: '3px 8px',
+              borderRadius: 5,
+              border: '1px solid #e4e7ec',
+              background: '#f9fafb',
+              color: '#667085',
+              fontSize: Math.max(11, bodyPx * 0.76),
+              lineHeight: 1.5,
+              textAlign: 'center',
+              breakInside: 'avoid',
+            },
+          },
+          briefLabel,
+        )
   const padX = Math.max(20, Math.round(displayWidth * 0.065))
   const gapPx = Math.max(18, Math.round(displayWidth * 0.04))
   // Below this page width a second Chinese column would fall under roughly
@@ -512,6 +554,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       hasReferences,
       refreshing: translation.refreshing,
       ...(error === undefined ? {} : { error }),
+      ...(translation.briefStatus === undefined ? {} : { briefStatus: translation.briefStatus }),
     }
     onStatus(status)
   }, [
@@ -527,6 +570,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     displayModel,
     translation.phase,
     translation.refreshing,
+    translation.briefStatus,
   ])
 
   const textStyle = (block: BilingualBlock): React.CSSProperties => {
@@ -1024,6 +1068,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       },
     },
     h('style', { key: 'mirror-css' }, MIRROR_CSS),
+    briefNotice,
     body,
   )
 }

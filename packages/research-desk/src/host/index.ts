@@ -10,6 +10,7 @@ import type {
   InlineTranslationRepairResult,
   InlineTranslationRequest,
   TranslationBrief,
+  TranslationBriefStatus,
 } from '../shared/translate.js'
 import type {
   ChatAnswer,
@@ -33,13 +34,13 @@ import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
 import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
 import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
-import { preparePaperBrief } from './translate/brief.js'
+import { loadCachedPaperBrief, preparePaperBrief } from './translate/brief.js'
 import {
   repairInlineTranslation,
   translateInlineAttempt,
   translateInlineUnits,
 } from './translate/inline.js'
-import { createMemoryCache, translateSelection } from './translate/service.js'
+import { createMemoryCache, translateSelection, translationCacheKey } from './translate/service.js'
 import {
   askPaper,
   buildChatPrompt,
@@ -154,23 +155,74 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     return reader.identify(id)
   }
   const selectionCache = createMemoryCache()
+  const unavailableModel = () =>
+    appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+  const selectionLlm = (activeLlm: ReturnType<typeof getLlm>) =>
+    activeLlm ?? {
+      async complete(): Promise<string> {
+        throw unavailableModel()
+      },
+    }
   const translationTools = {
     translate: async (input: { text: string; context?: string; paperId?: string }) => {
       const activeLlm = getLlm()
-      if (activeLlm === undefined) {
-        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+      if (input.paperId === undefined) {
+        if (activeLlm === undefined) throw unavailableModel()
+        return translateSelection(
+          { llm: activeLlm, cache: selectionCache, model: translationModel },
+          input,
+        )
       }
-      let brief: TranslationBrief | undefined
-      let sourceIdentity: string | undefined
-      if (input.paperId !== undefined) {
-        const root = vaultState.vaultRoot
-        const docReader = createVaultReader(root)
-        const document = await identifyWith(docReader, input.paperId)
-        const info = docReader.info(input.paperId)
-        sourceIdentity = document.contentKey
+      const root = vaultState.vaultRoot
+      const docReader = createVaultReader(root)
+      const document = await identifyWith(docReader, input.paperId)
+      const info = docReader.info(input.paperId)
+      const title = info?.title ?? input.paperId
+      const sourceIdentity = document.contentKey
+      // T07: read only an existing valid brief; never start model work before
+      // checking whether the selection cache already holds this exact recipe.
+      const cachedBrief = await loadCachedPaperBrief(
+        root,
+        { id: input.paperId, title },
+        {
+          model: translationModel,
+          reader: docReader,
+          document,
+          expectedContentKey: document.contentKey,
+        },
+      )
+      const selectionDeps = (
+        brief: TranslationBrief | undefined,
+        llm: ReturnType<typeof getLlm>,
+      ) => ({
+        llm: selectionLlm(llm),
+        cache: selectionCache,
+        model: translationModel,
+        ...(brief === undefined ? {} : { brief }),
+        sourceIdentity,
+      })
+      const normalized = input.text.replace(/\r\n/g, '\n').trim()
+      if (normalized.length > 0) {
+        const probeKey = translationCacheKey(normalized, input.context, [], {
+          model: translationModel,
+          ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
+          sourceIdentity,
+        })
+        if (selectionCache.get(probeKey) !== undefined) {
+          const hit = await translateSelection(selectionDeps(cachedBrief, activeLlm), input)
+          return {
+            ...hit,
+            briefStatus: cachedBrief === undefined ? ('missing' as const) : ('ready' as const),
+          }
+        }
+      }
+      if (activeLlm === undefined) throw unavailableModel()
+      let brief = cachedBrief
+      let briefStatus: TranslationBriefStatus = brief === undefined ? 'failed' : 'ready'
+      if (brief === undefined) {
         brief = await preparePaperBrief(
           root,
-          { id: input.paperId, title: info?.title ?? input.paperId },
+          { id: input.paperId, title },
           {
             llm: activeLlm,
             model: translationModel,
@@ -178,17 +230,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
             expectedContentKey: document.contentKey,
           },
         )
+        briefStatus = brief === undefined ? 'failed' : 'ready'
       }
-      return translateSelection(
-        {
-          llm: activeLlm,
-          cache: selectionCache,
-          model: translationModel,
-          ...(brief === undefined ? {} : { brief }),
-          ...(sourceIdentity === undefined ? {} : { sourceIdentity }),
-        },
-        input,
-      )
+      const result = await translateSelection(selectionDeps(brief, activeLlm), input)
+      return { ...result, briefStatus }
     },
     lookup: async (input: { term: string; context?: string; localOnly?: boolean }) => {
       const ports: LookupPorts = {
@@ -260,29 +305,62 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   // gateway does not silently copy from a legacy record into this vault.
   const healVaultPdf = async (_id: string): Promise<void> => undefined
 
-  /** Resolve the page-translation model/brief once for staged or legacy calls. */
-  const prepareInlineTranslation = async (id: string) => {
+  type InlinePaperTarget = {
+    root: string
+    reader: ReturnType<typeof createVaultReader>
+    document: DocumentRef
+    activeLlm: ReturnType<typeof getLlm>
+    title: string
+  }
+
+  const resolveInlinePaper = async (id: string): Promise<InlinePaperTarget> => {
     await healVaultPdf(id)
     const root = vaultState.vaultRoot
     const reader = createVaultReader(root)
     const document = await identifyWith(reader, id)
     const activeLlm = getLlm()
     const info = reader.info(id)
-    const title = info?.title ?? id
-    const brief =
-      activeLlm === undefined
-        ? undefined
-        : await preparePaperBrief(
-            root,
-            { id, title },
-            {
-              llm: activeLlm,
-              model: translationModel,
-              reader,
-              expectedContentKey: document.contentKey,
-            },
-          )
-    return { activeLlm, brief, title, document }
+    return { root, reader, document, activeLlm, title: info?.title ?? id }
+  }
+
+  /** Read-only peek at an existing valid brief; never starts model work. */
+  const loadInlineCachedBrief = (paper: InlinePaperTarget, id: string) =>
+    loadCachedPaperBrief(
+      paper.root,
+      { id, title: paper.title },
+      {
+        model: translationModel,
+        reader: paper.reader,
+        document: paper.document,
+        expectedContentKey: paper.document.contentKey,
+      },
+    )
+
+  /**
+   * Cold path only (cache miss or forced redo): keep the existing logic of
+   * preparing the brief before translating missing units. Failure degrades to
+   * the explicit briefless recipe and is reported as `failed`.
+   */
+  const resolveInlineBrief = async (
+    paper: InlinePaperTarget,
+    id: string,
+    cached: TranslationBrief | undefined,
+  ) => {
+    if (cached !== undefined) return { brief: cached, briefStatus: 'ready' as const }
+    if (paper.activeLlm === undefined) return { brief: undefined, briefStatus: 'missing' as const }
+    const brief = await preparePaperBrief(
+      paper.root,
+      { id, title: paper.title },
+      {
+        llm: paper.activeLlm,
+        model: translationModel,
+        reader: paper.reader,
+        expectedContentKey: paper.document.contentKey,
+      },
+    )
+    return brief === undefined
+      ? { brief: undefined, briefStatus: 'failed' as const }
+      : { brief, briefStatus: 'ready' as const }
   }
 
   // Streaming chat jobs: polled by the client and retained briefly after
@@ -958,16 +1036,42 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       request: InlineTranslationRequest,
       options: { signal?: AbortSignal } = {},
     ) => {
-      const { activeLlm, brief, title, document } = await prepareInlineTranslation(id)
+      const paper = await resolveInlinePaper(id)
+      const cachedBrief = await loadInlineCachedBrief(paper, id)
+      const hotStatus: TranslationBriefStatus = cachedBrief === undefined ? 'missing' : 'ready'
+      // T07: a complete cache hit never waits for brief generation or a model.
+      if (request.force !== true) {
+        try {
+          const hot = await translateInlineUnits(
+            paper.root,
+            { id, title: paper.title },
+            request.page,
+            request.units,
+            {
+              model: translationModel,
+              ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
+              document: paper.document,
+              briefStatus: hotStatus,
+              ...(request.context === undefined ? {} : { context: request.context }),
+              ...(options.signal === undefined ? {} : { signal: options.signal }),
+            },
+          )
+          if (hot.missingIds.length === 0) return hot
+        } catch {
+          // Cache miss/partial hit; continue with the normal staged path.
+        }
+      }
+      const resolved = await resolveInlineBrief(paper, id, cachedBrief)
       return translateInlineUnits(
-        vaultState.vaultRoot,
-        { id, title },
+        paper.root,
+        { id, title: paper.title },
         request.page,
         request.units,
         {
-          ...(activeLlm === undefined ? {} : { llm: activeLlm }),
-          ...(brief === undefined ? {} : { brief }),
-          document,
+          ...(paper.activeLlm === undefined ? {} : { llm: paper.activeLlm }),
+          ...(resolved.brief === undefined ? {} : { brief: resolved.brief }),
+          document: paper.document,
+          briefStatus: resolved.briefStatus,
           ...(request.context === undefined ? {} : { context: request.context }),
           model: translationModel,
           ...(request.force === true ? { force: true } : {}),
@@ -980,16 +1084,43 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       request: InlineTranslationRequest,
       options: { signal?: AbortSignal } = {},
     ): Promise<InlineTranslationAttemptResult> => {
-      const { activeLlm, brief, title, document } = await prepareInlineTranslation(id)
+      const paper = await resolveInlinePaper(id)
+      const cachedBrief = await loadInlineCachedBrief(paper, id)
+      const hotStatus: TranslationBriefStatus = cachedBrief === undefined ? 'missing' : 'ready'
+      // T07: serve a complete cached page (with its cached brief if present)
+      // before `preparePaperBrief` can reach the model.
+      if (request.force !== true) {
+        try {
+          const hot = await translateInlineAttempt(
+            paper.root,
+            { id, title: paper.title },
+            request.page,
+            request.units,
+            {
+              model: translationModel,
+              ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
+              document: paper.document,
+              briefStatus: hotStatus,
+              ...(request.context === undefined ? {} : { context: request.context }),
+              ...(options.signal === undefined ? {} : { signal: options.signal }),
+            },
+          )
+          if (hot.missingIds.length === 0) return hot
+        } catch {
+          // Cache miss/partial hit; continue with the normal staged path.
+        }
+      }
+      const resolved = await resolveInlineBrief(paper, id, cachedBrief)
       return translateInlineAttempt(
-        vaultState.vaultRoot,
-        { id, title },
+        paper.root,
+        { id, title: paper.title },
         request.page,
         request.units,
         {
-          ...(activeLlm === undefined ? {} : { llm: activeLlm }),
-          ...(brief === undefined ? {} : { brief }),
-          document,
+          ...(paper.activeLlm === undefined ? {} : { llm: paper.activeLlm }),
+          ...(resolved.brief === undefined ? {} : { brief: resolved.brief }),
+          document: paper.document,
+          briefStatus: resolved.briefStatus,
           ...(request.context === undefined ? {} : { context: request.context }),
           model: translationModel,
           ...(request.force === true ? { force: true } : {}),

@@ -6,7 +6,11 @@
 import { createHash } from 'node:crypto'
 import { appError } from '../../shared/errors.js'
 import type { LexiconEntry } from '../../shared/lexicon.js'
-import type { TranslationBrief, TranslationTerm } from '../../shared/translate.js'
+import type {
+  TranslationBrief,
+  TranslationBriefStatus,
+  TranslationTerm,
+} from '../../shared/translate.js'
 import { glossaryEntriesFor, glossaryVersion } from '../content/phm-glossary.js'
 import type { LlmTextPort } from '../llm/port.js'
 import {
@@ -56,6 +60,8 @@ export interface TranslateResult {
   qualityIssues?: QualityIssue[]
   chunks: number
   promptVersion: string
+  /** T07: set by the Host gateway; cached selections keep their original recipe. */
+  briefStatus?: TranslationBriefStatus
 }
 
 function legacyTerms(

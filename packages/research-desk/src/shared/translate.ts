@@ -29,6 +29,14 @@ export interface TranslationBrief {
   terms: TranslationTerm[]
 }
 
+/**
+ * T07: whether a response used a verified paper brief. `missing` means no
+ * cached brief was available (for example a hot cache hit); `failed` means
+ * preparation was attempted and produced no usable brief. Both fall back to
+ * the generic academic recipe (`brief: undefined`). Older responses omit it.
+ */
+export type TranslationBriefStatus = 'ready' | 'missing' | 'failed'
+
 /** Text-only neighbours sent alongside a bounded translation batch. */
 export interface InlineTranslationContext {
   section?: string
@@ -63,6 +71,8 @@ export interface InlineTranslationResult {
   missingIds: string[]
   cached: boolean
   skipped?: 'references' | 'empty'
+  /** Optional so older Hosts/clients remain wire-compatible (T07). */
+  briefStatus?: TranslationBriefStatus
 }
 
 /**

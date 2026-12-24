@@ -56,6 +56,19 @@ export interface PaperBriefDeps {
   expectedContentKey?: string
 }
 
+/**
+ * Inputs for a read-only brief lookup. There is deliberately no LLM port:
+ * callers on a hot translation-cache path must never start model work or
+ * touch the failure cooldown just to discover whether a valid brief exists.
+ */
+export interface PaperBriefReadDeps {
+  model?: string
+  reader?: VaultReader
+  /** Already-resolved document identity; avoids a second identify on hot paths. */
+  document?: DocumentRef
+  expectedContentKey?: string
+}
+
 const briefRuns = new Map<string, Promise<TranslationBrief | undefined>>()
 const failedBriefUntil = new Map<string, number>()
 const failedBriefScopeUntil = new Map<string, number>()
@@ -216,6 +229,89 @@ function readCachedBrief(
   }
 }
 
+/**
+ * T07: Load an already-cached brief without ever calling a model. The record
+ * must still match the current model, title, full source text and (for real
+ * papers) content identity. Missing, stale or malformed files are simply
+ * absent; this function never writes a brief or arms the failure cooldown.
+ *
+ * When the caller already knows the document identity and no cache file
+ * exists, the paper text is not read or parsed at all, so a hot briefless page
+ * cache never waits behind brief preparation.
+ */
+export async function loadCachedPaperBrief(
+  vaultRoot: string,
+  context: PaperBriefContext,
+  deps: PaperBriefReadDeps = {},
+): Promise<TranslationBrief | undefined> {
+  const model = deps.model ?? 'default'
+  const reader = deps.reader ?? createVaultReader(vaultRoot)
+  let document = deps.document
+  if (document === undefined && typeof reader.identify === 'function') {
+    try {
+      document = await reader.identify(context.id)
+    } catch {
+      return undefined
+    }
+  }
+  if (
+    document !== undefined &&
+    deps.expectedContentKey !== undefined &&
+    document.contentKey !== deps.expectedContentKey
+  ) {
+    return undefined
+  }
+  const declaredFile = briefFile(vaultRoot, context.id, model, document?.contentKey)
+  const declaredLegacy =
+    document === undefined || document.contentKey === undefined
+      ? legacyBriefFile(vaultRoot, context.id)
+      : undefined
+  if (
+    document !== undefined &&
+    !existsSync(declaredFile) &&
+    (declaredLegacy === undefined || !existsSync(declaredLegacy))
+  ) {
+    return undefined
+  }
+  let pages: Array<{ page: number; text: string }>
+  try {
+    if (typeof reader.readText === 'function') {
+      const read = await reader.readText(context.id)
+      pages = read.pages
+      document = read.document ?? document
+    } else {
+      pages = (await reader.fullText?.(context.id)) ?? []
+    }
+  } catch {
+    return undefined
+  }
+  if (pages.length === 0) return undefined
+  if (
+    document !== undefined &&
+    deps.expectedContentKey !== undefined &&
+    document.contentKey !== deps.expectedContentKey
+  ) {
+    return undefined
+  }
+  const contentKey = document?.contentKey
+  const file = briefFile(vaultRoot, context.id, model, contentKey)
+  const legacy = contentKey === undefined ? legacyBriefFile(vaultRoot, context.id) : undefined
+  const fullText = pages.map((page) => page.text).join('\n')
+  const sourceHash =
+    contentKey === undefined
+      ? digest(`${context.title}\u0000${fullText}`)
+      : digest(`${contentKey}\u0000${context.title}\u0000${fullText}`)
+  const expected = {
+    model,
+    sourceHash,
+    ...(contentKey === undefined ? {} : { contentKey }),
+  }
+  return (
+    readCachedBrief(file, expected, fullText) ??
+    (legacy === undefined ? undefined : readCachedBrief(legacy, expected, fullText))
+  )
+}
+
 function writeBrief(file: string, stored: StoredPaperBrief): void {
   mkdirSync(path.dirname(file), { recursive: true })
   const temporary = `${file}.${randomUUID()}.tmp`
@@ -296,6 +392,17 @@ export async function preparePaperBrief(
   const llm = deps.llm
   if (llm === undefined) return undefined
   const model = deps.model ?? 'default'
+  // T07: callers that already resolved the document identity can be turned
+  // away during the failure cooldown without reading (or re-parsing) the
+  // whole paper just to recompute the same scope key.
+  if (
+    deps.expectedContentKey !== undefined &&
+    (failedBriefScopeUntil.get(
+      `${path.resolve(vaultRoot)}\u0000${context.id}\u0000${model}\u0000${deps.expectedContentKey}`,
+    ) ?? 0) > Date.now()
+  ) {
+    return undefined
+  }
   const reader = deps.reader ?? createVaultReader(vaultRoot)
   let pages: Array<{ page: number; text: string }>
   let document: DocumentRef | undefined
@@ -324,7 +431,7 @@ export async function preparePaperBrief(
   const runKey = `${file}\u0000${digest(context.title)}`
   const existing = briefRuns.get(runKey)
   if (existing !== undefined) return existing
-  const scopeKey = `${path.resolve(vaultRoot)}\u0000${context.id}\u0000${model}\u0000${contentKey ?? ''}`
+  const scopeKey = `${path.resolve(vaultRoot)}\u0000${context.id}\u0000${model}\u0000${deps.expectedContentKey ?? contentKey ?? ''}`
   if ((failedBriefScopeUntil.get(scopeKey) ?? 0) > Date.now()) return undefined
   const run = (async (): Promise<TranslationBrief | undefined> => {
     const fullText = pages.map((page) => page.text).join('\n')

@@ -12,6 +12,7 @@ import type {
   InlineTranslationRepairRequest,
   InlineTranslationRepairResult,
   InlineTranslationResult,
+  TranslationBriefStatus,
 } from '../../shared/translate.js'
 import {
   applyTranslationFailure,
@@ -44,6 +45,8 @@ export interface PageTranslationSnapshot extends PageTranslationState {
   readonly error?: string
   readonly refreshing: boolean
   readonly refreshError?: string
+  /** Optional Host brief status; absent for legacy responses (T07). */
+  readonly briefStatus?: TranslationBriefStatus
   readonly revision: number
 }
 
@@ -62,6 +65,10 @@ export type PageTranslationRepair = (
 ) => Promise<InlineTranslationRepairResult>
 
 const EMPTY_UNITS: readonly InlineSourceUnit[] = []
+
+function recordBriefStatus(value: unknown): TranslationBriefStatus | undefined {
+  return value === 'ready' || value === 'missing' || value === 'failed' ? value : undefined
+}
 
 /**
  * Pure response application with bounds checking: a late or malformed reply
@@ -92,6 +99,7 @@ export class PageTranslationSession {
   private cancelled = false
   private refreshing = false
   private refreshError: string | undefined
+  private briefStatus: TranslationBriefStatus | undefined
   private error: string | undefined
   private runningIds: string[] = []
   private running = 0
@@ -319,6 +327,7 @@ export class PageTranslationSession {
       if (runId !== this.runSequence || this.disposed) return
       const safe = mergeAcceptedResponse(this.currentState(), batch, result)
       this.ingestState(safe)
+      this.briefStatus = recordBriefStatus(result.briefStatus) ?? this.briefStatus
       let missing = batch.filter((unit) => (safe.zh[unit.id] ?? '').trim().length === 0)
       // Publish passing blocks before the Host spends another model call on
       // the rejected subset. A cancelled/timed-out repair keeps this snapshot.
@@ -339,6 +348,7 @@ export class PageTranslationSession {
           if (runId !== this.runSequence || this.disposed) return
           const repairedState = mergeAcceptedResponse(this.currentState(), missing, repaired)
           this.ingestState(repairedState)
+          this.briefStatus = recordBriefStatus(repaired.briefStatus) ?? this.briefStatus
           missing = missing.filter((unit) => (repairedState.zh[unit.id] ?? '').trim().length === 0)
           if (missing.length > 0) {
             const rejection = repaired.rejected.find((item) =>
@@ -497,6 +507,7 @@ export class PageTranslationSession {
       ...(this.error === undefined ? {} : { error: this.error }),
       refreshing: this.refreshing,
       ...(this.refreshError === undefined ? {} : { refreshError: this.refreshError }),
+      ...(this.briefStatus === undefined ? {} : { briefStatus: this.briefStatus }),
       revision: this.revision,
     }
   }

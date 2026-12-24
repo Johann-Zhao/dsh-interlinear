@@ -11,6 +11,7 @@ import {
 } from '../../src/host/translate/brief'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import { renderNote } from '../../src/host/vault/note'
+import { createVaultReader } from '../../src/host/vault/reader'
 import { buildFixturePaper, READING_FIXTURE_TITLE } from '../helpers/generated-paper'
 
 const roots: string[] = []
@@ -177,6 +178,59 @@ describe('per-paper brief cache', () => {
     expect(
       await preparePaperBrief(vault, { id, title: READING_FIXTURE_TITLE }, { llm, model: 'pro' }),
     ).toBeUndefined()
+    expect(calls).toBe(1)
+  })
+
+  it('checks the failure cooldown before rereading a paper when identity is already known', async () => {
+    const root = tempRoot()
+    const vault = path.join(root, 'vault')
+    const id = 'generated-cooldown-brief'
+    await mkdir(path.join(vaultPaths(vault).papersDir, id), { recursive: true })
+    await writeFile(
+      noteFilePath(vault, id),
+      renderNote({
+        id,
+        title: READING_FIXTURE_TITLE,
+        authors: ['Ada Lovelace', 'Alan Turing'],
+        pdfPath: `Research/Papers/${id}/${id}.pdf`,
+      }),
+      'utf8',
+    )
+    await writeFile(pdfFilePath(vault, id), buildFixturePaper())
+    const base = createVaultReader(vault)
+    const document = await base.identify?.(id)
+    if (document === undefined) throw new Error('the seeded paper has no document identity')
+    let reads = 0
+    const reader = {
+      ...base,
+      readText: async (paperId: string) => {
+        reads += 1
+        if (base.readText === undefined) throw new Error('missing reader.readText')
+        return base.readText(paperId)
+      },
+    }
+    let calls = 0
+    const llm: LlmTextPort = {
+      async complete() {
+        calls += 1
+        return JSON.stringify({ b1: '这不是简报' })
+      },
+    }
+    const deps = {
+      llm,
+      model: 'pro',
+      reader,
+      expectedContentKey: document.contentKey,
+    }
+    expect(
+      await preparePaperBrief(vault, { id, title: READING_FIXTURE_TITLE }, deps),
+    ).toBeUndefined()
+    expect(reads).toBe(1)
+    expect(calls).toBe(1)
+    expect(
+      await preparePaperBrief(vault, { id, title: READING_FIXTURE_TITLE }, deps),
+    ).toBeUndefined()
+    expect(reads).toBe(1)
     expect(calls).toBe(1)
   })
 })

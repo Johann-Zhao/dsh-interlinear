@@ -29,6 +29,7 @@ import type {
   InlineTranslationRepairResult,
   InlineTranslationResult,
   TranslationBrief,
+  TranslationBriefStatus,
 } from '../../shared/translate.js'
 import { completeJson, type LlmTextPort, type LlmTextRequest } from '../llm/port.js'
 import {
@@ -76,6 +77,8 @@ export interface InlineTranslateDeps {
   llm?: LlmTextPort
   model?: string
   brief?: TranslationBrief
+  /** T07: optional response metadata only; never part of the cache key. */
+  briefStatus?: TranslationBriefStatus
   /** Content identity of the PDF the request's page text came from (D04). */
   document?: DocumentRef
   context?: InlineTranslationContext
@@ -121,6 +124,7 @@ interface RepairRecord {
   documentKey?: string
   llm: LlmTextPort
   brief?: TranslationBrief
+  briefStatus?: TranslationBriefStatus
   context?: InlineTranslationContext
   timeoutMs: number
   maxBatchChars: number
@@ -485,7 +489,15 @@ export async function translateInlineAttempt(
 ): Promise<InlineTranslationAttemptResult> {
   const units = validUnits(requested)
   if (units.length === 0) {
-    return { page, units: [], missingIds: [], cached: true, skipped: 'empty', rejected: [] }
+    return {
+      page,
+      units: [],
+      missingIds: [],
+      cached: true,
+      skipped: 'empty',
+      rejected: [],
+      ...(options.briefStatus === undefined ? {} : { briefStatus: options.briefStatus }),
+    }
   }
   const documentKey = options.document?.contentKey
   const file = cachePath(vaultRoot, context.id, page, documentKey)
@@ -623,6 +635,7 @@ export async function translateInlineAttempt(
         ...(documentKey === undefined ? {} : { documentKey }),
         llm: options.llm,
         ...(brief === undefined ? {} : { brief }),
+        ...(options.briefStatus === undefined ? {} : { briefStatus: options.briefStatus }),
         ...(neighbourContext === undefined ? {} : { context: neighbourContext }),
         timeoutMs: Math.max(20, options.timeoutMs ?? CALL_TIMEOUT_MS),
         maxBatchChars: Math.max(400, options.maxBatchChars ?? MAX_BATCH_CHARS),
@@ -644,6 +657,7 @@ export async function translateInlineAttempt(
       cached: cached && translatedNow.size === 0,
       rejected: pendingFailures.map((failure) => failure.summary),
       ...(repairToken === undefined ? {} : { repairToken }),
+      ...(options.briefStatus === undefined ? {} : { briefStatus: options.briefStatus }),
     }
   })
 }
@@ -822,6 +836,7 @@ export async function repairInlineTranslation(
       cached: false,
       rejected: remaining.map((failure) => failure.summary),
       ...(error === undefined ? {} : { error }),
+      ...(record.briefStatus === undefined ? {} : { briefStatus: record.briefStatus }),
     }
   })
 }
@@ -899,5 +914,6 @@ export async function translateInlineUnits(
     missingIds,
     cached,
     ...(skipped === undefined ? {} : { skipped }),
+    ...(options.briefStatus === undefined ? {} : { briefStatus: options.briefStatus }),
   }
 }
