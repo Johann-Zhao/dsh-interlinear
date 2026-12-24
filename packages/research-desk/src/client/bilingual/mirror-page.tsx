@@ -10,13 +10,11 @@ import {
   bilingualSourceUnits,
 } from './model.js'
 import {
-  applyTranslationFailure,
-  EMPTY_TRANSLATION_STATE,
-  errorMessageOf,
-  type PageTranslationState,
-  translateInBatches,
-  translationContextForBatch,
-} from './translation.js'
+  type PageTranslationPhase,
+  PageTranslationSession,
+  type PageTranslationSnapshot,
+} from './page-session.js'
+import { errorMessageOf, translationContextForBatch } from './translation.js'
 import { paintZhHighlights } from './zh-text.js'
 
 const h = React.createElement
@@ -24,11 +22,14 @@ const h = React.createElement
 export interface BilingualPageStatus {
   page: number
   phase: 'extracting' | 'translating' | 'ready' | 'error'
+  /** More precise state used by the persistent toolbar. */
+  state?: PageTranslationPhase
   translated: number
   pending: number
   failed: number
   total: number
   hasReferences: boolean
+  refreshing?: boolean
   error?: string
 }
 
@@ -36,7 +37,13 @@ export interface BilingualPageStatus {
 export interface BilingualMirrorMemo {
   model?: BilingualPageModel
   extractPromise?: Promise<BilingualPageModel>
-  translation?: PageTranslationState
+  translation?: PageTranslationSession
+}
+
+/** Cancel all retained per-page work when switching paper, vault or closing the reader. */
+export function clearBilingualMemoCache(cache: Map<number, BilingualMirrorMemo>): void {
+  for (const memo of cache.values()) memo.translation?.dispose()
+  cache.clear()
 }
 
 export interface BilingualMirrorPageProps {
@@ -56,6 +63,7 @@ export interface BilingualMirrorPageProps {
   highlights?: readonly HighlightEntry[]
   includeReferences: boolean
   forceToken: number
+  retryToken?: number
   rpc: <T>(endpoint: string, payload?: Record<string, unknown>) => Promise<T | undefined>
   extract: (input: { bytes: Uint8Array; pageNumber: number }) => Promise<BilingualPageModel>
   onHeight: (page: number, height: number) => void
@@ -253,6 +261,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     highlights = NO_HIGHLIGHTS,
     includeReferences,
     forceToken,
+    retryToken,
     rpc,
     extract,
     onHeight,
@@ -274,13 +283,33 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   const [extracting, setExtracting] = React.useState(memo.model === undefined)
   const [extractError, setExtractError] = React.useState<string>()
   const [extractNonce, setExtractNonce] = React.useState(0)
-  const stateRef = React.useRef<PageTranslationState>(memo.translation ?? EMPTY_TRANSLATION_STATE)
-  const [translation, setTranslation] = React.useState<PageTranslationState>(stateRef.current)
-  const [busy, setBusy] = React.useState(false)
-  const [translationError, setTranslationError] = React.useState<string>()
-  const [retryNonce, setRetryNonce] = React.useState(0)
+  const session = React.useMemo(() => {
+    if (memo.translation === undefined) {
+      memo.translation = new PageTranslationSession(paperId, page, {
+        maxChars: 1600,
+        maxUnits: 6,
+      })
+    }
+    return memo.translation
+  }, [memo, page, paperId])
   const lastForceToken = React.useRef(forceToken)
-  const runSequence = React.useRef(0)
+  const lastRetryToken = React.useRef(retryToken)
+  const displayModel = React.useMemo(
+    () => (model === undefined ? undefined : attachMedia(model, graphics)),
+    [model, graphics],
+  )
+  const blocks = displayModel?.blocks ?? []
+  const units = React.useMemo(
+    () => (displayModel === undefined ? [] : bilingualSourceUnits(displayModel, includeReferences)),
+    [displayModel, includeReferences],
+  )
+  const unitsRef = React.useRef(units)
+  unitsRef.current = units
+  const translation: PageTranslationSnapshot = React.useSyncExternalStore(
+    session.subscribe,
+    session.getSnapshot,
+    session.getSnapshot,
+  )
 
   React.useEffect(() => {
     if (memo.model !== undefined) {
@@ -322,98 +351,79 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   }, [bytes, extract, memo, page, extractNonce])
 
   React.useEffect(() => {
-    if (!active || model === undefined) return
-    const units = bilingualSourceUnits(model, includeReferences)
-    const force = forceToken !== lastForceToken.current
-    lastForceToken.current = forceToken
-    const work = force ? units : units.filter((unit) => !stateRef.current.zh[unit.id])
-    if (work.length === 0) {
-      setBusy(false)
-      setTranslationError(undefined)
+    if (model === undefined) {
+      session.setUnits([])
+      session.setActive(false)
       return
     }
-    const runId = ++runSequence.current
-    let alive = true
-    let cancelled = false
-    setBusy(true)
-    setTranslationError(undefined)
-    const finish = (): void => {
-      if (alive && runId === runSequence.current) setBusy(false)
-    }
-    void translateInBatches(
-      work,
-      async (batch) => {
-        const context = translationContextForBatch(units, batch)
-        const payload: InlineTranslationRequest = {
-          id: paperId,
-          page,
-          extractionVersion: BILINGUAL_MODEL_VERSION,
-          includeReferences,
-          force,
-          ...(context === undefined ? {} : { context }),
-          units: batch,
-        }
-        const result = await rpc<InlineTranslationResult>(
-          'translate.inline',
-          payload as unknown as Record<string, unknown>,
-        )
-        if (result === undefined) throw new Error('翻译服务没有返回结果')
-        return result
-      },
-      stateRef.current,
-      {
-        onChange(next) {
-          if (runId !== runSequence.current) return
-          stateRef.current = next
-          memo.translation = next
-          if (alive) setTranslation(next)
-        },
-        onError(message) {
-          if (alive && runId === runSequence.current) setTranslationError(message)
-        },
-        isCancelled: () => cancelled || runId !== runSequence.current,
-      },
-      { maxChars: 1600, maxUnits: 6 },
-    ).then(finish, finish)
-    return () => {
-      alive = false
-      cancelled = true
-    }
-  }, [active, model, includeReferences, forceToken, retryNonce, paperId, page, rpc, memo])
+    session.configure(async (batch, options) => {
+      const context = translationContextForBatch(unitsRef.current, batch)
+      const payload: InlineTranslationRequest = {
+        id: paperId,
+        page,
+        extractionVersion: BILINGUAL_MODEL_VERSION,
+        includeReferences,
+        force: options.force,
+        ...(context === undefined ? {} : { context }),
+        units: [...batch],
+      }
+      const result = await rpc<InlineTranslationResult>(
+        'translate.inline',
+        payload as unknown as Record<string, unknown>,
+      )
+      if (result === undefined) throw new Error('翻译服务没有返回结果')
+      return result
+    })
+    session.setUnits(units)
+    session.setActive(active)
+  }, [active, includeReferences, model, paperId, page, rpc, session, units])
 
-  const displayModel = React.useMemo(
-    () => (model === undefined ? undefined : attachMedia(model, graphics)),
-    [model, graphics],
+  React.useEffect(
+    () => () => {
+      // Unmounting may only be zoom or a temporarily far page. Keep accepted
+      // text in the memo; passive deactivation lets the in-flight batch finish.
+      session.setActive(false)
+    },
+    [session],
   )
-  const blocks = displayModel?.blocks ?? []
-  const units = React.useMemo(
-    () => (displayModel === undefined ? [] : bilingualSourceUnits(displayModel, includeReferences)),
-    [displayModel, includeReferences],
-  )
-  const translatedCount = units.filter((unit) => (translation.zh[unit.id] ?? '').length > 0).length
-  const failedCount = units.filter(
-    (unit) => !translation.zh[unit.id] && translation.failed[unit.id] !== undefined,
-  ).length
-  const pendingCount = active
-    ? units.filter((unit) => !translation.zh[unit.id] && translation.failed[unit.id] === undefined)
-        .length
-    : 0
+
+  React.useEffect(() => {
+    if (model === undefined || forceToken === lastForceToken.current) return
+    lastForceToken.current = forceToken
+    session.refresh()
+  }, [forceToken, model, session])
+
+  React.useEffect(() => {
+    if (model === undefined || retryToken === lastRetryToken.current) return
+    lastRetryToken.current = retryToken
+    session.retry()
+  }, [model, retryToken, session])
+
+  const translatedCount = translation.translated
+  const failedCount = translation.failedCount
+  const pendingCount = translation.pending
+  const translationError = translation.refreshError ?? translation.error
   const hasReferences = model?.blocks.some((block) => block.reference) ?? false
-  const firstFailedId = units.find(
-    (unit) => !translation.zh[unit.id] && translation.failed[unit.id] !== undefined,
-  )?.id
+  const firstFailedId = units.find((unit) => translation.failed[unit.id] !== undefined)?.id
   const firstFailedMessage =
     firstFailedId === undefined ? undefined : translation.failed[firstFailedId]
   const error = extractError ?? translationError ?? firstFailedMessage
+  const translating = translation.inFlight > 0 || (active && translation.phase === 'queued')
+  const showSkeleton =
+    active &&
+    units.length > 0 &&
+    (translation.inFlight > 0 ||
+      (translation.phase === 'queued' && translation.refreshError === undefined))
   const phase: BilingualPageStatus['phase'] = extracting
     ? 'extracting'
     : extractError !== undefined
       ? 'error'
       : displayModel === undefined
         ? 'extracting'
-        : busy || (pendingCount > 0 && failedCount === 0 && error === undefined)
+        : translating
           ? 'translating'
-          : (error !== undefined || failedCount > 0) && translatedCount === 0
+          : (translation.phase === 'waitingRetry' || translation.refreshError !== undefined) &&
+              translatedCount === 0
             ? 'error'
             : 'ready'
   const pageMinHeight = Math.round(displayWidth * (sourceHeight / Math.max(1, sourceWidth)))
@@ -455,11 +465,13 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     const status: BilingualPageStatus = {
       page,
       phase,
+      state: displayModel === undefined ? 'idle' : translation.phase,
       translated: translatedCount,
       pending: pendingCount,
       failed: failedCount,
       total: units.length,
       hasReferences,
+      refreshing: translation.refreshing,
       ...(error === undefined ? {} : { error }),
     }
     onStatus(status)
@@ -473,6 +485,9 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     units.length,
     hasReferences,
     error,
+    displayModel,
+    translation.phase,
+    translation.refreshing,
   ])
 
   const textStyle = (block: BilingualBlock): React.CSSProperties => {
@@ -645,7 +660,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         },
         zh,
       )
-    } else if (allowed && active && translation.failed[block.id] === undefined) {
+    } else if (allowed && showSkeleton && translation.failed[block.id] === undefined) {
       content = renderSkeleton(block)
     } else if (allowed && active && translation.failed[block.id] !== undefined) {
       content = renderOriginalText(block, { failed: true })
@@ -696,7 +711,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         zh,
       )
     }
-    if (active && translation.failed[block.id] === undefined) {
+    if (showSkeleton && translation.failed[block.id] === undefined) {
       return h(
         'div',
         {
@@ -882,7 +897,10 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   } else {
     body = [
       ...header,
-      active && !busy && units.length > 0 && (pendingCount > 0 || failedCount > 0)
+      active &&
+      translation.inFlight === 0 &&
+      units.length > 0 &&
+      (pendingCount > 0 || failedCount > 0 || translation.refreshError !== undefined)
         ? h(
             'div',
             {
@@ -908,7 +926,9 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
             h(
               'span',
               null,
-              `${failedCount + pendingCount} 块译文尚未完成${firstFailedMessage === undefined ? '' : `：${firstFailedMessage}`}`,
+              translation.refreshError !== undefined
+                ? `重译未完成，旧稿已保留：${translation.refreshError}`
+                : `${failedCount + pendingCount} 段译文尚未完成${firstFailedMessage === undefined ? '' : `：${firstFailedMessage}`}`,
             ),
             h(
               'button',
@@ -916,10 +936,12 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
                 type: 'button',
                 className: 'rd-zh-retry',
                 'data-rd-retry-missing': page,
-                onClick: () => setRetryNonce((value) => value + 1),
+                onClick: () => session.retry(),
                 style: { flexShrink: 0 },
               },
-              '重试未完成译文',
+              translation.refreshError === undefined
+                ? `补译剩余 ${failedCount + pendingCount} 段`
+                : '重试重译',
             ),
           )
         : null,

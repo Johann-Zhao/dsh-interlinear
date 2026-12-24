@@ -1,0 +1,446 @@
+/**
+ * Long-lived translation session for one document page.
+ *
+ * React components may unmount on zoom or while another page is active; this
+ * object keeps the accepted translations, pending work and failure boundary.
+ * Passive deactivation stops launching batches after the in-flight one, while
+ * an explicit cancel/refresh invalidates the active run immediately.
+ */
+import type { InlineSourceUnit, InlineTranslationResult } from '../../shared/translate.js'
+import {
+  applyTranslationFailure,
+  applyTranslationResult,
+  errorMessageOf,
+  type PageTranslationState,
+} from './translation.js'
+
+export type PageTranslationPhase =
+  | 'empty'
+  | 'idle'
+  | 'queued'
+  | 'translating'
+  | 'paused'
+  | 'waitingRetry'
+  | 'complete'
+  | 'cancelled'
+
+export interface PageTranslationSnapshot extends PageTranslationState {
+  readonly units: readonly InlineSourceUnit[]
+  readonly phase: PageTranslationPhase
+  readonly inFlight: number
+  /** Requested ids for the batch currently awaiting the Host. */
+  readonly runningIds: readonly string[]
+  readonly total: number
+  readonly translated: number
+  readonly failedCount: number
+  readonly pending: number
+  readonly error?: string
+  readonly refreshing: boolean
+  readonly refreshError?: string
+  readonly revision: number
+}
+
+export interface PageTranslationSessionOptions {
+  maxChars?: number
+  maxUnits?: number
+}
+
+export type PageTranslationRequest = (
+  units: readonly InlineSourceUnit[],
+  options: { force: boolean },
+) => Promise<InlineTranslationResult>
+
+const EMPTY_UNITS: readonly InlineSourceUnit[] = []
+
+/**
+ * Pure response application with bounds checking: a late or malformed reply
+ * may add accepted text only for ids that are still requested, and never
+ * deletes a previously accepted translation.
+ */
+export function mergeAcceptedResponse(
+  state: PageTranslationState,
+  requested: readonly InlineSourceUnit[],
+  result: InlineTranslationResult,
+): PageTranslationState {
+  const requestedIds = new Set(requested.map((unit) => unit.id))
+  const safe: InlineTranslationResult = {
+    ...result,
+    units: result.units.filter((unit) => requestedIds.has(unit.id)),
+    missingIds: result.missingIds.filter((id) => requestedIds.has(id)),
+  }
+  return applyTranslationResult(state, [...requestedIds], safe)
+}
+
+export class PageTranslationSession {
+  private units: readonly InlineSourceUnit[] = EMPTY_UNITS
+  /** Accepted translations are retained even while a media revision hides a unit. */
+  private zh: Record<string, { text: string; zh: string }> = {}
+  private failed: Record<string, { text: string; message: string }> = {}
+  private active = false
+  private halted = false
+  private cancelled = false
+  private refreshing = false
+  private refreshError: string | undefined
+  private error: string | undefined
+  private runningIds: string[] = []
+  private running = 0
+  private runSequence = 0
+  private runner: Promise<void> | undefined
+  private runnerRunId: number | undefined
+  private request: PageTranslationRequest | undefined
+  private readonly listeners = new Set<() => void>()
+  private snapshot: PageTranslationSnapshot
+  private revision = 0
+  private disposed = false
+
+  constructor(
+    readonly paperId: string,
+    readonly page: number,
+    private readonly options: PageTranslationSessionOptions = {},
+  ) {
+    this.snapshot = this.buildSnapshot()
+  }
+
+  getSnapshot = (): PageTranslationSnapshot => this.snapshot
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  /** The closure may change after a component remount; in-flight work keeps its captured one. */
+  configure(request: PageTranslationRequest): void {
+    this.request = request
+  }
+
+  /**
+   * Update the visible transatable units. Removed ids are kept in memory for
+   * reuse if a later media revision reveals them again, but no longer count.
+   */
+  setUnits(units: readonly InlineSourceUnit[]): void {
+    if (this.disposed) return
+    const next = units.filter((unit) => unit.text.trim().length > 0)
+    const same =
+      next.length === this.units.length &&
+      next.every((unit, index) => {
+        const previous = this.units[index]
+        return (
+          previous !== undefined &&
+          previous.id === unit.id &&
+          previous.text === unit.text &&
+          previous.kind === unit.kind
+        )
+      })
+    if (same) return
+    const byId = new Map(next.map((unit) => [unit.id, unit]))
+    for (const [id, entry] of Object.entries(this.zh)) {
+      const unit = byId.get(id)
+      if (unit === undefined || unit.text !== entry.text) delete this.zh[id]
+    }
+    for (const [id, entry] of Object.entries(this.failed)) {
+      const unit = byId.get(id)
+      if (unit === undefined || unit.text !== entry.text) delete this.failed[id]
+    }
+    this.units = next
+    this.emit()
+    this.pump()
+  }
+
+  /**
+   * Passive deactivation (leaving the page) does not invalidate the run: the
+   * in-flight batch may finish and be stored, but no new batch starts.
+   */
+  setActive(active: boolean): void {
+    if (this.disposed || this.active === active) return
+    this.active = active
+    this.emit()
+    if (active) this.pump()
+  }
+
+  /** One-shot redo: old accepted text stays visible until replacements pass checks. */
+  refresh(): void {
+    if (this.disposed) return
+    this.runSequence += 1
+    this.failed = {}
+    this.halted = false
+    this.cancelled = false
+    this.error = undefined
+    this.refreshing = true
+    this.refreshError = undefined
+    this.runningIds = []
+    this.running = 0
+    this.emit()
+    this.pump()
+  }
+
+  /** Explicitly retry only blocks that do not have an accepted translation. */
+  retry(): void {
+    if (this.disposed) return
+    this.runSequence += 1
+    this.halted = false
+    this.cancelled = false
+    this.error = undefined
+    if (this.refreshError !== undefined) {
+      this.refreshError = undefined
+      this.refreshing = true
+    }
+    for (const unit of this.units) {
+      if (this.zh[unit.id] === undefined) delete this.failed[unit.id]
+    }
+    this.emit()
+    this.pump()
+  }
+
+  /** User stop, paper switch or disposal: no future batch may start. */
+  cancel(): void {
+    if (this.disposed) return
+    this.runSequence += 1
+    this.halted = true
+    this.cancelled = true
+    this.runningIds = []
+    this.running = 0
+    this.refreshing = false
+    this.emit()
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposeInternal()
+    this.listeners.clear()
+  }
+
+  /** Test hook: wait until the current run loop has settled. */
+  async idle(): Promise<void> {
+    await this.runner?.catch(() => undefined)
+  }
+
+  private disposeInternal(): void {
+    this.runSequence += 1
+    this.halted = true
+    this.cancelled = true
+    this.runningIds = []
+    this.running = 0
+    this.disposed = true
+  }
+
+  private pump(): void {
+    if (
+      this.disposed ||
+      !this.active ||
+      this.halted ||
+      this.cancelled ||
+      this.request === undefined ||
+      (this.runner !== undefined && this.runnerRunId === this.runSequence)
+    ) {
+      return
+    }
+    if (this.nextPendingBatch(this.refreshing, new Set()).length === 0) {
+      if (this.refreshing) {
+        this.refreshing = false
+        this.emit()
+      }
+      return
+    }
+    const runId = this.runSequence
+    const request = this.request
+    this.runnerRunId = runId
+    const runner = this.runLoop(runId, request).finally(() => {
+      if (this.runner === runner) {
+        this.runner = undefined
+        this.runnerRunId = undefined
+      }
+      if (runId === this.runSequence && this.active && !this.halted && !this.cancelled) {
+        if (this.hasPending() || this.refreshing) this.pump()
+      }
+    })
+    this.runner = runner
+  }
+
+  private async runLoop(runId: number, request: PageTranslationRequest): Promise<void> {
+    const attempted = new Set<string>()
+    while (
+      !this.disposed &&
+      this.active &&
+      !this.halted &&
+      !this.cancelled &&
+      runId === this.runSequence
+    ) {
+      const force = this.refreshing
+      const batch = this.nextPendingBatch(force, attempted)
+      if (batch.length === 0) break
+      this.runningIds = batch.map((unit) => unit.id)
+      for (const id of this.runningIds) attempted.add(id)
+      this.running = 1
+      this.error = undefined
+      this.emit()
+      let result: InlineTranslationResult
+      try {
+        result = await request(batch, { force })
+      } catch (error) {
+        if (runId !== this.runSequence || this.disposed) return
+        const message = errorMessageOf(error)
+        const state = this.currentState()
+        const next = applyTranslationFailure(state, this.runningIds, message)
+        this.ingestState(next)
+        this.error = message
+        if (this.refreshing) this.refreshError = message
+        this.halted = true
+        this.running = 0
+        this.runningIds = []
+        if (this.refreshing) this.refreshing = false
+        this.emit()
+        return
+      }
+      if (runId !== this.runSequence || this.disposed) return
+      const safe = mergeAcceptedResponse(this.currentState(), batch, result)
+      this.ingestState(safe)
+      const missing = batch.filter((unit) => (safe.zh[unit.id] ?? '').trim().length === 0)
+      if (missing.length > 0) {
+        this.error = '模型没有返回全部译文'
+        if (this.refreshing) {
+          this.refreshError = this.error
+          this.refreshing = false
+        }
+        this.halted = true
+      }
+      this.running = 0
+      this.runningIds = []
+      this.emit()
+      if (missing.length > 0) return
+    }
+    if (
+      runId === this.runSequence &&
+      this.refreshing &&
+      this.nextPendingBatch(true, attempted).length === 0
+    ) {
+      this.refreshing = false
+      this.error = undefined
+      this.emit()
+    }
+    if (runId === this.runSequence && this.running > 0) {
+      this.running = 0
+      this.runningIds = []
+      this.emit()
+    }
+  }
+
+  private nextPendingBatch(
+    includeAccepted = false,
+    attempted: ReadonlySet<string> = new Set(),
+  ): InlineSourceUnit[] {
+    const candidates = this.units.filter((unit) => {
+      if (attempted.has(unit.id)) return false
+      if (!includeAccepted && this.zh[unit.id] !== undefined) return false
+      return this.failed[unit.id] === undefined
+    })
+    if (candidates.length === 0) return []
+    const maxChars = Math.max(120, this.options.maxChars ?? 1600)
+    const maxUnits = Math.max(1, this.options.maxUnits ?? 6)
+    const batch: InlineSourceUnit[] = []
+    let chars = 0
+    for (const unit of candidates) {
+      if (batch.length > 0 && (batch.length >= maxUnits || chars + unit.text.length > maxChars)) {
+        break
+      }
+      batch.push(unit)
+      chars += unit.text.length
+    }
+    return batch
+  }
+
+  private hasPending(): boolean {
+    return this.units.some(
+      (unit) => this.zh[unit.id] === undefined && this.failed[unit.id] === undefined,
+    )
+  }
+
+  private currentState(): PageTranslationState {
+    const zh: Record<string, string> = {}
+    const failed: Record<string, string> = {}
+    for (const unit of this.units) {
+      const accepted = this.zh[unit.id]
+      if (accepted !== undefined) {
+        zh[unit.id] = accepted.zh
+        continue
+      }
+      const failedEntry = this.failed[unit.id]
+      if (failedEntry !== undefined) failed[unit.id] = failedEntry.message
+    }
+    return { zh, failed }
+  }
+
+  private ingestState(state: PageTranslationState): void {
+    const byId = new Map(this.units.map((unit) => [unit.id, unit]))
+    for (const [id, zh] of Object.entries(state.zh)) {
+      const unit = byId.get(id)
+      if (unit === undefined) continue
+      if (zh.trim().length > 0) this.zh[id] = { text: unit.text, zh: zh.trim() }
+    }
+    for (const [id, message] of Object.entries(state.failed)) {
+      const unit = byId.get(id)
+      if (unit === undefined || this.zh[id] !== undefined) continue
+      this.failed[id] = { text: unit.text, message }
+    }
+  }
+
+  private buildSnapshot(): PageTranslationSnapshot {
+    const zh: Record<string, string> = {}
+    const failed: Record<string, string> = {}
+    let translated = 0
+    let failedCount = 0
+    let pending = 0
+    for (const unit of this.units) {
+      const accepted = this.zh[unit.id]
+      if (accepted !== undefined) {
+        zh[unit.id] = accepted.zh
+        translated += 1
+        continue
+      }
+      const failure = this.failed[unit.id]
+      if (failure !== undefined) {
+        failed[unit.id] = failure.message
+        failedCount += 1
+      } else {
+        pending += 1
+      }
+    }
+    let phase: PageTranslationPhase = 'idle'
+    if (this.units.length === 0) phase = 'empty'
+    else if (this.cancelled) phase = 'cancelled'
+    else if (this.running > 0) phase = 'translating'
+    else if (pending === 0 && failedCount === 0) phase = 'complete'
+    else if (this.halted || failedCount > 0 || this.error !== undefined) phase = 'waitingRetry'
+    else if (this.active) phase = 'queued'
+    else phase = 'paused'
+    return {
+      units: this.units,
+      zh,
+      failed,
+      phase,
+      inFlight: this.running,
+      runningIds: [...this.runningIds],
+      total: this.units.length,
+      translated,
+      failedCount,
+      pending,
+      ...(this.error === undefined ? {} : { error: this.error }),
+      refreshing: this.refreshing,
+      ...(this.refreshError === undefined ? {} : { refreshError: this.refreshError }),
+      revision: this.revision,
+    }
+  }
+
+  private emit(): void {
+    this.revision += 1
+    this.snapshot = this.buildSnapshot()
+    for (const listener of this.listeners) {
+      try {
+        listener()
+      } catch {
+        // A broken subscriber must not stop translation progress.
+      }
+    }
+  }
+}
