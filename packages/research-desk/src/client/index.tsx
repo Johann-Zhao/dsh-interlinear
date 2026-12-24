@@ -58,6 +58,7 @@ import {
   type ImportFileOutcome,
   summarizeImportBatch,
 } from './import-feedback.js'
+import { inlineStatusBar } from './inline-status-bar.js'
 import { LibraryWorkspace } from './library-workspace.js'
 import { placeSelectionToolbar, placeTranslationPopover } from './popover-placement.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
@@ -3770,156 +3771,35 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     if (!inlineMode) return null
     const status = inlineStatuses[currentPage]
     const model = inlineToolbarModel(status)
-    const statusColor =
-      model.tone === 'error'
-        ? '#b42318'
-        : model.tone === 'busy'
-          ? '#1f4f99'
-          : model.tone === 'muted'
-            ? colors.muted
-            : '#1a7f37'
-    return h(
-      'div',
-      {
-        'data-rd-inline-toolbar': inFocus ? 'focus' : 'reader',
-        style: {
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: 12,
-          flexWrap: 'wrap',
-          padding: '4px 8px',
-          fontSize: 12,
-          color: colors.muted,
-          ...(inFocus
-            ? {
-                position: 'sticky',
-                top: 0,
-                zIndex: 12,
-                padding: '8px 12px',
-                background: 'var(--dsw-alias-bg-base, #fff)',
-                borderBottom: `1px solid ${colors.border}`,
-              }
-            : {}),
-        },
+    return inlineStatusBar({
+      inFocus,
+      colors,
+      currentPage,
+      model,
+      hasReferences: status?.hasReferences === true,
+      includeReferences,
+      readingSwitch: {
+        visible: inlineMode && narrowInline,
+        activeSide: inlineReadingSide,
+        onChooseSide: chooseInlineReadingSide,
       },
-      h(
-        'span',
-        {
-          'data-rd-inline-status': currentPage,
-          title:
-            status?.error ??
-            '左页为原始 PDF；右页按原阅读顺序重排为可读中文，图、表和公式保留原页图形。点击「重译本页」会重新请求本页全部译文。',
-          'aria-live': 'polite',
-          'aria-busy': model.busy ? true : undefined,
-          style: {
-            color: statusColor,
-            fontWeight: 600,
-          },
-        },
-        model.label,
-      ),
-      inFocus
-        ? inlineReadingSwitch({
-            visible: inlineMode && narrowInline,
-            placement: 'inline',
-            activeSide: inlineReadingSide,
-            colors,
-            onChooseSide: chooseInlineReadingSide,
-          })
-        : null,
-      model.canStop
-        ? h(
-            'button',
-            {
-              type: 'button',
-              'data-rd-inline-stop': currentPage,
-              title: '停止继续发送本页批次；已经通过的译文会保留',
-              onClick: () =>
-                setInlineCancelTokens((current) => ({
-                  ...current,
-                  [currentPage]: (current[currentPage] ?? 0) + 1,
-                })),
-              style: {
-                padding: '3px 9px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: '#fff',
-                color: '#24292f',
-                cursor: 'pointer',
-                fontSize: 12,
-                whiteSpace: 'nowrap',
-              },
-            },
-            '停止',
-          )
-        : null,
-      status?.hasReferences === true
-        ? h(
-            'label',
-            { style: { cursor: 'pointer', whiteSpace: 'nowrap' } },
-            h('input', {
-              type: 'checkbox',
-              checked: includeReferences,
-              onChange: () => setIncludeReferences((value) => !value),
-              style: { marginRight: 4 },
-            }),
-            '也翻译参考文献正文',
-          )
-        : null,
-      model.canRetry
-        ? h(
-            'button',
-            {
-              type: 'button',
-              'data-rd-inline-retry': currentPage,
-              title: model.detail ?? '只补译尚未完成的段落；已通过检查的译文不会重发',
-              onClick: () =>
-                setInlineRetryTokens((current) => ({
-                  ...current,
-                  [currentPage]: (current[currentPage] ?? 0) + 1,
-                })),
-              style: {
-                padding: '3px 9px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: '#fff',
-                color: '#24292f',
-                cursor: 'pointer',
-                fontSize: 12,
-                whiteSpace: 'nowrap',
-              },
-            },
-            model.retryLabel ?? '补译剩余未完成段落',
-          )
-        : null,
-      model.canRedo
-        ? h(
-            'button',
-            {
-              type: 'button',
-              'data-rd-inline-redo': currentPage,
-              title: '只重新翻译本页；其他页与缩放不会受影响',
-              onClick: () =>
-                setInlineForceTokens((current) => ({
-                  ...current,
-                  [currentPage]: (current[currentPage] ?? 0) + 1,
-                })),
-              style: {
-                padding: '3px 9px',
-                borderRadius: 6,
-                border: `1px solid ${colors.border}`,
-                background: '#fff',
-                color: '#24292f',
-                cursor: 'pointer',
-                fontSize: 12,
-                whiteSpace: 'nowrap',
-              },
-            },
-            '重译本页',
-          )
-        : null,
-    )
+      onStop: () =>
+        setInlineCancelTokens((current) => ({
+          ...current,
+          [currentPage]: (current[currentPage] ?? 0) + 1,
+        })),
+      onToggleReferences: () => setIncludeReferences((value) => !value),
+      onRetry: () =>
+        setInlineRetryTokens((current) => ({
+          ...current,
+          [currentPage]: (current[currentPage] ?? 0) + 1,
+        })),
+      onRedo: () =>
+        setInlineForceTokens((current) => ({
+          ...current,
+          [currentPage]: (current[currentPage] ?? 0) + 1,
+        })),
+    })
   }
   const statusText =
     bridge.status === 'ok'
