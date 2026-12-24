@@ -11,6 +11,14 @@
  * furniture never enter translation requests or caches.
  */
 
+import {
+  findFirstPageContentTop,
+  isAbstractStart,
+  isContactOrLinkLine,
+  looksLikeProse,
+  looksLikeSectionStart,
+} from './first-page-meta.js'
+
 export const BILINGUAL_MODEL_VERSION = 'bilingual-page-v2'
 
 export type BilingualBlockKind =
@@ -203,25 +211,6 @@ function detectTwoColumns(
   }
   for (const rows of buckets.values()) if (rows.size >= 3) return true
   return false
-}
-
-function findFrontMatterLimit(
-  fragments: readonly GlyphFragment[],
-  page: number,
-  pageHeight: number,
-): number {
-  if (page !== 1) return 0
-  let limit = Number.POSITIVE_INFINITY
-  for (const fragment of fragments) {
-    if (fragment.top < pageHeight * 0.1 || fragment.top > pageHeight * 0.82) continue
-    if (/^(?:Abstract|ABSTRACT|摘要)\b/.test(fragment.text.trim())) {
-      limit = Math.min(limit, fragment.top)
-    }
-  }
-  if (Number.isFinite(limit)) return limit
-  // No abstract heading: conservatively treat the title area only as front
-  // matter. Body classification below still protects author-like lines.
-  return pageHeight * 0.24
 }
 
 function bucketLane(
@@ -926,7 +915,29 @@ export function buildBilingualModel(input: {
     top: fragment.baseline - fragment.fontSize * 0.86,
     lane: 'full',
   }))
-  const frontLimit = findFrontMatterLimit(provisional, page, height)
+  // First-page front matter ends where the first content row starts: an
+  // explicit Abstract heading, a section heading, or the first prose line.
+  // The provisional all-full lane merge is only used to read the top-of-page
+  // rows; real lanes are assigned afterwards from the detected boundary.
+  let frontLimit = 0
+  if (page === 1) {
+    const previewLines = mergeFragmentsIntoLines(provisional)
+    frontLimit =
+      findFirstPageContentTop(previewLines, {
+        width,
+        height,
+        bodyFontSize,
+        bodyFontName,
+        isHeading: (candidate) =>
+          headingKind(
+            candidate.text,
+            candidate.fontSize,
+            bodyFontSize,
+            candidate.fontName,
+            bodyFontName,
+          ) !== undefined,
+      }) ?? height * 0.24
+  }
   const twoColumns = detectTwoColumns(provisional, width, height, bodyFontSize, frontLimit, page)
   const fragments: GlyphFragment[] = provisional.map((fragment) => ({
     ...fragment,
@@ -997,19 +1008,29 @@ export function buildBilingualModel(input: {
   // 2) Page-1 author/affiliation/link lines: readable original metadata; never sent.
   if (page === 1) {
     const reservedCaptions = captionMembers(contentLines)
+    const titleTop = bodyBlocks.find((block) => block.kind === 'title')?.y
+    const isClearContent = (line: WorkingLine): boolean =>
+      isAbstractStart(line.text) || looksLikeSectionStart(line.text) || looksLikeProse(line.text)
     const eligibleMeta = contentLines
-      .filter(
-        (line) =>
-          !consumed.has(line) &&
-          !reservedCaptions.has(line) &&
-          line.top < frontLimit - 1 &&
-          !CAPTION_START.test(line.text),
-      )
+      .filter((line) => {
+        if (consumed.has(line) || reservedCaptions.has(line) || CAPTION_START.test(line.text)) {
+          return false
+        }
+        // Cover notices above the article title (license boilerplate, journal
+        // banners, arXiv stamps) are readable metadata, never article prose.
+        if (titleTop !== undefined && line.top < titleTop - 1) return true
+        // Above the first content line, every non-content row is front matter:
+        // author names, affiliations, emails, links or a subtitle.
+        if (line.top < frontLimit - 1) return !isClearContent(line)
+        // Below it only a self-identifying contact/link line stays metadata.
+        // A prose sentence that merely mentions a URL or email is translated.
+        return isContactOrLinkLine(line.text)
+      })
       .sort((a, b) => a.baseline - b.baseline || a.x - b.x)
     const metaLines = eligibleMeta
     for (const line of metaLines) {
       consumed.add(line)
-      bodyBlocks.push(makeBlock('meta', 'full', [line], line.text, bodyFontName))
+      bodyBlocks.push(makeBlock('meta', line.lane, [line], line.text, bodyFontName))
     }
   }
 
@@ -1091,15 +1112,24 @@ export function buildBilingualModel(input: {
 
   // Title precedes metadata on page 1; all other full-width top items retain y.
   const titleBlocks = bodyBlocks.filter((block) => block.kind === 'title')
-  const metaBlocks = bodyBlocks.filter((block) => block.kind === 'meta').sort((a, b) => a.y - b.y)
-  const flow = bodyBlocks.filter((block) => block.kind !== 'title' && block.kind !== 'meta')
+  // Only front-matter metadata above the first content line is hoisted below
+  // the title. A contact/link line further down the page (for example an email
+  // footnote after the abstract) keeps its reading lane and reading position.
+  const isFrontMeta = (block: BilingualBlockDraft): boolean =>
+    block.kind === 'meta' && block.y < frontLimit - 1
+  const frontMetaBlocks = bodyBlocks.filter(isFrontMeta).sort((a, b) => a.y - b.y || a.x - b.x)
+  const flow = bodyBlocks.filter((block) => block.kind !== 'title' && !isFrontMeta(block))
   let ordered: BilingualBlockDraft[]
   if (twoColumns) {
-    ordered = orderTwoColumns([...titleBlocks, ...metaBlocks], flow)
+    ordered = orderTwoColumns([...titleBlocks, ...frontMetaBlocks], flow)
   } else {
     // A single-column page reads top-to-bottom regardless of role; keeping
     // role buckets would move equations/captions away from their context.
-    ordered = [...titleBlocks, ...metaBlocks, ...[...flow].sort((a, b) => a.y - b.y || a.x - b.x)]
+    ordered = [
+      ...titleBlocks,
+      ...frontMetaBlocks,
+      ...[...flow].sort((a, b) => a.y - b.y || a.x - b.x),
+    ]
   }
 
   // Reference continuation pages often omit the heading. Treat a page whose
