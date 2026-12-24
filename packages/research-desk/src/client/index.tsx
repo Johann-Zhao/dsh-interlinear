@@ -496,6 +496,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
   const [readerStatus, setReaderStatus] = React.useState<string>('')
   const [popover, setPopover] = React.useState<SelectionPopover | undefined>(undefined)
+  const popoverRequestSeqRef = React.useRef(0)
   const [selectionMenu, setSelectionMenu] = React.useState<SelectionMenuState | undefined>(
     undefined,
   )
@@ -2799,6 +2800,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       const trimmed = text.trim()
       if (trimmed.length < 2) return
       const place = placeForSelection(rect)
+      const requestSeq = ++popoverRequestSeqRef.current
+      const current = (): boolean => requestSeq === popoverRequestSeqRef.current
 
       // Single words are answered by the bundled offline dictionary: no model call.
       if (isWordLikeSelection(trimmed)) {
@@ -2808,6 +2811,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             layer: string
             entry: { zh: string; oneLine: string }
           } | null>('lookup.term', { term: trimmed, localOnly: true })
+          if (!current()) return
           if (hit !== null && hit !== undefined && hit.layer !== 'model') {
             setPopover((current) =>
               current === undefined ? current : { ...current, body: hit.entry.zh },
@@ -2820,6 +2824,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         }
       }
 
+      if (!current()) return
       setPopover({ text: trimmed, body: '翻译中…', place })
       try {
         const result = await rpc<{
@@ -2832,6 +2837,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           text: trimmed,
           ...(activePaperRef.current === undefined ? {} : { paperId: activePaperRef.current }),
         })
+        if (!current()) return
         if (result === undefined) {
           setPopover((current) =>
             current === undefined ? current : { ...current, body: '翻译失败：RPC 无响应' },
@@ -2853,6 +2859,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           }`,
         )
       } catch (error) {
+        if (!current()) return
         setPopover((current) =>
           current === undefined
             ? current

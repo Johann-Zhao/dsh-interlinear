@@ -351,8 +351,9 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   }, [bytes, extract, memo, page, extractNonce])
 
   React.useEffect(() => {
-    if (model === undefined) {
-      session.setUnits([])
+    if (model === undefined || graphics === undefined || sourceCanvas === undefined) {
+      // Media boundaries come from the painted source page. Sending prose
+      // earlier would spend a request on table cells that the crop covers.
       session.setActive(false)
       return
     }
@@ -376,7 +377,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     })
     session.setUnits(units)
     session.setActive(active)
-  }, [active, includeReferences, model, paperId, page, rpc, session, units])
+  }, [active, graphics, includeReferences, model, paperId, page, rpc, session, sourceCanvas, units])
 
   React.useEffect(
     () => () => {
