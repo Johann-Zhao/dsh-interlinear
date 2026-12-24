@@ -4,7 +4,13 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appError, isAppError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
-import type { InlineTranslationRequest, TranslationBrief } from '../shared/translate.js'
+import type {
+  InlineTranslationAttemptResult,
+  InlineTranslationRepairRequest,
+  InlineTranslationRepairResult,
+  InlineTranslationRequest,
+  TranslationBrief,
+} from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJobStatus,
@@ -28,7 +34,11 @@ import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
 import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import { preparePaperBrief } from './translate/brief.js'
-import { translateInlineUnits } from './translate/inline.js'
+import {
+  repairInlineTranslation,
+  translateInlineAttempt,
+  translateInlineUnits,
+} from './translate/inline.js'
 import { createMemoryCache, translateSelection } from './translate/service.js'
 import {
   askPaper,
@@ -228,6 +238,25 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   // Missing attachments are explicit workspace diagnostics/relinks. The
   // gateway does not silently copy from a legacy record into this vault.
   const healVaultPdf = async (_id: string): Promise<void> => undefined
+
+  /** Resolve the page-translation model/brief once for staged or legacy calls. */
+  const prepareInlineTranslation = async (id: string) => {
+    await healVaultPdf(id)
+    const reader = vaultReader()
+    if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
+    const activeLlm = getLlm()
+    const info = reader.info(id)
+    const title = info?.title ?? id
+    const brief =
+      activeLlm === undefined
+        ? undefined
+        : await preparePaperBrief(
+            vaultState.vaultRoot,
+            { id, title },
+            { llm: activeLlm, model: translationModel },
+          )
+    return { activeLlm, brief, title }
+  }
 
   // Streaming chat jobs (polled by the client; removed once finished).
   const chatJobs = new Map<
@@ -774,23 +803,15 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     },
     translate: (input: { text: string; context?: string; paperId?: string }) =>
       translationTools.translate(input),
-    translateInline: async (id: string, request: InlineTranslationRequest) => {
-      await healVaultPdf(id)
-      const reader = vaultReader()
-      if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
-      const activeLlm = getLlm()
-      const info = reader.info(id)
-      const brief =
-        activeLlm === undefined
-          ? undefined
-          : await preparePaperBrief(
-              vaultState.vaultRoot,
-              { id, title: info?.title ?? id },
-              { llm: activeLlm, model: translationModel },
-            )
+    translateInline: async (
+      id: string,
+      request: InlineTranslationRequest,
+      options: { signal?: AbortSignal } = {},
+    ) => {
+      const { activeLlm, brief, title } = await prepareInlineTranslation(id)
       return translateInlineUnits(
         vaultState.vaultRoot,
-        { id, title: info?.title ?? id },
+        { id, title },
         request.page,
         request.units,
         {
@@ -799,8 +820,42 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           ...(request.context === undefined ? {} : { context: request.context }),
           model: translationModel,
           ...(request.force === true ? { force: true } : {}),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
         },
       )
+    },
+    translateInlineAttempt: async (
+      id: string,
+      request: InlineTranslationRequest,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<InlineTranslationAttemptResult> => {
+      const { activeLlm, brief, title } = await prepareInlineTranslation(id)
+      return translateInlineAttempt(
+        vaultState.vaultRoot,
+        { id, title },
+        request.page,
+        request.units,
+        {
+          ...(activeLlm === undefined ? {} : { llm: activeLlm }),
+          ...(brief === undefined ? {} : { brief }),
+          ...(request.context === undefined ? {} : { context: request.context }),
+          model: translationModel,
+          ...(request.force === true ? { force: true } : {}),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        },
+      )
+    },
+    translateInlineRepair: async (
+      request: InlineTranslationRepairRequest,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<InlineTranslationRepairResult> => {
+      return repairInlineTranslation(request.repairToken, {
+        vaultRoot: vaultState.vaultRoot,
+        model: translationModel,
+        ...(request.id === undefined ? {} : { id: request.id }),
+        ...(request.page === undefined ? {} : { page: request.page }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
     },
     lookup: (input: { term: string; context?: string }) => translationTools.lookup(input),
   }

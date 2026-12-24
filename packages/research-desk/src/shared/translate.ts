@@ -64,3 +64,63 @@ export interface InlineTranslationResult {
   cached: boolean
   skipped?: 'references' | 'empty'
 }
+
+/**
+ * Text-free reason a block was not accepted. `missing_output` is a protocol
+ * failure (the model omitted the block), not a prose-quality judgment.
+ */
+export type InlineTranslationIssueCode =
+  | 'untranslated'
+  | 'missing_chinese'
+  | 'missing_number'
+  | 'missing_citation'
+  | 'missing_keep_term'
+  | 'missing_strict_term'
+  | 'missing_output'
+
+/** Structured failure detail; never carries the source or candidate text. */
+export interface InlineTranslationIssue {
+  code: InlineTranslationIssueCode
+  message: string
+  term?: string
+}
+
+/** One block still awaiting an accepted translation after staged checking. */
+export interface InlineRejectedUnit {
+  id: string
+  issues: InlineTranslationIssue[]
+  /** Checked candidates so far: 1 after the first pass, 2 after the single repair. */
+  attempts?: number
+}
+
+/**
+ * Result of one staged first pass. Passing blocks are already durable in the
+ * page cache; rejected blocks are only summarized and can be repaired once
+ * with the opaque, short-lived single-use token.
+ */
+export interface InlineTranslationAttemptResult extends InlineTranslationResult {
+  rejected: InlineRejectedUnit[]
+  repairToken?: string
+}
+
+/**
+ * Result of the single targeted repair pass. `units` contains only blocks
+ * newly accepted by this pass; blocks already accepted by the first pass stay
+ * in the cache untouched.
+ */
+export interface InlineTranslationRepairResult extends InlineTranslationResult {
+  id?: string
+  rejected: InlineRejectedUnit[]
+  /** Present only when the repair call itself failed, timed out or was aborted. */
+  error?: { code: string; message: string }
+}
+
+/**
+ * Wire request for `translate.repair`. Only the opaque token is required;
+ * optional paper/page assertions reject a token presented for another paper.
+ */
+export interface InlineTranslationRepairRequest {
+  repairToken: string
+  id?: string
+  page?: number
+}

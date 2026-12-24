@@ -1,6 +1,10 @@
 /** Channel + endpoint names and payload types shared by Host and Client. */
 import type { PaperRecord, PaperSummary } from './library.js'
-import type { InlineTranslationResult } from './translate.js'
+import type {
+  InlineTranslationAttemptResult,
+  InlineTranslationRepairResult,
+  InlineTranslationResult,
+} from './translate.js'
 import type {
   AiExcerptSaveResult,
   ChatAnswer,
@@ -51,6 +55,8 @@ export const RPC_METHODS = [
   'paper.search',
   'translate.selection',
   'translate.inline',
+  'translate.attempt',
+  'translate.repair',
   'lookup.term',
   'vault.get',
   'vault.set',
@@ -152,6 +158,8 @@ export interface RpcResults {
   'paper.lastPage.get': number | null
   'paper.lastPage.set': number
   'translate.inline': InlineTranslationResult
+  'translate.attempt': InlineTranslationAttemptResult
+  'translate.repair': InlineTranslationRepairResult
   'paper.search': SearchHit[]
 }
 

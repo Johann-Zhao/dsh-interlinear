@@ -6,19 +6,31 @@
  * Each page owns one versioned cache file. Independent pages may run at once;
  * requests touching the same page serialize and merge successful blocks.
  * Only blocks that pass deterministic checks are written as accepted output.
+ *
+ * Translation is staged:
+ * 1. `translateInlineAttempt` performs one first pass per batch, persists
+ *    passing blocks immediately and returns a one-shot repair token for the
+ *    remaining failed blocks.
+ * 2. `repairInlineTranslation` consumes that token, sends only the failed
+ *    blocks and their issue details into one targeted repair pass, and again
+ *    persists only blocks that pass checks.
+ * `translateInlineUnits` composes these two steps for the legacy RPC.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { appError } from '../../shared/errors.js'
+import { appError, type ErrorCode, isAppError } from '../../shared/errors.js'
 import type {
+  InlineRejectedUnit,
   InlineSourceUnit,
   InlineTranslatedUnit,
+  InlineTranslationAttemptResult,
   InlineTranslationContext,
+  InlineTranslationRepairResult,
   InlineTranslationResult,
   TranslationBrief,
 } from '../../shared/translate.js'
-import { completeJson, type LlmTextPort } from '../llm/port.js'
+import { completeJson, type LlmTextPort, type LlmTextRequest } from '../llm/port.js'
 import {
   buildInlineUserPrompt,
   PAPER_INLINE_PROMPT_VERSION,
@@ -37,6 +49,9 @@ const MAX_BATCH_CHARS = 3200
 const MAX_BATCH_UNITS = 28
 const CALL_TIMEOUT_MS = 60_000
 const CACHE_VERSION = 3
+const REPAIR_TOKEN_TTL_MS = 120_000
+const MAX_REPAIR_TOKEN_LENGTH = 200
+const MAX_PENDING_REPAIRS = 256
 
 interface CacheEntry {
   sourceHash: string
@@ -61,10 +76,59 @@ export interface InlineTranslateDeps {
   timeoutMs?: number
   maxBatchChars?: number
   maxBatchUnits?: number
+  /** Optional explicit cancellation from the RPC handler. */
+  signal?: AbortSignal
+  /** Lifetime of the in-memory one-shot repair token (default 120s). */
+  repairTtlMs?: number
+  /** Test clock; defaults to Date.now. */
+  now?: () => number
+}
+
+/** Expected binding assertions for redeeming a repair token. */
+export interface InlineRepairOptions {
+  vaultRoot?: string
+  id?: string
+  page?: number
+  model?: string
+  signal?: AbortSignal
+  /** Optional timeout override; defaults to the value captured at attempt time. */
+  timeoutMs?: number
+  /** Test clock; defaults to the attempt clock or Date.now. */
+  now?: () => number
+}
+
+interface PendingFailure {
+  unit: InlineSourceUnit
+  /** Present only when a model candidate failed deterministic checks. */
+  target?: RepairTarget
+  summary: InlineRejectedUnit
+}
+
+interface RepairRecord {
+  vaultRoot: string
+  id: string
+  title: string
+  page: number
+  model: string | undefined
+  schema: typeof CACHE_VERSION
+  promptVersion: string
+  llm: LlmTextPort
+  brief?: TranslationBrief
+  context?: InlineTranslationContext
+  timeoutMs: number
+  maxBatchChars: number
+  maxBatchUnits: number
+  failures: PendingFailure[]
+  expiresAt: number
+  now?: () => number
 }
 
 /** Keyed by the page cache file, so a slow page never queues another page. */
 const running = new Map<string, Promise<unknown>>()
+/** Opaque single-use tokens; records keep source text only in process memory. */
+const repairRecords = new Map<string, RepairRecord>()
+/** Marks errors raised by our own call timeout (not provider-reported failures). */
+const timeoutErrors = new WeakSet<object>()
 
 function sourceHash(text: string): string {
   return createHash('sha256').update(text.normalize('NFKC')).digest('hex')
@@ -201,22 +265,536 @@ function parseResponse(raw: unknown, batchSize: number): Map<number, string> {
 }
 
 function timeoutError(timeoutMs: number) {
-  return appError(
+  const error = appError(
     'ERR_MODEL_TIMEOUT',
     `翻译模型超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没有完成，已返回成功的段落`,
   )
+  timeoutErrors.add(error)
+  return error
 }
 
-function reportError(targets: readonly RepairTarget[]) {
-  const first = targets[0]
-  const message = first?.report.issues[0]?.message ?? '译文没有通过质量检查'
-  return appError('ERR_MODEL_RESPONSE_INVALID', `译文未通过质量检查：${message}`)
+function abortError() {
+  return appError('ERR_MODEL_TIMEOUT', '翻译请求已取消，已保留通过的段落')
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
+}
+
+function validUnits(requested: readonly InlineSourceUnit[]): InlineSourceUnit[] {
+  return requested.filter(
+    (unit) =>
+      typeof unit.id === 'string' &&
+      unit.id.length > 0 &&
+      unit.id.length <= 160 &&
+      typeof unit.text === 'string' &&
+      unit.text.trim().length > 0,
+  )
+}
+
+function batchUnits(
+  units: readonly InlineSourceUnit[],
+  maxChars: number,
+  maxUnits: number,
+): InlineSourceUnit[][] {
+  const batches: InlineSourceUnit[][] = []
+  let batch: InlineSourceUnit[] = []
+  let chars = 0
+  for (const unit of units) {
+    if (batch.length > 0 && (batch.length >= maxUnits || chars + unit.text.length > maxChars)) {
+      batches.push(batch)
+      batch = []
+      chars = 0
+    }
+    batch.push(unit)
+    chars += unit.text.length
+  }
+  if (batch.length > 0) batches.push(batch)
+  return batches
+}
+
+function serializePage<T>(file: string, task: () => Promise<T>): Promise<T> {
+  const previous = running.get(file)
+  const run = (previous === undefined ? Promise.resolve() : previous.catch(() => undefined)).then(
+    task,
+  )
+  running.set(file, run)
+  return run.finally(() => {
+    if (running.get(file) === run) running.delete(file)
+  })
 }
 
 /**
- * Translate requested units, reusing accepted entries whose source and quality
- * dependency still match. Successful blocks from a partial/failed call are
- * persisted before returning; callers can retry only missing ids.
+ * Run one model completion with both the request-local timeout and the
+ * caller's cancellation signal. The returned error never includes model text.
+ */
+async function completeWithBudget(
+  llm: LlmTextPort,
+  request: LlmTextRequest,
+  timeoutMs: number,
+  outerSignal?: AbortSignal,
+): Promise<unknown> {
+  if (outerSignal?.aborted === true) throw abortError()
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onOuterAbort: (() => void) | undefined
+  let rejectAbort: ((reason: unknown) => void) | undefined
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = reject
+  })
+  const interrupt = (error: unknown) => {
+    if (!controller.signal.aborted) controller.abort()
+    rejectAbort?.(error)
+  }
+  timer = setTimeout(() => interrupt(timeoutError(timeoutMs)), timeoutMs)
+  onOuterAbort = () => interrupt(abortError())
+  outerSignal?.addEventListener('abort', onOuterAbort, { once: true })
+  try {
+    const call = completeJson(llm, request, { signal: controller.signal, retries: 0 })
+    return await Promise.race([call, aborted])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (onOuterAbort !== undefined) outerSignal?.removeEventListener('abort', onOuterAbort)
+  }
+}
+
+function missingOutputSummary(id: string, attempts: number): InlineRejectedUnit {
+  return {
+    id,
+    issues: [{ code: 'missing_output', message: '模型没有返回该块的有效译文。' }],
+    attempts,
+  }
+}
+
+function persistAccepted(
+  file: string,
+  cache: InlineCacheFile,
+  requested: readonly InlineSourceUnit[],
+  accepted: ReadonlyMap<string, { zh: string; qualityKey: string }>,
+): void {
+  if (accepted.size === 0) return
+  const entries = { ...cache.entries }
+  for (const unit of requested) {
+    const item = accepted.get(unit.id)
+    if (item === undefined) continue
+    entries[unit.id] = {
+      sourceHash: sourceHash(unit.text),
+      qualityKey: item.qualityKey,
+      zh: item.zh,
+    }
+  }
+  writeCache(file, { ...cache, entries })
+  cache.entries = entries
+}
+
+function pruneRepairRecords(nowMs: number): void {
+  for (const [token, record] of repairRecords) {
+    if (nowMs >= record.expiresAt) repairRecords.delete(token)
+  }
+  while (repairRecords.size >= MAX_PENDING_REPAIRS) {
+    const oldest = repairRecords.keys().next().value
+    if (oldest === undefined) break
+    repairRecords.delete(oldest)
+  }
+}
+
+function snapshotBrief(brief: TranslationBrief | undefined): TranslationBrief | undefined {
+  if (brief === undefined) return undefined
+  return {
+    domain: brief.domain,
+    focus: brief.focus,
+    terms: brief.terms.map((term) => ({
+      source: term.source,
+      policy: term.policy,
+      ...(term.target === undefined ? {} : { target: term.target }),
+      ...(term.note === undefined ? {} : { note: term.note }),
+    })),
+  }
+}
+
+function snapshotContext(
+  context: InlineTranslationContext | undefined,
+): InlineTranslationContext | undefined {
+  if (context === undefined) return undefined
+  return {
+    ...(context.section === undefined ? {} : { section: context.section }),
+    ...(context.before === undefined ? {} : { before: [...context.before] }),
+    ...(context.after === undefined ? {} : { after: [...context.after] }),
+  }
+}
+
+function repairErrorSummary(
+  error: unknown,
+  timeoutMs: number,
+  timedOut: boolean,
+  aborted: boolean,
+): { code: string; message: string } {
+  if (aborted) {
+    return { code: 'ERR_MODEL_TIMEOUT', message: '翻译请求已取消，已保留通过的段落。' }
+  }
+  if (timedOut) {
+    return {
+      code: 'ERR_MODEL_TIMEOUT',
+      message: `翻译模型超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没有完成，已返回成功的段落`,
+    }
+  }
+  if (isAppError(error)) {
+    if (error.code === 'ERR_MODEL_RESPONSE_INVALID') {
+      return {
+        code: error.code,
+        message: '返修模型返回格式不合法，已保留通过的段落。',
+      }
+    }
+    if (error.code === 'ERR_MODEL_TIMEOUT') {
+      return { code: error.code, message: '翻译模型没有完成返修，已保留通过的段落。' }
+    }
+    if (error.code === 'ERR_MODEL_UNAVAILABLE') {
+      return { code: error.code, message: '翻译模型尚不可用，已保留通过的段落。' }
+    }
+  }
+  return { code: 'ERR_INTERNAL', message: '返修调用失败，已保留通过的段落。' }
+}
+
+/**
+ * First pass only: reuse accepted cache entries, generate remaining units
+ * once (no inline repair), check every returned block and persist passing
+ * blocks immediately. Failed blocks are summarized without source/candidate
+ * text and bound to a short-lived single-use repair token.
+ */
+export async function translateInlineAttempt(
+  vaultRoot: string,
+  context: { id: string; title: string },
+  page: number,
+  requested: readonly InlineSourceUnit[],
+  options: InlineTranslateDeps & { force?: boolean } = {},
+): Promise<InlineTranslationAttemptResult> {
+  const units = validUnits(requested)
+  if (units.length === 0) {
+    return { page, units: [], missingIds: [], cached: true, skipped: 'empty', rejected: [] }
+  }
+  const file = cachePath(vaultRoot, context.id, page)
+  return serializePage(file, async () => {
+    const cache = readCache(file, context.id, page)
+    const result = new Map<string, InlineTranslatedUnit>()
+    const missing: InlineSourceUnit[] = []
+    for (const unit of units) {
+      const entry = cache.entries[unit.id]
+      const dependency = qualityKey(unit.text, options.model, options.brief)
+      if (
+        !options.force &&
+        entry !== undefined &&
+        entry.sourceHash === sourceHash(unit.text) &&
+        entry.qualityKey === dependency
+      ) {
+        result.set(unit.id, { ...unit, zh: entry.zh })
+      } else {
+        missing.push(unit)
+      }
+    }
+    const cached = result.size > 0
+    const translatedNow = new Map<string, { zh: string; qualityKey: string }>()
+    const failures = new Map<string, PendingFailure>()
+    let lastError: unknown
+    if (missing.length > 0) {
+      if (options.llm === undefined) {
+        if (result.size === 0) {
+          throw appError('ERR_MODEL_UNAVAILABLE', '翻译模型尚不可用，请稍后重试')
+        }
+      } else {
+        const maxChars = Math.max(400, options.maxBatchChars ?? MAX_BATCH_CHARS)
+        const maxUnits = Math.max(1, options.maxBatchUnits ?? MAX_BATCH_UNITS)
+        const batches = batchUnits(missing, maxChars, maxUnits)
+        const timeoutMs = Math.max(20, options.timeoutMs ?? CALL_TIMEOUT_MS)
+        for (const batch of batches) {
+          if (isAborted(options.signal)) {
+            lastError = abortError()
+            break
+          }
+          const proposal = promptBatch({
+            title: context.title,
+            page,
+            units: batch,
+            ...(options.brief === undefined ? {} : { brief: options.brief }),
+            ...(options.context === undefined ? {} : { context: options.context }),
+          })
+          let raw: unknown
+          try {
+            raw = await completeWithBudget(
+              options.llm,
+              {
+                system: proposal.system,
+                user: proposal.user,
+                temperature: 0.1,
+                ...(options.model === undefined ? {} : { model: options.model }),
+              },
+              timeoutMs,
+              options.signal,
+            )
+          } catch (error) {
+            lastError = error
+            break
+          }
+          const parsed = parseResponse(raw, batch.length)
+          let batchAccepted = false
+          for (let index = 0; index < batch.length; index += 1) {
+            const unit = batch[index]
+            if (unit === undefined) continue
+            const zh = parsed.get(index + 1)
+            if (zh === undefined) {
+              failures.set(unit.id, {
+                unit: { ...unit },
+                summary: missingOutputSummary(unit.id, 1),
+              })
+              continue
+            }
+            const report: BlockQualityReport = inspectTranslation(
+              unit.text,
+              zh,
+              options.brief?.terms ?? [],
+              unit.kind,
+            )
+            if (report.ok) {
+              translatedNow.set(unit.id, {
+                zh,
+                qualityKey: qualityKey(unit.text, options.model, options.brief),
+              })
+              batchAccepted = true
+            } else {
+              failures.set(unit.id, {
+                unit: { ...unit },
+                target: { id: unit.id, source: unit.text, translation: zh, report },
+                summary: { id: unit.id, issues: report.issues, attempts: 1 },
+              })
+            }
+          }
+          // Publish accepted blocks before the next batch starts or the call fails.
+          if (batchAccepted) persistAccepted(file, cache, units, translatedNow)
+        }
+      }
+    }
+    for (const unit of units) {
+      const accepted = translatedNow.get(unit.id)
+      if (accepted !== undefined && !result.has(unit.id)) {
+        result.set(unit.id, { ...unit, zh: accepted.zh })
+      }
+    }
+    const pendingFailures: PendingFailure[] = []
+    for (const unit of units) {
+      if (result.has(unit.id)) continue
+      const failure = failures.get(unit.id)
+      if (failure !== undefined) pendingFailures.push(failure)
+    }
+    const missingIds = units.filter((unit) => !result.has(unit.id)).map((unit) => unit.id)
+    if (result.size === 0 && lastError !== undefined) throw lastError
+
+    let repairToken: string | undefined
+    if (pendingFailures.length > 0 && options.llm !== undefined) {
+      const now = options.now ?? Date.now
+      const issuedAt = now()
+      const ttl = Math.max(1, options.repairTtlMs ?? REPAIR_TOKEN_TTL_MS)
+      pruneRepairRecords(issuedAt)
+      const token = randomUUID()
+      const brief = snapshotBrief(options.brief)
+      const neighbourContext = snapshotContext(options.context)
+      repairRecords.set(token, {
+        vaultRoot,
+        id: context.id,
+        title: context.title,
+        page,
+        model: options.model,
+        schema: CACHE_VERSION,
+        promptVersion: PAPER_INLINE_PROMPT_VERSION,
+        llm: options.llm,
+        ...(brief === undefined ? {} : { brief }),
+        ...(neighbourContext === undefined ? {} : { context: neighbourContext }),
+        timeoutMs: Math.max(20, options.timeoutMs ?? CALL_TIMEOUT_MS),
+        maxBatchChars: Math.max(400, options.maxBatchChars ?? MAX_BATCH_CHARS),
+        maxBatchUnits: Math.max(1, options.maxBatchUnits ?? MAX_BATCH_UNITS),
+        failures: pendingFailures,
+        expiresAt: issuedAt + ttl,
+        ...(options.now === undefined ? {} : { now: options.now }),
+      })
+      repairToken = token
+    }
+
+    return {
+      page,
+      units: units.flatMap((unit) => {
+        const item = result.get(unit.id)
+        return item === undefined ? [] : [item]
+      }),
+      missingIds,
+      cached: cached && translatedNow.size === 0,
+      rejected: pendingFailures.map((failure) => failure.summary),
+      ...(repairToken === undefined ? {} : { repairToken }),
+    }
+  })
+}
+
+/**
+ * Consume one repair token and run exactly one targeted repair pass over the
+ * failed blocks it binds. Cancellation, timeout and model errors are returned
+ * as `error`, `rejected` and `missingIds`; accepted cache entries are never
+ * removed. A token can be redeemed only once.
+ */
+export async function repairInlineTranslation(
+  repairToken: string,
+  options: InlineRepairOptions = {},
+): Promise<InlineTranslationRepairResult> {
+  if (typeof repairToken !== 'string' || repairToken.length === 0) {
+    throw appError('ERR_VALIDATION', 'repairToken 参数缺失')
+  }
+  if (repairToken.length > MAX_REPAIR_TOKEN_LENGTH) {
+    throw appError('ERR_VALIDATION', 'repairToken 参数不合法')
+  }
+  const record = repairRecords.get(repairToken)
+  if (record === undefined) {
+    throw appError('ERR_NOT_FOUND', '返修令牌不存在或已被使用，请重新翻译。')
+  }
+  const now = options.now ?? record.now ?? Date.now
+  if (now() >= record.expiresAt) {
+    repairRecords.delete(repairToken)
+    throw appError('ERR_NOT_FOUND', '返修令牌已过期，请重新翻译。')
+  }
+  if (record.schema !== CACHE_VERSION || record.promptVersion !== PAPER_INLINE_PROMPT_VERSION) {
+    repairRecords.delete(repairToken)
+    throw appError('ERR_NOT_FOUND', '返修令牌已失效，请重新翻译。')
+  }
+  if (
+    (options.vaultRoot !== undefined && options.vaultRoot !== record.vaultRoot) ||
+    (options.id !== undefined && options.id !== record.id) ||
+    (options.page !== undefined && options.page !== record.page) ||
+    (options.model !== undefined && options.model !== record.model)
+  ) {
+    throw appError('ERR_VALIDATION', '返修令牌与当前请求不匹配，已拒绝返修。')
+  }
+  // Consume before awaiting anything: concurrent or repeated calls fail.
+  repairRecords.delete(repairToken)
+
+  const file = cachePath(record.vaultRoot, record.id, record.page)
+  return serializePage(file, async () => {
+    const cache = readCache(file, record.id, record.page)
+    const acceptedNow = new Map<string, { zh: string; qualityKey: string }>()
+    const pending = record.failures
+    const batches = batchUnits(
+      pending.map((failure) => failure.unit),
+      record.maxBatchChars,
+      record.maxBatchUnits,
+    )
+    const remaining: PendingFailure[] = []
+    let error: { code: string; message: string } | undefined
+    let cursor = 0
+    for (const batch of batches) {
+      const start = cursor
+      const groupFailures = pending.slice(start, start + batch.length)
+      cursor = start + batch.length
+      if (isAborted(options.signal)) {
+        remaining.push(...pending.slice(start))
+        error = { code: 'ERR_MODEL_TIMEOUT', message: '翻译请求已取消，已保留通过的段落。' }
+        break
+      }
+      const targets = groupFailures.flatMap((failure) =>
+        failure.target === undefined ? [] : [failure.target],
+      )
+      const repair = targets.length > 0 ? repairInstructions(targets) : undefined
+      const proposal = promptBatch(
+        {
+          title: record.title,
+          page: record.page,
+          units: batch,
+          ...(record.brief === undefined ? {} : { brief: record.brief }),
+          ...(record.context === undefined ? {} : { context: record.context }),
+        },
+        repair,
+      )
+      const timeoutMs = Math.max(20, options.timeoutMs ?? record.timeoutMs)
+      let raw: unknown
+      try {
+        raw = await completeWithBudget(
+          record.llm,
+          {
+            system: proposal.system,
+            user: proposal.user,
+            temperature: 0.1,
+            ...(record.model === undefined ? {} : { model: record.model }),
+          },
+          timeoutMs,
+          options.signal,
+        )
+      } catch (caught) {
+        remaining.push(...pending.slice(start))
+        error = repairErrorSummary(
+          caught,
+          timeoutMs,
+          typeof caught === 'object' &&
+            caught !== null &&
+            timeoutErrors.has(caught) &&
+            !isAborted(options.signal),
+          isAborted(options.signal),
+        )
+        break
+      }
+      const parsed = parseResponse(raw, batch.length)
+      for (let index = 0; index < batch.length; index += 1) {
+        const unit = batch[index]
+        const failure = groupFailures[index]
+        if (unit === undefined || failure === undefined) continue
+        const zh = parsed.get(index + 1)
+        if (zh === undefined) {
+          remaining.push({
+            unit,
+            summary: missingOutputSummary(unit.id, 2),
+          })
+          continue
+        }
+        const report: BlockQualityReport = inspectTranslation(
+          unit.text,
+          zh,
+          record.brief?.terms ?? [],
+          unit.kind,
+        )
+        if (report.ok) {
+          acceptedNow.set(unit.id, {
+            zh,
+            qualityKey: qualityKey(unit.text, record.model, record.brief),
+          })
+        } else {
+          remaining.push({
+            unit,
+            target: { id: unit.id, source: unit.text, translation: zh, report },
+            summary: { id: unit.id, issues: report.issues, attempts: 2 },
+          })
+        }
+      }
+    }
+    if (acceptedNow.size > 0) {
+      persistAccepted(
+        file,
+        cache,
+        pending.map((failure) => failure.unit),
+        acceptedNow,
+      )
+    }
+    const units = pending.flatMap((failure) => {
+      const accepted = acceptedNow.get(failure.unit.id)
+      return accepted === undefined ? [] : [{ ...failure.unit, zh: accepted.zh }]
+    })
+    return {
+      id: record.id,
+      page: record.page,
+      units,
+      missingIds: remaining.map((failure) => failure.unit.id),
+      cached: false,
+      rejected: remaining.map((failure) => failure.summary),
+      ...(error === undefined ? {} : { error }),
+    }
+  })
+}
+
+/**
+ * Legacy `translate.inline` behavior, expressed as staged first pass plus one
+ * targeted repair. It keeps returning only accepted units and missing ids, and
+ * still surfaces a hard failure when no block could be accepted.
  */
 export async function translateInlineUnits(
   vaultRoot: string,
@@ -225,175 +803,66 @@ export async function translateInlineUnits(
   requested: readonly InlineSourceUnit[],
   options: InlineTranslateDeps & { force?: boolean } = {},
 ): Promise<InlineTranslationResult> {
-  const units = requested.filter(
-    (unit) =>
-      typeof unit.id === 'string' &&
-      unit.id.length > 0 &&
-      unit.id.length <= 160 &&
-      typeof unit.text === 'string' &&
-      unit.text.trim().length > 0,
-  )
-  if (units.length === 0) {
-    return { page, units: [], missingIds: [], cached: true, skipped: 'empty' }
-  }
-  const file = cachePath(vaultRoot, context.id, page)
-  const key = file
-  const previous = running.get(key)
-  const task = (previous === undefined ? Promise.resolve() : previous.catch(() => undefined)).then(
-    async (): Promise<InlineTranslationResult> => {
-      const cache = readCache(file, context.id, page)
-      const pageEntries = cache.entries
-      const result = new Map<string, InlineTranslatedUnit>()
-      const missing: InlineSourceUnit[] = []
-      for (const unit of units) {
-        const entry = pageEntries[unit.id]
-        const dependency = qualityKey(unit.text, options.model, options.brief)
-        if (
-          !options.force &&
-          entry !== undefined &&
-          entry.sourceHash === sourceHash(unit.text) &&
-          entry.qualityKey === dependency
-        ) {
-          result.set(unit.id, { ...unit, zh: entry.zh })
-        } else {
-          missing.push(unit)
-        }
-      }
-      const cached = result.size > 0
-      const translatedNow = new Map<string, { zh: string; qualityKey: string }>()
-      let lastError: unknown
-      if (missing.length > 0) {
-        if (options.llm === undefined) {
-          if (result.size === 0) {
-            throw appError('ERR_MODEL_UNAVAILABLE', '翻译模型尚不可用，请稍后重试')
-          }
-        } else {
-          const maxChars = Math.max(400, options.maxBatchChars ?? MAX_BATCH_CHARS)
-          const maxUnits = Math.max(1, options.maxBatchUnits ?? MAX_BATCH_UNITS)
-          const batches: InlineSourceUnit[][] = []
-          let batch: InlineSourceUnit[] = []
-          let chars = 0
-          for (const unit of missing) {
-            if (
-              batch.length > 0 &&
-              (batch.length >= maxUnits || chars + unit.text.length > maxChars)
-            ) {
-              batches.push(batch)
-              batch = []
-              chars = 0
-            }
-            batch.push(unit)
-            chars += unit.text.length
-          }
-          if (batch.length > 0) batches.push(batch)
-          const timeoutMs = Math.max(20, options.timeoutMs ?? CALL_TIMEOUT_MS)
-          let stop = false
-          for (const group of batches) {
-            let pending = group
-            let failedReports: RepairTarget[] = []
-            for (let attempt = 0; attempt < 2 && pending.length > 0 && !stop; attempt += 1) {
-              const repair =
-                failedReports.length === 0 ? undefined : repairInstructions(failedReports)
-              const proposal = promptBatch(
-                {
-                  title: context.title,
-                  page,
-                  units: pending,
-                  ...(options.brief === undefined ? {} : { brief: options.brief }),
-                  ...(options.context === undefined ? {} : { context: options.context }),
-                },
-                repair,
-              )
-              const signal = AbortSignal.timeout(timeoutMs)
-              try {
-                const parsed = parseResponse(
-                  await completeJson(
-                    options.llm,
-                    {
-                      system: proposal.system,
-                      user: proposal.user,
-                      temperature: 0.1,
-                      ...(options.model === undefined ? {} : { model: options.model }),
-                    },
-                    { signal, retries: 0 },
-                  ),
-                  pending.length,
-                )
-                const nextReports: RepairTarget[] = []
-                for (const [index, zh] of parsed) {
-                  const unit = pending[index - 1]
-                  if (unit === undefined) continue
-                  const report: BlockQualityReport = inspectTranslation(
-                    unit.text,
-                    zh,
-                    options.brief?.terms ?? [],
-                    unit.kind,
-                  )
-                  if (report.ok) {
-                    translatedNow.set(unit.id, {
-                      zh,
-                      qualityKey: qualityKey(unit.text, options.model, options.brief),
-                    })
-                  } else {
-                    nextReports.push({ id: unit.id, source: unit.text, translation: zh, report })
-                  }
-                }
-                failedReports = nextReports
-                lastError = nextReports.length > 0 ? reportError(nextReports) : undefined
-              } catch (error) {
-                lastError = error
-                if (signal.aborted) {
-                  lastError = timeoutError(timeoutMs)
-                  stop = true
-                }
-              }
-              pending = pending.filter((unit) => !translatedNow.has(unit.id))
-              if (signal.aborted) stop = true
-            }
-            if (stop) break
-          }
-        }
-      }
-      if (translatedNow.size > 0) {
-        const nextEntries = { ...pageEntries }
-        for (const unit of units) {
-          const accepted = translatedNow.get(unit.id)
-          if (accepted !== undefined) {
-            nextEntries[unit.id] = {
-              sourceHash: sourceHash(unit.text),
-              qualityKey: accepted.qualityKey,
-              zh: accepted.zh,
-            }
-          }
-        }
-        writeCache(file, { ...cache, entries: nextEntries })
-      }
-      for (const unit of units) {
-        const accepted = translatedNow.get(unit.id)
-        if (accepted !== undefined && !result.has(unit.id)) {
-          result.set(unit.id, { ...unit, zh: accepted.zh })
-        }
-      }
-      const missingIds = units.filter((unit) => !result.has(unit.id)).map((unit) => unit.id)
-      if (result.size === 0 && lastError !== undefined) throw lastError
-      if (result.size === 0 && missingIds.length > 0) {
-        throw appError('ERR_MODEL_RESPONSE_INVALID', '模型没有返回可用的译文')
-      }
-      return {
-        page,
-        units: units.flatMap((unit) => {
-          const item = result.get(unit.id)
-          return item === undefined ? [] : [item]
-        }),
-        missingIds,
-        cached: cached && translatedNow.size === 0,
-      }
-    },
-  )
-  running.set(key, task)
+  const attemptOnce = () => translateInlineAttempt(vaultRoot, context, page, requested, options)
+  let attempt: InlineTranslationAttemptResult
   try {
-    return await task
-  } finally {
-    if (running.get(key) === task) running.delete(key)
+    attempt = await attemptOnce()
+  } catch (error) {
+    if (
+      isAborted(options.signal) ||
+      (typeof error === 'object' && error !== null && timeoutErrors.has(error)) ||
+      (isAppError(error) &&
+        (error.message === abortError().message || error.code === 'ERR_MODEL_UNAVAILABLE'))
+    ) {
+      throw error
+    }
+    // Legacy inline retried the same batch once on non-timeout call/parse errors.
+    attempt = await attemptOnce()
+  }
+
+  let units = attempt.units
+  let missingIds = attempt.missingIds
+  let cached = attempt.cached
+  const skipped = attempt.skipped
+  if (attempt.repairToken !== undefined) {
+    const repaired = await repairInlineTranslation(attempt.repairToken, {
+      vaultRoot,
+      id: context.id,
+      page,
+      ...(options.model === undefined ? {} : { model: options.model }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.now === undefined ? {} : { now: options.now }),
+    })
+    if (repaired.units.length > 0) {
+      const accepted = new Map<string, InlineTranslatedUnit>()
+      for (const unit of attempt.units) accepted.set(unit.id, unit)
+      for (const unit of repaired.units) accepted.set(unit.id, unit)
+      const valid = validUnits(requested)
+      units = valid.flatMap((unit) => {
+        const item = accepted.get(unit.id)
+        return item === undefined ? [] : [item]
+      })
+      missingIds = valid.filter((unit) => !accepted.has(unit.id)).map((unit) => unit.id)
+      cached = false
+    }
+    if (units.length === 0) {
+      if (repaired.error !== undefined) {
+        throw appError(repaired.error.code as ErrorCode, repaired.error.message)
+      }
+      const checkIssue = repaired.rejected
+        .flatMap((unit) => unit.issues)
+        .find((issue) => issue.code !== 'missing_output')
+      if (checkIssue !== undefined) {
+        throw appError('ERR_MODEL_RESPONSE_INVALID', `译文未通过质量检查：${checkIssue.message}`)
+      }
+      throw appError('ERR_MODEL_RESPONSE_INVALID', '模型没有返回可用的译文')
+    }
+  }
+  return {
+    page,
+    units,
+    missingIds,
+    cached,
+    ...(skipped === undefined ? {} : { skipped }),
   }
 }

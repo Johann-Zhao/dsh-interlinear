@@ -8,7 +8,13 @@ import {
   type RpcMethod,
   type SettingsSnapshot,
 } from '../shared/rpc.js'
-import type { InlineTranslationRequest, InlineTranslationResult } from '../shared/translate.js'
+import type {
+  InlineTranslationAttemptResult,
+  InlineTranslationRepairRequest,
+  InlineTranslationRepairResult,
+  InlineTranslationRequest,
+  InlineTranslationResult,
+} from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJob,
@@ -57,7 +63,20 @@ export interface LibraryGateway {
   openPage(id: string, page: number): Promise<unknown>
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
   translate(input: { text: string; context?: string; paperId?: string }): Promise<unknown>
-  translateInline(id: string, request: InlineTranslationRequest): Promise<InlineTranslationResult>
+  translateInline(
+    id: string,
+    request: InlineTranslationRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<InlineTranslationResult>
+  translateInlineAttempt?(
+    id: string,
+    request: InlineTranslationRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<InlineTranslationAttemptResult>
+  translateInlineRepair?(
+    request: InlineTranslationRepairRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<InlineTranslationRepairResult>
   lookup(input: { term: string; context?: string; localOnly?: boolean }): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(
@@ -311,9 +330,92 @@ export function parseChatQuestion(
   }
 }
 
+/** Parse the bounded block set shared by `translate.inline` and `translate.attempt`. */
+function parseInlineTranslationRequest(params: Record<string, unknown>): InlineTranslationRequest {
+  const id = requireString(params, 'id')
+  const page = params.page
+  if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
+    throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
+  }
+  const extractionVersion = requireString(params, 'extractionVersion')
+  if (!Array.isArray(params.units) || params.units.length > 200) {
+    throw appError('ERR_VALIDATION', 'units 参数必须是不超过 200 项的数组')
+  }
+  let total = 0
+  const units = params.units.map((raw: unknown) => {
+    if (typeof raw !== 'object' || raw === null) {
+      throw appError('ERR_VALIDATION', 'units 中存在无效项')
+    }
+    const unit = raw as Record<string, unknown>
+    if (
+      typeof unit.id !== 'string' ||
+      unit.id.length === 0 ||
+      unit.id.length > 160 ||
+      typeof unit.text !== 'string' ||
+      unit.text.trim().length === 0 ||
+      unit.text.length > 20_000 ||
+      !['title', 'heading', 'body', 'caption'].includes(unit.kind as string)
+    ) {
+      throw appError('ERR_VALIDATION', 'units 中存在无效的文字单元')
+    }
+    total += unit.text.length
+    return {
+      id: unit.id,
+      text: unit.text,
+      kind: unit.kind as 'title' | 'heading' | 'body' | 'caption',
+    }
+  })
+  if (total > 160_000) throw appError('ERR_VALIDATION', '本页送译文字超过上限')
+  let context: InlineTranslationRequest['context']
+  if (params.context !== undefined) {
+    if (
+      typeof params.context !== 'object' ||
+      params.context === null ||
+      Array.isArray(params.context)
+    ) {
+      throw appError('ERR_VALIDATION', 'context 参数不合法')
+    }
+    const raw = params.context as Record<string, unknown>
+    const readList = (value: unknown): string[] | undefined => {
+      if (value === undefined) return undefined
+      if (
+        !Array.isArray(value) ||
+        value.length > 3 ||
+        value.some((item) => typeof item !== 'string' || item.length > 3_000)
+      ) {
+        throw appError('ERR_VALIDATION', 'context 邻近文字不合法')
+      }
+      return value.map((item) => item.trim()).filter((item) => item.length > 0)
+    }
+    if (
+      raw.section !== undefined &&
+      (typeof raw.section !== 'string' || raw.section.length > 500)
+    ) {
+      throw appError('ERR_VALIDATION', 'context.section 不合法')
+    }
+    const section = typeof raw.section === 'string' ? raw.section.trim() : undefined
+    const before = readList(raw.before)
+    const after = readList(raw.after)
+    context = {
+      ...(section ? { section } : {}),
+      ...(before?.length ? { before } : {}),
+      ...(after?.length ? { after } : {}),
+    }
+  }
+  return {
+    id,
+    page,
+    extractionVersion,
+    units,
+    ...(params.includeReferences === true ? { includeReferences: true } : {}),
+    ...(params.force === true ? { force: true } : {}),
+    ...(context === undefined ? {} : { context }),
+  }
+}
+
 export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
   const now = deps.now ?? (() => new Date())
-  return async (endpoint, payload, _signal) => {
+  return async (endpoint, payload, signal) => {
     if (!isMethod(endpoint)) {
       return toFailure(appError('ERR_NOT_FOUND', `未知端点：${endpoint}`))
     }
@@ -498,87 +600,60 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           }
         }
         case 'translate.inline': {
-          const id = requireString(params, 'id')
-          const page = params.page
-          if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
-            throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
+          const request = parseInlineTranslationRequest(params)
+          return {
+            ok: true,
+            value: await requireLibrary(deps).translateInline(request.id, request, { signal }),
           }
-          requireString(params, 'extractionVersion')
-          if (!Array.isArray(params.units) || params.units.length > 200) {
-            throw appError('ERR_VALIDATION', 'units 参数必须是不超过 200 项的数组')
-          }
-          let total = 0
-          const units = params.units.map((raw: unknown) => {
-            if (typeof raw !== 'object' || raw === null) {
-              throw appError('ERR_VALIDATION', 'units 中存在无效项')
-            }
-            const unit = raw as Record<string, unknown>
-            if (
-              typeof unit.id !== 'string' ||
-              unit.id.length === 0 ||
-              unit.id.length > 160 ||
-              typeof unit.text !== 'string' ||
-              unit.text.trim().length === 0 ||
-              unit.text.length > 20_000 ||
-              !['title', 'heading', 'body', 'caption'].includes(unit.kind as string)
-            ) {
-              throw appError('ERR_VALIDATION', 'units 中存在无效的文字单元')
-            }
-            total += unit.text.length
-            return {
-              id: unit.id,
-              text: unit.text,
-              kind: unit.kind as 'title' | 'heading' | 'body' | 'caption',
-            }
-          })
-          if (total > 160_000) throw appError('ERR_VALIDATION', '本页送译文字超过上限')
-          let context: InlineTranslationRequest['context']
-          if (params.context !== undefined) {
-            if (
-              typeof params.context !== 'object' ||
-              params.context === null ||
-              Array.isArray(params.context)
-            ) {
-              throw appError('ERR_VALIDATION', 'context 参数不合法')
-            }
-            const raw = params.context as Record<string, unknown>
-            const readList = (value: unknown): string[] | undefined => {
-              if (value === undefined) return undefined
-              if (
-                !Array.isArray(value) ||
-                value.length > 3 ||
-                value.some((item) => typeof item !== 'string' || item.length > 3_000)
-              ) {
-                throw appError('ERR_VALIDATION', 'context 邻近文字不合法')
-              }
-              return value.map((item) => item.trim()).filter((item) => item.length > 0)
-            }
-            if (
-              raw.section !== undefined &&
-              (typeof raw.section !== 'string' || raw.section.length > 500)
-            ) {
-              throw appError('ERR_VALIDATION', 'context.section 不合法')
-            }
-            const section = typeof raw.section === 'string' ? raw.section.trim() : undefined
-            const before = readList(raw.before)
-            const after = readList(raw.after)
-            context = {
-              ...(section ? { section } : {}),
-              ...(before?.length ? { before } : {}),
-              ...(after?.length ? { after } : {}),
-            }
+        }
+        case 'translate.attempt': {
+          const request = parseInlineTranslationRequest(params)
+          const gateway = requireLibrary(deps)
+          if (gateway.translateInlineAttempt === undefined) {
+            throw appError('ERR_NOT_FOUND', '分阶段翻译尚未就绪')
           }
           return {
             ok: true,
-            value: await requireLibrary(deps).translateInline(id, {
-              id,
-              page,
-              extractionVersion: requireString(params, 'extractionVersion'),
-              units,
-              ...(params.includeReferences === true ? { includeReferences: true } : {}),
-              ...(params.force === true ? { force: true } : {}),
-              ...(context === undefined ? {} : { context }),
-            }),
+            value: await gateway.translateInlineAttempt(request.id, request, { signal }),
+          }
+        }
+        case 'translate.repair': {
+          const repairToken = requireString(params, 'repairToken')
+          if (repairToken.length > 200) {
+            throw appError('ERR_VALIDATION', 'repairToken 参数不合法')
+          }
+          let id: string | undefined
+          if (params.id !== undefined) {
+            if (typeof params.id !== 'string' || !SAFE_PAPER_ID.test(params.id)) {
+              throw appError('ERR_VALIDATION', 'id 参数不合法')
+            }
+            id = params.id
+          }
+          let page: number | undefined
+          if (params.page !== undefined) {
+            if (
+              typeof params.page !== 'number' ||
+              !Number.isInteger(params.page) ||
+              params.page < 1
+            ) {
+              throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
+            }
+            page = params.page
+          }
+          const gateway = requireLibrary(deps)
+          if (gateway.translateInlineRepair === undefined) {
+            throw appError('ERR_NOT_FOUND', '分阶段翻译尚未就绪')
+          }
+          return {
+            ok: true,
+            value: await gateway.translateInlineRepair(
+              {
+                repairToken,
+                ...(id === undefined ? {} : { id }),
+                ...(page === undefined ? {} : { page }),
+              },
+              { signal },
+            ),
           }
         }
         case 'lookup.term': {
