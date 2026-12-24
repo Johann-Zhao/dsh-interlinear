@@ -711,6 +711,119 @@ export function invalidateWorkspaceSnapshot(root?: string): void {
   }
 }
 
+/** Best-effort atomic refresh of the disposable persistent index. */
+function writeStoredWorkspaceIndex(root: string, snapshot: Snapshot, fingerprint: string): void {
+  const cacheDir = vaultPaths(root).cacheDir
+  if (!existsSync(cacheDir)) return
+  const file = workspaceIndexFile(root)
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`
+  try {
+    const stored: StoredWorkspaceIndex = {
+      version: WORKSPACE_INDEX_VERSION,
+      root,
+      fingerprint,
+      papers: snapshot.papers,
+      projects: snapshot.projects,
+      issues: snapshot.issues,
+    }
+    writeFileSync(tmp, JSON.stringify(stored), { encoding: 'utf8', flag: 'wx' })
+    renameSync(tmp, file)
+  } catch {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {
+      // Cache cleanup is best effort; the authoritative notes were never touched.
+    }
+  }
+}
+
+/**
+ * E03: after a note-only internal write (progress, properties, highlights,
+ * AI excerpt), patch the warm snapshot instead of throwing it away. The next
+ * query would otherwise re-read and re-parse every note in the vault.
+ *
+ * Only one already-loaded paper may change. Anything that could alter paper
+ * membership, project definitions or duplicate detection falls back to the
+ * existing full-scan invalidation, as does a missing/foreign warm snapshot.
+ * The external-change fingerprint is still recomputed and stored so a later
+ * refresh detects edits made outside Research Desk.
+ */
+function syncWorkspaceSnapshotNote(root: string, notePath: string): void {
+  const fallback = (): void => invalidateWorkspaceSnapshot(root)
+  try {
+    const warm = warmSnapshot
+    if (warm === undefined || warm.root !== root) {
+      fallback()
+      return
+    }
+    const existing = warm.snapshot
+    const index = existing.papers.findIndex((paper) => paper.paper.notePath === notePath)
+    const previous = index >= 0 ? existing.papers[index] : undefined
+    if (previous === undefined) {
+      fallback()
+      return
+    }
+    const id = previous.paper.id
+    const noteRelativePath = previous.paper.noteRelativePath
+    if (
+      existing.papers.some((paper, position) => position !== index && paper.paper.id === id) ||
+      existing.issues.some(
+        (issue) =>
+          (issue.code === 'id-duplicate' && issue.id === id) ||
+          (issue.code === 'id-missing' && issue.noteRelativePath === noteRelativePath),
+      )
+    ) {
+      fallback()
+      return
+    }
+    const content = readFileSync(notePath, 'utf8')
+    const parsed = parseNote(content)
+    // A renamed/moved or re-identified note changes the membership of the
+    // scan; let the authoritative full scan handle that rare case.
+    if (parsed.frontmatter['id'] !== id) {
+      fallback()
+      return
+    }
+    const globalIssues: WorkspaceIssue[] = []
+    const updated = loadPaper({
+      vaultRoot: root,
+      id,
+      file: previous.paper.notePath,
+      content,
+      parsed,
+      projects: existing.managedProjects,
+      globalIssues,
+    })
+    if (updated === undefined) {
+      fallback()
+      return
+    }
+    const belongsToPrevious = (issue: WorkspaceIssue): boolean =>
+      issue.id === id || issue.noteRelativePath === noteRelativePath
+    const firstIssueIndex = existing.issues.findIndex(belongsToPrevious)
+    const issues = existing.issues.filter((issue) => !belongsToPrevious(issue))
+    const replacedIssues = [...globalIssues, ...updated.paper.issues]
+    if (firstIssueIndex >= 0) {
+      issues.splice(Math.min(firstIssueIndex, issues.length), 0, ...replacedIssues)
+    } else {
+      issues.push(...replacedIssues)
+    }
+    const papers = existing.papers.slice()
+    papers[index] = updated
+    papers.sort(
+      (left, right) =>
+        left.paper.title.localeCompare(right.paper.title) ||
+        left.paper.id.localeCompare(right.paper.id),
+    )
+    const snapshot: Snapshot = { ...existing, papers, issues, created: Date.now() }
+    const fingerprint = workspaceFingerprint(root)
+    warmSnapshot = { root, snapshot, fingerprint, checkedAt: Date.now() }
+    writeStoredWorkspaceIndex(root, snapshot, fingerprint)
+  } catch {
+    fallback()
+  }
+}
+
 function readWorkspaceSnapshot(root: string, force = false): Snapshot {
   const now = Date.now()
   if (
@@ -746,29 +859,7 @@ function readWorkspaceSnapshot(root: string, force = false): Snapshot {
   const scanned = scanWorkspace(root)
   const snapshot: Snapshot = { ...scanned, created: Date.now() }
   warmSnapshot = { root, snapshot, fingerprint, checkedAt: now }
-  const cacheDir = vaultPaths(root).cacheDir
-  if (existsSync(cacheDir)) {
-    const file = workspaceIndexFile(root)
-    const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`
-    try {
-      const stored: StoredWorkspaceIndex = {
-        version: WORKSPACE_INDEX_VERSION,
-        root,
-        fingerprint,
-        papers: scanned.papers,
-        projects: scanned.projects,
-        issues: scanned.issues,
-      }
-      writeFileSync(tmp, JSON.stringify(stored), { encoding: 'utf8', flag: 'wx' })
-      renameSync(tmp, file)
-    } catch {
-      try {
-        rmSync(tmp, { force: true })
-      } catch {
-        // Cache cleanup is best effort; the authoritative notes were never touched.
-      }
-    }
-  }
+  writeStoredWorkspaceIndex(root, snapshot, fingerprint)
   return snapshot
 }
 
@@ -1196,7 +1287,7 @@ export function createWorkspace(options: WorkspaceOptions) {
           return { status: 'unchanged', detail: detailFromLoaded(loaded, all) }
         try {
           writeNoteAtomic(loaded.paper.notePath, next, { expectedContent: loaded.content })
-          invalidateWorkspaceSnapshot(root)
+          syncWorkspaceSnapshotNote(root, loaded.paper.notePath)
         } catch (error) {
           if (error instanceof NoteWriteConflictError) continue
           throw error
@@ -1218,7 +1309,7 @@ export function createWorkspace(options: WorkspaceOptions) {
       const next = patchFrontmatterContent(loaded.content, changes)
       try {
         writeNoteAtomic(loaded.paper.notePath, next, { expectedContent: loaded.content })
-        invalidateWorkspaceSnapshot(root)
+        syncWorkspaceSnapshotNote(root, loaded.paper.notePath)
       } catch (error) {
         if (error instanceof NoteWriteConflictError) continue
         throw error
@@ -1385,7 +1476,7 @@ export function createWorkspace(options: WorkspaceOptions) {
     // New selections are only ever appended to the schema-3 reference block;
     // the legacy section is never re-rendered or used for new allocations.
     const result = addReferenceHighlightToFile(loaded.paper.notePath, input)
-    if (result.created) invalidateWorkspaceSnapshot(root)
+    if (result.created) syncWorkspaceSnapshotNote(root, loaded.paper.notePath)
     return parseAllHighlights(result.content)
   }
 
@@ -1409,11 +1500,11 @@ export function createWorkspace(options: WorkspaceOptions) {
     // other byte of `## 高亮`; additions never touch that section.
     if (inReferences) {
       const result = removeReferenceHighlightFromFile(loaded.paper.notePath, highlightId)
-      if (result.removed) invalidateWorkspaceSnapshot(root)
+      if (result.removed) syncWorkspaceSnapshotNote(root, loaded.paper.notePath)
       return parseAllHighlights(result.content)
     }
     const entries = removeLegacyHighlightFromFile(loaded.paper.notePath, highlightId)
-    invalidateWorkspaceSnapshot(root)
+    syncWorkspaceSnapshotNote(root, loaded.paper.notePath)
     return entries
   }
 
@@ -1430,7 +1521,7 @@ export function createWorkspace(options: WorkspaceOptions) {
       })
       try {
         writeNoteAtomic(loaded.paper.notePath, next, { expectedContent: loaded.content })
-        invalidateWorkspaceSnapshot(root)
+        syncWorkspaceSnapshotNote(root, loaded.paper.notePath)
         return page
       } catch (error) {
         if (error instanceof NoteWriteConflictError) continue
@@ -1462,7 +1553,7 @@ export function createWorkspace(options: WorkspaceOptions) {
         marker = result.marker
         return result.created ? result.content : null
       })
-      if (created) invalidateWorkspaceSnapshot(root)
+      if (created) syncWorkspaceSnapshotNote(root, loaded.paper.notePath)
       return { created, marker }
     },
     updateProperties: (request: PropertyUpdateRequest) =>
