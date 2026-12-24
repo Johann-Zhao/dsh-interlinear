@@ -50,6 +50,11 @@ import {
 } from './chat-session.js'
 import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
 import { shouldSubmitOnEnter } from './ime.js'
+import {
+  type ImportBatchOutcome,
+  type ImportFileOutcome,
+  summarizeImportBatch,
+} from './import-feedback.js'
 import { LibraryWorkspace } from './library-workspace.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import {
@@ -1114,18 +1119,20 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const uploadPdfFile = React.useCallback(
     async (file: File): Promise<LibraryImportResult | undefined> => {
       setImportProgress(`正在上传 ${file.name}…`)
-      const bytes = new Uint8Array(await file.arrayBuffer())
       const started = await rpc<{ uploadId: string; chunkSize: number }>('import.uploadStart', {
         name: file.name,
-        size: bytes.length,
+        size: file.size,
       })
       if (started === undefined) throw new Error('上传通道不可用')
-      for (let offset = 0; offset < bytes.length; offset += started.chunkSize) {
-        const slice = bytes.subarray(offset, Math.min(bytes.length, offset + started.chunkSize))
+      for (let offset = 0; offset < file.size; offset += started.chunkSize) {
+        const chunk = await file
+          .slice(offset, Math.min(file.size, offset + started.chunkSize))
+          .arrayBuffer()
+        const bytes = new Uint8Array(chunk)
         let binary = ''
         const windowSize = 0x8000
-        for (let index = 0; index < slice.length; index += windowSize) {
-          binary += String.fromCharCode(...slice.subarray(index, index + windowSize))
+        for (let index = 0; index < bytes.length; index += windowSize) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + windowSize))
         }
         await rpc('import.uploadChunk', {
           uploadId: started.uploadId,
@@ -1133,9 +1140,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           base64: btoa(binary),
         })
         setImportProgress(
-          `上传 ${file.name}：${Math.round(((offset + slice.length) / bytes.length) * 100)}%`,
+          `上传 ${file.name}：${Math.round(((offset + bytes.length) / Math.max(1, file.size)) * 100)}%`,
         )
       }
+      if (file.size === 0) throw new Error('PDF 文件为空')
       const result = await rpc<LibraryImportResult>('import.uploadFinish', {
         uploadId: started.uploadId,
       })
@@ -1152,21 +1160,34 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   )
 
   const importFiles = React.useCallback(
-    async (files: FileList | File[]) => {
+    async (files: FileList | File[]): Promise<ImportBatchOutcome> => {
       const pdfs = Array.from(files).filter((file) => file.name.toLowerCase().endsWith('.pdf'))
       if (pdfs.length === 0) {
         setImportProgress('没有找到 PDF 文件')
-        return
+        return { total: 0, files: [] }
       }
+      const outcomes: ImportFileOutcome[] = []
+      let stopped = false
       for (const file of pdfs) {
+        if (stopped) {
+          outcomes.push({ name: file.name, state: 'notProcessed', message: '前一步已中断' })
+          continue
+        }
         try {
-          await uploadPdfFile(file)
+          const result = await uploadPdfFile(file)
+          if (result === undefined) throw new Error('导入通道不可用')
+          outcomes.push({
+            name: file.name,
+            state: result.status === 'duplicate' ? 'duplicate' : 'imported',
+          })
         } catch (error) {
-          setImportProgress(
-            `导入失败（${file.name}）：${error instanceof Error ? error.message : String(error)}`,
-          )
+          const message = error instanceof Error ? error.message : String(error)
+          outcomes.push({ name: file.name, state: 'failed', message })
         }
       }
+      const summary = summarizeImportBatch({ total: pdfs.length, files: outcomes })
+      setImportProgress(summary.message)
+      return { total: pdfs.length, files: outcomes }
     },
     [uploadPdfFile],
   )

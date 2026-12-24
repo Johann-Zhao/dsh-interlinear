@@ -22,6 +22,7 @@ import type {
   WorkspacePaper,
 } from '../shared/workspace.js'
 import { shouldSubmitOnEnter } from './ime.js'
+import { type ImportBatchOutcome, summarizeImportBatch } from './import-feedback.js'
 import {
   classifyListView,
   type ListViewState,
@@ -210,7 +211,7 @@ export interface LibraryWorkspaceProps {
   connection?: ClientConnection
   onOpen: (id: string, target?: { page: number; highlightId?: string }) => void
   onOpenObsidian: (file: string) => void
-  onImportFiles: (files: FileList | File[]) => void | Promise<void>
+  onImportFiles: (files: FileList | File[]) => void | Promise<ImportBatchOutcome | void>
   onImportPath: (path: string) => void | Promise<void>
   onImportFolder: (dir: string) => void | Promise<void>
   importProgress?: string
@@ -1404,7 +1405,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     }
   }
 
-  async function runImport(action: () => void | Promise<void>): Promise<void> {
+  async function runImport(action: () => void | Promise<ImportBatchOutcome | void>): Promise<void> {
     const target = sessionRef.current
     if (uiRef.current.importBusy) return
     updateUi({ importBusy: true, importError: null, importNotice: null })
@@ -1412,21 +1413,44 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     try {
       const outcome = action()
       submittedAsync =
-        outcome !== undefined &&
-        outcome !== null &&
-        typeof (outcome as PromiseLike<void>).then === 'function'
-      await outcome
+        outcome !== undefined && typeof (outcome as PromiseLike<unknown>).then === 'function'
+      const resolved = await outcome
       if (!isCurrentSession(target)) return
-      updateUi({ importBusy: false, importNotice: '导入处理完成，正在刷新论文库…' })
-      await loadFirstPage(target, { notifyActivity: false })
+      const batch =
+        resolved !== null && typeof resolved === 'object' && 'files' in resolved
+          ? (resolved as ImportBatchOutcome)
+          : undefined
+      const summary = batch === undefined ? undefined : summarizeImportBatch(batch)
+      updateUi({
+        importBusy: true,
+        importNotice: '文件处理结束，正在刷新论文库…',
+        importError: null,
+      })
+      const refreshed = await loadFirstPage(target, { notifyActivity: false })
       if (!isCurrentSession(target)) return
-      updateUi({ importBusy: false, importNotice: null })
+      if (!refreshed) {
+        updateUi({
+          importBusy: false,
+          importNotice: summary?.message ?? null,
+          importError: '文件处理已结束，但论文列表刷新失败，请点击“刷新”重试；不要把它当作未导入。',
+        })
+        return
+      }
+      updateUi({ importBusy: false, importNotice: summary?.message ?? null })
       try {
         propsRef.current.onActivity?.()
       } catch {
         // Notification only.
       }
-      pushNotice('success', submittedAsync ? '导入完成，论文库已刷新' : '已提交导入并刷新论文库')
+      if (summary !== undefined && !summary.ok) {
+        pushNotice('error', `${summary.message}；仅失败项可重试`)
+      } else {
+        pushNotice(
+          'success',
+          summary?.message ??
+            (submittedAsync ? '导入完成，论文库已刷新' : '已提交导入并刷新论文库'),
+        )
+      }
     } catch (error) {
       if (!isCurrentSession(target)) return
       updateUi({ importBusy: false, importNotice: null, importError: errorMessage(error) })
