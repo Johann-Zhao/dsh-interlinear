@@ -26,10 +26,12 @@ export interface LibraryFocus {
 }
 
 export interface LibraryFocusNotice {
-  reason: 'filtered-out' | 'missing'
+  reason: 'filtered-out' | 'missing' | 'not-matching'
   message: string
   previousId?: string
   neighborId?: string
+  /** Ids removed from the multi-selection because a complete result no longer contains them. */
+  removedIds?: string[]
 }
 
 export interface FocusOutcome {
@@ -51,6 +53,53 @@ export function createSelection(focusedId?: string): LibrarySelection {
 
 export function isMultiSelected(selection: Pick<LibrarySelection, 'selectedIds'>): boolean {
   return selection.selectedIds.length > 1
+}
+
+export interface SelectionScopeResult {
+  selection: LibrarySelection
+  /** Ids that were part of the multi-selection and are no longer selected. */
+  clearedIds: string[]
+  /** Quiet notice for the existing transient banner; absent when nothing changed. */
+  notice?: string
+}
+
+/**
+ * Reconcile a selection with a newly committed query scope.
+ *
+ * Keys must come from `selectionScopeKey` / `queryScopeKey`, which describe
+ * membership only. An unchanged key (same criteria, or only draft/sort/order/
+ * paging changed) returns the selection untouched, including selected papers
+ * on pages that are not loaded. A changed key invalidates every multi-select
+ * target: only the explicitly focused paper survives as a single selection,
+ * and the caller is told to show a quiet notice. The focused paper is still
+ * checked against the server's focus verdict afterwards, so a hidden focus is
+ * moved or cleared with its own explanation.
+ */
+export function reconcileSelectionScope(
+  selection: LibrarySelection,
+  previousScopeKey: string,
+  nextScopeKey: string,
+): SelectionScopeResult {
+  if (previousScopeKey === nextScopeKey) return { selection, clearedIds: [] }
+  if (selection.selectedIds.length <= 1) return { selection, clearedIds: [] }
+  const focusedId = selection.focusedId
+  const clearedIds = selection.selectedIds.filter((id) => id !== focusedId)
+  return {
+    selection: focusedId === undefined ? emptySelection() : singleSelection(focusedId),
+    clearedIds,
+    notice:
+      focusedId === undefined
+        ? '筛选条件已更改，已清空之前的多选。'
+        : '筛选条件已更改，已取消多选，仅保留当前论文。',
+  }
+}
+
+/**
+ * The exact papers a batch action may touch: a copy of the current explicit
+ * selection. Never derive batch targets from the loaded items or a query page.
+ */
+export function batchSelectionIds(selection: Pick<LibrarySelection, 'selectedIds'>): string[] {
+  return [...selection.selectedIds]
 }
 
 function unique(values: readonly string[]): string[] {
@@ -213,6 +262,49 @@ export function applyFocusOutcome(
       ...(previousId === undefined ? {} : { previousId }),
     },
   }
+}
+
+export interface SelectionPruneResult {
+  selection: LibrarySelection
+  notice?: LibraryFocusNotice
+}
+
+/**
+ * Drop selected ids that the server has proven no longer belong to the
+ * current result set. `complete` may be true only when `matchedIds` enumerates
+ * every match (for example the first page has no next cursor). A partially
+ * loaded page is never proof of absence, so it never removes a cross-page
+ * selection. A missing focused paper is handled by {@link applyFocusOutcome}
+ * before this runs; if it still disappears here, focus falls back to a
+ * remaining selected paper and the removal is explained.
+ */
+export function pruneSelectionToMatching(
+  selection: LibrarySelection,
+  matchedIds: readonly string[],
+  complete: boolean,
+): SelectionPruneResult {
+  if (!complete || selection.selectedIds.length === 0) return { selection }
+  const matched = new Set(matchedIds)
+  const removedIds = selection.selectedIds.filter((id) => !matched.has(id))
+  if (removedIds.length === 0) return { selection }
+  const remaining = selection.selectedIds.filter((id) => matched.has(id))
+  const notice: LibraryFocusNotice = {
+    reason: 'not-matching',
+    message: `已将 ${removedIds.length} 篇不再属于当前筛选结果的论文移出选择。`,
+    removedIds,
+  }
+  if (remaining.length === 0) return { selection: emptySelection(), notice }
+  const lastRemaining = remaining[remaining.length - 1]
+  if (lastRemaining === undefined) return { selection: emptySelection(), notice }
+  const focusedId =
+    selection.focusedId !== undefined && remaining.includes(selection.focusedId)
+      ? selection.focusedId
+      : lastRemaining
+  const anchorId =
+    selection.anchorId !== undefined && remaining.includes(selection.anchorId)
+      ? selection.anchorId
+      : focusedId
+  return { selection: { focusedId, selectedIds: remaining, anchorId }, notice }
 }
 
 /**

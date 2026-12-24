@@ -90,6 +90,7 @@ import {
   queryStateKey,
   type RequestTracker,
   resetQueryCursor,
+  selectionScopeKey,
   setLibraryOrder,
   setLibrarySort,
   setSearchDraft,
@@ -105,6 +106,7 @@ import {
 import { callLibraryRpc, errorMessage } from './library/rpc.js'
 import {
   applyFocusOutcome,
+  batchSelectionIds,
   clickSelection,
   emptySelection,
   focusPaperFromDetail,
@@ -112,6 +114,8 @@ import {
   type LibraryFocusNotice,
   type LibrarySelection,
   moveSelection,
+  pruneSelectionToMatching,
+  reconcileSelectionScope,
   resolveInitialFocus,
   singleSelection,
 } from './library/selection.js'
@@ -551,6 +555,24 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         const chosen = resolveInitialFocus(target.lastViewedId, result.items, result.focus)
         selection = chosen === undefined ? emptySelection() : singleSelection(chosen)
       }
+      // A response without a next page enumerates the whole matching set for
+      // its snapshot. Only that proof may remove selected ids that no longer
+      // match; an incomplete page is never intersected with the selection
+      // because those papers may simply live on a later page.
+      if (result.nextCursor === null) {
+        const pruned = pruneSelectionToMatching(
+          selection,
+          result.items.map((paper) => paper.id),
+          true,
+        )
+        if (pruned.notice !== undefined) {
+          selection = pruned.selection
+          notice =
+            notice === null
+              ? pruned.notice
+              : { ...notice, message: `${notice.message}${pruned.notice.message}` }
+        }
+      }
       const selectionChanged =
         selection.focusedId !== previous.focusedId ||
         selection.selectedIds.length !== previous.selectedIds.length ||
@@ -615,10 +637,21 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
 
   function commitQuery(next: LibraryQueryState): void {
     const target = sessionRef.current
+    const previousScopeKey = selectionScopeKey(target.query)
     target.query = next
     target.scrollTop = 0
     if (scrollRef.current !== null) scrollRef.current.scrollTop = 0
     updateUi({ focusNotice: null, rowMenu: null })
+    // Single funnel for every committed membership change (search, chips,
+    // sidebar worklists, tags/projects, clear buttons). Draft typing never
+    // reaches here, and sort/order keep the same scope key.
+    const scoped = reconcileSelectionScope(
+      target.selection,
+      previousScopeKey,
+      selectionScopeKey(next),
+    )
+    if (scoped.selection !== target.selection) applySelection(scoped.selection)
+    if (scoped.notice !== undefined) pushNotice('info', scoped.notice)
     void loadFirstPage(target)
   }
 
@@ -1248,7 +1281,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   async function runBatch(operation: BatchOperation): Promise<void> {
     if (uiRef.current.batchBusy) return
     const target = sessionRef.current
-    const ids = [...target.selection.selectedIds]
+    const ids = batchSelectionIds(target.selection)
     if (ids.length === 0) return
     const baseDeltas = batchDeltasFor(operation)
     if (baseDeltas === undefined) {

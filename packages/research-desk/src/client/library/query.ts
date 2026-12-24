@@ -157,24 +157,57 @@ export function toWorkspaceQuery(
   }
 }
 
-/**
- * Stable identity of the question being asked. Cursor, limit and focus hints
- * are intentionally absent: they describe how one answer is fetched, not what
- * was asked.
- */
-export function queryKey(query: WorkspaceQuery): string {
-  const statuses = READING_STATUSES.filter((item) => query.statuses?.includes(item))
-  const flags = WORKSPACE_FLAGS.filter((item) => query.flags?.includes(item))
-  return JSON.stringify({
+/** Normalised membership criteria: only these decide which papers belong to a query. */
+function membershipCriteria(
+  query: Pick<WorkspaceQuery, 'q' | 'statuses' | 'tags' | 'projects' | 'flags'>,
+): {
+  q: string
+  statuses: ReadingStatus[]
+  tags: string[]
+  projects: string[]
+  flags: WorkspaceFlag[]
+} {
+  return {
     q: normalizeSearch(query.q ?? ''),
-    statuses,
+    statuses: READING_STATUSES.filter((item) => query.statuses?.includes(item)),
     tags: uniqueStrings(query.tags ?? [])
       .slice()
       .sort(),
     projects: uniqueStrings(query.projects ?? [])
       .slice()
       .sort(),
-    flags,
+    flags: WORKSPACE_FLAGS.filter((item) => query.flags?.includes(item)),
+  }
+}
+
+/**
+ * Immutable identity of the papers a query can contain.
+ *
+ * Sort, direction, cursor, limit and focus hints describe how an answer is
+ * fetched or ordered, never who belongs to it, so they are intentionally
+ * absent. A selection may only survive a committed query while this key is
+ * unchanged; the library itself is isolated by the per-connection session.
+ */
+export function queryScopeKey(
+  query: Pick<WorkspaceQuery, 'q' | 'statuses' | 'tags' | 'projects' | 'flags'>,
+): string {
+  return JSON.stringify(membershipCriteria(query))
+}
+
+/** Membership scope of the committed query; the unsubmitted draft never participates. */
+export function selectionScopeKey(state: LibraryQueryState): string {
+  return queryScopeKey(effectiveQuery(state))
+}
+
+/**
+ * Stable identity of the question being asked. Cursor, limit and focus hints
+ * are intentionally absent: they describe how one answer is fetched, not what
+ * was asked. Sorting and direction are included because they invalidate
+ * cursors, unlike the narrower {@link selectionScopeKey}.
+ */
+export function queryKey(query: WorkspaceQuery): string {
+  return JSON.stringify({
+    ...membershipCriteria(query),
     sort: query.sort ?? 'added',
     order: query.order ?? 'desc',
   })
