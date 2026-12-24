@@ -96,6 +96,7 @@ export interface LibraryGateway {
   askPaper(id: string, question: ChatQuestion): Promise<ChatAnswer>
   startChat(id: string, question: ChatQuestion): Promise<ChatJob>
   pollChat(jobId: string): Promise<ChatJobStatus>
+  cancelChat?(jobId: string): Promise<{ cancelled: boolean }>
   getSummary(id: string): Promise<StoredSummary>
   generateSummary(id: string): Promise<StoredSummary>
   saveSummary(id: string, markdown: string): Promise<StoredSummary>
@@ -778,6 +779,16 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             ok: true,
             value: await requireLibrary(deps).pollChat(requireString(params, 'jobId')),
           }
+        case 'chat.cancel': {
+          const gateway = requireLibrary(deps)
+          if (gateway.cancelChat === undefined) {
+            throw appError('ERR_NOT_FOUND', '问答取消功能尚未就绪')
+          }
+          return {
+            ok: true,
+            value: await gateway.cancelChat(requireString(params, 'jobId')),
+          }
+        }
         case 'note.preview':
           return {
             ok: true,

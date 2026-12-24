@@ -69,6 +69,7 @@ export const RPC_METHODS = [
   'chat.ask',
   'chat.start',
   'chat.poll',
+  'chat.cancel',
   'summary.get',
   'summary.generate',
   'summary.save',
@@ -141,6 +142,7 @@ export interface RpcResults {
   'chat.ask': ChatAnswer
   'chat.start': ChatJob
   'chat.poll': ChatJobStatus
+  'chat.cancel': { cancelled: boolean }
   'summary.get': StoredSummary
   'summary.generate': StoredSummary
   'summary.save': StoredSummary

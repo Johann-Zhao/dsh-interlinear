@@ -258,11 +258,39 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     return { activeLlm, brief, title }
   }
 
-  // Streaming chat jobs (polled by the client; removed once finished).
-  const chatJobs = new Map<
-    string,
-    { text: string; done: boolean; mode: ChatMode; answer?: ChatAnswer; error?: string }
-  >()
+  // Streaming chat jobs: polled by the client and retained briefly after
+  // completion so only answers that Host actually completed can be excerpted.
+  interface ChatRuntimeJob {
+    text: string
+    done: boolean
+    mode: ChatMode
+    paperId: string
+    answer?: ChatAnswer
+    error?: string
+    cancelled: boolean
+    controller: AbortController
+    createdAt: number
+    lastSeenAt: number
+    finishedAt?: number
+  }
+  const chatJobs = new Map<string, ChatRuntimeJob>()
+  const CHAT_FINISHED_TTL_MS = 30 * 60_000
+  const CHAT_ORPHAN_TTL_MS = 2 * 60_000
+  const pruneChatJobs = (nowMs = Date.now()): void => {
+    for (const [jobId, job] of chatJobs) {
+      if (job.done) {
+        if ((job.finishedAt ?? job.lastSeenAt) + CHAT_FINISHED_TTL_MS < nowMs) {
+          chatJobs.delete(jobId)
+        }
+        continue
+      }
+      if (job.lastSeenAt + CHAT_ORPHAN_TTL_MS < nowMs) {
+        job.cancelled = true
+        job.controller.abort()
+        chatJobs.delete(jobId)
+      }
+    }
+  }
   const summaryDrafts = new Map<
     string,
     {
@@ -471,6 +499,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       return answer
     },
     startChat: async (id: string, question: ChatQuestion) => {
+      pruneChatJobs()
       const service = getLlmService()
       if (service === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
@@ -479,16 +508,15 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       const prompt = buildChatPrompt(prepared.context, question)
       const jobId = randomUUID()
-      const job: {
-        text: string
-        done: boolean
-        mode: ChatMode
-        answer?: ChatAnswer
-        error?: string
-      } = {
+      const job: ChatRuntimeJob = {
         text: '',
         done: false,
         mode: prompt.mode,
+        paperId: id,
+        cancelled: false,
+        controller: new AbortController(),
+        createdAt: Date.now(),
+        lastSeenAt: Date.now(),
       }
       chatJobs.set(jobId, job)
       void (async () => {
@@ -499,10 +527,12 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
             messages: [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }],
             system: prompt.system,
             temperature: prompt.mode === 'explain' ? 0.5 : 0.3,
+            signal: job.controller.signal,
           })
           if (stream === undefined) throw new Error('llm.stream 不可用')
           let text = ''
           for await (const chunk of stream) {
+            if (job.cancelled || job.controller.signal.aborted) break
             if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
               text += chunk.text
               job.text = text
@@ -517,27 +547,38 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
               }
             }
           }
-          job.answer =
-            prompt.mode === 'explain'
-              ? finalizeExplainAnswer(prepared.context, text)
-              : finalizeChatAnswer(prepared.context, text)
-          diag('chat-stream-done', {
-            id,
-            chars: text.length,
-            citations: job.answer.citations.length,
-          })
+          if (job.cancelled || job.controller.signal.aborted) {
+            job.error = '已取消生成'
+          } else {
+            job.answer =
+              prompt.mode === 'explain'
+                ? finalizeExplainAnswer(prepared.context, text)
+                : finalizeChatAnswer(prepared.context, text)
+            diag('chat-stream-done', {
+              id,
+              chars: text.length,
+              citations: job.answer.citations.length,
+            })
+          }
         } catch (error) {
-          job.error = error instanceof Error ? error.message : String(error)
-          diag('chat-stream-error', { id, message: job.error })
+          if (job.cancelled || job.controller.signal.aborted) {
+            job.error = '已取消生成'
+          } else {
+            job.error = error instanceof Error ? error.message : String(error)
+            diag('chat-stream-error', { id, message: job.error })
+          }
         } finally {
           job.done = true
+          job.finishedAt = Date.now()
         }
       })()
       return { jobId }
     },
     pollChat: async (jobId: string) => {
+      pruneChatJobs()
       const job = chatJobs.get(jobId)
       if (job === undefined) throw appError('ERR_NOT_FOUND', '问答任务不存在或已结束')
+      job.lastSeenAt = Date.now()
       const status: ChatJobStatus = {
         text: job.text,
         done: job.done,
@@ -545,8 +586,21 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         ...(job.answer === undefined ? {} : { answer: job.answer }),
         ...(job.error === undefined ? {} : { error: job.error }),
       }
-      if (job.done) chatJobs.delete(jobId)
       return status
+    },
+    cancelChat: async (jobId: string) => {
+      pruneChatJobs()
+      const job = chatJobs.get(jobId)
+      if (job === undefined) return { cancelled: false }
+      if (!job.done) {
+        job.cancelled = true
+        job.error = '已取消生成'
+        job.done = true
+        job.finishedAt = Date.now()
+        job.answer = undefined
+        job.controller.abort()
+      }
+      return { cancelled: true }
     },
     getNoteMeta: async (id: string): Promise<NoteMeta> => {
       const paper = workspace.detail(id)
@@ -627,6 +681,22 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         savedAt: string
       },
     ) => {
+      pruneChatJobs()
+      const answer = input.answer.trim()
+      const completed = [...chatJobs.values()].some(
+        (job) =>
+          job.paperId === id &&
+          job.done &&
+          !job.cancelled &&
+          job.error === undefined &&
+          job.answer?.answer.trim() === answer,
+      )
+      if (answer.length === 0 || !completed) {
+        throw appError(
+          'ERR_VALIDATION',
+          '只能保存当前论文已经完整完成的回答，未完成或失败的内容没有写入笔记',
+        )
+      }
       const result = workspace.saveAiExcerpt(id, {
         question: input.question,
         answer: input.answer,
