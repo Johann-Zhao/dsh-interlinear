@@ -37,6 +37,7 @@ interface RpcLogEntry {
 }
 
 interface BilingualTestApi {
+  setActive(active: boolean): void
   snapshot(): {
     ready: boolean
     modelVersion: string
@@ -87,6 +88,8 @@ const state = {
   heights: {} as Record<number, number>,
   errors: [] as string[],
 }
+
+let setActiveExternal: ((active: boolean) => void) | undefined
 
 window.addEventListener('error', (event) => {
   state.errors.push(String(event.message))
@@ -160,6 +163,8 @@ const onStatus = (status: BilingualPageStatus): void => {
 
 function App(): React.ReactElement {
   const memoCacheRef = React.useRef<Map<number, BilingualMirrorMemo> | undefined>(undefined)
+  const [active, setActive] = React.useState(true)
+  setActiveExternal = setActive
   if (memoCacheRef.current === undefined) memoCacheRef.current = new Map()
   const source = fixtureMeta.pages[0] ?? { page: 1, width: 612, height: 792 }
   return React.createElement(
@@ -178,7 +183,7 @@ function App(): React.ReactElement {
       React.createElement(BilingualMirrorPage, {
         paperId: 'fixture-paper',
         page: 1,
-        active: true,
+        active,
         bytes: state.bytes,
         displayWidth: 740,
         sourceWidth: source.width,
@@ -199,6 +204,9 @@ function App(): React.ReactElement {
 }
 
 const api: BilingualTestApi = {
+  setActive(next: boolean): void {
+    setActiveExternal?.(next)
+  },
   snapshot: () => ({
     ready: state.ready,
     modelVersion: BILINGUAL_MODEL_VERSION,

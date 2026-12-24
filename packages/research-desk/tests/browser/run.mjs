@@ -824,9 +824,7 @@ test('bilingual: a failed second batch keeps completed blocks and retry requests
     )
     assert.ok(
       failedState.failedBlocks.some((block) => {
-        const failedUnit = failedState.calls[1].payload.units.find(
-          (unit) => unit.id === block.id,
-        )
+        const failedUnit = failedState.calls[1].payload.units.find((unit) => unit.id === block.id)
         return failedUnit !== undefined && block.text.includes(failedUnit.text)
       }),
       'failed units fall back to their original English source',
@@ -882,6 +880,72 @@ test('bilingual: a failed second batch keeps completed blocks and retry requests
       'successful first-batch units were never re-requested',
     )
     assert.deepEqual(recovered.errors, [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Test 5: passive page deactivation keeps an in-flight batch; reactivation only asks for the rest.
+// ---------------------------------------------------------------------------
+test('bilingual: leaving during a batch keeps accepted text and returning skips it', async () => {
+  await withPage('bilingual-leave-return', async (page) => {
+    await page.goto(`${origin}/bilingual.html?delay=translate.inline:450`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const first = api
+          .snapshot()
+          .rpcLogs.find(
+            (log) => log.endpoint === 'translate.inline' && log.finishedAt === undefined,
+          )
+        return first === undefined ? null : { seq: first.seq }
+      },
+      undefined,
+      { message: 'first translation batch is in flight', timeout: 10000 },
+    )
+    await page.evaluate(() => window.__RD_TEST__?.setActive(false))
+    const parked = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        const calls = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        const last = snapshot.statuses[snapshot.statuses.length - 1]
+        if (calls.length !== 1 || calls[0].finishedAt === undefined) return null
+        if (!last || last.translated !== 6 || last.pending !== 4 || last.state !== 'paused')
+          return null
+        return { translated: last.translated, pending: last.pending }
+      },
+      undefined,
+      {
+        message: 'inactive page retains six accepted blocks without starting batch two',
+        timeout: 10000,
+      },
+    )
+    assert.deepEqual(parked, { translated: 6, pending: 4 })
+    await page.evaluate(() => window.__RD_TEST__?.setActive(true))
+    const resumed = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        const calls = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        const last = snapshot.statuses[snapshot.statuses.length - 1]
+        if (calls.length !== 2 || calls[1].finishedAt === undefined) return null
+        if (!last || last.translated !== 10 || last.pending !== 0) return null
+        return calls.map((call) => call.payload.units.map((unit) => unit.id))
+      },
+      undefined,
+      { message: 'reactivation requests only the remaining batch', timeout: 15000 },
+    )
+    assert.equal(resumed.length, 2)
+    assert.equal(new Set([...resumed[0], ...resumed[1]]).size, 10)
+    assert.equal(resumed[0].filter((id) => resumed[1].includes(id)).length, 0)
   })
 })
 
