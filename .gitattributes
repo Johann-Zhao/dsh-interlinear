@@ -1,0 +1,12 @@
+# E05: a fresh checkout must pass the same formatter/linter on every platform.
+# Text files stay LF in Git and in the working tree instead of inheriting the
+# Windows core.autocrlf CRLF conversion (which Biome flags on 197 files).
+* text=auto eol=lf
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
