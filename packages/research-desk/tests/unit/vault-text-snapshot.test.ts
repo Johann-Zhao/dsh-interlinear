@@ -257,7 +257,7 @@ describe('VaultReader text snapshot cache (E02)', () => {
     expect(parseState.calls).toHaveLength(1)
   })
 
-  it('cold-hits a legacy parse cache fixture with one cache read and no PDF parse', async () => {
+  it('cold-hits a content-bound parse cache fixture with one cache read and no PDF parse', async () => {
     const id = 'fixture-paper'
     const pages = [
       fixturePage(2, '  SECOND PAGE bearing fault diagnosis  '),
@@ -267,13 +267,22 @@ describe('VaultReader text snapshot cache (E02)', () => {
     const { pdf } = seedPaper(id, 'raw-bytes-not-parsed')
     const cacheFile = parseCacheFile(id)
     mkdirSync(path.dirname(cacheFile), { recursive: true })
-    // Older cache files only have these three fields; keep accepting them.
+    // D04: a reusable cache record must bind parser + content SHA-256 + full
+    // stat identity. Legacy three-field records without a hash are rebuilt.
+    const stat = statSync(pdf, { bigint: true })
     writeFileSync(
       cacheFile,
       JSON.stringify({
         mtimeMs: statSync(pdf).mtimeMs,
         parserVersion: parseState.version,
         parsed: fixtureParsed(pages),
+        pdfPath: pdf,
+        pdfSize: Number(stat.size),
+        mtimeNs: stat.mtimeNs.toString(),
+        ctimeNs: stat.ctimeNs.toString(),
+        ino: stat.ino.toString(),
+        dev: stat.dev.toString(),
+        contentSha256: sha256('raw-bytes-not-parsed'),
       }),
       'utf8',
     )
@@ -496,12 +505,20 @@ describe('whole-paper context from one text read (E02)', () => {
     })
     const cacheFile = parseCacheFile(id)
     mkdirSync(path.dirname(cacheFile), { recursive: true })
+    const stat = statSync(pdf, { bigint: true })
     writeFileSync(
       cacheFile,
       JSON.stringify({
         mtimeMs: statSync(pdf).mtimeMs,
         parserVersion: parseState.version,
         parsed: fixtureParsed(pages),
+        pdfPath: pdf,
+        pdfSize: Number(stat.size),
+        mtimeNs: stat.mtimeNs.toString(),
+        ctimeNs: stat.ctimeNs.toString(),
+        ino: stat.ino.toString(),
+        dev: stat.dev.toString(),
+        contentSha256: sha256('raw-not-parsed'),
       }),
       'utf8',
     )

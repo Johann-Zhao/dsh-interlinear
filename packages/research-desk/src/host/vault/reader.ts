@@ -1,26 +1,46 @@
 /**
  * Vault-backed paper reader (FR-READ-01): opens PDFs that live inside the
- * Obsidian vault (`Research/Papers/<id>/<id>.pdf`), so migrated notes are
- * readable without the legacy library. Parse results are cached per paper.
+ * Obsidian vault (`Research/Papers/<id>/<id>.pdf` or the note's checked
+ * `pdf_path`), so migrated notes are readable without the legacy library.
+ *
+ * D04: the reader no longer guesses a file on its own. Every entry goes through
+ * `document-identity.ts` (unique note + checked real PDF path + content hash),
+ * returns a `DocumentRef` when it answers, and never falls back to another
+ * file when an explicit `pdf_path` is invalid. Parse caches are reused only
+ * when their content SHA-256 and file binding match; legacy mtime-only caches
+ * are rebuilt instead of trusted.
  *
  * E02: long-lived in-memory state is only a lightweight text snapshot (page
  * text, sizes, page count). Full parsed geometry is a bounded, short-lived
  * by-product used by open/page and is discarded on change/expiry/eviction.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { ParsedPage, ParsedPaper } from '../../shared/documents.js'
 import { appError } from '../../shared/errors.js'
 import { PARSER_VERSION, parsePdf } from '../ingest/parse.js'
-import { ensureVaultLayout, noteFilePath, pdfFilePath, vaultPaths } from './config.js'
-import { parseNote } from './note.js'
+import { ensureVaultLayout, isSafePaperId, vaultPaths } from './config.js'
+import {
+  buildDocumentRef,
+  type DocumentRef,
+  discoverPaperNotes,
+  inspectPdfIdentity,
+  type LocatedPaperNote,
+  locatePaperNote,
+  pdfFileKey,
+  pdfResolutionError,
+  resolvePaperPdf,
+  type VaultPdfIdentity,
+} from './document-identity.js'
 import {
   createPaperTextSnapshot,
   type PaperTextSnapshot,
   TEXT_SNAPSHOT_LIMITS,
 } from './text-snapshot.js'
+
+export type { DocumentRef, VaultPdfIdentity } from './document-identity.js'
 
 export interface VaultPaperInfo {
   id: string
@@ -37,31 +57,39 @@ export interface VaultOpenResult {
   /** Cheap geometry for every page, already available from the parsed paper. */
   pageSizes?: Array<{ page: number; width: number; height: number }>
   pdfSize: number
+  /** SHA-256 of the exact PDF bytes this response was built from (D04). */
+  contentSha256?: string
+  document?: DocumentRef
+}
+
+export interface VaultPageResult {
+  page: ParsedPage
+  pageCount: number
+  contentSha256?: string
+  document?: DocumentRef
+}
+
+export interface VaultDocumentText {
+  pages: Array<{ page: number; text: string }>
+  document: DocumentRef
 }
 
 export interface VaultReader {
   has(id: string): boolean
   info(id: string): VaultPaperInfo | undefined
   open(id: string): Promise<VaultOpenResult>
-  page(id: string, pageNumber: number): Promise<{ page: ParsedPage; pageCount: number }>
+  page(id: string, pageNumber: number): Promise<VaultPageResult>
   /** Parsed plain text for host-side analysis such as a per-paper translation brief. */
   fullText?(id: string): Promise<Array<{ page: number; text: string }>>
+  /** Content-identity bound whole-paper text read used by context/brief. */
+  readText?(id: string): Promise<VaultDocumentText>
+  /** Current content identity of the paper PDF (throws readable errors). */
+  identify?(id: string): Promise<DocumentRef>
   pdfChunk(
     id: string,
     offset: number,
     length: number,
   ): Promise<{ offset: number; size: number; base64: string; bytesRead: number }>
-}
-
-/** File identity used to bind a cache entry to one real PDF file. */
-export interface VaultPdfIdentity {
-  readonly pdfPath: string
-  readonly pdfSize: number
-  readonly mtimeMs: number
-  readonly mtimeNs: string
-  readonly ctimeNs: string
-  readonly ino: string
-  readonly dev: string
 }
 
 interface VaultPdfTarget extends VaultPdfIdentity {
@@ -189,15 +217,16 @@ function isUsableParsedPaper(value: unknown): value is ParsedPaper {
   })
 }
 
-const FILE_BINDING_FIELDS = ['pdfPath', 'pdfSize', 'mtimeNs', 'ctimeNs', 'ino', 'dev'] as const
-
-function hasFileBinding(cached: CachedParseRecord): boolean {
-  return FILE_BINDING_FIELDS.some((field) => cached[field] !== undefined)
-}
-
-/** New cache records bind parser, path, size and nanosecond stat identity. */
+/**
+ * A parse cache record is trusted without re-reading the PDF only when it is
+ * bound to the parser generation, the content SHA-256 AND the full settled
+ * stat identity (path, size, nanosecond mtime/ctime, inode, device). Records
+ * without a hash (legacy three-field caches) never match and are rebuilt.
+ */
 function cachedFullyMatches(cached: CachedParseRecord, target: VaultPdfTarget): boolean {
   return (
+    typeof cached.contentSha256 === 'string' &&
+    cached.contentSha256.length > 0 &&
     cached.parserVersion === PARSER_VERSION &&
     cached.mtimeMs === target.mtimeMs &&
     cached.pdfPath === target.pdfPath &&
@@ -206,15 +235,6 @@ function cachedFullyMatches(cached: CachedParseRecord, target: VaultPdfTarget): 
     cached.ctimeNs === target.ctimeNs &&
     cached.ino === target.ino &&
     cached.dev === target.dev
-  )
-}
-
-/** Backward compatibility for existing `{mtimeMs, parserVersion, parsed}` files. */
-function cachedLegacyMatches(cached: CachedParseRecord, target: VaultPdfTarget): boolean {
-  return (
-    !hasFileBinding(cached) &&
-    cached.parserVersion === PARSER_VERSION &&
-    cached.mtimeMs === target.mtimeMs
   )
 }
 
@@ -230,17 +250,14 @@ async function writeParseCacheAtomic(cacheFile: string, record: ParseCacheWrite)
   }
 }
 
-function readVaultPaper(vaultRoot: string, id: string): VaultPaperInfo | undefined {
-  const file = noteFilePath(vaultRoot, id)
-  if (!existsSync(file)) return undefined
-  const parsed = parseNote(readFileSync(file, 'utf8'))
-  const fm = parsed.frontmatter
-  const title = typeof fm['title'] === 'string' ? fm['title'] : id
+function noteToInfo(note: LocatedPaperNote): VaultPaperInfo {
+  const fm = note.frontmatter
+  const title = typeof fm['title'] === 'string' ? fm['title'] : note.id
   const authors = Array.isArray(fm['authors'])
     ? fm['authors'].filter((item): item is string => typeof item === 'string')
     : []
   return {
-    id,
+    id: note.id,
     title,
     authors,
     ...(typeof fm['year'] === 'number' ? { year: fm['year'] } : {}),
@@ -250,91 +267,38 @@ function readVaultPaper(vaultRoot: string, id: string): VaultPaperInfo | undefin
   }
 }
 
-/** True when `candidate` is strictly below `root` (path.relative based). */
-function isWithinRoot(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate)
-  return (
-    relative.length > 0 &&
-    relative !== '..' &&
-    !relative.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relative)
-  )
+function buildVaultPdfTarget(pdfPath: string): VaultPdfTarget | undefined {
+  const identity = inspectPdfIdentity(pdfPath)
+  if (identity === undefined) return undefined
+  return { ...identity, fileKey: pdfFileKey(identity) }
 }
 
 /**
- * Resolve the PDF path for a vault paper (frontmatter pdf_path or the convention).
- * `pdf_path` is user-editable, so it is untrusted: absolute or relative values
- * must resolve inside `<vault>/Research/`, and symlinks must not escape it
- * (checked with realpath). Anything invalid/outside is ignored and we fall
- * back to the conventional `<vault>/Research/Papers/<id>/<id>.pdf`.
+ * Current resolved PDF path and stat identity for compatibility with callers
+ * that only need a lightweight sync probe. Never falls back from a bad explicit
+ * binding; returns undefined for any missing/invalid/duplicate paper.
  */
-export function resolveVaultPdf(vaultRoot: string, id: string): string {
-  // Validates the id even when the note below is unreadable.
-  const fallback = pdfFilePath(vaultRoot, id)
-  const file = noteFilePath(vaultRoot, id)
-  let stored = ''
+export function inspectVaultPdf(vaultRoot: string, id: string): VaultPdfIdentity | undefined {
   try {
-    const parsed = parseNote(readFileSync(file, 'utf8'))
-    stored =
-      typeof parsed.frontmatter['pdf_path'] === 'string' ? parsed.frontmatter['pdf_path'] : ''
-  } catch {
-    return fallback
-  }
-  if (stored.length === 0 || stored.includes('\0')) return fallback
-  const researchRoot = path.resolve(vaultPaths(vaultRoot).researchRoot)
-  const absolute = path.isAbsolute(stored) ? path.resolve(stored) : path.resolve(vaultRoot, stored)
-  if (!isWithinRoot(researchRoot, absolute)) return fallback
-  try {
-    const realResearchRoot = realpathSync(researchRoot)
-    const realCandidate = realpathSync(absolute)
-    if (!isWithinRoot(realResearchRoot, realCandidate)) return fallback
-    if (!statSync(realCandidate).isFile()) return fallback
-    return realCandidate
-  } catch {
-    // Missing target (or a broken link): use the conventional vault PDF path.
-    return fallback
-  }
-}
-
-function buildVaultPdfTarget(pdfPath: string): VaultPdfTarget | undefined {
-  try {
-    const stat = statSync(pdfPath, { bigint: true })
-    if (!stat.isFile()) return undefined
-    const identity: VaultPdfIdentity = {
-      pdfPath,
-      pdfSize: Number(stat.size),
-      // Match Node's non-bigint statSync().mtimeMs rounding exactly (legacy
-      // parse caches store that number) instead of converting nanoseconds as
-      // one large float first.
-      mtimeMs: Number(stat.mtimeNs / 1_000_000n) + Number(stat.mtimeNs % 1_000_000n) / 1_000_000,
-      mtimeNs: stat.mtimeNs.toString(),
-      ctimeNs: stat.ctimeNs.toString(),
-      ino: stat.ino.toString(),
-      dev: stat.dev.toString(),
-    }
-    return {
-      ...identity,
-      fileKey: JSON.stringify([
-        identity.pdfPath,
-        identity.pdfSize,
-        identity.mtimeNs,
-        identity.ctimeNs,
-        identity.ino,
-        identity.dev,
-      ]),
-    }
+    const note = locatePaperNote(vaultRoot, id)
+    const resolution = resolvePaperPdf(vaultRoot, id, note.file, note.frontmatter)
+    if (resolution.status !== 'ok') return undefined
+    return inspectPdfIdentity(resolution.pdfPath)
   } catch {
     return undefined
   }
 }
 
-function readVaultPdfTarget(vaultRoot: string, id: string): VaultPdfTarget | undefined {
-  return buildVaultPdfTarget(resolveVaultPdf(vaultRoot, id))
-}
-
-/** Current resolved PDF path and stat identity, shared with context validation. */
-export function inspectVaultPdf(vaultRoot: string, id: string): VaultPdfIdentity | undefined {
-  return readVaultPdfTarget(vaultRoot, id)
+/**
+ * Resolve the real PDF path for one paper or throw a readable error. An
+ * explicit invalid `pdf_path` is an error, never a reason to open the
+ * conventional path.
+ */
+export function resolveVaultPdf(vaultRoot: string, id: string): string {
+  const note = locatePaperNote(vaultRoot, id)
+  const resolution = resolvePaperPdf(vaultRoot, id, note.file, note.frontmatter)
+  if (resolution.status !== 'ok') throw pdfResolutionError(id, resolution)
+  return resolution.pdfPath
 }
 
 function missingPdfError(id: string): ReturnType<typeof appError> {
@@ -349,19 +313,32 @@ export function createVaultReader(vaultRoot: string): VaultReader {
   const parseCacheFile = (id: string): string =>
     path.join(vaultPaths(vaultRoot).cacheDir, 'parse', `${id}.json`)
 
-  const assertTargetStillCurrent = (target: VaultPdfTarget): void => {
+  const isTargetStillCurrent = (target: VaultPdfTarget): boolean => {
     const current = buildVaultPdfTarget(target.pdfPath)
-    if (current === undefined || current.fileKey !== target.fileKey) {
-      throw new PaperChangedDuringLoad()
-    }
+    return current !== undefined && current.fileKey === target.fileKey
   }
 
-  async function readPaper(
+  const assertTargetStillCurrent = (target: VaultPdfTarget): void => {
+    if (!isTargetStillCurrent(target)) throw new PaperChangedDuringLoad()
+  }
+
+  /** Resolve note + PDF fresh from disk; throws readable validation/missing errors. */
+  const resolveTarget = (id: string): { target: VaultPdfTarget; notePath: string } => {
+    const note = locatePaperNote(vaultRoot, id)
+    const resolution = resolvePaperPdf(vaultRoot, id, note.file, note.frontmatter)
+    if (resolution.status !== 'ok') throw pdfResolutionError(id, resolution)
+    const target = buildVaultPdfTarget(resolution.pdfPath)
+    if (target === undefined) throw missingPdfError(id)
+    return { target, notePath: note.file }
+  }
+
+  const readPaper = async (
     target: VaultPdfTarget,
     id: string,
     docKey: string,
     cacheFile: string,
-  ): Promise<LoadedPaper> {
+    notePath: string,
+  ): Promise<LoadedPaper> => {
     let bytes: Buffer | undefined
     let contentSha256: string | undefined
     const loadBytes = async (): Promise<Buffer> => {
@@ -383,25 +360,31 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       // cache miss/corrupt is normal
     }
     let parsed: ParsedPaper | undefined
+    const cachedSha =
+      typeof cached?.contentSha256 === 'string' && cached.contentSha256.length > 0
+        ? cached.contentSha256
+        : undefined
     if (cached !== undefined) {
       const candidate = cached.parsed
       if (
+        cachedSha !== undefined &&
         isUsableParsedPaper(candidate) &&
-        (cachedFullyMatches(cached, target) || cachedLegacyMatches(cached, target))
+        cachedFullyMatches(cached, target)
       ) {
+        // Fully bound hit: parser + content hash + settled stat all match.
         assertTargetStillCurrent(target)
         parsed = candidate
+        contentSha256 = cachedSha
       } else if (
         cached.parserVersion === PARSER_VERSION &&
         isUsableParsedPaper(candidate) &&
-        typeof cached.contentSha256 === 'string' &&
-        cached.contentSha256.length > 0
+        cachedSha !== undefined
       ) {
         // Metadata changed (touch/copy) but bytes may be identical: hash the
         // real PDF and reuse the cached parse only when content proves equal.
         await loadBytes()
         assertTargetStillCurrent(target)
-        if (contentSha256 === cached.contentSha256) parsed = candidate
+        if (contentSha256 === cachedSha) parsed = candidate
       }
     }
     if (parsed === undefined) {
@@ -423,15 +406,23 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       })
       assertTargetStillCurrent(target)
       parsed = nextParsed
+      contentSha256 = digest
     }
     const resolvedParsed = parsed
+    const resolvedSha = contentSha256 ?? cachedSha
+    if (resolvedSha === undefined) throw appError('ERR_INTERNAL', '无法确认 PDF 内容身份，请重试')
+    const document = buildDocumentRef({
+      paperId: id,
+      vaultRoot: rootKey,
+      notePath,
+      identity: target,
+      contentSha256: resolvedSha,
+      parserVersion: PARSER_VERSION,
+    })
     const snapshot = createPaperTextSnapshot({
       docKey,
       fileKey: target.fileKey,
-      pdfPath: target.pdfPath,
-      pdfSize: target.pdfSize,
-      mtimeMs: target.mtimeMs,
-      parserVersion: PARSER_VERSION,
+      document,
       parsed: resolvedParsed,
     })
     putSnapshot(snapshot)
@@ -441,12 +432,11 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     return { snapshot, parsed: resolvedParsed }
   }
 
-  async function loadPaper(id: string, wantGeometry: boolean): Promise<LoadedPaper> {
+  const loadPaper = async (id: string, wantGeometry: boolean): Promise<LoadedPaper> => {
     const docKey = docKeyFor(id)
     const cacheFile = parseCacheFile(id)
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const target = readVaultPdfTarget(vaultRoot, id)
-      if (target === undefined) throw missingPdfError(id)
+      const { target, notePath } = resolveTarget(id)
       const requestKey = `${docKey}\u0000${target.fileKey}\u0000${PARSER_VERSION}`
       const geometry = peekGeometry(requestKey)
       if (geometry !== undefined) {
@@ -462,7 +452,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       }
       let task = inflightLoads.get(requestKey)
       if (task === undefined) {
-        const loader = readPaper(target, id, docKey, cacheFile)
+        const loader = readPaper(target, id, docKey, cacheFile, notePath)
         if (inflightLoads.size < TEXT_SNAPSHOT_LIMITS.maxInflightPapers) {
           inflightLoads.set(requestKey, loader)
           const release = (): void => {
@@ -479,40 +469,61 @@ export function createVaultReader(vaultRoot: string): VaultReader {
         if (error instanceof PaperChangedDuringLoad) continue
         throw error
       }
-      const after = readVaultPdfTarget(vaultRoot, id)
-      if (after === undefined || after.fileKey !== target.fileKey) continue
+      let after: VaultPdfTarget | undefined
+      try {
+        after = resolveTarget(id).target
+      } catch (error) {
+        // A note rebound/missing during the read: retry so the final error, if
+        // it persists, is the readable resolution error rather than "retry".
+        if (attempt === 2) throw error
+        continue
+      }
+      if (after.fileKey !== target.fileKey) continue
       putSnapshot(loaded.snapshot)
       return loaded
     }
+    // Surface the current readable reason when one exists.
+    resolveTarget(id)
     throw appError('ERR_INTERNAL', 'PDF 在读取期间持续变化，请重试')
+  }
+
+  const readTextOf = async (id: string): Promise<VaultDocumentText> => {
+    const loaded = await loadPaper(id, false)
+    return {
+      pages: loaded.snapshot.pages.map((page) => ({ page: page.page, text: page.text })),
+      document: loaded.snapshot.document,
+    }
   }
 
   return {
     has: (id) => {
+      if (!isSafePaperId(id)) return false
       try {
-        return existsSync(noteFilePath(vaultRoot, id))
+        const { byId } = discoverPaperNotes(rootKey)
+        const bucket = byId.get(id)
+        if (bucket !== undefined && bucket.length > 0) return true
+        return existsSync(path.join(rootKey, 'Research', 'Papers', id, `${id}.md`))
       } catch {
-        // Invalid ids are simply "not in the vault" for read-only probes.
         return false
       }
     },
     info: (id) => {
       try {
-        return readVaultPaper(vaultRoot, id)
+        return noteToInfo(locatePaperNote(vaultRoot, id))
       } catch {
         return undefined
       }
     },
 
     async open(id) {
-      const info = readVaultPaper(vaultRoot, id)
-      if (info === undefined) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
+      const info = noteToInfo(locatePaperNote(vaultRoot, id))
       const loaded = await loadPaper(id, true)
       const parsed = loaded.parsed
       const page = parsed?.pages[0]
       if (parsed === undefined || page === undefined) {
         throw appError('ERR_PARSE_FAILED', '这篇 PDF 没有可读页面')
       }
+      const document = loaded.snapshot.document
       return {
         record: { id: info.id, title: info.title },
         pageCount: loaded.snapshot.pageCount,
@@ -523,6 +534,8 @@ export function createVaultReader(vaultRoot: string): VaultReader {
           height: item.height,
         })),
         pdfSize: loaded.snapshot.pdfSize,
+        contentSha256: document.contentSha256,
+        document,
       }
     },
 
@@ -530,27 +543,56 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       const loaded = await loadPaper(id, true)
       const page = loaded.parsed?.pages.find((candidate) => candidate.page === pageNumber)
       if (page === undefined) throw appError('ERR_NOT_FOUND', `第 ${pageNumber} 页不存在`)
-      return { page, pageCount: loaded.snapshot.pageCount }
+      const document = loaded.snapshot.document
+      return {
+        page,
+        pageCount: loaded.snapshot.pageCount,
+        contentSha256: document.contentSha256,
+        document,
+      }
     },
 
+    readText: readTextOf,
+
     async fullText(id) {
+      return (await readTextOf(id)).pages
+    },
+
+    async identify(id) {
       const loaded = await loadPaper(id, false)
-      return loaded.snapshot.pages.map((page) => ({ page: page.page, text: page.text }))
+      return loaded.snapshot.document
     },
 
     async pdfChunk(id, offset, length) {
-      const pdf = resolveVaultPdf(vaultRoot, id)
-      const size = (await fs.stat(pdf)).size
-      if (offset < 0 || offset >= size) throw appError('ERR_VALIDATION', 'offset 超出文件范围')
-      const safeLength = Math.max(1, Math.min(length, 1024 * 1024, size - offset))
-      const handle = await fs.open(pdf, 'r')
-      try {
-        const buffer = Buffer.alloc(safeLength)
-        const { bytesRead } = await handle.read(buffer, 0, safeLength, offset)
-        return { offset, size, base64: buffer.subarray(0, bytesRead).toString('base64'), bytesRead }
-      } finally {
-        await handle.close()
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const { target } = resolveTarget(id)
+        const pdf = target.pdfPath
+        let handle: Awaited<ReturnType<typeof fs.open>>
+        try {
+          handle = await fs.open(pdf, 'r')
+        } catch {
+          throw missingPdfError(id)
+        }
+        try {
+          const stat = await handle.stat({ bigint: true })
+          if (!stat.isFile()) throw missingPdfError(id)
+          const size = Number(stat.size)
+          if (offset < 0 || offset >= size) throw appError('ERR_VALIDATION', 'offset 超出文件范围')
+          const safeLength = Math.max(1, Math.min(length, 1024 * 1024, size - offset))
+          const buffer = Buffer.alloc(safeLength)
+          const { bytesRead } = await handle.read(buffer, 0, safeLength, offset)
+          if (!isTargetStillCurrent(target)) continue
+          return {
+            offset,
+            size,
+            base64: buffer.subarray(0, bytesRead).toString('base64'),
+            bytesRead,
+          }
+        } finally {
+          await handle.close()
+        }
       }
+      throw appError('ERR_INTERNAL', 'PDF 在读取期间持续变化，请重试')
     },
   }
 }

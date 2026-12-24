@@ -5,6 +5,11 @@
  * result is schema-checked, grounded against the source text and cached by
  * source fingerprint + model + prompt version. Failure is non-fatal: callers
  * continue with a generic academic translation instead of blocking reading.
+ *
+ * D04: real papers bind the brief to the unified DocumentRef contentKey
+ * (`parserVersion:contentSha256`) in both the content-addressed file name and
+ * the stored record. Legacy model-versioned files remain readable only for
+ * unbound/custom readers; they are never trusted for a real content identity.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -16,7 +21,8 @@ import type {
 } from '../../shared/translate.js'
 import { completeJson, type LlmTextPort } from '../llm/port.js'
 import { TRANSLATION_BRIEF_PROMPT_VERSION, TRANSLATION_BRIEF_SYSTEM } from '../llm/prompts.js'
-import { createVaultReader } from '../vault/reader.js'
+import type { DocumentRef } from '../vault/document-identity.js'
+import { createVaultReader, type VaultReader } from '../vault/reader.js'
 import { termOccurs } from './checks.js'
 
 const CACHE_VERSION = 1
@@ -30,6 +36,8 @@ interface StoredPaperBrief {
   promptVersion: typeof TRANSLATION_BRIEF_PROMPT_VERSION
   model: string
   sourceHash: string
+  /** DocumentRef.contentKey (`parserVersion:contentSha256`) for real papers. */
+  contentKey?: string
   brief: TranslationBrief
 }
 
@@ -42,6 +50,10 @@ export interface PaperBriefDeps {
   llm?: LlmTextPort
   model?: string
   timeoutMs?: number
+  /** Shared reader; when omitted a VaultReader bound to the same vault is used. */
+  reader?: VaultReader
+  /** Refuse to prepare a brief for a different PDF content identity (late reply guard). */
+  expectedContentKey?: string
 }
 
 const briefRuns = new Map<string, Promise<TranslationBrief | undefined>>()
@@ -63,14 +75,22 @@ function briefDir(vaultRoot: string): string {
   )
 }
 
-/** Versioned by model so two model routes can never share an in-flight/cache entry. */
-function briefFile(vaultRoot: string, id: string, model: string): string {
-  return path.join(
-    briefDir(vaultRoot),
-    `${digest(id).slice(0, 32)}-${digest(model).slice(0, 12)}-brief.json`,
-  )
+/**
+ * Versioned by model AND content identity so two model routes or two PDF
+ * contents can never share an in-flight/cache entry. Without a content
+ * identity (custom/legacy readers) the model-versioned name is kept.
+ */
+function briefFile(vaultRoot: string, id: string, model: string, contentKey?: string): string {
+  const modelTag = digest(model).slice(0, 12)
+  const idTag = digest(id).slice(0, 32)
+  const name =
+    contentKey === undefined
+      ? `${idTag}-${modelTag}-brief.json`
+      : `${idTag}-${modelTag}-${digest(`brief\0${contentKey}`).slice(0, 16)}-brief.json`
+  return path.join(briefDir(vaultRoot), name)
 }
 
+/** Pre-T07 unversioned brief file: read-only compatibility for unbound readers. */
 function legacyBriefFile(vaultRoot: string, id: string): string {
   return path.join(briefDir(vaultRoot), `${digest(id).slice(0, 32)}-brief.json`)
 }
@@ -175,7 +195,7 @@ export function buildBriefExcerpt(
 
 function readCachedBrief(
   file: string,
-  expected: { model: string; sourceHash: string },
+  expected: { model: string; sourceHash: string; contentKey?: string },
   fullSourceText: string,
 ): TranslationBrief | undefined {
   if (!existsSync(file)) return undefined
@@ -185,7 +205,8 @@ function readCachedBrief(
       raw?.version !== CACHE_VERSION ||
       raw.promptVersion !== TRANSLATION_BRIEF_PROMPT_VERSION ||
       raw.model !== expected.model ||
-      raw.sourceHash !== expected.sourceHash
+      raw.sourceHash !== expected.sourceHash ||
+      (expected.contentKey !== undefined && raw.contentKey !== expected.contentKey)
     ) {
       return undefined
     }
@@ -213,16 +234,24 @@ function writeBrief(file: string, stored: StoredPaperBrief): void {
 
 async function createBrief(
   file: string,
-  legacyFile: string,
+  legacyFile: string | undefined,
   context: PaperBriefContext,
   fullText: string,
   excerpt: string,
   sourceHash: string,
+  contentKey: string | undefined,
   deps: PaperBriefDeps & { llm: LlmTextPort; model: string },
 ): Promise<TranslationBrief | undefined> {
+  const expected = {
+    model: deps.model,
+    sourceHash,
+    ...(contentKey === undefined ? {} : { contentKey }),
+  }
   const cached =
-    readCachedBrief(file, { model: deps.model, sourceHash }, fullText) ??
-    readCachedBrief(legacyFile, { model: deps.model, sourceHash }, fullText)
+    readCachedBrief(file, expected, fullText) ??
+    (contentKey === undefined && legacyFile !== undefined
+      ? readCachedBrief(legacyFile, expected, fullText)
+      : undefined)
   if (cached !== undefined) return cached
   const timeoutMs = Math.max(20, deps.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   try {
@@ -243,6 +272,7 @@ async function createBrief(
       promptVersion: TRANSLATION_BRIEF_PROMPT_VERSION,
       model: deps.model,
       sourceHash,
+      ...(contentKey === undefined ? {} : { contentKey }),
       brief,
     })
     return brief
@@ -255,6 +285,8 @@ async function createBrief(
 /**
  * Load or create the brief for one paper. Concurrent pages share one call;
  * a model/transport failure yields undefined and is not cached as a brief.
+ * D04: the brief is read from one fixed reader snapshot and bound to its
+ * DocumentRef.contentKey; a late reply cannot satisfy another PDF content.
  */
 export async function preparePaperBrief(
   vaultRoot: string,
@@ -264,33 +296,61 @@ export async function preparePaperBrief(
   const llm = deps.llm
   if (llm === undefined) return undefined
   const model = deps.model ?? 'default'
-  const file = briefFile(vaultRoot, context.id, model)
-  const legacy = legacyBriefFile(vaultRoot, context.id)
+  const reader = deps.reader ?? createVaultReader(vaultRoot)
+  let pages: Array<{ page: number; text: string }>
+  let document: DocumentRef | undefined
+  try {
+    if (typeof reader.readText === 'function') {
+      const read = await reader.readText(context.id)
+      pages = read.pages
+      document = read.document
+    } else {
+      pages = (await reader.fullText?.(context.id)) ?? []
+    }
+  } catch {
+    return undefined
+  }
+  if (pages.length === 0) return undefined
+  if (
+    document !== undefined &&
+    deps.expectedContentKey !== undefined &&
+    document.contentKey !== deps.expectedContentKey
+  ) {
+    return undefined
+  }
+  const contentKey = document?.contentKey
+  const file = briefFile(vaultRoot, context.id, model, contentKey)
+  const legacy = contentKey === undefined ? legacyBriefFile(vaultRoot, context.id) : undefined
   const runKey = `${file}\u0000${digest(context.title)}`
   const existing = briefRuns.get(runKey)
   if (existing !== undefined) return existing
-  const scopeKey = `${path.resolve(vaultRoot)}\u0000${context.id}\u0000${model}`
+  const scopeKey = `${path.resolve(vaultRoot)}\u0000${context.id}\u0000${model}\u0000${contentKey ?? ''}`
   if ((failedBriefScopeUntil.get(scopeKey) ?? 0) > Date.now()) return undefined
   const run = (async (): Promise<TranslationBrief | undefined> => {
-    let pages: Array<{ page: number; text: string }>
-    try {
-      pages = (await createVaultReader(vaultRoot).fullText?.(context.id)) ?? []
-    } catch {
-      return undefined
-    }
-    if (pages.length === 0) return undefined
     const fullText = pages.map((page) => page.text).join('\n')
     const excerpt = buildBriefExcerpt(pages)
     if (excerpt.trim().length === 0) return undefined
-    const sourceHash = digest(`${context.title}\u0000${fullText}`)
+    const sourceHash =
+      contentKey === undefined
+        ? digest(`${context.title}\u0000${fullText}`)
+        : digest(`${contentKey}\u0000${context.title}\u0000${fullText}`)
     const failureKey = `${file}\u0000${model}\u0000${sourceHash}`
     if ((failedBriefUntil.get(failureKey) ?? 0) > Date.now()) return undefined
     try {
-      const brief = await createBrief(file, legacy, context, fullText, excerpt, sourceHash, {
-        ...deps,
-        llm,
-        model,
-      })
+      const brief = await createBrief(
+        file,
+        legacy,
+        context,
+        fullText,
+        excerpt,
+        sourceHash,
+        contentKey,
+        {
+          ...deps,
+          llm,
+          model,
+        },
+      )
       if (brief === undefined) {
         failedBriefUntil.set(failureKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
         failedBriefScopeUntil.set(scopeKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)

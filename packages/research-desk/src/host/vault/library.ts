@@ -3,8 +3,7 @@
  * (title/authors/year/status/tags + derived highlight count, summary state,
  * reading progress). Filtering/sorting/counts are pure and unit tested.
  */
-import { readdirSync, readFileSync, statSync } from 'node:fs'
-import path from 'node:path'
+import { statSync } from 'node:fs'
 import type {
   LibraryCollection,
   LibraryCounts,
@@ -14,9 +13,12 @@ import type {
   LibrarySort,
 } from '../../shared/vault.js'
 import { effectiveReadingStatus } from '../../shared/vault.js'
-import { ensureVaultLayout, isSafePaperId, pdfFilePath, vaultPaths } from './config.js'
+import {
+  discoverPaperNotes,
+  readVerifiedParsePageCount,
+  resolvePaperPdf,
+} from './document-identity.js'
 import { parseHighlights } from './highlight.js'
-import { parseNote } from './note.js'
 
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return []
@@ -45,55 +47,38 @@ export function sanitizeDisplayTitle(raw: string): string {
     .trim()
 }
 
-function readCachedPageCount(vaultRoot: string, id: string): number | undefined {
-  const file = path.join(vaultPaths(vaultRoot).cacheDir, 'parse', `${id}.json`)
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
-      parsed?: { pageCount?: number }
-    }
-    return asNumber(parsed.parsed?.pageCount)
-  } catch {
-    return undefined
-  }
-}
-
-/** Read every `<id>.md` and derive one library row per paper. */
+/**
+ * Read every valid paper note and derive one library row per paper.
+ *
+ * D04: note discovery, PDF path resolution and page-count cache validation go
+ * through the same resolver as the reader/workspace (unique frontmatter id,
+ * checked pdf_path, content-bound parse metadata). Duplicate ids are skipped
+ * here instead of showing one arbitrary note as the paper.
+ */
 export function collectLibraryItems(vaultRoot: string): LibraryItem[] {
-  const paths = ensureVaultLayout(vaultRoot)
-  let dirs: string[]
-  try {
-    dirs = readdirSync(paths.papersDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-      .map((entry) => entry.name)
-  } catch {
-    return []
-  }
+  const { byId } = discoverPaperNotes(vaultRoot)
   const items: LibraryItem[] = []
-  for (const dir of dirs) {
-    const noteFile = path.join(paths.papersDir, dir, `${dir}.md`)
-    let content: string
-    try {
-      content = readFileSync(noteFile, 'utf8')
-    } catch {
-      continue
-    }
-    const parsed = parseNote(content)
-    if (parsed.missingFrontmatter) continue
-    const fm = parsed.frontmatter
-    const id = asString(fm['id'])
+  for (const [id, bucket] of byId) {
+    if (bucket.length !== 1) continue
+    const note = bucket[0]
+    if (note === undefined) continue
+    const fm = note.parsed.frontmatter
     const rawTitle = asString(fm['title'])
-    if (id === undefined || rawTitle === undefined || !isSafePaperId(id)) continue
+    if (rawTitle === undefined) continue
     const cleanTitle = sanitizeDisplayTitle(rawTitle)
-    const pdf = pdfFilePath(vaultRoot, id)
+    const resolution = resolvePaperPdf(vaultRoot, id, note.file, fm)
     let fileSize: number | undefined
-    try {
-      fileSize = statSync(pdf).size
-    } catch {
-      fileSize = undefined
+    let pageCount: number | undefined
+    if (resolution.status === 'ok') {
+      try {
+        fileSize = statSync(resolution.pdfPath).size
+      } catch {
+        fileSize = undefined
+      }
+      pageCount = readVerifiedParsePageCount(vaultRoot, id, resolution.pdfPath)
     }
     const summaryState =
       fm['summary'] === 'ai' || fm['summary'] === 'edited' ? fm['summary'] : 'none'
-    const pageCount = readCachedPageCount(vaultRoot, id)
     const added = asString(fm['added'])
     const lastPage = asNumber(fm['last_page'])
     items.push({
@@ -105,12 +90,12 @@ export function collectLibraryItems(vaultRoot: string): LibraryItem[] {
       tags: asStringArray(fm['tags']),
       status: effectiveReadingStatus(fm['status'], lastPage),
       summary: summaryState,
-      file: noteFile,
+      file: note.file,
       ...(added === undefined ? {} : { added }),
       ...(lastPage === undefined ? {} : { lastPage }),
       ...(pageCount === undefined ? {} : { pageCount }),
       ...(fileSize === undefined ? {} : { fileSize }),
-      highlightCount: parseHighlights(content).length,
+      highlightCount: parseHighlights(note.content).length,
       hasSummary: summaryState !== 'none',
     })
   }

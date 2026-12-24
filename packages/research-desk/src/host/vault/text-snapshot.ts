@@ -6,6 +6,7 @@
  * dimensions and the page count needed for whole-paper context and fullText.
  */
 import type { ParsedPaper } from '../../shared/documents.js'
+import type { DocumentRef } from './document-identity.js'
 
 export interface PaperTextPage {
   readonly page: number
@@ -28,11 +29,14 @@ export interface PaperTextSnapshot {
   readonly pageCount: number
   readonly pages: readonly PaperTextPage[]
   readonly totalChars: number
+  /** Content identity of the exact PDF bytes this snapshot was built from (D04). */
+  readonly contentSha256: string
+  readonly document: DocumentRef
 }
 
 /**
  * Explicit memory bounds:
- * - at most 4 text snapshots (and ~8M text chars) live in the LRU;
+ * - at most 4 text snapshots (~8M text chars) live in the LRU;
  * - at most 32 whole-document loads may be in flight (overflow loads still work
  *   but are not deduplicated);
  * - at most one parsed geometry is retained, only for 15s after its last use,
@@ -50,10 +54,7 @@ export const TEXT_SNAPSHOT_LIMITS = {
 export function createPaperTextSnapshot(input: {
   docKey: string
   fileKey: string
-  pdfPath: string
-  pdfSize: number
-  mtimeMs: number
-  parserVersion: string
+  document: DocumentRef
   parsed: ParsedPaper
 }): PaperTextSnapshot {
   const pages = input.parsed.pages.map((page) =>
@@ -69,17 +70,19 @@ export function createPaperTextSnapshot(input: {
       ? input.parsed.pageCount
       : pages.length
   const totalChars = pages.reduce((sum, page) => sum + page.text.length, 0)
-  const requestKey = `${input.docKey}\u0000${input.fileKey}\u0000${input.parserVersion}`
+  const requestKey = `${input.docKey}\u0000${input.fileKey}\u0000${input.document.parserVersion}`
   return Object.freeze({
     docKey: input.docKey,
     fileKey: input.fileKey,
     requestKey,
-    pdfPath: input.pdfPath,
-    pdfSize: input.pdfSize,
-    mtimeMs: input.mtimeMs,
-    parserVersion: input.parserVersion,
+    pdfPath: input.document.pdfPath,
+    pdfSize: input.document.pdfSize,
+    mtimeMs: input.document.mtimeMs,
+    parserVersion: input.document.parserVersion,
     pageCount,
     pages: Object.freeze(pages),
     totalChars,
+    contentSha256: input.document.contentSha256,
+    document: input.document,
   })
 }

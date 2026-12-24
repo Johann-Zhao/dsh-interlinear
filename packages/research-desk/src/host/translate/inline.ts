@@ -36,6 +36,8 @@ import {
   PAPER_INLINE_PROMPT_VERSION,
   PAPER_INLINE_SYSTEM,
 } from '../llm/prompts.js'
+import type { DocumentRef } from '../vault/document-identity.js'
+import { createVaultReader } from '../vault/reader.js'
 import {
   type BlockQualityReport,
   inspectTranslation,
@@ -65,6 +67,8 @@ interface InlineCacheFile {
   id: string
   promptVersion: string
   page: number
+  /** DocumentRef.contentKey when this page cache is bound to one PDF content. */
+  documentKey?: string
   entries: Record<string, CacheEntry>
 }
 
@@ -72,6 +76,8 @@ export interface InlineTranslateDeps {
   llm?: LlmTextPort
   model?: string
   brief?: TranslationBrief
+  /** Content identity of the PDF the request's page text came from (D04). */
+  document?: DocumentRef
   context?: InlineTranslationContext
   timeoutMs?: number
   maxBatchChars?: number
@@ -112,6 +118,7 @@ interface RepairRecord {
   model: string | undefined
   schema: typeof CACHE_VERSION
   promptVersion: string
+  documentKey?: string
   llm: LlmTextPort
   brief?: TranslationBrief
   context?: InlineTranslationContext
@@ -152,23 +159,30 @@ function qualityKey(
     .digest('hex')
 }
 
-function cachePath(vaultRoot: string, id: string, page: number): string {
+function documentTag(documentKey: string): string {
+  return createHash('sha256').update(documentKey).digest('hex').slice(0, 16)
+}
+
+function cachePath(vaultRoot: string, id: string, page: number, documentKey?: string): string {
+  const idTag = createHash('sha256').update(id).digest('hex').slice(0, 32)
+  const contentTag = documentKey === undefined ? '' : `-${documentTag(documentKey)}`
   return path.join(
     vaultRoot,
     'Research',
     '.research-desk',
     'translations',
     PAPER_INLINE_PROMPT_VERSION,
-    `${createHash('sha256').update(id).digest('hex').slice(0, 32)}-p${page}.json`,
+    `${idTag}${contentTag}-p${page}.json`,
   )
 }
 
-function readCache(file: string, id: string, page: number): InlineCacheFile {
+function readCache(file: string, id: string, page: number, documentKey?: string): InlineCacheFile {
   const empty: InlineCacheFile = {
     version: CACHE_VERSION,
     id,
     promptVersion: PAPER_INLINE_PROMPT_VERSION,
     page,
+    ...(documentKey === undefined ? {} : { documentKey }),
     entries: {},
   }
   if (!existsSync(file)) return empty
@@ -179,6 +193,7 @@ function readCache(file: string, id: string, page: number): InlineCacheFile {
       parsed.id !== id ||
       parsed.page !== page ||
       parsed.promptVersion !== PAPER_INLINE_PROMPT_VERSION ||
+      parsed.documentKey !== documentKey ||
       typeof parsed.entries !== 'object' ||
       parsed.entries === null ||
       Array.isArray(parsed.entries)
@@ -472,9 +487,10 @@ export async function translateInlineAttempt(
   if (units.length === 0) {
     return { page, units: [], missingIds: [], cached: true, skipped: 'empty', rejected: [] }
   }
-  const file = cachePath(vaultRoot, context.id, page)
+  const documentKey = options.document?.contentKey
+  const file = cachePath(vaultRoot, context.id, page, documentKey)
   return serializePage(file, async () => {
-    const cache = readCache(file, context.id, page)
+    const cache = readCache(file, context.id, page, documentKey)
     const result = new Map<string, InlineTranslatedUnit>()
     const missing: InlineSourceUnit[] = []
     for (const unit of units) {
@@ -604,6 +620,7 @@ export async function translateInlineAttempt(
         model: options.model,
         schema: CACHE_VERSION,
         promptVersion: PAPER_INLINE_PROMPT_VERSION,
+        ...(documentKey === undefined ? {} : { documentKey }),
         llm: options.llm,
         ...(brief === undefined ? {} : { brief }),
         ...(neighbourContext === undefined ? {} : { context: neighbourContext }),
@@ -668,12 +685,30 @@ export async function repairInlineTranslation(
   ) {
     throw appError('ERR_VALIDATION', '返修令牌与当前请求不匹配，已拒绝返修。')
   }
+  if (record.documentKey !== undefined) {
+    // A late repair for old bytes must never be written into (or validated
+    // against) a different PDF content identity.
+    let currentKey: string | undefined
+    try {
+      currentKey = (await createVaultReader(record.vaultRoot).identify?.(record.id))?.contentKey
+    } catch {
+      currentKey = undefined
+    }
+    if (currentKey !== record.documentKey) {
+      repairRecords.delete(repairToken)
+      throw appError(
+        'ERR_VALIDATION',
+        '原文 PDF 已变化或无法确认，返修结果未写入，请重新翻译。',
+        '请重新打开论文后再翻译。',
+      )
+    }
+  }
   // Consume before awaiting anything: concurrent or repeated calls fail.
   repairRecords.delete(repairToken)
 
-  const file = cachePath(record.vaultRoot, record.id, record.page)
+  const file = cachePath(record.vaultRoot, record.id, record.page, record.documentKey)
   return serializePage(file, async () => {
-    const cache = readCache(file, record.id, record.page)
+    const cache = readCache(file, record.id, record.page, record.documentKey)
     const acceptedNow = new Map<string, { zh: string; qualityKey: string }>()
     const pending = record.failures
     const batches = batchUnits(

@@ -131,7 +131,7 @@ describe('vault reader id and path safety', () => {
     expect(await chunkText(id)).toBe('NORMAL-PDF')
   })
 
-  it('ignores a relative pdf_path that escapes Research and falls back to the conventional PDF', async () => {
+  it('fails closed for a relative pdf_path that escapes Research instead of falling back', async () => {
     const id = '2024-rel-escape'
     const outside = path.join(root, 'outside.pdf')
     await writeFile(outside, 'OUTSIDE-SECRET-PDF', 'utf8')
@@ -141,26 +141,28 @@ describe('vault reader id and path safety', () => {
       renderNote({ id, title: 'Escape', authors: ['A'], pdfPath: '../outside.pdf' }),
     )
     await writeConventionPdf(id, 'INSIDE-CONVENTION')
-    expect(await chunkText(id)).toBe('INSIDE-CONVENTION')
-    expect(await chunkText(id)).not.toContain('OUTSIDE')
+    // The explicit binding is invalid: never read outside, never silently
+    // open the convention file instead.
+    await expectRejectCode(reader.open(id), 'ERR_VALIDATION')
+    await expectRejectCode(reader.pdfChunk(id, 0, 16), 'ERR_VALIDATION')
 
-    // Without the conventional PDF the outside file must not be used as a fallback.
+    // Removing the convention file does not turn the invalid binding valid.
     await rm(pdfFilePath(vault, id))
-    await expectRejectCode(reader.open(id), 'ERR_FILE_MISSING')
-    const chunkError = await rejectionOf(reader.pdfChunk(id, 0, 16))
-    expect(chunkError).toBeDefined()
+    await expectRejectCode(reader.open(id), 'ERR_VALIDATION')
+    await expectRejectCode(reader.pdfChunk(id, 0, 16), 'ERR_VALIDATION')
   })
 
-  it('ignores an absolute pdf_path outside Research even when the file exists', async () => {
+  it('fails closed for an absolute pdf_path outside Research even when the file exists', async () => {
     const id = '2024-abs-escape'
     const outside = path.join(root, 'outside-abs.pdf')
     await writeFile(outside, 'OUTSIDE-ABS-PDF', 'utf8')
     await writeNote(id, renderNote({ id, title: 'Abs Escape', authors: ['A'], pdfPath: outside }))
     await writeConventionPdf(id, 'INSIDE-ABS-CONVENTION')
-    expect(await chunkText(id)).toBe('INSIDE-ABS-CONVENTION')
+    await expectRejectCode(reader.open(id), 'ERR_VALIDATION')
+    await expectRejectCode(reader.pdfChunk(id, 0, 16), 'ERR_VALIDATION')
   })
 
-  it('ignores a sibling directory whose name only shares the Research prefix', async () => {
+  it('fails closed for a sibling directory whose name only shares the Research prefix', async () => {
     const id = '2024-prefix-escape'
     const sibling = path.join(vault, 'ResearchEvil')
     await mkdir(sibling, { recursive: true })
@@ -170,7 +172,7 @@ describe('vault reader id and path safety', () => {
       renderNote({ id, title: 'Prefix Escape', authors: ['A'], pdfPath: 'ResearchEvil/evil.pdf' }),
     )
     await writeConventionPdf(id, 'INSIDE-PREFIX-CONVENTION')
-    expect(await chunkText(id)).toBe('INSIDE-PREFIX-CONVENTION')
+    await expectRejectCode(reader.open(id), 'ERR_VALIDATION')
   })
 
   it('accepts a legitimate absolute pdf_path inside Research', async () => {
@@ -215,7 +217,8 @@ describe('vault reader id and path safety', () => {
     }
     await writeNote(id, renderNote({ id, title: 'Symlink Escape', authors: ['A'], pdfPath: link }))
     await writeConventionPdf(id, 'INSIDE-SYMLINK-CONVENTION')
-    expect(await chunkText(id)).toBe('INSIDE-SYMLINK-CONVENTION')
+    await expectRejectCode(reader.open(id), 'ERR_VALIDATION')
+    await expectRejectCode(reader.pdfChunk(id, 0, 16), 'ERR_VALIDATION')
   })
 
   it('tolerates broken YAML in read-only paths and still falls back to the conventional PDF', async () => {

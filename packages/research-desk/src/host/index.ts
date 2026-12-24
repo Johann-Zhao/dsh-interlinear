@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -48,6 +48,7 @@ import {
 } from './vault/chat.js'
 import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
 import { prepareContext, summarizeContext } from './vault/context.js'
+import type { DocumentRef } from './vault/document-identity.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { collectLibraryItems, queryLibrary } from './vault/library.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
@@ -143,6 +144,15 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   // previously this passed the not-yet-created `llm` variable (always undefined
   // after the lazy adapter refactor), so even words the offline dictionary did
   // not cover failed with "模型服务不可用".
+  const identifyWith = async (
+    reader: ReturnType<typeof createVaultReader>,
+    id: string,
+  ): Promise<DocumentRef> => {
+    if (typeof reader.identify !== 'function') {
+      throw appError('ERR_INTERNAL', '文档身份解析器不可用，请重试')
+    }
+    return reader.identify(id)
+  }
   const selectionCache = createMemoryCache()
   const translationTools = {
     translate: async (input: { text: string; context?: string; paperId?: string }) => {
@@ -151,15 +161,23 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
       let brief: TranslationBrief | undefined
+      let sourceIdentity: string | undefined
       if (input.paperId !== undefined) {
-        const info = vaultReader().info(input.paperId)
-        if (info !== undefined) {
-          brief = await preparePaperBrief(
-            vaultState.vaultRoot,
-            { id: info.id, title: info.title },
-            { llm: activeLlm, model: translationModel },
-          )
-        }
+        const root = vaultState.vaultRoot
+        const docReader = createVaultReader(root)
+        const document = await identifyWith(docReader, input.paperId)
+        const info = docReader.info(input.paperId)
+        sourceIdentity = document.contentKey
+        brief = await preparePaperBrief(
+          root,
+          { id: input.paperId, title: info?.title ?? input.paperId },
+          {
+            llm: activeLlm,
+            model: translationModel,
+            reader: docReader,
+            expectedContentKey: document.contentKey,
+          },
+        )
       }
       return translateSelection(
         {
@@ -167,6 +185,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           cache: selectionCache,
           model: translationModel,
           ...(brief === undefined ? {} : { brief }),
+          ...(sourceIdentity === undefined ? {} : { sourceIdentity }),
         },
         input,
       )
@@ -229,6 +248,8 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       candidates: vaultState.candidates,
     })
   const vaultReader = () => createVaultReader(vaultState.vaultRoot)
+  const identifyVaultDocument = (id: string, root = vaultState.vaultRoot): Promise<DocumentRef> =>
+    identifyWith(createVaultReader(root), id)
   const workspace = createWorkspace({
     vaultRoot: () => vaultState.vaultRoot,
     source: () => vaultState.source,
@@ -242,8 +263,9 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   /** Resolve the page-translation model/brief once for staged or legacy calls. */
   const prepareInlineTranslation = async (id: string) => {
     await healVaultPdf(id)
-    const reader = vaultReader()
-    if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
+    const root = vaultState.vaultRoot
+    const reader = createVaultReader(root)
+    const document = await identifyWith(reader, id)
     const activeLlm = getLlm()
     const info = reader.info(id)
     const title = info?.title ?? id
@@ -251,11 +273,16 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       activeLlm === undefined
         ? undefined
         : await preparePaperBrief(
-            vaultState.vaultRoot,
+            root,
             { id, title },
-            { llm: activeLlm, model: translationModel },
+            {
+              llm: activeLlm,
+              model: translationModel,
+              reader,
+              expectedContentKey: document.contentKey,
+            },
           )
-    return { activeLlm, brief, title }
+    return { activeLlm, brief, title, document }
   }
 
   // Streaming chat jobs: polled by the client and retained briefly after
@@ -265,6 +292,8 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     done: boolean
     mode: ChatMode
     paperId: string
+    /** DocumentRef.contentKey the answer was generated from. */
+    documentKey?: string
     answer?: ChatAnswer
     error?: string
     cancelled: boolean
@@ -300,11 +329,9 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       notice?: string
       baseSignature: string
       sourceFingerprint: string
+      documentKey: string
     }
   >()
-
-  const fileSha256 = (file: string): string =>
-    createHash('sha256').update(readFileSync(file)).digest('hex')
 
   const storedAt = (file: string): ReturnType<typeof readStoredSummary> => {
     const content = readFileSync(file, 'utf8')
@@ -513,6 +540,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         done: false,
         mode: prompt.mode,
         paperId: id,
+        ...(prepared.document === undefined ? {} : { documentKey: prepared.document.contentKey }),
         cancelled: false,
         controller: new AbortController(),
         createdAt: Date.now(),
@@ -657,9 +685,28 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
       await healVaultPdf(id)
-      const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      const root = vaultState.vaultRoot
+      const reader = createVaultReader(root)
+      const prepared = await prepareContext(root, id, reader)
       const generated = await generateSummary(prepared.context, activeLlm)
-      const stored = writeStoredSummary(vaultState.vaultRoot, id, generated.markdown, 'ai')
+      // Never write a summary derived from old bytes if the PDF changed while
+      // the model was generating it.
+      if (prepared.document !== undefined) {
+        let current: DocumentRef | undefined
+        try {
+          current = await identifyWith(reader, id)
+        } catch {
+          current = undefined
+        }
+        if (current === undefined || current.contentKey !== prepared.document.contentKey) {
+          throw appError(
+            'ERR_VALIDATION',
+            '原始 PDF 在生成摘要期间已变化，本次摘要未写入笔记，请重试。',
+            '请重新打开论文确认当前原文后再生成摘要。',
+          )
+        }
+      }
+      const stored = writeStoredSummary(root, id, generated.markdown, 'ai')
       const notice = (generated as { notice?: string }).notice
       diag('summary-generated', {
         id,
@@ -683,7 +730,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     ) => {
       pruneChatJobs()
       const answer = input.answer.trim()
-      const completed = [...chatJobs.values()].some(
+      const matching = [...chatJobs.values()].filter(
         (job) =>
           job.paperId === id &&
           job.done &&
@@ -691,10 +738,23 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           job.error === undefined &&
           job.answer?.answer.trim() === answer,
       )
-      if (answer.length === 0 || !completed) {
+      if (answer.length === 0 || matching.length === 0) {
         throw appError(
           'ERR_VALIDATION',
           '只能保存当前论文已经完整完成的回答，未完成或失败的内容没有写入笔记',
+        )
+      }
+      // AI excerpts are citations of one concrete PDF content. Refuse to write
+      // an answer from old bytes after the paper was replaced/rebound.
+      const currentDocument = await identifyVaultDocument(id)
+      const completed = matching.some(
+        (job) => job.documentKey !== undefined && job.documentKey === currentDocument.contentKey,
+      )
+      if (!completed) {
+        throw appError(
+          'ERR_VALIDATION',
+          '原文 PDF 已变化，这条回答基于旧的 PDF，未写入笔记。',
+          '请重新基于当前 PDF 提问并等待回答完成后，再保存 AI 摘录。',
         )
       }
       const result = workspace.saveAiExcerpt(id, {
@@ -723,18 +783,34 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (activeLlm === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
-      const pdfFile = selected.pdfPath
       const noteFile = selected.notePath
       const baseSignature = summarySignature(readFileSync(noteFile, 'utf8'))
-      const sourceFingerprint = fileSha256(pdfFile)
       const reader = createVaultReader(root)
       const prepared = await prepareContext(root, id, reader)
+      if (prepared.document === undefined) {
+        throw appError('ERR_FILE_MISSING', '无法确认原始 PDF 的内容身份，摘要未生成')
+      }
+      const sourceFingerprint = prepared.document.contentSha256
+      const documentKey = prepared.document.contentKey
       const generated = await generateSummary(prepared.context, activeLlm)
       if (vaultState.vaultRoot !== root) {
         throw appError(
           'ERR_VALIDATION',
           '生成摘要期间切换了知识库，草稿未保存到任何库',
           '请回到原知识库后重试。',
+        )
+      }
+      let currentAfterModel: DocumentRef | undefined
+      try {
+        currentAfterModel = await identifyWith(reader, id)
+      } catch {
+        currentAfterModel = undefined
+      }
+      if (currentAfterModel === undefined || currentAfterModel.contentKey !== documentKey) {
+        throw appError(
+          'ERR_VALIDATION',
+          '原始 PDF 在生成摘要期间已变化，本次草稿未生成，请重试。',
+          '请重新打开论文确认当前原文后再生成摘要。',
         )
       }
       const draftId = randomUUID()
@@ -746,6 +822,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         ...(notice === undefined ? {} : { notice }),
         baseSignature,
         sourceFingerprint,
+        documentKey,
       })
       diag('summary-drafted', { id, chars: generated.markdown.length })
       return { draftId, markdown: generated.markdown, ...(notice === undefined ? {} : { notice }) }
@@ -766,10 +843,13 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (selected.pdfPath === undefined || !selected.pdfAvailable) {
         throw appError('ERR_FILE_MISSING', '原始 PDF 已不可用，草稿未写入')
       }
+      const currentDocument = await identifyVaultDocument(id)
       const current = storedAt(selected.notePath)
       const currentSignature = current.signature ?? ''
       const summaryChanged = currentSignature !== draft.baseSignature
-      const sourceChanged = fileSha256(selected.pdfPath) !== draft.sourceFingerprint
+      const sourceChanged =
+        currentDocument.contentKey !== draft.documentKey ||
+        currentDocument.contentSha256 !== draft.sourceFingerprint
       if ((summaryChanged || sourceChanged) && !override) {
         const conflict: SummaryWriteConflict = {
           summaryChanged,
@@ -878,7 +958,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       request: InlineTranslationRequest,
       options: { signal?: AbortSignal } = {},
     ) => {
-      const { activeLlm, brief, title } = await prepareInlineTranslation(id)
+      const { activeLlm, brief, title, document } = await prepareInlineTranslation(id)
       return translateInlineUnits(
         vaultState.vaultRoot,
         { id, title },
@@ -887,6 +967,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         {
           ...(activeLlm === undefined ? {} : { llm: activeLlm }),
           ...(brief === undefined ? {} : { brief }),
+          document,
           ...(request.context === undefined ? {} : { context: request.context }),
           model: translationModel,
           ...(request.force === true ? { force: true } : {}),
@@ -899,7 +980,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       request: InlineTranslationRequest,
       options: { signal?: AbortSignal } = {},
     ): Promise<InlineTranslationAttemptResult> => {
-      const { activeLlm, brief, title } = await prepareInlineTranslation(id)
+      const { activeLlm, brief, title, document } = await prepareInlineTranslation(id)
       return translateInlineAttempt(
         vaultState.vaultRoot,
         { id, title },
@@ -908,6 +989,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         {
           ...(activeLlm === undefined ? {} : { llm: activeLlm }),
           ...(brief === undefined ? {} : { brief }),
+          document,
           ...(request.context === undefined ? {} : { context: request.context }),
           model: translationModel,
           ...(request.force === true ? { force: true } : {}),

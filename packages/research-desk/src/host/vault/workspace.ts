@@ -45,6 +45,7 @@ import type {
   WorkspaceStoredSummary,
 } from '../../shared/workspace.js'
 import { isSafePaperId, vaultPaths } from './config.js'
+import { readVerifiedParsePageCount, resolvePaperPdf } from './document-identity.js'
 import { type AiExcerptInput, appendAiExcerpt } from './excerpt.js'
 import {
   type AddHighlightInput,
@@ -207,17 +208,13 @@ function mineFromContent(content: string): { hasMyNotesSection: boolean; mine?: 
   return { hasMyNotesSection: true, ...(mine === undefined || mine.length === 0 ? {} : { mine }) }
 }
 
-function readPageCount(vaultRoot: string, id: string): number | undefined {
-  const file = path.join(vaultPaths(vaultRoot).cacheDir, 'parse', `${id}.json`)
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { parsed?: { pageCount?: unknown } }
-    const value = parsed.parsed?.pageCount
-    return typeof value === 'number' && Number.isFinite(value) && value > 0
-      ? Math.trunc(value)
-      : undefined
-  } catch {
-    return undefined
-  }
+function readPageCount(
+  vaultRoot: string,
+  id: string,
+  pdfPath: string | undefined,
+): number | undefined {
+  if (pdfPath === undefined) return undefined
+  return readVerifiedParsePageCount(vaultRoot, id, pdfPath)
 }
 
 function listFiles(
@@ -468,58 +465,38 @@ function loadPaper(input: {
   const summary = storedSummaryFromContent(content)
   const highlights = parseAllHighlights(content)
 
-  // Resolve the actual PDF. A declared but unusable path is an anomaly; it is
-  // never silently replaced by a different file at the convention path.
+  // Resolve the actual PDF through the same D04 resolver the reader uses. A
+  // declared but unusable path is an anomaly; it is never silently replaced by
+  // a different file at the convention path.
   let pdfPath: string | undefined
   let pdfAvailable = false
-  const researchReal = safeRealpath(path.join(vaultRoot, 'Research'))
-  const declared = fm['pdf_path']
-  if (declared !== undefined && declared !== null && declared !== '') {
-    if (typeof declared !== 'string' || declared.includes('\0')) {
-      issue('pdf-path-invalid', 'pdf_path', 'pdf_path 不是有效路径，需重新关联 PDF')
-    } else {
-      const candidate = path.isAbsolute(declared) ? declared : path.resolve(vaultRoot, declared)
-      const resolved = resolveResearchFile(vaultRoot, researchReal, candidate)
-      if (resolved.state === 'outside') {
-        issue(
-          'pdf-outside-research',
-          'pdf_path',
-          'pdf_path 指向 Research 之外或符号链接越界，未读取',
-          'blocking',
-        )
-      } else if (resolved.state === 'missing') {
-        issue('pdf-missing', 'pdf_path', `已声明的 PDF 不存在：${declared}`)
-      } else if (resolved.state === 'ok') {
-        pdfPath = resolved.path
-        pdfAvailable = true
-      }
-    }
+  const resolution = resolvePaperPdf(vaultRoot, id, file, fm)
+  if (resolution.status === 'ok') {
+    pdfPath = resolution.pdfPath
+    pdfAvailable = true
+  } else if (resolution.status === 'invalid') {
+    issue('pdf-path-invalid', 'pdf_path', 'pdf_path 不是有效路径，需重新关联 PDF')
+  } else if (resolution.status === 'outside') {
+    issue(
+      'pdf-outside-research',
+      'pdf_path',
+      'pdf_path 指向 Research 之外或符号链接越界，未读取',
+      'blocking',
+    )
+  } else if (resolution.status === 'declared-missing') {
+    issue('pdf-missing', 'pdf_path', `已声明的 PDF 不存在：${resolution.declared}`)
   } else {
-    const candidates = [
-      path.join(path.dirname(file), `${id}.pdf`),
-      path.join(vaultRoot, 'Research', 'Papers', id, `${id}.pdf`),
-    ]
-    for (const candidate of candidates) {
-      const resolved = resolveResearchFile(vaultRoot, researchReal, candidate)
-      if (resolved.state === 'ok') {
-        pdfPath = resolved.path
-        pdfAvailable = true
-        break
-      }
-    }
-    if (!pdfAvailable) {
-      issues.push({
-        code: 'pdf-missing',
-        message: '没有找到 PDF，笔记仍可查看；可重新关联原文',
-        severity: 'warning',
-        field: 'pdf_path',
-        id,
-        noteRelativePath,
-      })
-    }
+    issues.push({
+      code: 'pdf-missing',
+      message: '没有找到 PDF，笔记仍可查看；可重新关联原文',
+      severity: 'warning',
+      field: 'pdf_path',
+      id,
+      noteRelativePath,
+    })
   }
 
-  const pageCount = readPageCount(vaultRoot, id)
+  const pageCount = readPageCount(vaultRoot, id, pdfPath)
   const workspacePaper: WorkspacePaper = {
     id,
     title: rawTitle,
@@ -546,37 +523,6 @@ function loadPaper(input: {
     issues,
   }
   return { paper: workspacePaper, content, frontmatter: fm, projectKeys }
-}
-
-function safeRealpath(target: string): string | undefined {
-  try {
-    return realpathSync(target)
-  } catch {
-    return undefined
-  }
-}
-
-function isRegularFile(target: string): boolean {
-  try {
-    return statSync(target).isFile()
-  } catch {
-    return false
-  }
-}
-
-function resolveResearchFile(
-  vaultRoot: string,
-  researchReal: string | undefined,
-  candidate: string,
-): { state: 'ok'; path: string } | { state: 'missing' | 'outside' } {
-  const research = path.join(vaultRoot, 'Research')
-  if (!isInside(research, path.resolve(candidate))) return { state: 'outside' }
-  if (!isRegularFile(candidate)) return { state: 'missing' }
-  const real = safeRealpath(candidate)
-  if (real === undefined || researchReal === undefined || !isInside(researchReal, real)) {
-    return { state: 'outside' }
-  }
-  return { state: 'ok', path: real }
 }
 
 /** Build one read-only, coherent view of the current vault. */
@@ -691,6 +637,17 @@ function workspaceFingerprint(root: string): string {
       } catch {
         parts.push(`${directory}:${found.relative}:unreadable`)
       }
+    }
+  }
+  // Library metadata (PDF availability / verified page count) depends on the
+  // resolved PDFs too, not only on notes. Any PDF change invalidates the index.
+  for (const found of listFiles(path.join(root, 'Research'), { skipHidden: true })) {
+    if (!found.file.toLowerCase().endsWith('.pdf')) continue
+    try {
+      const stat = statSync(found.file, { bigint: true })
+      parts.push(`PDF:${found.relative}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`)
+    } catch {
+      parts.push(`PDF:${found.relative}:unreadable`)
     }
   }
   return createHash('sha256').update(parts.join('\n')).digest('hex')

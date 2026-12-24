@@ -34,6 +34,8 @@ export interface TranslateDeps {
   glossary?: readonly LexiconEntry[]
   /** Source-grounded per-paper brief/ledger. */
   brief?: TranslationBrief
+  /** DocumentRef.contentKey of the paper PDF the selection was read from (D04). */
+  sourceIdentity?: string
   model?: string
   /** Max characters per model call (default 1200). */
   chunkChars?: number
@@ -72,7 +74,7 @@ export function translationCacheKey(
   text: string,
   context: string | undefined,
   glossary: readonly LexiconEntry[],
-  options: { model?: string; brief?: TranslationBrief } = {},
+  options: { model?: string; brief?: TranslationBrief; sourceIdentity?: string } = {},
 ): string {
   const digest = createHash('sha1')
     .update(
@@ -80,6 +82,7 @@ export function translationCacheKey(
         TRANSLATE_PROMPT_VERSION,
         glossaryVersion(glossary),
         options.model ?? '',
+        options.sourceIdentity ?? '',
         options.brief === undefined ? '' : JSON.stringify(options.brief),
         context ?? '',
         text,
@@ -195,6 +198,7 @@ export async function translateSelection(
   const key = translationCacheKey(text, input.context, explicitGlossary, {
     ...(deps.model === undefined ? {} : { model: deps.model }),
     ...(deps.brief === undefined ? {} : { brief: deps.brief }),
+    ...(deps.sourceIdentity === undefined ? {} : { sourceIdentity: deps.sourceIdentity }),
   })
 
   const hit = deps.cache?.get(key)
