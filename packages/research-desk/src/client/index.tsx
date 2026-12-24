@@ -3637,6 +3637,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   ?.model?.blocks.find((block) => block.id === zh.blockId)
           if (zh === undefined || sourceBlock === undefined || sourceBlock.text.trim() === '') {
             setSelectionMenu(undefined)
+            setHighlightStatus(
+              '暂不支持跨段或跨区域选择：请在同一段有效译文内选择文字后再高亮、翻译或提问。',
+            )
             return
           }
           showSelectionMenu({
@@ -5111,10 +5114,41 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                               type: 'button',
                               'data-rd-highlight-jump': highlight.id,
                               onClick: () => {
+                                const paperId = opened.record.id
                                 scrollToPage(highlight.page, true)
                                 setHighlightStatus(
                                   `已定位到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 24)}`,
                                 )
+                                if (highlight.zhBlockId === undefined) return
+                                const targetId = highlight.zhBlockId
+                                let attempts = 0
+                                const reveal = (): void => {
+                                  if (activePaperRef.current !== paperId) return
+                                  const target = [
+                                    ...document.querySelectorAll<HTMLElement>('[data-rd-block]'),
+                                  ].find((element) => element.dataset.rdBlock === targetId)
+                                  if (target === undefined) {
+                                    attempts += 1
+                                    if (attempts < 24) window.setTimeout(reveal, 100)
+                                    else
+                                      setHighlightStatus(
+                                        `已到第 ${highlight.page} 页，但未找到对应译文块（可能已重译或布局改变）`,
+                                      )
+                                    return
+                                  }
+                                  const previousOutline = target.style.outline
+                                  const previousOffset = target.style.outlineOffset
+                                  target.tabIndex = -1
+                                  target.style.outline = `2px solid ${colors.accent}`
+                                  target.style.outlineOffset = '4px'
+                                  target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+                                  target.focus({ preventScroll: true })
+                                  window.setTimeout(() => {
+                                    target.style.outline = previousOutline
+                                    target.style.outlineOffset = previousOffset
+                                  }, 1800)
+                                }
+                                window.setTimeout(reveal, 60)
                               },
                               title: '跳到该页',
                               'aria-label': `跳到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 60)}`,
