@@ -324,10 +324,9 @@ async function withPage(slug, fn) {
 // ---------------------------------------------------------------------------
 test('workbench: delayed library.query keeps the shell empty then renders the seeded paper', async () => {
   await withPage('workbench-library', async (page) => {
-    await page.goto(
-      `${origin}/workbench.html?delay=library.page:900,library.query:900,vault.get:200`,
-      { waitUntil: 'domcontentloaded' },
-    )
+    await page.goto(`${origin}/workbench.html?delay=library.query:900`, {
+      waitUntil: 'domcontentloaded',
+    })
     const early = await poll(
       page,
       () => {
@@ -352,11 +351,10 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
       ),
       'library.query was requested and is still pending',
     )
-    assert.ok(
-      early.snapshot.logs.some(
-        (log) => log.method === 'library.page' && log.finishedAt === undefined,
-      ),
-      'legacy library.page request is also still pending',
+    assert.equal(
+      early.snapshot.logs.filter((log) => log.method === 'library.page').length,
+      0,
+      'startup no longer duplicates the old library.page scan',
     )
 
     const rendered = await poll(
@@ -374,7 +372,7 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
       { message: 'seeded paper rendered after delayed library.query', timeout: 10000 },
     )
     const queryCalls = rendered.snapshot.logs.filter((log) => log.method === 'library.query')
-    assert.ok(queryCalls.length >= 1, 'library.query was called')
+    assert.equal(queryCalls.length, 1, 'startup issues exactly one primary library query')
     const firstQuery = queryCalls[0]
     assert.equal(firstQuery.ok, true)
     assert.ok(
@@ -389,22 +387,15 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
     const detailCall = rendered.snapshot.logs.find((log) => log.method === 'library.detail')
     assert.equal(detailCall.ok, true)
     assert.deepEqual(detailCall.payload, { id: 'fixture-paper' })
-    const pageCall = rendered.snapshot.logs.find((log) => log.method === 'library.page')
-    assert.ok(pageCall, 'legacy library.page call kept for the Workbench shell')
-    assert.deepEqual(
-      pageCall.payload,
-      { collection: 'all', sort: 'added', order: 'desc', limit: 200 },
-      'legacy library.page query payload',
+    assert.equal(
+      rendered.snapshot.logs.filter((log) => log.method === 'library.page').length,
+      0,
+      'legacy list query is not sent after the new query resolves',
     )
-    assert.ok(
-      pageCall.finishedAt - pageCall.startedAt >= 850,
-      `library.page delay honored (${Math.round(pageCall.finishedAt - pageCall.startedAt)} ms)`,
-    )
-    assert.ok(
-      rendered.snapshot.logs.some(
-        (log) => log.method === 'vault.get' && log.finishedAt !== undefined,
-      ),
-      'vault.get completed',
+    assert.equal(
+      rendered.snapshot.logs.filter((log) => log.method === 'vault.get').length,
+      0,
+      'startup does not rescan notes through vault.get',
     )
     assert.ok(
       rendered.snapshot.logs.some((log) => log.method === 'ping' && log.finishedAt !== undefined),
@@ -429,10 +420,9 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
 // ---------------------------------------------------------------------------
 test('workbench: opening the fixture uses real PDF.js for the painted canvas and selectable text', async () => {
   await withPage('workbench-reader', async (page) => {
-    await page.goto(
-      `${origin}/workbench.html?delay=library.page:60,vault.get:30,paper.open:120,paper.pdfChunk:160`,
-      { waitUntil: 'domcontentloaded' },
-    )
+    await page.goto(`${origin}/workbench.html?delay=paper.open:120,paper.pdfChunk:160`, {
+      waitUntil: 'domcontentloaded',
+    })
     await poll(
       page,
       (title) => {
