@@ -16,7 +16,6 @@ import {
   buildBilingualModel,
 } from '../bilingual/model.js'
 import { PDF_WASM_ASSETS } from '../generated/pdf-wasm.js'
-import { SAMPLE_PDF_BASE64, SAMPLE_PDF_NAME } from '../generated/sample-pdf.js'
 import { PDF_WORKER_SOURCE } from '../generated/worker-source.js'
 import { canvasRenderRatio, visualRectToLocal } from '../reader-layout.js'
 import { pacedTextContentStream } from '../text-layer-pacing.js'
@@ -938,7 +937,7 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes
 }
 
-interface LineDraft {
+interface _LineDraft {
   text: string
   x: number
   x1: number
@@ -946,9 +945,9 @@ interface LineDraft {
   size: number
 }
 
-function groupLines(items: PdfTextItem[]): LineDraft[] {
-  const lines: LineDraft[] = []
-  let current: LineDraft | null = null
+function _groupLines(items: PdfTextItem[]): _LineDraft[] {
+  const lines: _LineDraft[] = []
+  let current: _LineDraft | null = null
   const flush = (): void => {
     if (current !== null) {
       current.text = current.text.trim()
@@ -979,9 +978,9 @@ function groupLines(items: PdfTextItem[]): LineDraft[] {
   return lines
 }
 
-function mountSampleOverlay(
+function _mountSampleOverlay(
   overlay: HTMLElement,
-  lines: LineDraft[],
+  lines: _LineDraft[],
   pageHeight: number,
   scale: number,
 ): string {
@@ -1028,39 +1027,11 @@ export interface SampleRenderResult {
   pageText: string
 }
 
-/** Render the build-embedded sample paper's first page and mount the overlay. */
+/** Historical demo hook retained as an explicit stub; demo PDFs never ship in production. */
 export async function renderSample(
-  canvas: HTMLCanvasElement,
-  overlay: HTMLElement,
-  scale = 1.2,
+  _canvas: HTMLCanvasElement,
+  _overlay: HTMLElement,
+  _scale = 1.2,
 ): Promise<SampleRenderResult> {
-  if (SAMPLE_PDF_BASE64 === '') throw new Error('示例 PDF 未内置（fixtures 缺失）')
-  ensureWorker()
-  const doc = await getDocument({ data: base64ToBytes(SAMPLE_PDF_BASE64) }).promise
-  const page = await doc.getPage(1)
-  const viewport = page.getViewport({ scale })
-  const pageHeight = page.getViewport({ scale: 1 }).height
-  const ratio = Math.max(1, Math.min(3, window.devicePixelRatio || 1))
-  canvas.width = Math.round(viewport.width * ratio)
-  canvas.height = Math.round(viewport.height * ratio)
-  canvas.style.width = `${Math.round(viewport.width)}px`
-  canvas.style.height = `${Math.round(viewport.height)}px`
-  const context = canvas.getContext('2d')
-  if (context === null) throw new Error('无法创建 canvas 上下文')
-  await page.render({
-    canvas,
-    canvasContext: context,
-    viewport,
-    transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
-  }).promise
-  const content = await page.getTextContent()
-  const items = content.items.filter(isPdfTextItem) as PdfTextItem[]
-  const pageText = mountSampleOverlay(overlay, groupLines(items), pageHeight, scale)
-  return {
-    name: SAMPLE_PDF_NAME,
-    pageCount: doc.numPages,
-    width: viewport.width,
-    height: viewport.height,
-    pageText,
-  }
+  throw new Error('示例 PDF 不再内置；请导入论文后在阅读器中打开')
 }
