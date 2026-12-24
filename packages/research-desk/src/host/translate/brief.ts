@@ -46,12 +46,13 @@ export interface PaperBriefDeps {
 
 const briefRuns = new Map<string, Promise<TranslationBrief | undefined>>()
 const failedBriefUntil = new Map<string, number>()
+const failedBriefScopeUntil = new Map<string, number>()
 
 function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex')
 }
 
-function briefFile(vaultRoot: string, id: string): string {
+function briefDir(vaultRoot: string): string {
   return path.join(
     vaultRoot,
     'Research',
@@ -59,8 +60,19 @@ function briefFile(vaultRoot: string, id: string): string {
     'translations',
     'paper-quality-v1',
     'briefs',
-    `${digest(id).slice(0, 32)}-brief.json`,
   )
+}
+
+/** Versioned by model so two model routes can never share an in-flight/cache entry. */
+function briefFile(vaultRoot: string, id: string, model: string): string {
+  return path.join(
+    briefDir(vaultRoot),
+    `${digest(id).slice(0, 32)}-${digest(model).slice(0, 12)}-brief.json`,
+  )
+}
+
+function legacyBriefFile(vaultRoot: string, id: string): string {
+  return path.join(briefDir(vaultRoot), `${digest(id).slice(0, 32)}-brief.json`)
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -201,13 +213,16 @@ function writeBrief(file: string, stored: StoredPaperBrief): void {
 
 async function createBrief(
   file: string,
+  legacyFile: string,
   context: PaperBriefContext,
   fullText: string,
   excerpt: string,
   sourceHash: string,
   deps: PaperBriefDeps & { llm: LlmTextPort; model: string },
 ): Promise<TranslationBrief | undefined> {
-  const cached = readCachedBrief(file, { model: deps.model, sourceHash }, fullText)
+  const cached =
+    readCachedBrief(file, { model: deps.model, sourceHash }, fullText) ??
+    readCachedBrief(legacyFile, { model: deps.model, sourceHash }, fullText)
   if (cached !== undefined) return cached
   const timeoutMs = Math.max(20, deps.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   try {
@@ -248,10 +263,14 @@ export async function preparePaperBrief(
 ): Promise<TranslationBrief | undefined> {
   const llm = deps.llm
   if (llm === undefined) return undefined
-  const file = briefFile(vaultRoot, context.id)
-  const existing = briefRuns.get(file)
-  if (existing !== undefined) return existing
   const model = deps.model ?? 'default'
+  const file = briefFile(vaultRoot, context.id, model)
+  const legacy = legacyBriefFile(vaultRoot, context.id)
+  const runKey = `${file}\u0000${digest(context.title)}`
+  const existing = briefRuns.get(runKey)
+  if (existing !== undefined) return existing
+  const scopeKey = `${path.resolve(vaultRoot)}\u0000${context.id}\u0000${model}`
+  if ((failedBriefScopeUntil.get(scopeKey) ?? 0) > Date.now()) return undefined
   const run = (async (): Promise<TranslationBrief | undefined> => {
     let pages: Array<{ page: number; text: string }>
     try {
@@ -267,24 +286,29 @@ export async function preparePaperBrief(
     const failureKey = `${file}\u0000${model}\u0000${sourceHash}`
     if ((failedBriefUntil.get(failureKey) ?? 0) > Date.now()) return undefined
     try {
-      const brief = await createBrief(file, context, fullText, excerpt, sourceHash, {
+      const brief = await createBrief(file, legacy, context, fullText, excerpt, sourceHash, {
         ...deps,
         llm,
         model,
       })
-      if (brief === undefined)
+      if (brief === undefined) {
         failedBriefUntil.set(failureKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
-      else failedBriefUntil.delete(failureKey)
+        failedBriefScopeUntil.set(scopeKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
+      } else {
+        failedBriefUntil.delete(failureKey)
+        failedBriefScopeUntil.delete(scopeKey)
+      }
       return brief
     } catch {
       failedBriefUntil.set(failureKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
+      failedBriefScopeUntil.set(scopeKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
       return undefined
     }
   })()
-  briefRuns.set(file, run)
+  briefRuns.set(runKey, run)
   try {
     return await run
   } finally {
-    if (briefRuns.get(file) === run) briefRuns.delete(file)
+    if (briefRuns.get(runKey) === run) briefRuns.delete(runKey)
   }
 }
