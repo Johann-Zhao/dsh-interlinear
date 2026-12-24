@@ -417,12 +417,29 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     return { ...summary, signature: summarySignature(content) }
   }
 
+  // L04: reuse the per-root importer (and its stat-validated PDF hash cache)
+  // across imports in this connection instead of re-hashing every vault PDF
+  // for each file of a batch. Keep only a few recent roots to stay bounded.
+  const nativeImporters = new Map<string, ReturnType<typeof createNativeImporter>>()
+  const nativeImporterFor = (root: string): ReturnType<typeof createNativeImporter> => {
+    let importer = nativeImporters.get(root)
+    if (importer === undefined) {
+      importer = createNativeImporter({ vaultRoot: root, http })
+      if (nativeImporters.size >= 4) {
+        const oldest = nativeImporters.keys().next().value
+        if (oldest !== undefined) nativeImporters.delete(oldest)
+      }
+      nativeImporters.set(root, importer)
+    }
+    return importer
+  }
+
   /** Queue a Vault-native import and bind its root when execution begins. */
   const ingestAndPublishNow = async (pdfPath: string): Promise<LibraryImportResult> => {
     // Import is now Vault-native: no legacy store write precedes this step.
     // The root is bound when the operation begins, before parsing/network I/O.
     const root = vaultState.vaultRoot
-    const importer = createNativeImporter({ vaultRoot: root, http })
+    const importer = nativeImporterFor(root)
     try {
       const result = await importer.importFile(pdfPath)
       diag('vault-native-import', { vaultRoot: root, id: result.record.id, status: result.status })

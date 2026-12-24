@@ -3,7 +3,7 @@
  * The legacy LibraryStore is not consulted or written by this path.
  */
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync } from 'node:fs'
+import { createReadStream, existsSync, statSync } from 'node:fs'
 import { appError } from '../../shared/errors.js'
 import type { PaperMeta, PaperRecord } from '../../shared/library.js'
 import type { LibraryImportResult } from '../../shared/rpc.js'
@@ -22,6 +22,11 @@ export interface NativeImportDeps {
   now?: () => Date
   /** Test seam; no production caller injects bytes. */
   analyze?: (input: { pdfPath: string }) => Promise<AnalyzedPdf>
+  /**
+   * Test seam for the content fingerprint reader. Production streams SHA-256
+   * from disk; tests may wrap it to count which files were re-read.
+   */
+  hashFile?: (file: string) => Promise<string>
 }
 
 function contentHash(file: string): Promise<string> {
@@ -41,6 +46,12 @@ function normalizedDoi(value: string | undefined): string | undefined {
     .toLowerCase()
     .replace(/^https?:\/\/(?:dx\.)?doi\.org\//, '')
   return cleaned.length === 0 ? undefined : cleaned
+}
+
+/** Cheap identity of one PDF's current on-disk bytes, used to validate cached hashes. */
+function pdfFileSignature(file: string): string {
+  const stat = statSync(file, { bigint: true })
+  return `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`
 }
 
 function syntheticRecord(
@@ -74,6 +85,27 @@ function syntheticRecord(
 /** Serialize one import at a time within a workspace. Callers may add an outer queue too. */
 export function createNativeImporter(deps: NativeImportDeps) {
   const root = deps.vaultRoot
+  const readHash = deps.hashFile ?? contentHash
+  // L04: hashes already verified in this importer/batch. Each entry is tied
+  // to the exact file identity (size/mtime/ctime/inode) and re-read if the PDF
+  // changes outside Research Desk; a missing/unreadable file simply misses.
+  const verifiedHashes = new Map<string, { signature: string; sha256: string }>()
+  const verifiedHash = async (file: string): Promise<string> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const before = pdfFileSignature(file)
+      const cached = verifiedHashes.get(file)
+      if (cached !== undefined && cached.signature === before) return cached.sha256
+      const sha256 = await readHash(file)
+      const after = pdfFileSignature(file)
+      if (after === before) {
+        verifiedHashes.set(file, { signature: after, sha256 })
+        return sha256
+      }
+    }
+    // The file kept changing while being hashed; return a fresh hash but do
+    // not cache a result that cannot be tied to a stable file identity.
+    return readHash(file)
+  }
   const analyze =
     deps.analyze ??
     ((input: { pdfPath: string }) =>
@@ -95,7 +127,7 @@ export function createNativeImporter(deps: NativeImportDeps) {
         if (!paper.pdfAvailable || paper.pdfPath === undefined) continue
         let hash: string
         try {
-          hash = await contentHash(paper.pdfPath)
+          hash = await verifiedHash(paper.pdfPath)
         } catch {
           continue
         }
@@ -158,6 +190,16 @@ export function createNativeImporter(deps: NativeImportDeps) {
       })
       const published = publishImportedPaper(root, record, pdfPath)
       invalidateWorkspaceSnapshot(root)
+      if (published.pdfFile !== undefined) {
+        try {
+          verifiedHashes.set(published.pdfFile, {
+            signature: pdfFileSignature(published.pdfFile),
+            sha256: analyzed.sha256,
+          })
+        } catch {
+          // The next import will hash the published PDF again if it cannot be stat'ed.
+        }
+      }
       if (!published.created) {
         throw appError(
           'ERR_VAULT_PUBLISH',
