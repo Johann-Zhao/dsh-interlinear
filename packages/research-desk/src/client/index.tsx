@@ -23,10 +23,12 @@ import type {
   LibraryItem,
   LibrarySort,
   NoteMeta,
+  ReadingStatus,
   SearchHit,
   StoredSummary,
   VaultInfo,
 } from '../shared/vault.js'
+import type { PropertyDelta, PropertyUpdateResult } from '../shared/workspace.js'
 import {
   type BilingualMirrorMemo,
   BilingualMirrorPage,
@@ -803,7 +805,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   // --- Note metadata (T4.3: tags + reading status) -----------------------
   const [noteMeta, setNoteMeta] = React.useState<NoteMeta | undefined>(undefined)
   const [tagsInput, setTagsInput] = React.useState('')
+  const [metaStatusDraft, setMetaStatusDraft] = React.useState<ReadingStatus | undefined>(undefined)
+  const [noteLastPage, setNoteLastPage] = React.useState<number | undefined>(undefined)
   const [metaStatus, setMetaStatus] = React.useState('')
+  const metaStatusDraftRef = React.useRef<ReadingStatus | undefined>(undefined)
+  metaStatusDraftRef.current = metaStatusDraft
 
   // --- Full-text search (FR-READ-04) -------------------------------------
   const [searchQuery, setSearchQuery] = React.useState('')
@@ -1343,13 +1349,19 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   /** Load editable note metadata (tags / reading status). */
   const refreshNoteMeta = React.useCallback(
     async (paperId: string): Promise<void> => {
+      if (activePaperRef.current !== paperId) return
       try {
-        const meta = await rpc<NoteMeta>('note.meta.get', { id: paperId })
-        if (meta !== undefined) {
-          setNoteMeta(meta)
-          setTagsInput(meta.tags.join(', '))
-        }
+        const [meta, lastPage] = await Promise.all([
+          rpc<NoteMeta>('note.meta.get', { id: paperId }),
+          rpc<number | null>('paper.lastPage.get', { id: paperId }).catch(() => null),
+        ])
+        if (meta === undefined || activePaperRef.current !== paperId) return
+        setNoteMeta(meta)
+        setTagsInput(meta.tags.join(', '))
+        setMetaStatusDraft(undefined)
+        setNoteLastPage(typeof lastPage === 'number' ? lastPage : undefined)
       } catch (error) {
+        if (activePaperRef.current !== paperId) return
         setMetaStatus(`读取元数据失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
@@ -1357,28 +1369,77 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   )
 
   const saveNoteMeta = React.useCallback(async () => {
-    if (opened === undefined || noteMeta === undefined) return
-    const tags = tagsInput
-      .split(/[,，]/)
-      .map((tag) => tag.trim())
-      .filter((tag) => tag.length > 0)
+    if (opened === undefined || noteMeta === undefined || noteMeta.id !== opened.record.id) return
+    const paperId = opened.record.id
+    if (activePaperRef.current !== paperId) return
+    const tags = [
+      ...new Set(
+        tagsInput
+          .split(/[,，]/)
+          .map((tag) => tag.trim())
+          .filter((tag) => tag.length > 0),
+      ),
+    ]
+    if (tags.length > 5) {
+      setMetaStatus('标签最多 5 个，未保存')
+      return
+    }
+    const desiredStatus = metaStatusDraft ?? noteMeta.status
+    const delta: PropertyDelta[] = []
+    for (const tag of noteMeta.tags) {
+      if (!tags.includes(tag)) delta.push({ op: 'remove-tag', value: tag })
+    }
+    for (const tag of tags) {
+      if (!noteMeta.tags.includes(tag)) delta.push({ op: 'add-tag', value: tag })
+    }
+    if (desiredStatus !== noteMeta.status) {
+      if (desiredStatus === '待读' && (noteLastPage ?? 0) > 1) {
+        const reset = window.confirm(
+          '退回待读会清除上次续读页码。\n\n选择“确定”将同时清除页码并退回待读；选择“取消”保持当前阅读状态。',
+        )
+        if (!reset) {
+          setMetaStatusDraft(undefined)
+          setMetaStatus('未修改：退回待读需要确认是否清除续读页码。')
+          return
+        }
+        delta.push({ op: 'set-status', status: '待读', resetLastPage: true })
+      } else {
+        delta.push({ op: 'set-status', status: desiredStatus })
+      }
+    }
+    if (delta.length === 0) {
+      setMetaStatus('没有需要保存的改动')
+      return
+    }
     setMetaStatus('正在保存…')
     try {
-      const meta = await rpc<NoteMeta>('note.meta.set', {
-        id: opened.record.id,
-        tags,
-        status: noteMeta.status,
+      const result = await rpc<PropertyUpdateResult>('paper.properties.update', {
+        id: paperId,
+        delta,
       })
-      if (meta !== undefined) {
-        setNoteMeta(meta)
-        setTagsInput(meta.tags.join(', '))
-        setMetaStatus('已保存标签和状态')
-        await refreshVault()
+      if (result === undefined || activePaperRef.current !== paperId) return
+      if (result.status === 'conflict') {
+        setMetaStatus('保存冲突：笔记已被其他程序修改，请刷新后再改。')
+        return
       }
+      const detail = result.detail
+      if (detail !== undefined) {
+        setNoteMeta((current) =>
+          current === undefined || current.id !== paperId
+            ? current
+            : { ...current, tags: detail.tags, status: detail.status },
+        )
+        setTagsInput(detail.tags.join(', '))
+        setNoteLastPage(detail.lastPage)
+      }
+      setMetaStatusDraft(undefined)
+      setMetaStatus(result.status === 'saved' ? '已保存标签和状态' : '没有需要保存的改动')
+      if (result.status === 'saved') await refreshVault()
     } catch (error) {
+      if (activePaperRef.current !== paperId) return
       setMetaStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [noteMeta, opened, refreshVault, rpc, tagsInput])
+  }, [metaStatusDraft, noteLastPage, noteMeta, opened, refreshVault, rpc, tagsInput])
 
   const saveSummaryEdit = React.useCallback(async () => {
     const edit = summaryEditRef.current
@@ -1601,6 +1662,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             ? undefined
             : result.record.id,
         )
+        setNoteMeta(undefined)
+        setTagsInput('')
+        setMetaStatusDraft(undefined)
+        setNoteLastPage(undefined)
+        setMetaStatus('')
         renderEpochRef.current += 1
         renderSchedulerRef.current?.cancelAll()
         if (renderIdleTimerRef.current !== undefined) {
@@ -2082,7 +2148,23 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }
       if (lastPageTimerRef.current !== undefined) clearTimeout(lastPageTimerRef.current)
       lastPageTimerRef.current = setTimeout(() => {
-        void rpc('paper.lastPage.set', { id: opened.record.id, page }).catch(() => undefined)
+        const paperId = opened.record.id
+        void rpc<number>('paper.lastPage.set', { id: paperId, page })
+          .then((savedPage) => {
+            if (typeof savedPage !== 'number' || activePaperRef.current !== paperId) return
+            setNoteLastPage(savedPage)
+            if (savedPage > 1) {
+              setNoteMeta((current) =>
+                current === undefined ||
+                current.id !== paperId ||
+                current.status !== '待读' ||
+                metaStatusDraftRef.current !== undefined
+                  ? current
+                  : { ...current, status: '在读' },
+              )
+            }
+          })
+          .catch(() => undefined)
       }, 600)
     }
     const visiblePages = visiblePageNumbers(boxes, top, bottom, 0)
@@ -4670,12 +4752,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 h(
                   'select',
                   {
-                    value: noteMeta.status,
+                    value: metaStatusDraft ?? noteMeta.status,
                     onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
-                      setNoteMeta({
-                        ...noteMeta,
-                        status: event.target.value as NoteMeta['status'],
-                      }),
+                      setMetaStatusDraft(event.target.value as NoteMeta['status']),
                     style: {
                       padding: '3px 6px',
                       borderRadius: 6,
