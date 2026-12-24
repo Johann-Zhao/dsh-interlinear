@@ -7,6 +7,7 @@
 - **附带修复 R01 锚点回算**：`restoreReadingAnchor` 对页内偏移的符号错误导致开合对照/布局切换后滚动被重置；改为可单测的 `restoreAnchorScrollTop`，并补充浏览器断言验证滚动中切换对照仍停在同一段落。
 - **E05 干净检出**：新增 `.gitattributes` 固定文本文件为 LF（PDF/图片等二进制例外）；在没有 `node_modules`、没有未跟踪本地样本的 `git archive` 干净导出中执行 `npm ci && npm run check && npm run build` 全通过，结果与主工作区一致（92 文件 / 868 条通过，浏览器 9/9 在主工作区运行）。
 - **E01 全链路分段计时**：默认关闭的 Host 诊断扩展为跨端随机 `requestId` 关联：页面会话与划词生成 ID，Host/客户端记录 request、brief(ready/missing/failed)、cache(hit/partial/miss/forced)、queue、first-delta、model-complete、check、repair、first-paint、page-end 等阶段与毫秒耗时；启用经 ping 发现，关闭时零额外 RPC/payload 字段。字段白名单与 UUID/枚举校验、单批 32 与总 5000 条/约 1 MB 限额；新增诊断/客户端/管线单测与真实 React 页浏览器回放。
+- **E06 工具栏抽离（结构拆分第一步）**：将 Workbench 内的页码/缩放/适配/滑块控件与窄窗「原文 / 中文」切换抽到独立 `reader-toolbar-controls.ts`，调用方显式传入当前状态与回调；DOM、文本、`data-rd-*`、aria 与样式保持不变，新增 7 条控件单测。Workbench/论文库大文件仍有其他职责待拆。
 - **验证**：`npm run check` 通过（**92 测试文件通过 / 3 skipped，868 条通过 / 10 skipped**，typecheck 通过、Biome 0 error）；`npm run test:browser` **9/9 通过**（新增 R03 窄↔宽与 R02 长文滚动吸顶回放）；`npm run build` 通过（Host 393.9 KB / Client 947.7 KB / PDF chunk 2762.0 KB）。
 
 ## 2026-12-24 晚 · 体验审查整改续作（T07/L03/E03/T03/L04）

@@ -73,3 +73,9 @@
 - 隐私：仅接受白名单字段；requestId 只接受 UUIDv4，stage/status/errorCode 为短枚举样式字符串，标题、论文 ID、路径、选区、提示、回答和错误原文均不入日志。
 - 独立复验 `npm run -w @local/research-desk check` 通过：201 files checked、Biome 0 error，94 测试文件通过 / 3 skipped，885 条通过 / 10 skipped；同提交的 `test:browser` 为 10/10，新增真实 React 镜像页阶段回放（关闭静默 / 开启按同 requestId 关联）。
 - 残余边界：first-paint 是首个非标题译文块提交 DOM 的时间，不是严格视口可见时间；未进入终态就卸载/暂停的页面不补发 page-end；重挂载已完成页面可能没有新的 first-paint；开关运行中切换需重载；没有真实付费模型或桌面延迟基线。
+
+## E06 工具栏抽离（2026-12-24 深夜，`be450c9`）
+
+- 从 `index.tsx` 抽出 `readerZoomControls` / `inlineReadingSwitch` 到 `src/client/reader-toolbar-controls.ts`（223 行，含类型与道具），调用方显式传入当前状态、颜色和回调；`index.tsx` 净减约 144 行。控件顺序、文案、`data-rd-*`、aria、样式与原有行为一致，未增删任何入口。
+- 新增 `tests/unit/reader-toolbar-controls.test.ts`（7 条）覆盖顺序/属性/aria/样式、实时缩放回调与 slider 数值、切换显示与回调；全量独立复验 `npm run check` 通过（203 files checked，95 测试文件通过 / 3 skipped，892 条通过 / 10 skipped）；同提交 browser 10/10。
+- **E06 未整项完成**：Workbench 与 library-workspace 仍有其他职责（查询/草稿/聊天任务等）待逐项拆分；文档已同步最新基线。
