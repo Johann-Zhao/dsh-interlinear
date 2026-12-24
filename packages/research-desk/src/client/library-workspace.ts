@@ -1845,6 +1845,10 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     ;(detailTrackerRef.current as RequestTracker).invalidate()
     if (propsRef.current.connection === undefined) {
       updateUi({ queryLoading: false })
+    } else if (target.result !== null && target.items.length > 0) {
+      // Returning from the reader must not replace accumulated pages with a
+      // fresh first page before the saved scroll offset is restored.
+      updateUi({ queryLoading: false })
     } else {
       void loadFirstPage(target, { refreshDetail: true })
     }
