@@ -1,21 +1,16 @@
-import fs from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { bindClaims, type PageSource } from '../../src/host/evidence/binder'
 import { parsePdf } from '../../src/host/ingest/parse'
-
-const fixtures = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../fixtures')
-const keshavPath = path.join(fixtures, 'keshav-2007-how-to-read-a-paper.pdf')
-const hasKeshav = fs.existsSync(keshavPath)
+import { buildFixturePaper } from '../helpers/generated-paper'
 
 /**
- * Golden set for FR-EVID-02: 20 genuine quotes from a real paper plus 5 fabricated
- * ones and 3 wrong-page claims. Precision/coverage thresholds come from the SRS.
+ * Golden set for FR-EVID-02: 20 genuine quotes from the generated three-page
+ * fixture plus 5 fabricated ones and 3 wrong-page claims. Precision/coverage
+ * thresholds come from the SRS. No local PDF or network access is required.
  */
-describe.skipIf(!hasKeshav)('binder golden set (20 genuine + 5 fabricated)', () => {
+describe('binder golden set (20 genuine + 5 fabricated)', () => {
   it('binds every genuine quote and drops every fabricated one', async () => {
-    const parsed = await parsePdf(new Uint8Array(fs.readFileSync(keshavPath)))
+    const parsed = await parsePdf(buildFixturePaper())
     const pages: PageSource[] = parsed.pages.map((page) => ({
       page: page.page,
       text: page.text,

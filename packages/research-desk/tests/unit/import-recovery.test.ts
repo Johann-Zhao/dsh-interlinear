@@ -5,11 +5,12 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createGateway } from '../../src/host/index'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
+import { buildFixturePaper } from '../helpers/generated-paper'
 
 let root: string
 let vault: string
 let dataRoot: string
-const sourcePdf = path.resolve('tests/fixtures/keshav-2007-how-to-read-a-paper.pdf')
+let sourcePdf: string
 
 function makeGateway() {
   return createGateway(
@@ -25,6 +26,8 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'rd-import-recovery-'))
   vault = path.join(root, 'vault')
   dataRoot = path.join(root, 'data')
+  sourcePdf = path.join(root, 'generated-paper.pdf')
+  writeFileSync(sourcePdf, buildFixturePaper())
   await mkdir(vault, { recursive: true })
   // Ingest tries Crossref; force a deterministic offline fallback.
   vi.stubGlobal('fetch', async () => {

@@ -1,21 +1,13 @@
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { noteFilePath, pdfFilePath } from '../../src/host/vault/config'
 import { renderNote } from '../../src/host/vault/note'
 import { createVaultReader, type VaultReader } from '../../src/host/vault/reader'
 import { isAppError } from '../../src/shared/errors'
+import { buildFixturePaper, READING_FIXTURE_TITLE } from '../helpers/generated-paper'
 
 let root: string
 let vault: string
@@ -234,16 +226,12 @@ describe('vault reader id and path safety', () => {
   })
 })
 
-const keshavFixture = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  '../fixtures/keshav-2007-how-to-read-a-paper.pdf',
-)
-
-describe.skipIf(!existsSync(keshavFixture))('vault reader page geometry', () => {
+describe('vault reader page geometry', () => {
   it('returns every parsed page size with paper.open so the reader needs no second PDF metadata pass', async () => {
-    const id = '2007-keshav-how-to-read'
-    await writeNote(id, renderNote({ id, title: 'How to Read a Paper', authors: ['S. Keshav'] }))
-    copyFileSync(keshavFixture, pdfFilePath(vault, id))
+    const id = '2024-generated-page-geometry'
+    await writeNote(id, renderNote({ id, title: READING_FIXTURE_TITLE, authors: ['Ada Lovelace'] }))
+    await mkdir(path.dirname(pdfFilePath(vault, id)), { recursive: true })
+    await writeFile(pdfFilePath(vault, id), buildFixturePaper())
 
     const opened = await reader.open(id)
     expect(opened.pageCount).toBeGreaterThan(1)

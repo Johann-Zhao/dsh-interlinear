@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -7,11 +7,12 @@ import { createRpcHandler } from '../../src/host/rpc'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import { renderNote } from '../../src/host/vault/note'
 import type { ChatJobStatus } from '../../src/shared/vault'
+import { buildFixturePaper, READING_FIXTURE_TITLE } from '../helpers/generated-paper'
 
 let root: string
 let vault: string
 const signal = new AbortController().signal
-const PAPER_ID = '2007-keshav-how-to-read-a-paper'
+const PAPER_ID = '2024-generated-reading-fixture'
 
 function promptText(options: Record<string, unknown>): string {
   const messages = options.messages as Array<{
@@ -55,16 +56,13 @@ beforeEach(async () => {
     noteFilePath(vault, PAPER_ID),
     renderNote({
       id: PAPER_ID,
-      title: 'How to Read a Paper',
-      authors: ['S. Keshav'],
+      title: READING_FIXTURE_TITLE,
+      authors: ['Ada Lovelace', 'Alan Turing'],
       pdfPath: `Research/Papers/${PAPER_ID}/${PAPER_ID}.pdf`,
     }),
     'utf8',
   )
-  await copyFile(
-    path.resolve('tests/fixtures/keshav-2007-how-to-read-a-paper.pdf'),
-    pdfFilePath(vault, PAPER_ID),
-  )
+  await writeFile(pdfFilePath(vault, PAPER_ID), buildFixturePaper())
 })
 
 afterEach(async () => {

@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -7,6 +7,7 @@ import type { DshLlmService } from '../../src/host/llm/dsh-adapter'
 import { createRpcHandler } from '../../src/host/rpc'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import { renderNote } from '../../src/host/vault/note'
+import { buildFixturePaper, READING_FIXTURE_TITLE } from '../helpers/generated-paper'
 
 let root: string
 const signal = new AbortController().signal
@@ -69,23 +70,20 @@ describe('legacy paper service resolves the model lazily', () => {
 
   it('translates a cold page through the same lazily-mounted llm without any prior chat or summary call', async () => {
     const vault = path.join(root, 'vault')
-    const paperId = 'keshav-lazy-page-test'
+    const paperId = 'generated-lazy-page-test'
     const paperDir = path.join(vaultPaths(vault).papersDir, paperId)
     await mkdir(paperDir, { recursive: true })
     await writeFile(
       noteFilePath(vault, paperId),
       renderNote({
         id: paperId,
-        title: 'How to Read a Paper',
-        authors: ['S. Keshav'],
+        title: READING_FIXTURE_TITLE,
+        authors: ['Ada Lovelace', 'Alan Turing'],
         pdfPath: `Research/Papers/${paperId}/${paperId}.pdf`,
       }),
       'utf8',
     )
-    await copyFile(
-      path.resolve('tests/fixtures/keshav-2007-how-to-read-a-paper.pdf'),
-      pdfFilePath(vault, paperId),
-    )
+    await writeFile(pdfFilePath(vault, paperId), buildFixturePaper())
     let service: DshLlmService | undefined
     let seenModel: unknown
     let seenProvider: unknown

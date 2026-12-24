@@ -1,25 +1,28 @@
-import fs from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { bindClaims } from '../../src/host/evidence/binder'
 import { assertTextLayer, parsePdf } from '../../src/host/ingest/parse'
+import {
+  buildFixturePaper,
+  LONG_FIXTURE_PAGES,
+  LONG_FIXTURE_TITLE,
+  READING_FIXTURE_PAGES,
+  READING_FIXTURE_TITLE,
+} from '../helpers/generated-paper'
 
-const fixtures = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../fixtures')
-const keshavPath = path.join(fixtures, 'keshav-2007-how-to-read-a-paper.pdf')
-const arxivPath = path.join(fixtures, 'arxiv-1706-03762-attention.pdf')
-const hasKeshav = fs.existsSync(keshavPath)
-const hasArxiv = fs.existsSync(arxivPath)
+const readingPaper = buildFixturePaper()
+const longPaper = buildFixturePaper({
+  pageCount: LONG_FIXTURE_PAGES,
+  title: LONG_FIXTURE_TITLE,
+})
 
-function readBytes(file: string): Uint8Array {
-  return new Uint8Array(fs.readFileSync(file))
-}
-
-describe.skipIf(!hasKeshav)('parsePdf / keshav', () => {
+describe('parsePdf / generated three-page reading fixture', () => {
   it('extracts pages, lines, blocks and reports a healthy text layer', async () => {
-    const parsed = await parsePdf(readBytes(keshavPath))
-    expect(parsed.pageCount).toBe(3)
-    expect(parsed.pages[0]?.text).toContain('How to Read a Paper')
+    const parsed = await parsePdf(readingPaper)
+    expect(parsed.pageCount).toBe(READING_FIXTURE_PAGES)
+    expect(parsed.pages[0]?.text).toContain(READING_FIXTURE_TITLE)
+    expect(parsed.pages[0]?.text).toContain('Abstract')
+    expect(parsed.pages[0]?.text).toContain('Keywords:')
+    expect(parsed.pages[1]?.text).toContain('E = m c^2 + p x + k')
     expect(parsed.blocks.length).toBeGreaterThan(10)
     expect(parsed.quality.level).toBe('high')
     expect(parsed.quality.averageCharsPerPage).toBeGreaterThan(300)
@@ -27,7 +30,7 @@ describe.skipIf(!hasKeshav)('parsePdf / keshav', () => {
   }, 60_000)
 
   it('keeps every line offset consistent with the page text', async () => {
-    const parsed = await parsePdf(readBytes(keshavPath))
+    const parsed = await parsePdf(readingPaper)
     for (const page of parsed.pages) {
       for (const line of page.lines) {
         expect(page.text.slice(line.start, line.end)).toBe(line.text)
@@ -40,8 +43,8 @@ describe.skipIf(!hasKeshav)('parsePdf / keshav', () => {
     }
   })
 
-  it('binds a real quote taken from the parsed page', async () => {
-    const parsed = await parsePdf(readBytes(keshavPath))
+  it('binds a quote taken from the parsed generated page', async () => {
+    const parsed = await parsePdf(readingPaper)
     const pages = parsed.pages.map((page) => ({
       page: page.page,
       text: page.text,
@@ -50,19 +53,19 @@ describe.skipIf(!hasKeshav)('parsePdf / keshav', () => {
     const firstBlock = parsed.pages[0]?.blocks[0]
     expect(firstBlock).toBeDefined()
     const quote = (firstBlock?.text ?? '').slice(0, 60)
-    const result = bindClaims(pages, [{ id: 'real', text: 'x', quote, page: 1 }])
+    const result = bindClaims(pages, [{ id: 'generated', text: 'x', quote, page: 1 }])
     expect(result.stats.verified).toBe(1)
     expect(result.claims[0]?.page).toBe(1)
     expect(result.claims[0]?.matchedText?.length).toBeGreaterThan(10)
   })
 })
 
-describe.skipIf(!hasArxiv)('parsePdf / arxiv two-column paper', () => {
-  it('handles a 15-page two-column paper within the time budget', async () => {
+describe('parsePdf / generated fifteen-page two-column fixture', () => {
+  it('handles a generated 15-page two-column paper within the time budget', async () => {
     const started = Date.now()
-    const parsed = await parsePdf(readBytes(arxivPath))
+    const parsed = await parsePdf(longPaper)
     const elapsed = Date.now() - started
-    expect(parsed.pageCount).toBe(15)
+    expect(parsed.pageCount).toBe(LONG_FIXTURE_PAGES)
     expect(parsed.quality.level).toBe('high')
     expect(parsed.blocks.length).toBeGreaterThan(100)
     expect(parsed.pages[0]?.text).toContain('Attention')
@@ -70,7 +73,7 @@ describe.skipIf(!hasArxiv)('parsePdf / arxiv two-column paper', () => {
   }, 120_000)
 
   it('binds quotes from a middle page', async () => {
-    const parsed = await parsePdf(readBytes(arxivPath))
+    const parsed = await parsePdf(longPaper)
     const pages = parsed.pages.map((page) => ({
       page: page.page,
       text: page.text,
@@ -86,11 +89,14 @@ describe.skipIf(!hasArxiv)('parsePdf / arxiv two-column paper', () => {
   })
 })
 
-describe('fixtures availability', () => {
-  it('reports which fixtures are present (they are local-only, never committed)', () => {
-    expect({ hasKeshav, hasArxiv }).toEqual({
-      hasKeshav: expect.any(Boolean),
-      hasArxiv: expect.any(Boolean),
-    })
+describe('generated PDF fixture availability', () => {
+  it('builds deterministic, self-contained PDF bytes without local sample files', () => {
+    const first = buildFixturePaper()
+    const second = buildFixturePaper()
+    expect(first.subarray(0, 5).toString('latin1')).toBe('%PDF-')
+    expect(Buffer.compare(first, second)).toBe(0)
+    expect(first.length).toBeGreaterThan(4096)
+    expect(longPaper.length).toBeGreaterThan(first.length)
+    expect(longPaper.subarray(0, 5).toString('latin1')).toBe('%PDF-')
   })
 })

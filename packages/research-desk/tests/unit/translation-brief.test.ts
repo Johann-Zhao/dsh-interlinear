@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs'
-import { copyFile, mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -11,6 +11,7 @@ import {
 } from '../../src/host/translate/brief'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import { renderNote } from '../../src/host/vault/note'
+import { buildFixturePaper, READING_FIXTURE_TITLE } from '../helpers/generated-paper'
 
 const roots: string[] = []
 const tempRoot = (): string => {
@@ -82,23 +83,20 @@ describe('per-paper brief cache', () => {
   it('one call populates the grounded ledger; same source/model is cached and another model invalidates', async () => {
     const root = tempRoot()
     const vault = path.join(root, 'vault')
-    const id = 'keshav-brief-test'
+    const id = 'generated-brief-test'
     const paperDir = path.join(vaultPaths(vault).papersDir, id)
     await mkdir(paperDir, { recursive: true })
     await writeFile(
       noteFilePath(vault, id),
       renderNote({
         id,
-        title: 'How to Read a Paper',
-        authors: ['S. Keshav'],
+        title: READING_FIXTURE_TITLE,
+        authors: ['Ada Lovelace', 'Alan Turing'],
         pdfPath: `Research/Papers/${id}/${id}.pdf`,
       }),
       'utf8',
     )
-    await copyFile(
-      path.resolve('tests/fixtures/keshav-2007-how-to-read-a-paper.pdf'),
-      pdfFilePath(vault, id),
-    )
+    await writeFile(pdfFilePath(vault, id), buildFixturePaper())
     let calls = 0
     let seenModel: unknown
     let seenSystem = ''
@@ -126,7 +124,7 @@ describe('per-paper brief cache', () => {
     }
     const first = await preparePaperBrief(
       vault,
-      { id, title: 'How to Read a Paper' },
+      { id, title: READING_FIXTURE_TITLE },
       { llm, model: 'pro-a' },
     )
     expect(first?.domain).toBe('科研论文阅读方法')
@@ -136,14 +134,14 @@ describe('per-paper brief cache', () => {
     expect(seenSystem).toContain('policy=preferred')
     const again = await preparePaperBrief(
       vault,
-      { id, title: 'How to Read a Paper' },
+      { id, title: READING_FIXTURE_TITLE },
       { llm, model: 'pro-a' },
     )
     expect(again).toEqual(first)
     expect(calls).toBe(1)
     const changedModel = await preparePaperBrief(
       vault,
-      { id, title: 'How to Read a Paper' },
+      { id, title: READING_FIXTURE_TITLE },
       { llm, model: 'pro-b' },
     )
     expect(changedModel?.domain).toBe('科研论文阅读方法')
@@ -153,22 +151,19 @@ describe('per-paper brief cache', () => {
   it('returns undefined on malformed output and cools down instead of hitting the model for every batch', async () => {
     const root = tempRoot()
     const vault = path.join(root, 'vault')
-    const id = 'keshav-bad-brief'
+    const id = 'generated-bad-brief'
     await mkdir(path.join(vaultPaths(vault).papersDir, id), { recursive: true })
     await writeFile(
       noteFilePath(vault, id),
       renderNote({
         id,
-        title: 'How to Read a Paper',
-        authors: ['S. Keshav'],
+        title: READING_FIXTURE_TITLE,
+        authors: ['Ada Lovelace', 'Alan Turing'],
         pdfPath: `Research/Papers/${id}/${id}.pdf`,
       }),
       'utf8',
     )
-    await copyFile(
-      path.resolve('tests/fixtures/keshav-2007-how-to-read-a-paper.pdf'),
-      pdfFilePath(vault, id),
-    )
+    await writeFile(pdfFilePath(vault, id), buildFixturePaper())
     let calls = 0
     const llm: LlmTextPort = {
       async complete() {
@@ -177,10 +172,10 @@ describe('per-paper brief cache', () => {
       },
     }
     expect(
-      await preparePaperBrief(vault, { id, title: 'How to Read a Paper' }, { llm, model: 'pro' }),
+      await preparePaperBrief(vault, { id, title: READING_FIXTURE_TITLE }, { llm, model: 'pro' }),
     ).toBeUndefined()
     expect(
-      await preparePaperBrief(vault, { id, title: 'How to Read a Paper' }, { llm, model: 'pro' }),
+      await preparePaperBrief(vault, { id, title: READING_FIXTURE_TITLE }, { llm, model: 'pro' }),
     ).toBeUndefined()
     expect(calls).toBe(1)
   })
