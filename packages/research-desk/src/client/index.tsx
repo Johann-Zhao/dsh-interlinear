@@ -76,6 +76,7 @@ import {
 } from './reader-zoom.js'
 import { RenderScheduler, shouldCancelActiveRender } from './render-scheduler.js'
 import { type SummaryEditDraft, SummaryEditDraftStore } from './summary-edit-draft.js'
+import { orderThumbnailPages, retainThumbnailsNear } from './thumbnail-queue.js'
 
 const h = React.createElement
 
@@ -1038,6 +1039,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [thumbs, setThumbs] = React.useState<Record<number, string>>({})
   const [thumbsLoading, setThumbsLoading] = React.useState(false)
   const thumbsLoadedRef = React.useRef<Set<number>>(new Set())
+  const thumbsFailedRef = React.useRef<Set<number>>(new Set())
+  const thumbsRef = React.useRef<Record<number, string>>({})
   const [pdfPath, setPdfPath] = React.useState('')
   const rpc = React.useCallback(
     async <T,>(endpoint: string, payload: Record<string, unknown> = {}): Promise<T | undefined> => {
@@ -1759,6 +1762,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         )
         setChunkReady(false)
         setThumbs({})
+        thumbsRef.current = {}
         thumbsLoadedRef.current.clear()
         try {
           const last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
@@ -2903,33 +2907,42 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [opened])
 
-  // Progressive page thumbnails for the page-list sidebar (8 pages per batch).
+  // Thumbnail work is driven by the current page, not by page 1. Four small
+  // pages per batch show the reading area first; a bounded nearest-page cache
+  // drops distant bitmaps and allows them to be rendered again if revisited.
   React.useEffect(() => {
     if (!thumbsOpen || opened === undefined) return
     const bytes = pdfBytesRef.current
     const chunk = chunkRef.current
     if (bytes === undefined || chunk === undefined) return
     const total = opened.pageCount
-    let next = 1
-    while (next <= total && thumbsLoadedRef.current.has(next)) next += 1
-    if (next > total) return
     let cancelled = false
-    setThumbsLoading(true)
+    thumbsFailedRef.current.clear()
     void (async () => {
-      for (let base = next; base <= total; base += 8) {
+      while (true) {
         if (cancelled) return
-        const pages: number[] = []
-        for (let page = base; page < base + 8 && page <= total; page += 1) {
-          if (!thumbsLoadedRef.current.has(page)) pages.push(page)
-        }
-        if (pages.length === 0) continue
+        const pages = orderThumbnailPages(
+          total,
+          currentPageRef.current,
+          thumbsLoadedRef.current,
+          thumbsFailedRef.current,
+        ).slice(0, 4)
+        if (pages.length === 0) break
+        setThumbsLoading(true)
         try {
           const batch = await chunk.renderThumbnails({ bytes, width: 150, pages })
           if (cancelled) return
-          for (const page of pages) thumbsLoadedRef.current.add(page)
-          setThumbs((prev) => ({ ...prev, ...batch }))
+          const next = retainThumbnailsNear(
+            { ...thumbsRef.current, ...batch },
+            currentPageRef.current,
+            24,
+          )
+          thumbsRef.current = next
+          thumbsLoadedRef.current = new Set(Object.keys(next).map(Number))
+          setThumbs(next)
         } catch {
-          return
+          for (const page of pages) thumbsFailedRef.current.add(page)
+          break
         }
       }
     })().finally(() => {
@@ -4006,6 +4019,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         setPagePaintVersions({})
                         setThumbsOpen(false)
                         setThumbs({})
+                        thumbsRef.current = {}
                         thumbsLoadedRef.current.clear()
                         setReaderStatus('')
                         setSelectionMenu(undefined)
