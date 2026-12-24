@@ -58,3 +58,10 @@
 - **同提交附带 R01 修复**：`restoreReadingAnchor` 原来把页内 offset 从滚动量中减去，导致布局切换后尝试滚到页顶；改为 `restoreAnchorScrollTop`（scrollTop + pageTop − paneTop + offset×pageHeight）并新增 3 条单测。R02 浏览器回放验证了滚动 900px 后进入对照仍保留原段落（实际 scrollTop 随单/双栏高度变为约 573px），并在同一吸顶栏看到「正在翻译 1 段」、停止及退出对照入口。
 - **最终自动门禁**：`npm run check` → 92 测试文件通过 / 3 skipped，868 条通过 / 10 skipped，typecheck 通过、Biome 0 error；`npm run test:browser` → **9/9**（R02 吸顶回放同时验证真实滚动容器为 `data-rd-scroll-root="page"`，测试 harness 改为固定视口高度以匹配真实宿主面板）；`npm run build` → Host 393.9 KB / Client 947.7 KB / PDF 2762.0 KB。
 - **仍未完成**：E01 全链路分段计时、E05 干净检出全流程、E06 结构性拆分；真实模型质量/费用抽检与真实 DSH 桌面验收未做。R02 聚焦普通阅读；专注模式的退出与粘性对照栏保留，但未在真实桌面做 125% 缩放复测。
+
+## E05 干净检出复审（2026-12-24 深夜）
+
+- `git archive HEAD` 导出到 `.tmp/clean-export`（不含 `node_modules`、`.tmp`、未跟踪的 `docs/30` 与任何本机论文），Unicode 路径用 Python tarfile 解包；执行 `npm ci --prefer-offline` 成功（292 包）。
+- 首次干净导出 `npm run check` 失败：Windows `core.autocrlf=true` 使 197 个文本文件带 CRLF，Biome formatter 报 197 error；构建仍通过。仓库原先没有 `.gitattributes`，所以“全新检出可检查”此前并不成立。
+- 修复：新增 `.gitattributes`（`* text=auto eol=lf`，PDF/PNG/JPG/GIF/ICO/WOFF 标 binary），提交 `fe23798`；主干工作区不受影响。
+- 重新导出并复测：`crlf=0`、`npm ci` 0、`npm run check` 0（197 files checked，92 test files passed / 3 skipped，868 tests passed / 10 skipped）、`npm run build` 0（Host 393.9 KB / Client 947.7 KB / PDF chunk 2762.0 KB），与有本地样本环境的主工作区一致。核心测试不依赖本机论文；人工/真实论文测试需显式提供样本，缺失不算通过。
