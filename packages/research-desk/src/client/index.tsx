@@ -541,11 +541,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       return { ...current, [status.page]: status }
     })
   }, [])
-  const toggleInlineMode = React.useCallback(() => {
-    setInlineMode((current) => !current)
-    setPopover(undefined)
-    setSelectionMenu(undefined)
-  }, [])
   /** Recorded PDF drawing bounds (page fractions) used only as fixed obstacles. */
   const [translationGraphicsByPage, setTranslationGraphicsByPage] = React.useState<
     Record<number, Array<{ x: number; y: number; width: number; height: number }>>
@@ -882,6 +877,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [currentPage, setCurrentPage] = React.useState(1)
   const currentPageRef = React.useRef(1)
   const chatAnchorRef = React.useRef<{ page: number; offset: number } | null>(null)
+  const layoutRestoreActiveRef = React.useRef(false)
   /** Parsed data of the page currently painted (lets us repaint annotations only). */
   const currentPageDataRef = React.useRef<ParsedPage | undefined>(undefined)
   /** Id of the paper currently open, used to drop stale async responses. */
@@ -965,41 +961,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [focusReading],
   )
 
-  /** Close/open the dock while keeping the same paragraph at the pane top. */
-  const updateChatDock = React.useCallback(
-    (next: boolean) => {
-      if (next === chatOpen) return
-      chatAnchorRef.current = captureReadingAnchor()
-      setChatOpen(next)
-    },
-    [captureReadingAnchor, chatOpen],
-  )
-
-  React.useLayoutEffect(() => {
-    const anchor = chatAnchorRef.current
-    if (anchor === null) return
-    let cancelled = false
-    const restore = (): void => {
-      if (!cancelled) restoreReadingAnchor(anchor)
-    }
-    const first = window.requestAnimationFrame(() => {
-      restore()
-      window.requestAnimationFrame(restore)
-    })
-    const timers = [
-      window.setTimeout(restore, 120),
-      window.setTimeout(restore, 320),
-      window.setTimeout(() => {
-        restore()
-        chatAnchorRef.current = null
-      }, 700),
-    ]
-    return () => {
-      cancelled = true
-      window.cancelAnimationFrame(first)
-      for (const timer of timers) window.clearTimeout(timer)
-    }
-  }, [chatOpen, readerPaneWidth, readerScale, restoreReadingAnchor])
   const [focusRect, setFocusRect] = React.useState<
     { left: number; top: number; width: number; height: number } | undefined
   >(undefined)
@@ -1020,6 +981,100 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const thumbsLoadedRef = React.useRef<Set<number>>(new Set())
   const thumbsFailedRef = React.useRef<Set<number>>(new Set())
   const thumbsRef = React.useRef<Record<number, string>>({})
+  const captureLayoutTransition = React.useCallback((): void => {
+    chatAnchorRef.current = captureReadingAnchor()
+    layoutRestoreActiveRef.current = chatAnchorRef.current !== null
+  }, [captureReadingAnchor])
+
+  /** Close/open the dock while keeping the same paragraph at the pane top. */
+  const updateChatDock = React.useCallback(
+    (next: boolean) => {
+      if (next === chatOpen) return
+      captureLayoutTransition()
+      setChatOpen(next)
+    },
+    [captureLayoutTransition, chatOpen],
+  )
+
+  const toggleInlineMode = React.useCallback(() => {
+    captureLayoutTransition()
+    setInlineMode((current) => !current)
+    setPopover(undefined)
+    setSelectionMenu(undefined)
+  }, [captureLayoutTransition])
+
+  const updateFocusReading = React.useCallback(
+    (next: boolean) => {
+      if (next === focusReading) return
+      captureLayoutTransition()
+      setFocusReading(next)
+    },
+    [captureLayoutTransition, focusReading],
+  )
+
+  const toggleThumbsOpen = React.useCallback(() => {
+    captureLayoutTransition()
+    setThumbsOpen((value) => !value)
+  }, [captureLayoutTransition])
+
+  React.useLayoutEffect(() => {
+    const anchor = chatAnchorRef.current
+    if (anchor === null) return
+    let cancelled = false
+    let first = 0
+    const timers: number[] = []
+    const release = (): void => {
+      cancelled = true
+      if (first !== 0) window.cancelAnimationFrame(first)
+      for (const timer of timers) window.clearTimeout(timer)
+      if (chatAnchorRef.current === anchor) {
+        chatAnchorRef.current = null
+        layoutRestoreActiveRef.current = false
+      }
+    }
+    const restore = (): void => {
+      if (!cancelled) restoreReadingAnchor(anchor)
+    }
+    first = window.requestAnimationFrame(() => {
+      restore()
+      window.requestAnimationFrame(restore)
+    })
+    timers.push(
+      window.setTimeout(restore, 120),
+      window.setTimeout(restore, 320),
+      window.setTimeout(() => {
+        restore()
+        release()
+      }, 700),
+    )
+    // Any deliberate reader input takes ownership immediately; a late timer
+    // must never pull the viewport away from the user.
+    const userTakesOver = (): void => {
+      release()
+    }
+    window.addEventListener('wheel', userTakesOver, { passive: true, once: true })
+    window.addEventListener('touchstart', userTakesOver, { passive: true, once: true })
+    window.addEventListener('pointerdown', userTakesOver, { once: true })
+    window.addEventListener('keydown', userTakesOver, { once: true })
+    return () => {
+      window.removeEventListener('wheel', userTakesOver)
+      window.removeEventListener('touchstart', userTakesOver)
+      window.removeEventListener('pointerdown', userTakesOver)
+      window.removeEventListener('keydown', userTakesOver)
+      cancelled = true
+      if (first !== 0) window.cancelAnimationFrame(first)
+      for (const timer of timers) window.clearTimeout(timer)
+    }
+  }, [
+    chatOpen,
+    focusReading,
+    inlineMode,
+    readerLayout.reservedRight,
+    readerPaneWidth,
+    readerScale,
+    restoreReadingAnchor,
+    thumbsOpen,
+  ])
   const [pdfPath, setPdfPath] = React.useState('')
   const rpc = React.useCallback(
     async <T,>(endpoint: string, payload: Record<string, unknown> = {}): Promise<T | undefined> => {
@@ -2205,6 +2260,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [focusReading, opened, renderPageNow, rpc, unloadFarPages])
 
   const handleReaderScroll = React.useCallback(() => {
+    if (layoutRestoreActiveRef.current) return
     if (scrollRafRef.current !== 0) return
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = 0
@@ -4008,7 +4064,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   'button',
                   {
                     type: 'button',
-                    onClick: () => setFocusReading((value) => !value),
+                    onClick: () => updateFocusReading(!focusReading),
                     style: {
                       padding: '3px 10px',
                       borderRadius: 6,
@@ -4028,7 +4084,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   'button',
                   {
                     type: 'button',
-                    onClick: () => setFocusReading(false),
+                    onClick: () => updateFocusReading(false),
                     style: {
                       padding: '3px 10px',
                       borderRadius: 6,
@@ -4243,7 +4299,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               'button',
               {
                 type: 'button',
-                onClick: () => setThumbsOpen((value) => !value),
+                onClick: toggleThumbsOpen,
                 title: '打开页面缩略图列表',
                 style: {
                   padding: '3px 10px',
@@ -5285,7 +5341,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               'button',
               {
                 type: 'button',
-                onClick: () => setThumbsOpen((value) => !value),
+                onClick: toggleThumbsOpen,
                 title: '打开页面缩略图列表',
                 style: {
                   padding: '5px 14px',
@@ -5436,7 +5492,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               'button',
               {
                 type: 'button',
-                onClick: () => setThumbsOpen(false),
+                onClick: () => {
+                  captureLayoutTransition()
+                  setThumbsOpen(false)
+                },
                 style: {
                   border: 'none',
                   background: 'transparent',
