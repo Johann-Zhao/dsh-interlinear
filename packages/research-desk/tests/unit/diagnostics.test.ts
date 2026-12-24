@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { configureDiagnostics, diagnosticsPath, diag } from '../../src/host/diagnostics'
+import { configureDiagnostics, diag, diagnosticsPath } from '../../src/host/diagnostics'
 
 describe('opt-in host diagnostics', () => {
   it('is silent and creates no path by default', () => {

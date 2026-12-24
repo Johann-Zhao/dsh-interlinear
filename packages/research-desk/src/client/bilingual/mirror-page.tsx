@@ -6,6 +6,7 @@ import type {
   InlineTranslationRequest,
 } from '../../shared/translate.js'
 import type { HighlightEntry } from '../../shared/vault.js'
+import { prioritizeFirstPageUnits } from './first-page-priority.js'
 import {
   attachMedia,
   BILINGUAL_MODEL_VERSION,
@@ -21,7 +22,6 @@ import {
 } from './page-session.js'
 import { errorMessageOf, translationContextForBatch } from './translation.js'
 import { paintZhHighlights } from './zh-text.js'
-import { prioritizeFirstPageUnits } from './first-page-priority.js'
 
 const h = React.createElement
 
