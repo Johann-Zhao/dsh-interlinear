@@ -13,9 +13,9 @@
 
 ## 已实际运行
 
-- `npm run check`：类型检查通过、Biome 无 error、全量单测通过（具体数字以最终一次运行日志为准）。
+- `npm run check`（D04 `257e7da` 后）：类型检查通过、Biome 0 error（88 历史 warning / 135 info）、全量单测 **85 文件通过 / 2 manual 跳过，820 条通过 / 3 跳过**。
 - `npm run test:browser`：5 项真实浏览器回放通过（论文库首查、真实 PDF.js 打开、渐进分批、失败只补缺、离页完成保留再回不重发）。
-- `npm run build`：三包构建通过；历史样本注入移除后的产物扫描通过。
+- `npm run build`：三包构建通过（Host 383.2 KB / Client 922.8 KB / PDF chunk 2762.0 KB）；产物扫描不到历史样本标记。
 
 ## 尚未完成或尚未验证
 
