@@ -813,6 +813,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   >([])
   const [searchIndex, setSearchIndex] = React.useState(0)
   const [searchStatus, setSearchStatus] = React.useState('')
+  const [citationMark, setCitationMark] = React.useState<
+    { query: string; page: number; ordinal: number; snippet: string } | undefined
+  >(undefined)
+  const citationReturnAnchorRef = React.useRef<{
+    page: number
+    offset: number
+    scrollTop: number
+    searchStatus: string
+  } | null>(null)
+  const searchTicketRef = React.useRef(0)
 
   const readerPaneRef = React.useRef<HTMLDivElement | null>(null)
   const readerSectionRef = React.useRef<HTMLElement | null>(null)
@@ -1253,6 +1263,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       const match = searchMatches[searchIndex]
       const chunk = chunkRef.current
       if (
+        citationMark !== undefined &&
+        citationMark.page === page.page &&
+        chunk?.paintSearchMatch !== undefined
+      ) {
+        chunk.paintSearchMatch(overlay, citationMark.query, citationMark.ordinal)
+        return report
+      }
+      if (
         match !== undefined &&
         match.page === page.page &&
         chunk?.paintSearchMatch !== undefined &&
@@ -1262,7 +1280,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }
       return report
     },
-    [paintPageHighlights, searchIndex, searchMatches, searchQuery],
+    [citationMark, paintPageHighlights, searchIndex, searchMatches, searchQuery],
   )
 
   const refreshHighlights = React.useCallback(
@@ -1676,6 +1694,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       chatJobIdRef.current = undefined
       chatSubmittingRef.current = false
       setChatPending(false)
+      searchTicketRef.current += 1
+      citationJumpRef.current += 1
+      citationReturnAnchorRef.current = null
+      setCitationMark(undefined)
       pushDebug(`openPaper(${id}) 开始`)
       setReaderStatus('正在打开 PDF…')
       setLibraryStatus(`正在打开：${id}…`)
@@ -2059,6 +2081,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             }
             const match = searchMatches[searchIndex]
             if (
+              citationMark !== undefined &&
+              citationMark.page === pageNumber &&
+              chunk.paintSearchMatch !== undefined
+            ) {
+              chunk.paintSearchMatch(overlay, citationMark.query, citationMark.ordinal)
+            } else if (
               match !== undefined &&
               match.page === pageNumber &&
               chunk.paintSearchMatch !== undefined &&
@@ -2118,6 +2146,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       searchIndex,
       searchMatches,
       searchQuery,
+      citationMark,
     ],
   )
 
@@ -2721,7 +2750,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   )
 
   const jumpToSearchMatch = React.useCallback(
-    async (matches: Array<{ page: number; ordinal: number; snippet: string }>, index: number) => {
+    async (
+      matches: Array<{ page: number; ordinal: number; snippet: string }>,
+      index: number,
+      ticket?: number,
+    ) => {
       const match = matches[index]
       if (match === undefined) return
       setSearchIndex(index)
@@ -2730,6 +2763,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       )
       scrollToPage(match.page)
       const outcome = await renderPageNow(match.page)
+      if (ticket !== undefined && ticket !== searchTicketRef.current) return
       if (outcome !== 'painted' || !renderedPagesRef.current.has(match.page)) {
         setSearchStatus(`第 ${match.page} 页仍在渲染或已切换页面，请再点一次跳转`)
         return
@@ -2761,6 +2795,21 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }
       const ticket = citationJumpRef.current + 1
       citationJumpRef.current = ticket
+      // A citation is a temporary annotation. Cancel an in-flight user search
+      // and keep the current search text/results/selection untouched.
+      searchTicketRef.current += 1
+      if (citationReturnAnchorRef.current === null) {
+        const anchor = captureReadingAnchor()
+        const pane = focusReading ? readerSectionRef.current : pageRootRef.current
+        if (anchor !== null && pane !== null) {
+          citationReturnAnchorRef.current = {
+            ...anchor,
+            scrollTop: pane.scrollTop,
+            searchStatus,
+          }
+        }
+      }
+      setCitationMark(undefined)
       const queries = citationSearchQueries(citation)
       scrollToPage(page)
       const outcome = await renderPageNow(page)
@@ -2801,22 +2850,49 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           pushDebug(`citation.paint 0：page=${page} ordinal=${match.ordinal}`)
           continue
         }
-        setSearchQuery(query)
-        setSearchMatches(flattenSearchHits(hits ?? []))
-        setSearchIndex(match.index)
-        setSearchStatus(`引文定位 · 第 ${page} 页 · 已高亮原文`)
+        setCitationMark({
+          query,
+          page,
+          ordinal: match.ordinal,
+          snippet: match.snippet,
+        })
+        setSearchStatus(`引文临时定位 · 第 ${page} 页 · 用户搜索已保留`)
         setChatStatus(`已跳到第 ${page} 页并高亮引文：${match.snippet.slice(0, 60)}`)
         return
       }
       if (ticket !== citationJumpRef.current) return
       setChatStatus(`已跳到第 ${page} 页，但未能在该页定位到引文原文，未高亮`)
     },
-    [opened, pushDebug, renderPageNow, rpc, scrollToPage],
+    [
+      captureReadingAnchor,
+      focusReading,
+      opened,
+      pushDebug,
+      renderPageNow,
+      rpc,
+      scrollToPage,
+      searchStatus,
+    ],
   )
+
+  const returnFromCitation = React.useCallback(() => {
+    citationJumpRef.current += 1
+    setCitationMark(undefined)
+    const saved = citationReturnAnchorRef.current
+    citationReturnAnchorRef.current = null
+    setSearchStatus(saved?.searchStatus ?? '')
+    if (saved !== null) {
+      const pane = focusReading ? readerSectionRef.current : pageRootRef.current
+      if (pane !== null) pane.scrollTop = saved.scrollTop
+    }
+  }, [focusReading])
 
   /** Clear both the search input state and any orange match painted on rendered pages. */
   const clearSearch = React.useCallback(() => {
     citationJumpRef.current += 1
+    searchTicketRef.current += 1
+    citationReturnAnchorRef.current = null
+    setCitationMark(undefined)
     setSearchQuery('')
     setSearchMatches([])
     setSearchIndex(0)
@@ -2834,6 +2910,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const runSearch = React.useCallback(async () => {
     if (opened === undefined) return
+    const ticket = ++searchTicketRef.current
+    citationJumpRef.current += 1
+    citationReturnAnchorRef.current = null
+    setCitationMark(undefined)
     const query = searchQuery.trim()
     if (query.length === 0) {
       clearSearch()
@@ -2842,7 +2922,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     setSearchStatus('搜索中…')
     try {
       const hits = await rpc<SearchHit[]>('paper.search', { id: opened.record.id, query })
-      if (hits === undefined) return
+      if (hits === undefined || ticket !== searchTicketRef.current) return
       const flat = hits.flatMap((hit) =>
         hit.occurrences.map((occurrence) => ({
           page: hit.page,
@@ -2855,8 +2935,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setSearchStatus(`没有找到「${query}」`)
         return
       }
-      await jumpToSearchMatch(flat, 0)
+      await jumpToSearchMatch(flat, 0, ticket)
     } catch (error) {
+      if (ticket !== searchTicketRef.current) return
       setSearchStatus(`搜索失败：${error instanceof Error ? error.message : String(error)}`)
     }
   }, [clearSearch, jumpToSearchMatch, opened, rpc, searchQuery])
@@ -2869,6 +2950,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     },
     [jumpToSearchMatch, searchMatches, searchIndex],
   )
+
+  React.useEffect(() => {
+    for (const pageNumber of renderedPagesRef.current) repaintHighlightsOnly(pageNumber)
+  }, [citationMark, repaintHighlightsOnly])
 
   // Track the reader pane width so the page can be refitted after window resizes.
   React.useEffect(() => {
@@ -4544,6 +4629,26 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                     },
                     '▶',
                   ),
+                )
+              : null,
+            citationMark !== undefined
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    'data-rd-return-from-citation': '1',
+                    onClick: returnFromCitation,
+                    style: {
+                      padding: '2px 8px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: 'transparent',
+                      color: colors.fg,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  searchQuery.trim().length > 0 ? '返回搜索' : '返回引文前位置',
                 )
               : null,
             searchStatus.length > 0
