@@ -55,12 +55,14 @@ export function translationContextForBatch(
   allUnits: readonly InlineSourceUnit[],
   batch: readonly InlineSourceUnit[],
 ): InlineTranslationContext | undefined {
-  const firstId = batch[0]?.id
-  const lastId = batch[batch.length - 1]?.id
-  if (firstId === undefined || lastId === undefined) return undefined
-  const start = allUnits.findIndex((unit) => unit.id === firstId)
-  const end = allUnits.findIndex((unit) => unit.id === lastId)
-  if (start < 0 || end < start) return undefined
+  // Scheduling may move a visible paragraph ahead of its heading/title. The
+  // context window still spans the whole batch in reading order.
+  const positions = batch
+    .map((unit) => allUnits.findIndex((candidate) => candidate.id === unit.id))
+    .filter((position) => position >= 0)
+  if (positions.length === 0) return undefined
+  const start = Math.min(...positions)
+  const end = Math.max(...positions)
   let section: string | undefined
   for (let index = start; index >= 0; index -= 1) {
     const unit = allUnits[index]

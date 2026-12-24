@@ -610,9 +610,10 @@ test('bilingual: real extraction keeps lanes/formula and renders delayed batches
       6,
       'first batch (max 6 units) renders before the second reply',
     )
-    for (const [index, unit] of partial.firstBatchUnits.entries()) {
-      assert.equal(partial.zhTexts[index], `〔测试占位译文〕${unit.text}`)
-    }
+    const partialExpected = partial.firstBatchUnits
+      .map((unit) => `〔测试占位译文〕${unit.text}`)
+      .sort()
+    assert.deepEqual([...partial.zhTexts].sort(), partialExpected)
 
     const final = await poll(
       page,
@@ -693,6 +694,11 @@ test('bilingual: real extraction keeps lanes/formula and renders delayed batches
     const requestedUnits = calls.flatMap((call) => call.payload.units)
     assert.equal(requestedUnits.length, 10)
     assert.equal(new Set(requestedUnits.map((unit) => unit.id)).size, 10, 'unit ids are unique')
+    assert.equal(
+      calls[0].payload.units[0].kind,
+      'body',
+      'first request starts with readable body prose, not title/meta',
+    )
     assert.ok(
       !requestedUnits.some((unit) => unit.text.includes('E = m c^2')),
       'formula-like display line is excluded from translation requests',
@@ -710,9 +716,11 @@ test('bilingual: real extraction keeps lanes/formula and renders delayed batches
       body: 'paragraph',
       caption: 'caption',
     }
-    for (const [index, unit] of requestedUnits.entries()) {
-      assert.equal(final.zh[index].text, `〔测试占位译文〕${unit.text}`)
-      assert.equal(final.zh[index].kind, expectedKinds[unit.kind])
+    const requestedTexts = new Map(requestedUnits.map((unit) => [unit.text, unit.kind]))
+    for (const block of final.zh) {
+      const text = block.text.replace(/^〔测试占位译文〕/, '')
+      assert.ok(requestedTexts.has(text), `translated block came from a requested unit: ${text}`)
+      assert.equal(block.kind, expectedKinds[requestedTexts.get(text)])
     }
     const lastStatus = final.statuses[final.statuses.length - 1]
     assert.equal(lastStatus.phase, 'ready')
@@ -815,10 +823,13 @@ test('bilingual: a failed second batch keeps completed blocks and retry requests
       'failed blocks correspond to the failed RPC batch',
     )
     assert.ok(
-      failedState.failedBlocks.some((block) =>
-        block.text.includes('We draw the page geometry with simple'),
-      ),
-      'failed prose falls back to the original English source',
+      failedState.failedBlocks.some((block) => {
+        const failedUnit = failedState.calls[1].payload.units.find(
+          (unit) => unit.id === block.id,
+        )
+        return failedUnit !== undefined && block.text.includes(failedUnit.text)
+      }),
+      'failed units fall back to their original English source',
     )
     const lastFailedStatus = failedState.statuses[failedState.statuses.length - 1]
     assert.equal(lastFailedStatus.translated, 6)
@@ -855,8 +866,11 @@ test('bilingual: a failed second batch keeps completed blocks and retry requests
     const retryIds = recovered.calls[2].payload.units.map((unit) => unit.id)
     assert.deepEqual(retryIds, failedIds, 'retry requests only the failed batch units')
     const retriedUnits = recovered.calls[2].payload.units
-    for (const [index, unit] of retriedUnits.entries()) {
-      assert.equal(recovered.zhTexts[index + 6], `〔测试占位译文〕${unit.text}`)
+    for (const unit of retriedUnits) {
+      assert.ok(
+        recovered.zhTexts.includes(`〔测试占位译文〕${unit.text}`),
+        `retried unit rendered: ${unit.id}`,
+      )
     }
     assert.equal(recovered.failedCount, 0, 'no failed blocks remain after retry')
     const requestedIds = recovered.calls.flatMap((call) =>

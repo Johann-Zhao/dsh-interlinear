@@ -21,6 +21,7 @@ import {
 } from './page-session.js'
 import { errorMessageOf, translationContextForBatch } from './translation.js'
 import { paintZhHighlights } from './zh-text.js'
+import { prioritizeFirstPageUnits } from './first-page-priority.js'
 
 const h = React.createElement
 
@@ -86,6 +87,23 @@ const MIRROR_CSS = `
 `
 
 const NO_HIGHLIGHTS: readonly HighlightEntry[] = []
+
+/** Blocks currently intersecting the browser viewport, in reading order. */
+function visibleTranslationIds(root: HTMLElement | null): string[] {
+  if (root === null) return []
+  const visible: string[] = []
+  const viewportTop = 0
+  const viewportBottom = window.innerHeight
+  for (const element of root.querySelectorAll<HTMLElement>('[data-rd-flow-item]')) {
+    const id = element.dataset.rdFlowItem
+    if (id === undefined || id.length === 0) continue
+    const rect = element.getBoundingClientRect()
+    if (rect.height > 0 && rect.bottom > viewportTop && rect.top < viewportBottom) {
+      visible.push(id)
+    }
+  }
+  return visible
+}
 
 export interface BilingualTypeScale {
   bodyPx: number
@@ -390,7 +408,12 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         return result
       },
     )
-    session.setUnits(units)
+    const visibleIds = visibleTranslationIds(rootRef.current)
+    session.setUnits(
+      prioritizeFirstPageUnits(units, {
+        visibleIds,
+      }),
+    )
     session.setActive(active)
   }, [active, graphics, includeReferences, model, paperId, page, rpc, session, sourceCanvas, units])
 
