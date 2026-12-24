@@ -79,3 +79,9 @@
 - 从 `index.tsx` 抽出 `readerZoomControls` / `inlineReadingSwitch` 到 `src/client/reader-toolbar-controls.ts`（223 行，含类型与道具），调用方显式传入当前状态、颜色和回调；`index.tsx` 净减约 144 行。控件顺序、文案、`data-rd-*`、aria、样式与原有行为一致，未增删任何入口。
 - 新增 `tests/unit/reader-toolbar-controls.test.ts`（7 条）覆盖顺序/属性/aria/样式、实时缩放回调与 slider 数值、切换显示与回调；全量独立复验 `npm run check` 通过（203 files checked，95 测试文件通过 / 3 skipped，892 条通过 / 10 skipped）；同提交 browser 10/10。
 - **E06 未整项完成**：Workbench 与 library-workspace 仍有其他职责（查询/草稿/聊天任务等）待逐项拆分；文档已同步最新基线。
+
+## E06 对照状态栏抽离（2026-12-24 深夜，`15f4b96`）
+
+- 新增 `inline-status-bar.ts`（176 行）：把状态标签、停止、参考文献开关、补译/重译与专注态切换整块移至显式 props 的 `inlineStatusBar`，`index.tsx` 净减约 120 行；`inlineToolbarModel` 与普通阅读的 `inlineReadingSwitch` 仍保留原调用关系，无重复控件。
+- 行为等价：新增 `inline-status-bar.test.ts` 7 条；子代理用临时差分工具对 1344 组状态/模式矩阵比较旧新输出（元素类型/顺序、样式、aria、文案、2208 个处理器副作用完全一致）。独立 `npm run check` 通过：205 files checked、Biome 0 error、96 测试文件通过 / 3 skipped、899 条通过 / 10 skipped；同提交 browser 10/10。
+- E06 仍**未整项完成**：Workbench 约 6.6k 行与 library-workspace 等文件仍有查询、草稿与聊天任务待拆；本轮只做行为等价抽离，未删任何旧入口。
