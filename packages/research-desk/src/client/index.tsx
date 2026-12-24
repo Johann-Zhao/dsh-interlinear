@@ -73,12 +73,11 @@ import {
   planReaderLayout,
   READER_THUMB_RAIL_WIDTH,
 } from './reader-layout-plan.js'
+import { inlineReadingSwitch, readerZoomControls } from './reader-toolbar-controls.js'
 import {
   anchoredScrollPosition,
   clampRenderScale,
   clampZoom,
-  MAX_ZOOM,
-  MIN_ZOOM,
   nextZoomPreset,
   normalizedZoomPoint,
   ZOOM_SETTLE_MS,
@@ -3767,177 +3766,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     return () => document.removeEventListener('selectionchange', onChange)
   }, [opened, showSelectionMenu])
 
-  /**
-   * R02: page navigation and zoom live in the single sticky reader bar so long
-   * pages keep return / 对照 / AI / translation controls beside them.
-   */
-  const renderReaderZoomControls = (): React.ReactNode => [
-    h(
-      'button',
-      {
-        key: 'page',
-        type: 'button',
-        'data-rd-page-jump': '1',
-        onClick: toggleThumbsOpen,
-        title: '打开页面缩略图列表',
-        style: {
-          padding: '3px 10px',
-          borderRadius: 6,
-          border: `1px solid ${colors.border}`,
-          background: thumbsOpen ? colors.surface : 'transparent',
-          color: colors.fg,
-          cursor: 'pointer',
-          fontSize: 12,
-          whiteSpace: 'nowrap',
-        },
-      },
-      `第 ${currentPage} / ${opened?.pageCount ?? 0} 页 ${thumbsOpen ? '▴' : '▾'}`,
-    ),
-    h(
-      'button',
-      {
-        key: 'zoom-out',
-        type: 'button',
-        'data-rd-zoom': 'out',
-        onClick: () => applyZoom(nextZoomPreset(zoomRef.current, -1)),
-        title: '缩小（Ctrl+-）',
-        style: {
-          padding: '3px 10px',
-          borderRadius: 6,
-          border: `1px solid ${colors.border}`,
-          background: 'transparent',
-          color: colors.fg,
-          cursor: 'pointer',
-        },
-      },
-      '−',
-    ),
-    h(
-      'span',
-      {
-        key: 'zoom-label',
-        'data-rd-zoom-label': '1',
-        title: '缩放比例（相对适配宽度）；Ctrl+滚轮或拖动右侧滑块可连续缩放',
-        style: { fontSize: 12, color: colors.muted, minWidth: 44, textAlign: 'center' },
-      },
-      `${zoomLabel}%`,
-    ),
-    h(
-      'button',
-      {
-        key: 'zoom-in',
-        type: 'button',
-        'data-rd-zoom': 'in',
-        onClick: () => applyZoom(nextZoomPreset(zoomRef.current, 1)),
-        title: '放大（Ctrl++）',
-        style: {
-          padding: '3px 10px',
-          borderRadius: 6,
-          border: `1px solid ${colors.border}`,
-          background: 'transparent',
-          color: colors.fg,
-          cursor: 'pointer',
-        },
-      },
-      '+',
-    ),
-    h(
-      'button',
-      {
-        key: 'zoom-fit',
-        type: 'button',
-        'data-rd-zoom': 'fit',
-        onClick: () => applyZoom(1),
-        title: '适配宽度并居中（Ctrl+0）',
-        style: {
-          padding: '3px 10px',
-          borderRadius: 6,
-          border: `1px solid ${colors.border}`,
-          background: 'transparent',
-          color: colors.muted,
-          cursor: 'pointer',
-          fontSize: 12,
-        },
-      },
-      '适配',
-    ),
-    h('input', {
-      key: 'zoom-slider',
-      type: 'range',
-      'data-rd-zoom-slider': '1',
-      min: Math.round(MIN_ZOOM * 100),
-      max: Math.round(MAX_ZOOM * 100),
-      step: 1,
-      value: zoomLabel,
-      'aria-label': '缩放比例（拖动调整）',
-      title: '拖动滑块缩放（50%–300%）',
-      onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
-        scheduleZoom(Number(event.target.value) / 100)
-      },
-      style: {
-        width: 92,
-        margin: 0,
-        cursor: 'pointer',
-        accentColor: colors.accent,
-      },
-    }),
-  ]
-
-  /**
-   * R03: in narrow bilingual reading only one page is shown at a time. The
-   * switch sits in the sticky reader chrome during normal reading, and in the
-   * sticky inline toolbar during focus reading (where that chrome is hidden).
-   */
-  const renderInlineReadingSwitch = (placement: 'sticky' | 'inline'): React.ReactNode => {
-    if (!inlineMode || !narrowInline) return null
-    const item = (side: 'source' | 'zh', label: string): React.ReactElement => {
-      const active = inlineReadingSide === side
-      return h(
-        'button',
-        {
-          key: side,
-          type: 'button',
-          'data-rd-inline-view': side,
-          'data-rd-inline-view-placement': placement,
-          'aria-pressed': active,
-          onClick: () => chooseInlineReadingSide(side),
-          style: {
-            border: 'none',
-            borderRadius: 4,
-            padding: '3px 9px',
-            background: active ? colors.accent : 'transparent',
-            color: active ? '#fff' : colors.fg,
-            cursor: 'pointer',
-            fontSize: 12,
-            fontWeight: active ? 600 : 400,
-            whiteSpace: 'nowrap',
-          },
-        },
-        label,
-      )
-    }
-    return h(
-      'div',
-      {
-        role: 'group',
-        'aria-label': '对照显示内容',
-        'data-rd-inline-view-switch': placement,
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 2,
-          padding: 2,
-          borderRadius: 6,
-          border: `1px solid ${colors.border}`,
-          background: '#fff',
-          flexShrink: 0,
-        },
-      },
-      item('source', '原文'),
-      item('zh', '中文'),
-    )
-  }
-
   const renderInlineToolbar = (inFocus: boolean) => {
     if (!inlineMode) return null
     const status = inlineStatuses[currentPage]
@@ -3991,7 +3819,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         },
         model.label,
       ),
-      inFocus ? renderInlineReadingSwitch('inline') : null,
+      inFocus
+        ? inlineReadingSwitch({
+            visible: inlineMode && narrowInline,
+            placement: 'inline',
+            activeSide: inlineReadingSide,
+            colors,
+            onChooseSide: chooseInlineReadingSide,
+          })
+        : null,
       model.canStop
         ? h(
             'button',
@@ -4427,7 +4263,19 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               `阅读：${opened.record.title}`,
             ),
-            inFocus ? null : renderReaderZoomControls(),
+            inFocus
+              ? null
+              : readerZoomControls({
+                  colors,
+                  currentPage,
+                  pageCount: opened?.pageCount ?? 0,
+                  thumbsOpen,
+                  zoomLabel,
+                  getZoom: () => zoomRef.current,
+                  onToggleThumbs: toggleThumbsOpen,
+                  onApplyZoom: applyZoom,
+                  onScheduleZoom: scheduleZoom,
+                }),
             inFocus
               ? null
               : h(
@@ -4493,7 +4341,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               },
               inlineMode ? '退出对照' : '中英对照',
             ),
-            inFocus ? null : renderInlineReadingSwitch('sticky'),
+            inFocus
+              ? null
+              : inlineReadingSwitch({
+                  visible: inlineMode && narrowInline,
+                  placement: 'sticky',
+                  activeSide: inlineReadingSide,
+                  colors,
+                  onChooseSide: chooseInlineReadingSide,
+                }),
             h(
               'button',
               {
