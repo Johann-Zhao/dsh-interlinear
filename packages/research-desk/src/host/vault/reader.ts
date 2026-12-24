@@ -2,7 +2,12 @@
  * Vault-backed paper reader (FR-READ-01): opens PDFs that live inside the
  * Obsidian vault (`Research/Papers/<id>/<id>.pdf`), so migrated notes are
  * readable without the legacy library. Parse results are cached per paper.
+ *
+ * E02: long-lived in-memory state is only a lightweight text snapshot (page
+ * text, sizes, page count). Full parsed geometry is a bounded, short-lived
+ * by-product used by open/page and is discarded on change/expiry/eviction.
  */
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -11,6 +16,11 @@ import { appError } from '../../shared/errors.js'
 import { PARSER_VERSION, parsePdf } from '../ingest/parse.js'
 import { ensureVaultLayout, noteFilePath, pdfFilePath, vaultPaths } from './config.js'
 import { parseNote } from './note.js'
+import {
+  createPaperTextSnapshot,
+  type PaperTextSnapshot,
+  TEXT_SNAPSHOT_LIMITS,
+} from './text-snapshot.js'
 
 export interface VaultPaperInfo {
   id: string
@@ -41,6 +51,183 @@ export interface VaultReader {
     offset: number,
     length: number,
   ): Promise<{ offset: number; size: number; base64: string; bytesRead: number }>
+}
+
+/** File identity used to bind a cache entry to one real PDF file. */
+export interface VaultPdfIdentity {
+  readonly pdfPath: string
+  readonly pdfSize: number
+  readonly mtimeMs: number
+  readonly mtimeNs: string
+  readonly ctimeNs: string
+  readonly ino: string
+  readonly dev: string
+}
+
+interface VaultPdfTarget extends VaultPdfIdentity {
+  readonly fileKey: string
+}
+
+interface CachedParseRecord {
+  mtimeMs?: unknown
+  parserVersion?: unknown
+  parsed?: unknown
+  pdfPath?: unknown
+  pdfSize?: unknown
+  mtimeNs?: unknown
+  ctimeNs?: unknown
+  ino?: unknown
+  dev?: unknown
+  contentSha256?: unknown
+}
+
+interface ParseCacheWrite {
+  mtimeMs: number
+  parserVersion: string
+  parsed: ParsedPaper
+  pdfPath: string
+  pdfSize: number
+  mtimeNs: string
+  ctimeNs: string
+  ino: string
+  dev: string
+  contentSha256: string
+}
+
+interface LoadedPaper {
+  snapshot: PaperTextSnapshot
+  parsed?: ParsedPaper
+}
+
+interface GeometryEntry {
+  snapshot: PaperTextSnapshot
+  parsed: ParsedPaper
+  timer: ReturnType<typeof setTimeout> | undefined
+}
+
+class PaperChangedDuringLoad extends Error {}
+
+/** Long-lived cache: text snaps, never page geometry. Bounded LRU. */
+const snapshots = new Map<string, PaperTextSnapshot>()
+/** Whole-document in-flight loads keyed by paper + file identity + parser. */
+const inflightLoads = new Map<string, Promise<LoadedPaper>>()
+/** At most one parsed geometry (TEXT_SNAPSHOT_LIMITS.maxGeometryPapers). */
+let geometryEntry: GeometryEntry | undefined
+
+function dropGeometry(): void {
+  if (geometryEntry === undefined) return
+  if (geometryEntry.timer !== undefined) clearTimeout(geometryEntry.timer)
+  geometryEntry = undefined
+}
+
+function armGeometryTimer(entry: GeometryEntry): void {
+  if (entry.timer !== undefined) clearTimeout(entry.timer)
+  const timer = setTimeout(() => {
+    if (geometryEntry === entry) geometryEntry = undefined
+  }, TEXT_SNAPSHOT_LIMITS.geometryIdleTtlMs)
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer) timer.unref()
+  entry.timer = timer
+}
+
+function rememberGeometry(snapshot: PaperTextSnapshot, parsed: ParsedPaper): void {
+  if (geometryEntry !== undefined && geometryEntry.snapshot.requestKey !== snapshot.requestKey) {
+    dropGeometry()
+  }
+  if (geometryEntry === undefined) {
+    const entry: GeometryEntry = { snapshot, parsed, timer: undefined }
+    geometryEntry = entry
+    armGeometryTimer(entry)
+    return
+  }
+  geometryEntry.snapshot = snapshot
+  geometryEntry.parsed = parsed
+  armGeometryTimer(geometryEntry)
+}
+
+function peekGeometry(requestKey: string): GeometryEntry | undefined {
+  if (geometryEntry === undefined) return undefined
+  if (geometryEntry.snapshot.requestKey !== requestKey) {
+    dropGeometry()
+    return undefined
+  }
+  armGeometryTimer(geometryEntry)
+  return geometryEntry
+}
+
+function touchSnapshot(docKey: string): void {
+  const existing = snapshots.get(docKey)
+  if (existing === undefined) return
+  snapshots.delete(docKey)
+  snapshots.set(docKey, existing)
+}
+
+function putSnapshot(snapshot: PaperTextSnapshot): void {
+  snapshots.delete(snapshot.docKey)
+  snapshots.set(snapshot.docKey, snapshot)
+  let totalChars = 0
+  for (const entry of snapshots.values()) totalChars += entry.totalChars
+  while (
+    snapshots.size > TEXT_SNAPSHOT_LIMITS.maxCachedPapers ||
+    (totalChars > TEXT_SNAPSHOT_LIMITS.maxCachedChars && snapshots.size > 1)
+  ) {
+    const oldestKey = snapshots.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = snapshots.get(oldestKey)
+    snapshots.delete(oldestKey)
+    totalChars -= oldest?.totalChars ?? 0
+  }
+}
+
+function isUsableParsedPaper(value: unknown): value is ParsedPaper {
+  if (typeof value !== 'object' || value === null) return false
+  const pages = (value as { pages?: unknown }).pages
+  if (!Array.isArray(pages) || pages.length === 0) return false
+  return pages.every((page) => {
+    if (typeof page !== 'object' || page === null) return false
+    const record = page as Record<string, unknown>
+    return typeof record.page === 'number' && typeof record.text === 'string'
+  })
+}
+
+const FILE_BINDING_FIELDS = ['pdfPath', 'pdfSize', 'mtimeNs', 'ctimeNs', 'ino', 'dev'] as const
+
+function hasFileBinding(cached: CachedParseRecord): boolean {
+  return FILE_BINDING_FIELDS.some((field) => cached[field] !== undefined)
+}
+
+/** New cache records bind parser, path, size and nanosecond stat identity. */
+function cachedFullyMatches(cached: CachedParseRecord, target: VaultPdfTarget): boolean {
+  return (
+    cached.parserVersion === PARSER_VERSION &&
+    cached.mtimeMs === target.mtimeMs &&
+    cached.pdfPath === target.pdfPath &&
+    cached.pdfSize === target.pdfSize &&
+    cached.mtimeNs === target.mtimeNs &&
+    cached.ctimeNs === target.ctimeNs &&
+    cached.ino === target.ino &&
+    cached.dev === target.dev
+  )
+}
+
+/** Backward compatibility for existing `{mtimeMs, parserVersion, parsed}` files. */
+function cachedLegacyMatches(cached: CachedParseRecord, target: VaultPdfTarget): boolean {
+  return (
+    !hasFileBinding(cached) &&
+    cached.parserVersion === PARSER_VERSION &&
+    cached.mtimeMs === target.mtimeMs
+  )
+}
+
+async function writeParseCacheAtomic(cacheFile: string, record: ParseCacheWrite): Promise<void> {
+  await fs.mkdir(path.dirname(cacheFile), { recursive: true })
+  const tmp = `${cacheFile}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    await fs.writeFile(tmp, JSON.stringify(record), 'utf8')
+    await fs.rename(tmp, cacheFile)
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined)
+    throw error
+  }
 }
 
 function readVaultPaper(vaultRoot: string, id: string): VaultPaperInfo | undefined {
@@ -81,7 +268,7 @@ function isWithinRoot(root: string, candidate: string): boolean {
  * (checked with realpath). Anything invalid/outside is ignored and we fall
  * back to the conventional `<vault>/Research/Papers/<id>/<id>.pdf`.
  */
-function resolveVaultPdf(vaultRoot: string, id: string): string {
+export function resolveVaultPdf(vaultRoot: string, id: string): string {
   // Validates the id even when the note below is unreadable.
   const fallback = pdfFilePath(vaultRoot, id)
   const file = noteFilePath(vaultRoot, id)
@@ -109,43 +296,195 @@ function resolveVaultPdf(vaultRoot: string, id: string): string {
   }
 }
 
+function buildVaultPdfTarget(pdfPath: string): VaultPdfTarget | undefined {
+  try {
+    const stat = statSync(pdfPath, { bigint: true })
+    if (!stat.isFile()) return undefined
+    const identity: VaultPdfIdentity = {
+      pdfPath,
+      pdfSize: Number(stat.size),
+      // Match Node's non-bigint statSync().mtimeMs rounding exactly (legacy
+      // parse caches store that number) instead of converting nanoseconds as
+      // one large float first.
+      mtimeMs: Number(stat.mtimeNs / 1_000_000n) + Number(stat.mtimeNs % 1_000_000n) / 1_000_000,
+      mtimeNs: stat.mtimeNs.toString(),
+      ctimeNs: stat.ctimeNs.toString(),
+      ino: stat.ino.toString(),
+      dev: stat.dev.toString(),
+    }
+    return {
+      ...identity,
+      fileKey: JSON.stringify([
+        identity.pdfPath,
+        identity.pdfSize,
+        identity.mtimeNs,
+        identity.ctimeNs,
+        identity.ino,
+        identity.dev,
+      ]),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function readVaultPdfTarget(vaultRoot: string, id: string): VaultPdfTarget | undefined {
+  return buildVaultPdfTarget(resolveVaultPdf(vaultRoot, id))
+}
+
+/** Current resolved PDF path and stat identity, shared with context validation. */
+export function inspectVaultPdf(vaultRoot: string, id: string): VaultPdfIdentity | undefined {
+  return readVaultPdfTarget(vaultRoot, id)
+}
+
+function missingPdfError(id: string): ReturnType<typeof appError> {
+  return appError('ERR_FILE_MISSING', `vault 中找不到论文 PDF：${id}`, '重新导入或修正 pdf_path')
+}
+
 export function createVaultReader(vaultRoot: string): VaultReader {
   ensureVaultLayout(vaultRoot)
 
+  const rootKey = path.resolve(vaultRoot)
+  const docKeyFor = (id: string): string => `${rootKey}\u0000${id}`
   const parseCacheFile = (id: string): string =>
     path.join(vaultPaths(vaultRoot).cacheDir, 'parse', `${id}.json`)
 
-  async function loadParsed(id: string): Promise<ParsedPaper> {
-    const pdf = resolveVaultPdf(vaultRoot, id)
-    if (!existsSync(pdf)) {
-      throw appError('ERR_FILE_MISSING', `vault 中找不到论文 PDF：${id}`, '重新导入或修正 pdf_path')
+  const assertTargetStillCurrent = (target: VaultPdfTarget): void => {
+    const current = buildVaultPdfTarget(target.pdfPath)
+    if (current === undefined || current.fileKey !== target.fileKey) {
+      throw new PaperChangedDuringLoad()
     }
-    const mtimeMs = statSync(pdf).mtimeMs
-    const cacheFile = parseCacheFile(id)
+  }
+
+  async function readPaper(
+    target: VaultPdfTarget,
+    id: string,
+    docKey: string,
+    cacheFile: string,
+  ): Promise<LoadedPaper> {
+    let bytes: Buffer | undefined
+    let contentSha256: string | undefined
+    const loadBytes = async (): Promise<Buffer> => {
+      if (bytes === undefined) {
+        try {
+          bytes = await fs.readFile(target.pdfPath)
+        } catch {
+          throw missingPdfError(id)
+        }
+        contentSha256 = createHash('sha256').update(bytes).digest('hex')
+      }
+      return bytes
+    }
+    let cached: CachedParseRecord | undefined
     try {
-      const cached = JSON.parse(await fs.readFile(cacheFile, 'utf8')) as {
-        mtimeMs?: number
-        parserVersion?: string
-        parsed?: ParsedPaper
-      }
-      if (
-        cached.parserVersion === PARSER_VERSION &&
-        cached.mtimeMs === mtimeMs &&
-        cached.parsed?.pages?.length
-      ) {
-        return cached.parsed
-      }
+      const value: unknown = JSON.parse(await fs.readFile(cacheFile, 'utf8'))
+      if (typeof value === 'object' && value !== null) cached = value as CachedParseRecord
     } catch {
-      // cache miss is normal
+      // cache miss/corrupt is normal
     }
-    const parsed = await parsePdf(new Uint8Array(await fs.readFile(pdf)))
-    await fs.mkdir(path.dirname(cacheFile), { recursive: true })
-    await fs.writeFile(
-      cacheFile,
-      JSON.stringify({ mtimeMs, parserVersion: PARSER_VERSION, parsed }),
-      'utf8',
-    )
-    return parsed
+    let parsed: ParsedPaper | undefined
+    if (cached !== undefined) {
+      const candidate = cached.parsed
+      if (
+        isUsableParsedPaper(candidate) &&
+        (cachedFullyMatches(cached, target) || cachedLegacyMatches(cached, target))
+      ) {
+        assertTargetStillCurrent(target)
+        parsed = candidate
+      } else if (
+        cached.parserVersion === PARSER_VERSION &&
+        isUsableParsedPaper(candidate) &&
+        typeof cached.contentSha256 === 'string' &&
+        cached.contentSha256.length > 0
+      ) {
+        // Metadata changed (touch/copy) but bytes may be identical: hash the
+        // real PDF and reuse the cached parse only when content proves equal.
+        await loadBytes()
+        assertTargetStillCurrent(target)
+        if (contentSha256 === cached.contentSha256) parsed = candidate
+      }
+    }
+    if (parsed === undefined) {
+      const pdfBytes = await loadBytes()
+      const nextParsed = await parsePdf(new Uint8Array(pdfBytes))
+      assertTargetStillCurrent(target)
+      const digest = contentSha256 ?? createHash('sha256').update(pdfBytes).digest('hex')
+      await writeParseCacheAtomic(cacheFile, {
+        mtimeMs: target.mtimeMs,
+        parserVersion: PARSER_VERSION,
+        parsed: nextParsed,
+        pdfPath: target.pdfPath,
+        pdfSize: target.pdfSize,
+        mtimeNs: target.mtimeNs,
+        ctimeNs: target.ctimeNs,
+        ino: target.ino,
+        dev: target.dev,
+        contentSha256: digest,
+      })
+      assertTargetStillCurrent(target)
+      parsed = nextParsed
+    }
+    const resolvedParsed = parsed
+    const snapshot = createPaperTextSnapshot({
+      docKey,
+      fileKey: target.fileKey,
+      pdfPath: target.pdfPath,
+      pdfSize: target.pdfSize,
+      mtimeMs: target.mtimeMs,
+      parserVersion: PARSER_VERSION,
+      parsed: resolvedParsed,
+    })
+    putSnapshot(snapshot)
+    // Full geometry is only a single short-lived cache entry; the long-lived
+    // cache above stores text/dimensions only.
+    rememberGeometry(snapshot, resolvedParsed)
+    return { snapshot, parsed: resolvedParsed }
+  }
+
+  async function loadPaper(id: string, wantGeometry: boolean): Promise<LoadedPaper> {
+    const docKey = docKeyFor(id)
+    const cacheFile = parseCacheFile(id)
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const target = readVaultPdfTarget(vaultRoot, id)
+      if (target === undefined) throw missingPdfError(id)
+      const requestKey = `${docKey}\u0000${target.fileKey}\u0000${PARSER_VERSION}`
+      const geometry = peekGeometry(requestKey)
+      if (geometry !== undefined) {
+        putSnapshot(geometry.snapshot)
+        return { snapshot: geometry.snapshot, parsed: geometry.parsed }
+      }
+      // Text-only callers can keep using the snapshot after geometry expires.
+      // open/page ask for geometry and reload it once from the parse cache.
+      const memory = snapshots.get(docKey)
+      if (!wantGeometry && memory !== undefined && memory.requestKey === requestKey) {
+        touchSnapshot(docKey)
+        return { snapshot: memory }
+      }
+      let task = inflightLoads.get(requestKey)
+      if (task === undefined) {
+        const loader = readPaper(target, id, docKey, cacheFile)
+        if (inflightLoads.size < TEXT_SNAPSHOT_LIMITS.maxInflightPapers) {
+          inflightLoads.set(requestKey, loader)
+          const release = (): void => {
+            if (inflightLoads.get(requestKey) === loader) inflightLoads.delete(requestKey)
+          }
+          loader.then(release, release)
+        }
+        task = loader
+      }
+      let loaded: LoadedPaper
+      try {
+        loaded = await task
+      } catch (error) {
+        if (error instanceof PaperChangedDuringLoad) continue
+        throw error
+      }
+      const after = readVaultPdfTarget(vaultRoot, id)
+      if (after === undefined || after.fileKey !== target.fileKey) continue
+      putSnapshot(loaded.snapshot)
+      return loaded
+    }
+    throw appError('ERR_INTERNAL', 'PDF 在读取期间持续变化，请重试')
   }
 
   return {
@@ -168,33 +507,35 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     async open(id) {
       const info = readVaultPaper(vaultRoot, id)
       if (info === undefined) throw appError('ERR_NOT_FOUND', `vault 中没有这篇论文：${id}`)
-      const parsed = await loadParsed(id)
-      const page = parsed.pages[0]
-      if (page === undefined) throw appError('ERR_PARSE_FAILED', '这篇 PDF 没有可读页面')
-      const pdf = resolveVaultPdf(vaultRoot, id)
+      const loaded = await loadPaper(id, true)
+      const parsed = loaded.parsed
+      const page = parsed?.pages[0]
+      if (parsed === undefined || page === undefined) {
+        throw appError('ERR_PARSE_FAILED', '这篇 PDF 没有可读页面')
+      }
       return {
         record: { id: info.id, title: info.title },
-        pageCount: parsed.pageCount,
+        pageCount: loaded.snapshot.pageCount,
         page,
-        pageSizes: parsed.pages.map((item) => ({
+        pageSizes: loaded.snapshot.pages.map((item) => ({
           page: item.page,
           width: item.width,
           height: item.height,
         })),
-        pdfSize: statSync(pdf).size,
+        pdfSize: loaded.snapshot.pdfSize,
       }
     },
 
     async page(id, pageNumber) {
-      const parsed = await loadParsed(id)
-      const page = parsed.pages.find((candidate) => candidate.page === pageNumber)
+      const loaded = await loadPaper(id, true)
+      const page = loaded.parsed?.pages.find((candidate) => candidate.page === pageNumber)
       if (page === undefined) throw appError('ERR_NOT_FOUND', `第 ${pageNumber} 页不存在`)
-      return { page, pageCount: parsed.pageCount }
+      return { page, pageCount: loaded.snapshot.pageCount }
     },
 
     async fullText(id) {
-      const parsed = await loadParsed(id)
-      return parsed.pages.map((page) => ({ page: page.page, text: page.text }))
+      const loaded = await loadPaper(id, false)
+      return loaded.snapshot.pages.map((page) => ({ page: page.page, text: page.text }))
     },
 
     async pdfChunk(id, offset, length) {
