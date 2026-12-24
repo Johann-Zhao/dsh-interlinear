@@ -18,6 +18,22 @@ import {
   looksLikeProse,
   looksLikeSectionStart,
 } from './first-page-meta.js'
+import {
+  associateTableCaptions,
+  type BilingualTableCaptionRef,
+  type BilingualTableLineEvidence,
+  type BilingualTableRegion,
+  detectTableRegions,
+  isContinuationCaptionText,
+  recognizeTableCaption,
+  tableCaptionKind,
+} from './table-regions.js'
+
+export type {
+  BilingualTableCaptionRef,
+  BilingualTableLineEvidence,
+  BilingualTableRegion,
+} from './table-regions.js'
 
 export const BILINGUAL_MODEL_VERSION = 'bilingual-page-v2'
 
@@ -70,6 +86,11 @@ export interface BilingualBlock {
   reason?: 'front-matter' | 'references' | 'formula-or-data'
   /** For a media block: the caption it belongs to. */
   captionId?: string
+  /** Associative table metadata; never used to merge page crops. */
+  tableRegionId?: string
+  continued?: boolean
+  continuationOf?: string
+  continuedTo?: string
 }
 
 export interface BilingualPageModel {
@@ -81,6 +102,10 @@ export interface BilingualPageModel {
   bodyFontSize: number
   bodyFontName: string
   blocks: BilingualBlock[]
+  /** Conservative table-region evidence, used by attachMedia. */
+  tableRegions?: BilingualTableRegion[]
+  /** Non-rendered line bounds so graphics can refine aligned table regions. */
+  tableLines?: BilingualTableLineEvidence[]
 }
 
 /** Fractional drawing bounds from the PDF.js recorded graphics layer. */
@@ -982,6 +1007,45 @@ export function buildBilingualModel(input: {
     contentLines.push(line)
   }
 
+  // Bare table labels (`Table 2`, `Table S11`, `Table 2 (continued)`) need
+  // independent typography/geometry evidence; prose mentions are left alone.
+  const tableLines: BilingualTableLineEvidence[] = contentLines.map((line) => ({
+    text: line.text,
+    x: line.x,
+    right: line.right,
+    baseline: line.baseline,
+    top: line.top,
+    bottom: line.bottom,
+    fontSize: line.fontSize,
+    fontName: line.fontName,
+    lane: line.lane,
+  }))
+  const preliminaryTableRegions = detectTableRegions({
+    page,
+    width,
+    height,
+    bodyFontSize,
+    bodyFontName,
+    columns: twoColumns ? 2 : 1,
+    lines: tableLines,
+  })
+  const noPunctuationCaptions = new Map<WorkingLine, 'bare-label' | 'continued-label'>()
+  for (let index = 0; index < contentLines.length; index += 1) {
+    const line = contentLines[index]
+    const evidence = tableLines[index]
+    if (line === undefined || evidence === undefined) continue
+    const decision = recognizeTableCaption(evidence, {
+      width,
+      height,
+      bodyFontSize,
+      bodyFontName,
+      columns: twoColumns ? 2 : 1,
+      lines: tableLines,
+      regions: preliminaryTableRegions,
+    })
+    if (decision !== undefined) noPunctuationCaptions.set(line, decision.kind)
+  }
+
   const bodyBlocks: BilingualBlockDraft[] = []
   const consumed = new Set<WorkingLine>()
 
@@ -990,6 +1054,7 @@ export function buildBilingualModel(input: {
     const titlePool = contentLines.filter(
       (line) =>
         line.lane === 'full' &&
+        !noPunctuationCaptions.has(line) &&
         line.top < height * 0.4 &&
         line.fontSize >= bodyFontSize * 1.3 &&
         line.text.length >= 5,
@@ -1008,6 +1073,7 @@ export function buildBilingualModel(input: {
   // 2) Page-1 author/affiliation/link lines: readable original metadata; never sent.
   if (page === 1) {
     const reservedCaptions = captionMembers(contentLines)
+    for (const caption of noPunctuationCaptions.keys()) reservedCaptions.add(caption)
     const titleTop = bodyBlocks.find((block) => block.kind === 'title')?.y
     const isClearContent = (line: WorkingLine): boolean =>
       isAbstractStart(line.text) || looksLikeSectionStart(line.text) || looksLikeProse(line.text)
@@ -1041,9 +1107,14 @@ export function buildBilingualModel(input: {
       .sort((a, b) => a.baseline - b.baseline || a.x - b.x)
     for (let index = 0; index < laneLines.length; index += 1) {
       const line = laneLines[index]!
-      if (!CAPTION_START.test(line.text)) continue
+      const bareCaption = noPunctuationCaptions.get(line)
+      if (!CAPTION_START.test(line.text) && bareCaption === undefined) continue
       const caption = [line]
       consumed.add(line)
+      if (bareCaption !== undefined) {
+        bodyBlocks.push(makeBlock('caption', lane, caption, line.text.trim(), bodyFontName))
+        continue
+      }
       let previous = line
       for (let nextIndex = index + 1; nextIndex < laneLines.length; nextIndex += 1) {
         const next = laneLines[nextIndex]!
@@ -1180,6 +1251,9 @@ export function buildBilingualModel(input: {
     bodyFontSize,
     bodyFontName,
     blocks,
+    ...(preliminaryTableRegions.length > 0
+      ? { tableRegions: preliminaryTableRegions, tableLines }
+      : {}),
   }
 }
 
@@ -1193,8 +1267,7 @@ export function attachMedia(
   model: BilingualPageModel,
   graphics: readonly BilingualGraphicBox[] | undefined,
 ): BilingualPageModel {
-  if (graphics === undefined || graphics.length === 0) return model
-  const boxes = graphics
+  const boxes = (graphics ?? [])
     .filter((box) => [box.x, box.y, box.width, box.height].every(Number.isFinite))
     .map((box) => ({
       left: box.x * model.width,
@@ -1207,14 +1280,58 @@ export function attachMedia(
       (box) =>
         ((box.right - box.left) * (box.bottom - box.top)) / (model.width * model.height) < 0.36,
     )
-  if (boxes.length === 0) return model
-  const captions = model.blocks.filter((block) => block.kind === 'caption')
-  const nonCaptions = model.blocks.filter((block) => block.kind !== 'caption')
+  const detectedRegions = detectTableRegions({
+    page: model.page,
+    width: model.width,
+    height: model.height,
+    bodyFontSize: model.bodyFontSize,
+    bodyFontName: model.bodyFontName,
+    columns: model.columns,
+    lines: model.tableLines ?? [],
+    graphics,
+  })
+  const regions: BilingualTableRegion[] =
+    detectedRegions.length > 0 || model.tableLines !== undefined
+      ? detectedRegions
+      : (model.tableRegions ?? []).map((region) => ({ ...region }))
+  if (boxes.length === 0 && regions.length === 0) return model
+
+  const originalCaptions = model.blocks.filter((block) => block.kind === 'caption')
+  const promotionCandidates = model.blocks.filter((block) => {
+    if (block.kind !== 'paragraph' && block.kind !== 'heading') return false
+    const kind = tableCaptionKind(block.text)
+    return kind === 'bare-label' || kind === 'continued-label'
+  })
+  const captionRefs: BilingualTableCaptionRef[] = [...originalCaptions, ...promotionCandidates].map(
+    (block) => ({
+      id: block.id,
+      text: block.text,
+      x: block.x,
+      y: block.y,
+      width: block.width,
+      height: block.height,
+      lane: block.lane,
+    }),
+  )
+  const associations = associateTableCaptions(captionRefs, regions, {
+    bodyFontSize: model.bodyFontSize,
+  })
+  const associationByCaption = new Map(associations.map((item) => [item.captionId, item]))
+  const promoted = new Map<string, BilingualBlock>()
+  for (const candidate of promotionCandidates) {
+    if (!associationByCaption.has(candidate.id)) continue
+    promoted.set(candidate.id, { ...candidate, kind: 'caption' })
+  }
+  const nonCaptions = model.blocks.filter(
+    (block) => block.kind !== 'caption' && !promoted.has(block.id),
+  )
   const media: Array<{ block: BilingualBlock; placement: 'before' | 'after' }> = []
   const covered = new Set<string>()
   let figureCount = 0
   let tableCount = 0
-  for (const caption of captions) {
+  for (const rawCaption of model.blocks) {
+    if (rawCaption.kind !== 'caption' && !promoted.has(rawCaption.id)) continue
+    const caption = promoted.get(rawCaption.id) ?? rawCaption
     const isTable = /^\s*Table\b/i.test(caption.text)
     const captionTop = caption.y
     const captionBottom = caption.y + caption.height
@@ -1230,7 +1347,6 @@ export function attachMedia(
     )
     const inBand = (topLimit: number, bottomLimit: number) =>
       boxes.filter((box) => {
-        const cx = (box.left + box.right) / 2
         const cy = (box.top + box.bottom) / 2
         return (
           cy > topLimit &&
@@ -1239,70 +1355,104 @@ export function attachMedia(
           box.right > caption.x - 4
         )
       })
-    // Ruled tables are delimited by their horizontal rules. Selecting those
-    // rules avoids mistake from table cells becoming ordinary text blocks:
-    // the union spans every row, including rows between two rules.
-    const tableRules: Array<{ left: number; top: number; right: number; bottom: number }> = []
-    if (isTable) {
-      const candidates = boxes
-        .filter((box) => {
-          const width = box.right - box.left
-          const height = box.bottom - box.top
-          return (
-            box.top >= captionBottom - 2 &&
-            width >= caption.width * 0.45 &&
-            width <= caption.width * 1.25 &&
-            height <= model.bodyFontSize * 1.2 &&
-            box.left < caption.x + caption.width + 8 &&
-            box.right > caption.x - 8
-          )
-        })
-        .sort((a, b) => a.top - b.top)
-      const cluster: Array<{ left: number; top: number; right: number; bottom: number }> = []
-      let clusterBottom = -Infinity
-      const maxGap = Math.max(48, model.bodyFontSize * 7)
-      for (const rule of candidates) {
-        if (cluster.length > 0 && rule.top - clusterBottom > maxGap) break
-        cluster.push(rule)
-        clusterBottom = Math.max(clusterBottom, rule.bottom)
-      }
-      if (cluster.length >= 2) tableRules.push(...cluster)
-    }
-    let band =
-      tableRules.length >= 2
-        ? tableRules
-        : isTable
-          ? inBand(captionBottom - 2, nextTop + 2)
-          : inBand(previousBottom - 2, captionTop + 2)
-    let placement: 'before' | 'after' = isTable ? 'after' : 'before'
-    if (band.length === 0 || (tableRules.length >= 2 && tableRules === band)) {
-      // Ruled tables already have their exact region; only unruled tables need
-      // the generic look-above fallback.
-      if (tableRules.length >= 2) {
-        // keep band
-      } else {
-        band = isTable
-          ? inBand(previousBottom - 2, captionTop + 2)
-          : inBand(captionBottom - 2, nextTop + 2)
-        placement = isTable ? 'before' : 'after'
+    let selected:
+      | {
+          left: number
+          top: number
+          right: number
+          bottom: number
+          placement: 'before' | 'after'
+          region?: BilingualTableRegion
+        }
+      | undefined
+    const association = isTable ? associationByCaption.get(caption.id) : undefined
+    if (association !== undefined) {
+      const region = regions.find((candidate) => candidate.id === association.regionId)
+      if (region !== undefined && region.tableBlockId === undefined) {
+        const left = Math.max(0, region.x)
+        let top = Math.max(0, region.y)
+        const right = Math.min(model.width, region.x + region.width)
+        let bottom = Math.min(model.height, region.y + region.height)
+        const placement: 'before' | 'after' = association.placement === 'above' ? 'after' : 'before'
+        // Keep source caption pixels out of the original table crop.
+        if (placement === 'before') bottom = Math.min(bottom, captionTop - 0.5)
+        else top = Math.max(top, captionBottom + 0.5)
+        const width = right - left
+        const boxHeight = bottom - top
+        if (width >= Math.max(24, model.width * 0.1) && boxHeight >= 18) {
+          selected = { left, top, right, bottom, placement, region }
+        }
       }
     }
-    if (band.length === 0) continue
-    const pad = 1.5
-    const left = Math.max(0, Math.min(...band.map((box) => box.left)) - pad)
-    let top = Math.max(0, Math.min(...band.map((box) => box.top)) - pad)
-    const right = Math.min(model.width, Math.max(...band.map((box) => box.right)) + pad)
-    let bottom = Math.min(model.height, Math.max(...band.map((box) => box.bottom)) + pad)
-    // A drawing box can cross the caption baseline. The translated caption is
-    // emitted separately, so never include its original glyphs in the crop.
-    if (placement === 'before') bottom = Math.min(bottom, captionTop - 0.5)
-    else top = Math.max(top, captionBottom + 0.5)
+    if (selected === undefined) {
+      // Ruled tables are delimited by their horizontal rules. Selecting those
+      // rules avoids mistake from table cells becoming ordinary text blocks:
+      // the union spans every row, including rows between two rules.
+      const tableRules: Array<{ left: number; top: number; right: number; bottom: number }> = []
+      if (isTable) {
+        const candidates = boxes
+          .filter((box) => {
+            const width = box.right - box.left
+            const height = box.bottom - box.top
+            return (
+              box.top >= captionBottom - 2 &&
+              width >= caption.width * 0.45 &&
+              width <= caption.width * 1.25 &&
+              height <= model.bodyFontSize * 1.2 &&
+              box.left < caption.x + caption.width + 8 &&
+              box.right > caption.x - 8
+            )
+          })
+          .sort((a, b) => a.top - b.top)
+        const cluster: Array<{ left: number; top: number; right: number; bottom: number }> = []
+        let clusterBottom = -Infinity
+        const maxGap = Math.max(48, model.bodyFontSize * 7)
+        for (const rule of candidates) {
+          if (cluster.length > 0 && rule.top - clusterBottom > maxGap) break
+          cluster.push(rule)
+          clusterBottom = Math.max(clusterBottom, rule.bottom)
+        }
+        if (cluster.length >= 2) tableRules.push(...cluster)
+      }
+      let band =
+        tableRules.length >= 2
+          ? tableRules
+          : isTable
+            ? inBand(captionBottom - 2, nextTop + 2)
+            : inBand(previousBottom - 2, captionTop + 2)
+      let placement: 'before' | 'after' = isTable ? 'after' : 'before'
+      if (band.length === 0 || (tableRules.length >= 2 && tableRules === band)) {
+        // Ruled tables already have their exact region; only unruled tables need
+        // the generic look-above fallback.
+        if (tableRules.length >= 2) {
+          // keep band
+        } else {
+          band = isTable
+            ? inBand(previousBottom - 2, captionTop + 2)
+            : inBand(captionBottom - 2, nextTop + 2)
+          placement = isTable ? 'before' : 'after'
+        }
+      }
+      if (band.length === 0) continue
+      const pad = 1.5
+      const left = Math.max(0, Math.min(...band.map((box) => box.left)) - pad)
+      let top = Math.max(0, Math.min(...band.map((box) => box.top)) - pad)
+      const right = Math.min(model.width, Math.max(...band.map((box) => box.right)) + pad)
+      let bottom = Math.min(model.height, Math.max(...band.map((box) => box.bottom)) + pad)
+      // A drawing box can cross the caption baseline. The translated caption is
+      // emitted separately, so never include its original glyphs in the crop.
+      if (placement === 'before') bottom = Math.min(bottom, captionTop - 0.5)
+      else top = Math.max(top, captionBottom + 0.5)
+      if (right - left < model.width * 0.15 || bottom - top < 18) continue
+      selected = { left, top, right, bottom, placement }
+    }
+    const { left, top, right, bottom, placement, region } = selected
     const width = right - left
     const boxHeight = bottom - top
-    if (width < model.width * 0.15 || boxHeight < 18) continue
     const id = isTable
       ? `p${model.page}-table-${++tableCount}`
       : `p${model.page}-figure-${++figureCount}`
+    const continued = isTable && isContinuationCaptionText(caption.text)
     media.push({
       placement,
       block: {
@@ -1320,8 +1470,16 @@ export function attachMedia(
         translatable: false,
         reference: false,
         captionId: caption.id,
+        ...(region === undefined ? {} : { tableRegionId: region.id }),
+        ...(continued ? { continued: true } : {}),
       },
     })
+    if (region !== undefined) {
+      region.captionId = caption.id
+      region.captionText = caption.text
+      region.tableBlockId = id
+      region.continued = continued
+    }
     for (const block of nonCaptions) {
       const cx = block.x + block.width / 2
       const cy = block.y + block.height / 2
@@ -1344,10 +1502,14 @@ export function attachMedia(
   for (const block of model.blocks) {
     if (covered.has(block.id)) continue
     for (const item of before.get(block.id) ?? []) ordered.push(item)
-    ordered.push(block)
+    ordered.push(promoted.get(block.id) ?? block)
     for (const item of after.get(block.id) ?? []) ordered.push(item)
   }
-  return { ...model, blocks: ordered.map((block, order) => ({ ...block, order })) }
+  return {
+    ...model,
+    blocks: ordered.map((block, order) => ({ ...block, order })),
+    ...(regions.length > 0 ? { tableRegions: regions } : {}),
+  }
 }
 
 export interface BilingualSourceUnit {
