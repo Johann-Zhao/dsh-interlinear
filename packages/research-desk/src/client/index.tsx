@@ -45,6 +45,7 @@ import {
   pickCitationMatch,
 } from './chat-evidence.js'
 import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
+import { shouldSubmitOnEnter } from './ime.js'
 import { LibraryWorkspace } from './library-workspace.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import {
@@ -860,6 +861,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const chatInputRef = React.useRef<HTMLTextAreaElement | null>(null)
+  const chatComposingRef = React.useRef(false)
+  const chatSubmittingRef = React.useRef(false)
+  const searchComposingRef = React.useRef(false)
   const [currentPage, setCurrentPage] = React.useState(1)
   const currentPageRef = React.useRef(1)
   const chatAnchorRef = React.useRef<{ page: number; offset: number } | null>(null)
@@ -2989,7 +2993,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const sendChatQuestion = React.useCallback(async () => {
     if (opened === undefined) return
     const question = chatInput.trim()
-    if (question.length === 0 || chatPending) return
+    if (question.length === 0 || chatPending || chatSubmittingRef.current) return
+    chatSubmittingRef.current = true
     const quote = quoteChip
     const displayContent =
       quote === undefined ? question : `引用 p.${quote.page}：${quote.text}\n\n${question}`
@@ -3065,6 +3070,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       setChatStatus(message)
       pushDebug(message)
     } finally {
+      chatSubmittingRef.current = false
       setChatPending(false)
     }
   }, [chatInput, chatMessages, chatMode, chatPending, opened, pushDebug, quoteChip, rpc])
@@ -4115,8 +4121,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               value: searchQuery,
               onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
                 setSearchQuery(event.target.value),
+              onCompositionStart: () => {
+                searchComposingRef.current = true
+              },
+              onCompositionEnd: () => {
+                searchComposingRef.current = false
+              },
               onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
-                if (event.key === 'Enter') {
+                if (shouldSubmitOnEnter(event.nativeEvent, searchComposingRef.current)) {
                   event.preventDefault()
                   void runSearch()
                 }
@@ -5784,8 +5796,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               value: chatInput,
               onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) =>
                 setChatInput(event.target.value),
+              onCompositionStart: () => {
+                chatComposingRef.current = true
+              },
+              onCompositionEnd: () => {
+                chatComposingRef.current = false
+              },
               onKeyDown: (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
+                if (shouldSubmitOnEnter(event.nativeEvent, chatComposingRef.current)) {
                   event.preventDefault()
                   void sendChatQuestion()
                 }

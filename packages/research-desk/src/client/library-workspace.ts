@@ -21,6 +21,7 @@ import type {
   WorkspacePageResult,
   WorkspacePaper,
 } from '../shared/workspace.js'
+import { shouldSubmitOnEnter } from './ime.js'
 import {
   classifyListView,
   type ListViewState,
@@ -396,6 +397,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   const ui = uiRef.current
 
   const searchRef = React.useRef<HTMLInputElement | null>(null)
+  const searchComposingRef = React.useRef(false)
   const infoButtonRef = React.useRef<HTMLButtonElement | null>(null)
   const importButtonRef = React.useRef<HTMLButtonElement | null>(null)
   const filterButtonRef = React.useRef<HTMLButtonElement | null>(null)
@@ -1499,7 +1501,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function handleSearchKeyDown(event: React.KeyboardEvent<HTMLInputElement>): void {
-    if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+    if (shouldSubmitOnEnter(event.nativeEvent, searchComposingRef.current)) {
       event.preventDefault()
       submitSearch()
     }
@@ -2311,6 +2313,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           'aria-controls': 'lib-paper-list',
           onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
             updateSearchDraft(event.target.value),
+          onCompositionStart: () => {
+            searchComposingRef.current = true
+          },
+          onCompositionEnd: () => {
+            searchComposingRef.current = false
+          },
           onKeyDown: handleSearchKeyDown,
           style: { flex: 1, minWidth: 0, padding: '5px 8px' },
         }),
