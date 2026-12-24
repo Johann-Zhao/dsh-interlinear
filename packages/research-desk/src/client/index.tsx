@@ -1838,12 +1838,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     ],
   )
 
+  const pageSizesByPage = React.useMemo(
+    () => new Map(pageSizes.map((entry) => [entry.page, entry] as const)),
+    [pageSizes],
+  )
   const pageSizeOf = React.useCallback(
     (pageNumber: number): { width: number; height: number } => {
-      const size = pageSizes.find((entry) => entry.page === pageNumber)
+      const size = pageSizesByPage.get(pageNumber)
       return size ?? { width: opened?.page.width ?? 600, height: opened?.page.height ?? 800 }
     },
-    [opened, pageSizes],
+    [opened, pageSizesByPage],
   )
 
   const updateReaderScale = React.useCallback(() => {
@@ -4981,13 +4985,27 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                             `[p${highlight.page}]`,
                           ),
                           h(
-                            'span',
+                            'button',
                             {
+                              type: 'button',
+                              'data-rd-highlight-jump': highlight.id,
                               onClick: () => {
                                 scrollToPage(highlight.page, true)
+                                setHighlightStatus(
+                                  `已定位到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 24)}`,
+                                )
                               },
                               title: '跳到该页',
-                              style: { cursor: 'pointer' },
+                              'aria-label': `跳到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 60)}`,
+                              style: {
+                                cursor: 'pointer',
+                                border: 'none',
+                                background: 'transparent',
+                                color: colors.accent,
+                                padding: 0,
+                                font: 'inherit',
+                                textAlign: 'left',
+                              },
                             },
                             (highlight.zhQuote ?? highlight.quote).slice(0, 60),
                           ),
