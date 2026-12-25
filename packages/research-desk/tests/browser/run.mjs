@@ -460,8 +460,14 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
       firstQuery.finishedAt - firstQuery.startedAt >= 850,
       `library.query delay honored (${Math.round(firstQuery.finishedAt - firstQuery.startedAt)} ms)`,
     )
+    const { scopeViewId, ...initialQueryPayload } = firstQuery.payload
+    assert.match(
+      String(scopeViewId),
+      /^[A-Za-z0-9_-]{8,128}$/,
+      'initial library query carries a stable scope view id',
+    )
     assert.deepEqual(
-      firstQuery.payload,
+      initialQueryPayload,
       { sort: 'added', order: 'desc', limit: 50 },
       'initial WorkspaceQuery payload',
     )
@@ -2538,6 +2544,9 @@ test('A04: delayed A1 summary/context/meta replies cannot overwrite reopened A2'
     )
     await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
     await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    // R06: the notes/summary overlay is now a modal dialog; the background
+    // topbar (including ← 论文库) is inert until it is explicitly closed.
+    await closeNotesOverlay(page)
     await backA04ToLibrary(page)
 
     // B intervenes and must be clean.
@@ -2548,6 +2557,10 @@ test('A04: delayed A1 summary/context/meta replies cannot overwrite reopened A2'
     // A2: its fast replies become the visible state.
     await openA04Paper(page, A04_A_ID, A04_A_TITLE)
     await waitA04Reader(page, A04_A_TITLE)
+    // R06: the modal overlay was closed before leaving; reopen it on A2 to
+    // inspect the summary/tags panel that A1's stale replies must not replace.
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
     const a2 = await poll(
       page,
       () => {
@@ -2592,6 +2605,8 @@ test('A04: delayed A1 summary/context/meta replies cannot overwrite reopened A2'
     // Context status becomes visible through the chat dock header; opening it
     // after A2's preheat finishes must not start a duplicate that hides the
     // stale reply check.
+    // R06: the modal overlay makes the topbar inert, so close it before using 问 AI.
+    await closeNotesOverlay(page)
     await page
       .locator('[data-rd-reader-topbar="reader"]')
       .getByRole('button', { name: '问 AI', exact: true })
@@ -2617,6 +2632,15 @@ test('A04: delayed A1 summary/context/meta replies cannot overwrite reopened A2'
       { message: 'all delayed A1 background replies have landed', timeout: 12000 },
     )
     await page.waitForTimeout(250)
+    // R06: reopen the modal overlay to inspect A2's summary/tags after A1 landed.
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') !== null ? true : null),
+      undefined,
+      { message: 'A04 notes overlay reopened after A1 replies landed', timeout: 5000 },
+    )
     const afterLate = await page.evaluate(() => {
       const snapshot = window.__RD_TEST__.snapshot()
       const tags = document.querySelector('input[placeholder="逗号分隔，最多 5 个"]')
@@ -2707,6 +2731,8 @@ test('A04: a late A1 highlight list cannot overwrite reopened A2 highlights', as
       undefined,
       { message: 'A1 delayed highlight.list is in flight', timeout: 10000 },
     )
+    // R06: close the modal overlay before navigating back from the inert topbar.
+    await closeNotesOverlay(page)
     await backA04ToLibrary(page)
 
     await openA04Paper(page, A04_B_ID, A04_B_TITLE)
@@ -2714,6 +2740,9 @@ test('A04: a late A1 highlight list cannot overwrite reopened A2 highlights', as
     await backA04ToLibrary(page)
 
     await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    // R06: reopen the modal drawer to inspect A2's highlight list.
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
     await poll(
       page,
       (currentMarker) => {
@@ -5691,17 +5720,50 @@ test('D03: library quick status, reset and batch send each paper explicit observ
     })
     await batchButton.waitFor({ state: 'visible', timeout: 5000 })
     await batchButton.click()
-    const allLogs = await updateLogs(5)
-    const byPaper = new Map(allLogs.map((entry) => [entry.payload.id, entry.payload.delta]))
-    assert.deepEqual(byPaper.get('p118'), [
-      { op: 'set-status', status: '已读', expectedStatus: '待读', expectedLastPage: 1 },
+    const completed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.batchCalls.length < 1) return null
+        if (snapshot.batchCalls.some((call) => !call.finished)) return null
+        if (snapshot.lastBatchResult === null) return null
+        if (snapshot.paperStates.p118.status !== '已读') return null
+        return snapshot
+      },
+      undefined,
+      { message: 'D03 library batch finished with per-item baselines', timeout: 8000 },
+    )
+    assert.equal(completed.updateCalls, 2, 'batch mark-read adds no legacy update calls')
+    const batch = completed.batchCalls.at(-1).payload
+    assert.deepEqual(batch.selection.ids, ['p118', 'p117', 'p116'])
+    assert.equal(batch.delta, undefined, 'D03 baseline batch uses itemDeltas, not shared delta')
+    assert.deepEqual(batch.itemDeltas, [
+      {
+        id: 'p118',
+        delta: [{ op: 'set-status', status: '已读', expectedStatus: '待读', expectedLastPage: 1 }],
+      },
+      {
+        id: 'p117',
+        delta: [{ op: 'set-status', status: '已读', expectedStatus: '在读', expectedLastPage: 4 }],
+      },
+      {
+        id: 'p116',
+        delta: [{ op: 'set-status', status: '已读', expectedStatus: '已读', expectedLastPage: 7 }],
+      },
     ])
-    assert.deepEqual(byPaper.get('p117'), [
-      { op: 'set-status', status: '已读', expectedStatus: '在读', expectedLastPage: 4 },
-    ])
-    assert.deepEqual(byPaper.get('p116'), [
-      { op: 'set-status', status: '已读', expectedStatus: '已读', expectedLastPage: 7 },
-    ])
+    assert.deepEqual(
+      completed.itemWrites.map((write) => write.id),
+      ['p118', 'p117'],
+      'already-read p116 is unchanged and not written',
+    )
+    assert.deepEqual(
+      completed.lastBatchResult.items.map((item) => [item.id, item.status]),
+      [
+        ['p118', 'saved'],
+        ['p117', 'saved'],
+        ['p116', 'unchanged'],
+      ],
+    )
     assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
   })
 })
@@ -6119,6 +6181,2547 @@ test('T05: real MirrorPage links the cached page-8 table to the page-9 continuat
       assert.equal(call.units[0].text, 'Table 2')
     }
     assert.deepEqual(result.errors, [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R03/R06 fourth-batch replay helpers: unified width planning, reachable docks,
+// modal notes dialog focus, selection anchoring and Chinese-highlight notices.
+// ---------------------------------------------------------------------------
+async function r03OpenReader(page, cfg) {
+  await page.setViewportSize({ width: cfg.width, height: cfg.height })
+  await page.goto(`${origin}/workbench.html${cfg.query ?? ''}`, { waitUntil: 'domcontentloaded' })
+  if (cfg.inset !== undefined && cfg.inset > 0) {
+    await page.evaluate((px) => {
+      const style = document.createElement('style')
+      style.textContent = `#root { margin-left: ${px}px; width: calc(100% - ${px}px); }`
+      document.head.appendChild(style)
+    }, cfg.inset)
+  }
+  await poll(page, () => (window.__RD_TEST__?.snapshot().ready === true ? true : null), undefined, {
+    message: 'R03 workbench ready',
+    timeout: 15000,
+  })
+  await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+  await poll(
+    page,
+    () =>
+      document.querySelector('[data-rd-reader-back]') !== null &&
+      document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null
+        ? true
+        : null,
+    undefined,
+    { message: 'R03 reader page 1 painted', timeout: 30000 },
+  )
+  await page.waitForTimeout(500)
+}
+
+async function measureR03State(page) {
+  return await page.evaluate(() => {
+    const round = (value) => Math.round(value * 10) / 10
+    const rectOf = (element) => {
+      if (!(element instanceof HTMLElement)) return null
+      const rect = element.getBoundingClientRect()
+      return {
+        left: round(rect.left),
+        right: round(rect.right),
+        top: round(rect.top),
+        bottom: round(rect.bottom),
+        width: round(rect.width),
+        height: round(rect.height),
+      }
+    }
+    const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+    const topbar = document.querySelector('[data-rd-reader-topbar]')
+    const pane = document.querySelector('.rd-reader-pane')
+    const page1 = document.querySelector('[data-rd-page="1"]')
+    const chat = document.querySelector('[data-rd-chat="1"]')
+    const thumbs = document.querySelector('[data-rd-thumbs="1"]')
+    const controls = [...(topbar?.querySelectorAll('button, input, select') ?? [])].filter((el) => {
+      const rect = el.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden'
+    })
+    const interactives = controls.map((el) => {
+      const rect = el.getBoundingClientRect()
+      const x = rect.left + rect.width / 2
+      const y = rect.top + rect.height / 2
+      const hit = document.elementFromPoint(x, y)
+      return {
+        label: (
+          el.getAttribute('aria-label') ??
+          el.getAttribute('title') ??
+          el.textContent ??
+          el.tagName
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 28),
+        rect: rectOf(el),
+        insideViewport:
+          rect.left >= -0.5 &&
+          rect.right <= innerWidth + 0.5 &&
+          rect.top >= -0.5 &&
+          rect.bottom <= innerHeight + 0.5,
+        hitSelf: hit !== null && (hit === el || el.contains(hit)),
+        hitLabel:
+          hit instanceof HTMLElement
+            ? hit.closest('[data-rd-chat="1"]')
+              ? 'chat-dock'
+              : hit.closest('[data-rd-thumbs="1"]')
+                ? 'thumbs-rail'
+                : (hit.getAttribute('aria-label') ?? hit.textContent ?? hit.tagName)
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .slice(0, 24)
+            : null,
+        hitInTopbar: hit !== null && topbar?.contains(hit) === true,
+      }
+    })
+    return {
+      viewport: { width: innerWidth, height: innerHeight },
+      docOverX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      bodyOverX: document.body.scrollWidth - document.body.clientWidth,
+      pageRootOverX: scroller ? scroller.scrollWidth - scroller.clientWidth : null,
+      paneOverX: pane ? pane.scrollWidth - pane.clientWidth : null,
+      pageRootRect: rectOf(scroller),
+      pane: rectOf(pane),
+      page1: rectOf(page1),
+      topbar: rectOf(topbar),
+      topbarKind: topbar?.getAttribute('data-rd-reader-topbar') ?? null,
+      chat: rectOf(chat),
+      thumbs: rectOf(thumbs),
+      tools: rectOf(document.querySelector('[data-rd-tools-panel-body]')),
+      inlineAttr: pane?.getAttribute('data-rd-inline-view-mode') ?? null,
+      controls: interactives,
+      blockedControls: interactives.filter((item) => !item.hitSelf || !item.insideViewport),
+    }
+  })
+}
+
+function r03OverlapWidth(pageRect, rect) {
+  if (rect === null || pageRect === null) return 0
+  return Math.max(0, Math.min(pageRect.right, rect.right) - Math.max(pageRect.left, rect.left))
+}
+
+function r03ValidateState(errors, label, state, options) {
+  const { base = null, expectedDock = null, inlineMode = true } = options
+  if (state.pageRootRect === null || state.pane === null || state.page1 === null) {
+    errors.push(`${label}: missing reader geometry`)
+    return
+  }
+  if (state.docOverX > 0 || state.bodyOverX > 0 || state.pageRootOverX > 0 || state.paneOverX > 0) {
+    errors.push(
+      `${label}: horizontal overflow doc=${state.docOverX} body=${state.bodyOverX} pageRoot=${state.pageRootOverX} pane=${state.paneOverX}`,
+    )
+  }
+  if (state.blockedControls.length > 0) {
+    errors.push(
+      `${label}: blocked topbar controls ${JSON.stringify(
+        state.blockedControls.map((item) => ({
+          label: item.label,
+          hitSelf: item.hitSelf,
+          inside: item.insideViewport,
+          hitLabel: item.hitLabel,
+        })),
+      )}`,
+    )
+  }
+  const page = state.page1
+  const chatOverlap = r03OverlapWidth(page, state.chat)
+  const thumbsOverlap = r03OverlapWidth(page, state.thumbs)
+  const intervals = [state.chat, state.thumbs]
+    .filter((rect) => rect !== null)
+    .map((rect) => [Math.max(page.left, rect.left), Math.min(page.right, rect.right)])
+    .filter(([left, right]) => right > left)
+    .sort((first, second) => first[0] - second[0])
+  let coveredUnion = 0
+  let coverStart
+  let coverEnd
+  for (const [left, right] of intervals) {
+    if (coverStart === undefined || coverEnd === undefined) {
+      coverStart = left
+      coverEnd = right
+    } else if (left <= coverEnd) {
+      coverEnd = Math.max(coverEnd, right)
+    } else {
+      coveredUnion += coverEnd - coverStart
+      coverStart = left
+      coverEnd = right
+    }
+  }
+  if (coverStart !== undefined && coverEnd !== undefined) coveredUnion += coverEnd - coverStart
+  const visible = page.width - coveredUnion
+  if (visible < 420 - 1) {
+    errors.push(
+      `${label}: visible reading width ${visible.toFixed(1)} < 420 (page ${page.width}, chat overlap ${chatOverlap}, thumbs overlap ${thumbsOverlap})`,
+    )
+  }
+  const chatExists = state.chat !== null
+  const thumbsExists = state.thumbs !== null
+  if (chatExists && expectedDock !== null && Math.abs(state.chat.width - expectedDock) > 1) {
+    errors.push(`${label}: chat dock width ${state.chat.width} != planned ${expectedDock}`)
+  }
+  if (chatExists && thumbsExists && (chatOverlap > 0 || thumbsOverlap > 0)) {
+    errors.push(
+      `${label}: both docks open but one covers text (chat overlap ${chatOverlap}, thumbs overlap ${thumbsOverlap})`,
+    )
+  }
+  if (base !== null) {
+    const reserved = base - state.pane.width
+    const chatInFlow = chatExists && chatOverlap === 0
+    const thumbsInFlow = thumbsExists && thumbsOverlap === 0
+    const expectedReserved = (chatInFlow ? (expectedDock ?? 0) : 0) + (thumbsInFlow ? 216 : 0)
+    if (Math.abs(reserved - expectedReserved) > 1.5) {
+      errors.push(
+        `${label}: pane reserved ${reserved.toFixed(1)} (base ${base}, pane ${state.pane.width}) != observed in-flow docks ${expectedReserved} (chatInFlow=${chatInFlow}, thumbsInFlow=${thumbsInFlow})`,
+      )
+    }
+    if (inlineMode && state.inlineAttr !== null) {
+      const overlayCover =
+        (chatExists && !chatInFlow ? (expectedDock ?? 0) : 0) +
+        (thumbsExists && !thumbsInFlow ? 216 : 0)
+      const effective = state.pane.width - overlayCover
+      const expectSingle = effective < 960
+      if ((state.inlineAttr === 'single') !== expectSingle) {
+        errors.push(
+          `${label}: inline view ${state.inlineAttr} disagrees with effective width ${effective} (pane ${state.pane.width}, overlay cover ${overlayCover})`,
+        )
+      }
+      if (state.inlineAttr === 'single') {
+        if (page.width < 420) errors.push(`${label}: single page width ${page.width} < 420`)
+      } else {
+        const column = (page.width - 12) / 2
+        if (column < 470) errors.push(`${label}: bilingual column ${column} < 470`)
+      }
+    }
+  }
+}
+
+async function r03WaitGone(page, selector) {
+  await poll(page, (sel) => (document.querySelector(sel) === null ? true : null), selector, {
+    message: `${selector} closed`,
+    timeout: 6000,
+  })
+}
+
+async function r03CloseDocks(page) {
+  if ((await page.locator('[data-rd-thumbs-close="1"]').count()) > 0) {
+    await page.locator('[data-rd-thumbs-close="1"]').click()
+    await r03WaitGone(page, '[data-rd-thumbs="1"]')
+  }
+  const closeAi = page
+    .locator('[data-rd-reader-topbar]')
+    .getByRole('button', { name: '关闭 AI', exact: true })
+  if ((await closeAi.count()) > 0) {
+    await closeAi.click()
+    await r03WaitGone(page, '[data-rd-chat="1"]')
+  }
+  await page.waitForTimeout(950)
+}
+
+async function r03RunConfig(page, cfg, errors) {
+  const tag = `${cfg.width}x${cfg.height}${cfg.inset ? `-sidebar${cfg.inset}` : ''}`
+  const dockFor = (base) => Math.min(420, Math.max(340, Math.round(base * 0.36)))
+  const check = (name, state, options) => {
+    const label = `${tag} ${name}`
+    r03ValidateState(errors, label, state, options)
+    console.log(
+      `  [R03] ${label}: pane=${state.pane?.width} page=${state.page1?.width} cols=${state.inlineAttr ?? 'source'} chat=${state.chat?.width ?? '-'} thumbs=${state.thumbs ? 'open' : '-'} controls=${state.controls.length} blocked=${state.blockedControls.length}`,
+    )
+  }
+  await r03OpenReader(page, cfg)
+  let state = await measureR03State(page)
+  const baseSource = state.pane.width
+  check('source', state, { base: baseSource, mode: 'source', inlineMode: false })
+
+  await page.getByRole('button', { name: '中英对照', exact: true }).click()
+  await poll(
+    page,
+    () =>
+      document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]').length > 0 ? true : null,
+    undefined,
+    { message: `${tag} inline translation`, timeout: 20000 },
+  )
+  await page.waitForTimeout(1150)
+  state = await measureR03State(page)
+  const baseInline = state.pane.width
+  check('inline', state, { base: baseInline })
+  const dockInline = dockFor(baseInline)
+
+  await page
+    .locator('[data-rd-reader-topbar]')
+    .getByRole('button', { name: '问 AI', exact: true })
+    .click()
+  await poll(
+    page,
+    () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+    undefined,
+    {
+      message: `${tag} AI dock open`,
+      timeout: 6000,
+    },
+  )
+  await page.waitForTimeout(1150)
+  state = await measureR03State(page)
+  check('inline+AI', state, { base: baseInline, expectedDock: dockInline })
+
+  await page.locator('[data-rd-page-jump="1"]').click()
+  await poll(
+    page,
+    () => (document.querySelector('[data-rd-thumbs="1"]') !== null ? true : null),
+    undefined,
+    {
+      message: `${tag} thumbnails open while AI is open`,
+      timeout: 6000,
+    },
+  )
+  await page.waitForTimeout(1150)
+  state = await measureR03State(page)
+  check('AI→thumbs', state, { base: baseInline, expectedDock: dockInline })
+  if (state.chat !== null && state.thumbs !== null) {
+    if (
+      r03OverlapWidth(state.page1, state.chat) > 0 ||
+      r03OverlapWidth(state.page1, state.thumbs) > 0
+    ) {
+      errors.push(`${tag}: both docks stayed open with text overlap`)
+    }
+  }
+  await r03CloseDocks(page)
+
+  await page.locator('[data-rd-page-jump="1"]').click()
+  await poll(
+    page,
+    () => (document.querySelector('[data-rd-thumbs="1"]') !== null ? true : null),
+    undefined,
+    {
+      message: `${tag} thumbnails-only open`,
+      timeout: 6000,
+    },
+  )
+  await page.waitForTimeout(1150)
+  state = await measureR03State(page)
+  check('inline+thumbs', state, { base: baseInline })
+
+  await page
+    .locator('[data-rd-reader-topbar]')
+    .getByRole('button', { name: '问 AI', exact: true })
+    .click()
+  await poll(
+    page,
+    () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+    undefined,
+    {
+      message: `${tag} AI open while thumbnails are open`,
+      timeout: 6000,
+    },
+  )
+  await page.waitForTimeout(1150)
+  state = await measureR03State(page)
+  check('thumbs→AI', state, { base: baseInline, expectedDock: dockInline })
+  await r03CloseDocks(page)
+
+  await page
+    .locator('[data-rd-reader-topbar]')
+    .getByRole('button', { name: '专注阅读', exact: true })
+    .click()
+  await poll(
+    page,
+    () => (document.querySelector('[data-rd-reader-topbar="focus"]') !== null ? true : null),
+    undefined,
+    { message: `${tag} focus mode`, timeout: 6000 },
+  )
+  await page.waitForTimeout(1150)
+  state = await measureR03State(page)
+  const baseFocus = state.pane.width
+  check('focus', state, { base: baseFocus })
+
+  await page
+    .locator('[data-rd-reader-topbar="focus"]')
+    .getByRole('button', { name: '问 AI', exact: true })
+    .click()
+  await poll(
+    page,
+    () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+    undefined,
+    {
+      message: `${tag} focus AI dock open`,
+      timeout: 6000,
+    },
+  )
+  await page.waitForTimeout(1150)
+  state = await measureR03State(page)
+  check('focus+AI', state, { base: baseFocus, expectedDock: dockFor(baseFocus) })
+}
+
+test('R03: unified reading width plan keeps 840/1024/1366/1600 layouts, docks and topbar reachable', async () => {
+  const errors = []
+  await withPage('r03-widths', async (page) => {
+    for (const cfg of [
+      { width: 840, height: 900 },
+      { width: 1024, height: 768 },
+      { width: 1366, height: 768 },
+      { width: 1600, height: 900 },
+    ]) {
+      await r03RunConfig(page, cfg, errors)
+    }
+  })
+  assert.deepEqual(errors, [], errors.join('\n'))
+})
+
+test('R03: 125 percent zoom-equivalent viewports and DSH sidebars keep text readable and docks coherent', async () => {
+  const errors = []
+  await withPage('r03-zoom-sidebar', async (page) => {
+    for (const cfg of [
+      { width: 1093, height: 614 },
+      { width: 1280, height: 720 },
+      { width: 1536, height: 864 },
+      { width: 1366, height: 768, inset: 240 },
+      { width: 1024, height: 768, inset: 200 },
+    ]) {
+      await r03RunConfig(page, cfg, errors)
+    }
+  })
+  assert.deepEqual(errors, [], errors.join('\n'))
+})
+
+test('R06: notes dialog starts inside, traps focus, makes the page inert and returns focus at 840 px', async () => {
+  await withPage('r06-focus-modal', async (page) => {
+    await r03OpenReader(page, { width: 840, height: 900, query: '?hl=1&d01=1' })
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop = 420
+    })
+    await page.waitForTimeout(500)
+    const scrollBefore = await page.evaluate(
+      () => document.querySelector('[data-rd-scroll-root="page"]')?.scrollTop ?? 0,
+    )
+    const trigger = page.locator('button[title="笔记与摘要、只读笔记预览"]')
+    const activeInfo = async () =>
+      await page.evaluate(() => {
+        const active = document.activeElement
+        const dialog = document.querySelector('[data-rd-tools-panel-body]')
+        const triggerButton = document.querySelector('button[title="笔记与摘要、只读笔记预览"]')
+        return {
+          isTrigger: active === triggerButton,
+          insideDialog: active instanceof Node && dialog !== null && dialog.contains(active),
+          tag: active?.tagName?.toLowerCase() ?? null,
+          text: (active?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 24),
+          title: active?.getAttribute?.('title') ?? null,
+          dialogOpen: dialog !== null,
+        }
+      })
+    await trigger.focus()
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => (document.querySelector('[role="menu"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 reader menu opens via Enter',
+        timeout: 4000,
+      },
+    )
+    await page.waitForTimeout(150)
+    const menu = await page.evaluate(() => {
+      const element = document.querySelector('[role="menu"]')
+      const rect = element?.getBoundingClientRect()
+      const bar = document
+        .querySelector('[data-rd-reader-topbar="reader"]')
+        ?.getBoundingClientRect()
+      return rect
+        ? {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            barBottom: bar?.bottom ?? 0,
+            inside:
+              rect.left >= -0.5 &&
+              rect.top >= -0.5 &&
+              rect.right <= innerWidth + 0.5 &&
+              rect.bottom <= innerHeight + 0.5,
+            viewport: { width: innerWidth, height: innerHeight },
+          }
+        : null
+    })
+    assert.ok(menu !== null, 'notes menu rendered')
+    assert.ok(menu.inside, `840 reader menu stays fully in the viewport (${JSON.stringify(menu)})`)
+    assert.ok(
+      menu.left >= 7.5 && menu.right <= menu.viewport.width - 7.5,
+      'menu respects side margins',
+    )
+    assert.ok(
+      menu.top >= menu.barBottom + 3,
+      `reader menu opens below the sticky bar (top ${menu.top}, bar bottom ${menu.barBottom})`,
+    )
+    await page.keyboard.press('Tab')
+    const firstItem = await page.evaluate(() => ({
+      role: document.activeElement?.getAttribute('role'),
+      text: (document.activeElement?.textContent ?? '').trim(),
+    }))
+    assert.equal(firstItem.role, 'menuitem', 'Tab enters the first menu item')
+    assert.ok(firstItem.text.includes('展开笔记与摘要'))
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') !== null ? true : null),
+      undefined,
+      { message: 'R06 notes dialog opens', timeout: 5000 },
+    )
+    await page.waitForTimeout(260)
+    const opened = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      if (!(dialog instanceof HTMLElement)) throw new Error('missing dialog')
+      const active = document.activeElement
+      const bar = document.querySelector('[data-rd-reader-topbar="reader"]')
+      const pane = document.querySelector('.rd-reader-pane')
+      const rect = dialog.getBoundingClientRect()
+      const focusables = [
+        ...dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ].filter((el) => el.tabIndex >= 0 && el.getClientRects().length > 0)
+      return {
+        role: dialog.getAttribute('role'),
+        ariaModal: dialog.getAttribute('aria-modal'),
+        ariaLabel: dialog.getAttribute('aria-label'),
+        activeInside: active instanceof Node && dialog.contains(active),
+        activeTag: active?.tagName?.toLowerCase() ?? null,
+        activeText: (active?.textContent ?? '').trim(),
+        barInert: bar?.hasAttribute('inert') ?? false,
+        barHidden: bar?.getAttribute('aria-hidden'),
+        paneInert: pane?.hasAttribute('inert') ?? false,
+        paneHidden: pane?.getAttribute('aria-hidden'),
+        focusables: focusables.length,
+        barBottom: bar?.getBoundingClientRect().bottom ?? 0,
+        rect: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right },
+        insideViewport:
+          rect.top >= -0.5 &&
+          rect.bottom <= innerHeight + 0.5 &&
+          rect.left >= -0.5 &&
+          rect.right <= innerWidth + 0.5,
+        belowBar: rect.top >= (bar?.getBoundingClientRect().bottom ?? 0) - 2,
+        overflowY: getComputedStyle(dialog).overflowY,
+        scrollHeight: dialog.scrollHeight,
+        clientHeight: dialog.clientHeight,
+        hasEditButton: [...dialog.querySelectorAll('button')].some(
+          (button) => (button.textContent ?? '').trim() === '编辑',
+        ),
+        textareaCount: dialog.querySelectorAll('textarea').length,
+      }
+    })
+    assert.equal(opened.role, 'dialog')
+    assert.equal(opened.ariaModal, 'true')
+    assert.equal(opened.ariaLabel, '笔记与摘要')
+    assert.ok(
+      opened.activeInside,
+      `focus moves into the dialog (got ${opened.activeTag} "${opened.activeText}")`,
+    )
+    assert.ok(opened.barInert && opened.barHidden === 'true', 'topbar is inert while modal')
+    assert.ok(opened.paneInert && opened.paneHidden === 'true', 'reading pane is inert while modal')
+    assert.ok(
+      opened.insideViewport && opened.belowBar,
+      'dialog stays inside viewport below sticky bar',
+    )
+    assert.equal(opened.overflowY, 'auto')
+    assert.ok(opened.focusables >= 6, `dialog exposes its controls (${opened.focusables})`)
+
+    const walk = []
+    for (let index = 0; index < opened.focusables + 4; index += 1) {
+      await page.keyboard.press('Tab')
+      walk.push(await activeInfo())
+    }
+    assert.ok(
+      walk.every((step) => step.insideDialog && !step.isTrigger && step.tag !== 'body'),
+      `Tab never escapes the dialog: ${JSON.stringify(walk)}`,
+    )
+    const backWalk = []
+    for (let index = 0; index < opened.focusables + 3; index += 1) {
+      await page.keyboard.press('Shift+Tab')
+      backWalk.push(await activeInfo())
+    }
+    assert.ok(
+      backWalk.every((step) => step.insideDialog && !step.isTrigger && step.tag !== 'body'),
+      `Shift+Tab never escapes the dialog: ${JSON.stringify(backWalk)}`,
+    )
+
+    await page.evaluate(() => {
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      if (!(dialog instanceof HTMLElement)) return
+      const list = [
+        ...dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ].filter((el) => el.tabIndex >= 0 && el.getClientRects().length > 0)
+      list[0]?.focus()
+    })
+    await page.keyboard.press('Shift+Tab')
+    const wrappedBack = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      if (!(dialog instanceof HTMLElement)) return null
+      const list = [
+        ...dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ].filter((el) => el.tabIndex >= 0 && el.getClientRects().length > 0)
+      return {
+        isLast: document.activeElement === list[list.length - 1],
+        focusedTag: document.activeElement?.tagName,
+      }
+    })
+    assert.ok(wrappedBack?.isLast, 'Shift+Tab on the first dialog control wraps to the last')
+    await page.keyboard.press('Tab')
+    const wrappedForward = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      if (!(dialog instanceof HTMLElement)) return null
+      const list = [
+        ...dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ].filter((el) => el.tabIndex >= 0 && el.getClientRects().length > 0)
+      return { isFirst: document.activeElement === list[0] }
+    })
+    assert.ok(wrappedForward?.isFirst, 'Tab on the last dialog control wraps to the first')
+
+    // Real inputs still receive text and selection while the dialog is modal.
+    let inputEvidence = null
+    if (opened.hasEditButton) {
+      await page
+        .locator('[data-rd-tools-panel-body]')
+        .getByRole('button', { name: '编辑', exact: true })
+        .click()
+      await poll(
+        page,
+        () =>
+          document.querySelector('[data-rd-tools-panel-body] textarea') !== null ? true : null,
+        undefined,
+        { message: 'R06 summary editor textarea appears', timeout: 4000 },
+      )
+      const textarea = page.locator('[data-rd-tools-panel-body] textarea').first()
+      await textarea.focus()
+      const before = await textarea.inputValue()
+      await page.keyboard.type('R06 input')
+      const after = await textarea.inputValue()
+      inputEvidence = {
+        beforeLen: before.length,
+        afterLen: after.length,
+        appended: after.includes('R06 input'),
+      }
+      assert.ok(inputEvidence.appended, 'typing into the modal text field edits its value')
+      const selection = await page.evaluate(() => {
+        const area = document.querySelector('[data-rd-tools-panel-body] textarea')
+        if (!(area instanceof HTMLTextAreaElement)) return null
+        area.setSelectionRange(0, 3)
+        return { start: area.selectionStart, end: area.selectionEnd, text: area.value.slice(0, 3) }
+      })
+      assert.equal(selection?.start, 0)
+      assert.equal(selection?.end, 3)
+      assert.ok(selection.text.length === 3)
+    }
+    const scrollInfo = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      if (!(dialog instanceof HTMLElement)) return null
+      const before = dialog.scrollTop
+      if (dialog.scrollHeight > dialog.clientHeight + 2) {
+        dialog.scrollTop = 48
+      }
+      return {
+        overflowY: getComputedStyle(dialog).overflowY,
+        scrollable: dialog.scrollHeight > dialog.clientHeight + 2,
+        before,
+        after: dialog.scrollTop,
+      }
+    })
+    assert.equal(scrollInfo?.overflowY, 'auto')
+    if (scrollInfo?.scrollable)
+      assert.ok(scrollInfo.after > scrollInfo.before, 'dialog panel scrolls')
+
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') === null ? true : null),
+      undefined,
+      {
+        message: 'R06 dialog closes via Escape',
+        timeout: 4000,
+      },
+    )
+    await page.waitForTimeout(200)
+    const afterEsc = await activeInfo()
+    assert.ok(
+      afterEsc.isTrigger,
+      `Escape returns focus to the topbar trigger: ${JSON.stringify(afterEsc)}`,
+    )
+    const afterCloseState = await page.evaluate(() => ({
+      barInert:
+        document.querySelector('[data-rd-reader-topbar="reader"]')?.hasAttribute('inert') ?? null,
+      barHidden:
+        document.querySelector('[data-rd-reader-topbar="reader"]')?.getAttribute('aria-hidden') ??
+        null,
+      paneInert: document.querySelector('.rd-reader-pane')?.hasAttribute('inert') ?? null,
+      scrollTop: document.querySelector('[data-rd-scroll-root="page"]')?.scrollTop ?? 0,
+      menuOpen: document.querySelector('[role="menu"]') !== null,
+      expanded: document
+        .querySelector('button[title="笔记与摘要、只读笔记预览"]')
+        ?.getAttribute('aria-expanded'),
+    }))
+    assert.equal(afterCloseState.barInert, false)
+    assert.equal(afterCloseState.paneInert, false)
+    assert.equal(afterCloseState.menuOpen, false)
+    assert.equal(afterCloseState.expanded, 'false')
+    assert.ok(
+      Math.abs(afterCloseState.scrollTop - scrollBefore) < 2,
+      `opening/closing the dialog keeps scroll (${scrollBefore} → ${afterCloseState.scrollTop})`,
+    )
+
+    // Reopen with the keyboard and close with ×: focus returns to the trigger.
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => (document.querySelector('[role="menu"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 menu reopens from focused trigger',
+        timeout: 4000,
+      },
+    )
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 dialog reopens',
+        timeout: 4000,
+      },
+    )
+    await page.waitForTimeout(200)
+    await page.locator('[data-rd-tools-close="1"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') === null ? true : null),
+      undefined,
+      {
+        message: 'R06 dialog closes via ×',
+        timeout: 4000,
+      },
+    )
+    await page.waitForTimeout(200)
+    const afterCloseX = await activeInfo()
+    assert.ok(
+      afterCloseX.isTrigger,
+      `× returns focus to the topbar trigger: ${JSON.stringify(afterCloseX)}`,
+    )
+
+    // Reopen, focus an inner control and press Escape again.
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => (document.querySelector('[role="menu"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 menu reopens again',
+        timeout: 4000,
+      },
+    )
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 dialog reopens again',
+        timeout: 4000,
+      },
+    )
+    await page.waitForTimeout(200)
+    const innerFocused = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      if (!(dialog instanceof HTMLElement)) return false
+      const list = [
+        ...dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
+        ),
+      ].filter((el) => el.tabIndex >= 0 && el.getClientRects().length > 0)
+      const target = list.find((el) => el.tagName === 'SELECT') ?? list[list.length - 1]
+      target?.focus()
+      return document.activeElement === target && dialog.contains(target)
+    })
+    assert.ok(innerFocused, 'an inner dialog control is focused')
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') === null ? true : null),
+      undefined,
+      {
+        message: 'R06 dialog closes via Escape from inner control',
+        timeout: 4000,
+      },
+    )
+    await page.waitForTimeout(200)
+    const afterInnerEsc = await activeInfo()
+    assert.ok(
+      afterInnerEsc.isTrigger,
+      `Escape from an inner control also returns focus: ${JSON.stringify(afterInnerEsc)}`,
+    )
+    // The modal panel itself must still scroll with the wheel (no backdrop or
+    // inert trap intercepts it). Shrink the viewport so the editor overflows.
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => (document.querySelector('[role="menu"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 menu opens for panel scroll check',
+        timeout: 4000,
+      },
+    )
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') !== null ? true : null),
+      undefined,
+      { message: 'R06 dialog opens for panel scroll check', timeout: 4000 },
+    )
+    await page.setViewportSize({ width: 840, height: 560 })
+    await page.waitForTimeout(400)
+    const dialogBox = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      if (!(dialog instanceof HTMLElement)) return null
+      const rect = dialog.getBoundingClientRect()
+      dialog.scrollTop = 0
+      return {
+        overflowY: getComputedStyle(dialog).overflowY,
+        scrollHeight: dialog.scrollHeight,
+        clientHeight: dialog.clientHeight,
+        scrollTop: dialog.scrollTop,
+        x: rect.left + rect.width / 2,
+        y: rect.top + 14,
+        activeInside: dialog.contains(document.activeElement),
+      }
+    })
+    assert.ok(dialogBox !== null, 'dialog measured after shrinking')
+    assert.equal(dialogBox.overflowY, 'auto')
+    assert.ok(dialogBox.activeInside, 'focus stays in the dialog after resize')
+    assert.ok(
+      dialogBox.scrollHeight > dialogBox.clientHeight + 2,
+      `editor content overflows the 560 px viewport panel (${dialogBox.scrollHeight} > ${dialogBox.clientHeight})`,
+    )
+    await page.mouse.move(dialogBox.x, dialogBox.y)
+    await page.mouse.wheel(0, 180)
+    await page.waitForTimeout(300)
+    const dialogScrolled = await page.evaluate(() => {
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      return {
+        scrollTop: dialog?.scrollTop ?? 0,
+        activeInside: dialog !== null && dialog.contains(document.activeElement),
+      }
+    })
+    assert.ok(dialogScrolled.scrollTop > 0, 'wheel scrolls the modal panel while it is open')
+    assert.ok(dialogScrolled.activeInside, 'scrolling keeps focus inside the dialog')
+    await page.setViewportSize({ width: 840, height: 900 })
+    await page.waitForTimeout(250)
+    console.log(
+      `  [R06] modal: focusables=${opened.focusables} input=${JSON.stringify(inputEvidence)} panelScroll=${JSON.stringify(scrollInfo)} wheelScroll=${dialogScrolled.scrollTop} menu=${JSON.stringify(menu)}`,
+    )
+  })
+})
+
+async function r06OpenTranslated(page, query) {
+  await r03OpenReader(page, { width: 1024, height: 768, query })
+  await page.getByRole('button', { name: '中英对照', exact: true }).click()
+  await poll(
+    page,
+    () =>
+      document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]').length > 0 ? true : null,
+    undefined,
+    { message: 'R06 mirror translated', timeout: 20000 },
+  )
+  await page.waitForTimeout(700)
+}
+
+async function r06ReadNotice(page) {
+  return await page.evaluate(() => {
+    const element = document.querySelector('[data-rd-highlight-status]')
+    const rect = element?.getBoundingClientRect()
+    return {
+      text: (element?.textContent ?? '').trim(),
+      role: element?.getAttribute('role') ?? null,
+      ariaLive: element?.getAttribute('aria-live') ?? null,
+      rect: rect
+        ? {
+            top: rect.top,
+            bottom: rect.bottom,
+            left: rect.left,
+            right: rect.right,
+          }
+        : null,
+      inViewport:
+        rect !== undefined &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.top >= -0.5 &&
+        rect.bottom <= innerHeight + 0.5 &&
+        rect.left >= -0.5 &&
+        rect.right <= innerWidth + 0.5,
+      mirrors: [...document.querySelectorAll('[data-rd-mirror-page]')].map((article) => ({
+        matched: article.getAttribute('data-rd-zh-highlights'),
+        total: article.getAttribute('data-rd-zh-highlight-total'),
+        issues: article.getAttribute('data-rd-zh-highlight-issues'),
+      })),
+      nativeRanges:
+        typeof CSS !== 'undefined' && CSS.highlights?.get('rd-zh-highlights') !== undefined
+          ? [...CSS.highlights.get('rd-zh-highlights')].map((range) => ({
+              text: String(range).slice(0, 30),
+              startOffset: range.startOffset,
+              endOffset: range.endOffset,
+            }))
+          : [],
+    }
+  })
+}
+
+test('R06: Chinese highlight ambiguity stays visible and stale/untraceable highlights explain themselves in a live region', async () => {
+  await withPage('r06-zh-live', async (page) => {
+    await r06OpenTranslated(page, '?zhhl=valid')
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-mirror-page][data-rd-zh-highlights="1"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 valid Chinese highlight painted', timeout: 12000 },
+    )
+    const valid = await r06ReadNotice(page)
+    const validMirror = valid.mirrors.find((mirror) => mirror.matched === '1')
+    assert.ok(
+      validMirror !== undefined,
+      `valid Chinese highlight matched: ${JSON.stringify(valid.mirrors)}`,
+    )
+    assert.equal(validMirror.total, '1')
+    assert.equal(validMirror.issues, '0')
+    assert.equal(
+      valid.nativeRanges.length,
+      1,
+      `one native Chinese highlight range (${JSON.stringify(valid.nativeRanges)})`,
+    )
+    assert.equal(valid.nativeRanges[0].startOffset, 4)
+    assert.equal(valid.nativeRanges[0].endOffset, 22)
+    assert.ok(
+      !valid.text.includes('中文高亮'),
+      `valid highlight raises no mismatch notice: ${valid.text}`,
+    )
+    console.log(`  [R06] valid zh highlight: ${JSON.stringify(valid.nativeRanges)}`)
+
+    await page.goto(`${origin}/workbench.html?zhhl=ambiguous`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => (window.__RD_TEST__?.snapshot().ready === true ? true : null),
+      undefined,
+      {
+        message: 'R06 ambiguous workbench ready',
+        timeout: 15000,
+      },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 ambiguous reader ready', timeout: 30000 },
+    )
+    await page.waitForTimeout(400)
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-mirror-page][data-rd-zh-highlights="1"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 ambiguous highlight painted at first occurrence', timeout: 20000 },
+    )
+    await poll(
+      page,
+      () => {
+        const element = document.querySelector('[data-rd-highlight-status]')
+        return (element?.textContent ?? '').includes('文本重复') ? true : null
+      },
+      undefined,
+      { message: 'R06 ambiguity notice appears', timeout: 8000 },
+    )
+    const ambiguous = await r06ReadNotice(page)
+    assert.ok(ambiguous.nativeRanges.length === 1, 'legacy duplicate still paints its first match')
+    assert.equal(ambiguous.nativeRanges[0].text, 'Re')
+    assert.equal(ambiguous.nativeRanges[0].startOffset, 10)
+    assert.equal(ambiguous.nativeRanges[0].endOffset, 12)
+    assert.equal(ambiguous.role, 'status')
+    assert.equal(ambiguous.ariaLive, 'polite')
+    assert.ok(
+      ambiguous.inViewport,
+      `ambiguity notice is visible: ${JSON.stringify(ambiguous.rect)}`,
+    )
+    assert.ok(
+      ambiguous.text.includes('文本重复') && ambiguous.text.includes('暂按第一处'),
+      `ambiguity copy: ${ambiguous.text}`,
+    )
+    const ambiguousMirror = ambiguous.mirrors.find((mirror) => mirror.total === '1')
+    assert.equal(ambiguousMirror?.matched, '1')
+    assert.equal(ambiguousMirror?.issues, '1')
+    // Visible at depth too: the live region is viewport-pinned, not in flow.
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop += 900
+    })
+    await page.waitForTimeout(350)
+    const ambiguousDeep = await r06ReadNotice(page)
+    assert.ok(ambiguousDeep.inViewport, 'ambiguity notice remains visible after scrolling deep')
+    assert.ok(ambiguousDeep.text.includes('文本重复'))
+    console.log(
+      `  [R06] ambiguous zh highlight: ${JSON.stringify(ambiguous.text)} rect=${JSON.stringify(ambiguousDeep.rect)}`,
+    )
+
+    await page.goto(`${origin}/workbench.html?zhhl=stale`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => (window.__RD_TEST__?.snapshot().ready === true ? true : null),
+      undefined,
+      {
+        message: 'R06 stale workbench ready',
+        timeout: 15000,
+      },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 stale reader ready', timeout: 30000 },
+    )
+    await page.waitForTimeout(400)
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-mirror-page][data-rd-zh-highlight-issues="4"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 stale highlights reported', timeout: 20000 },
+    )
+    await page.waitForTimeout(300)
+    const stale = await r06ReadNotice(page)
+    const staleMirror = stale.mirrors.find((mirror) => mirror.issues === '4')
+    assert.ok(staleMirror !== undefined, `stale report present: ${JSON.stringify(stale.mirrors)}`)
+    assert.equal(staleMirror.matched, '0')
+    assert.equal(staleMirror.total, '4')
+    assert.equal(stale.nativeRanges.length, 0, 'no wrong Chinese tint is painted')
+    assert.equal(stale.role, 'status')
+    assert.equal(stale.ariaLive, 'polite')
+    assert.ok(stale.inViewport, `stale notice visible: ${JSON.stringify(stale.rect)}`)
+    for (const phrase of [
+      '未定位',
+      '原位置不再匹配',
+      '引文已变化或缺失',
+      '未找到对应译文块',
+      '缺少块位置',
+    ]) {
+      assert.ok(stale.text.includes(phrase), `stale notice explains "${phrase}": ${stale.text}`)
+    }
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop += 700
+    })
+    await page.waitForTimeout(350)
+    const staleDeep = await r06ReadNotice(page)
+    assert.ok(staleDeep.inViewport, 'stale notice remains visible when scrolled deep')
+    console.log(
+      `  [R06] stale zh highlights: ${JSON.stringify(stale.text)} rect=${JSON.stringify(staleDeep.rect)}`,
+    )
+
+    // Cross-block Chinese selection must explain itself in the same visible live region.
+    await page.goto(`${origin}/workbench.html?zhhl=valid`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => (window.__RD_TEST__?.snapshot().ready === true ? true : null),
+      undefined,
+      {
+        message: 'R06 cross-block workbench ready',
+        timeout: 15000,
+      },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 cross-block reader ready', timeout: 30000 },
+    )
+    await page.waitForTimeout(400)
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]').length > 2
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 cross-block mirror translated', timeout: 20000 },
+    )
+    await page.waitForTimeout(500)
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop = 420
+    })
+    await page.waitForTimeout(300)
+    const cross = await page.evaluate(() => {
+      const blocks = [...document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]')]
+      const first = blocks[0]
+      const second = blocks[1]
+      if (first === undefined || second === undefined) return { ok: false }
+      const textNode = (element) =>
+        document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()
+      const a = textNode(first)
+      const b = textNode(second)
+      if (a === null || b === null) return { ok: false }
+      const range = document.createRange()
+      range.setStart(a, Math.max(0, (a.textContent?.length ?? 0) - 3))
+      range.setEnd(b, Math.min(3, b.textContent?.length ?? 0))
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      document.dispatchEvent(new Event('selectionchange'))
+      return { ok: true, text: range.toString(), selectionRect: range.getBoundingClientRect().top }
+    })
+    assert.ok(cross.ok, 'cross-block selection created')
+    await page.waitForTimeout(700)
+    const hint = await r06ReadNotice(page)
+    assert.ok(
+      hint.text.includes('暂不支持跨段'),
+      `cross-block hint shown in live region: ${hint.text}`,
+    )
+    assert.equal(hint.role, 'status')
+    assert.equal(hint.ariaLive, 'polite')
+    assert.ok(
+      hint.inViewport,
+      `cross-block hint is in the viewport even at depth: ${JSON.stringify(hint.rect)}`,
+    )
+    assert.equal(await page.locator('[data-rd-selection-menu]').count(), 0)
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop = 0
+    })
+    await page.waitForTimeout(300)
+    const hintTop = await r06ReadNotice(page)
+    assert.ok(hintTop.inViewport && hintTop.text.includes('暂不支持跨段'))
+    console.log(
+      `  [R06] cross-block hint visible deep=${JSON.stringify(hint.inViewport)} rect=${JSON.stringify(hint.rect)}`,
+    )
+  })
+})
+
+test('R06: persistent Chinese-highlight notice stays behind the notes modal and survives closing it', async () => {
+  await withPage('r06-live-under-modal', async (page) => {
+    await r03OpenReader(page, { width: 1024, height: 768, query: '?zhhl=stale' })
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-mirror-page][data-rd-zh-highlight-issues="4"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 stale highlights reported before opening the modal', timeout: 20000 },
+    )
+    await page.waitForTimeout(350)
+    const before = await r06ReadNotice(page)
+    assert.equal(before.role, 'status')
+    assert.equal(before.ariaLive, 'polite')
+    assert.ok(
+      before.inViewport,
+      `persistent notice visible before opening modal: ${JSON.stringify(before.rect)}`,
+    )
+    for (const phrase of [
+      '未定位',
+      '原位置不再匹配',
+      '引文已变化或缺失',
+      '未找到对应译文块',
+      '缺少块位置',
+    ]) {
+      assert.ok(before.text.includes(phrase), `persistent notice carries "${phrase}" before modal`)
+    }
+    assert.ok((await page.locator('[data-rd-highlight-status]').count()) === 1)
+
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') !== null ? true : null),
+      undefined,
+      { message: 'R06 notes modal opens above the persistent notice', timeout: 5000 },
+    )
+    await page.waitForTimeout(260)
+    const open = await page.evaluate(() => {
+      const round = (value) => Math.round(value * 10) / 10
+      const box = (element) => {
+        if (!(element instanceof HTMLElement)) return null
+        const rect = element.getBoundingClientRect()
+        return {
+          left: round(rect.left),
+          top: round(rect.top),
+          right: round(rect.right),
+          bottom: round(rect.bottom),
+          width: round(rect.width),
+          height: round(rect.height),
+        }
+      }
+      const dialog = document.querySelector('[data-rd-tools-panel-body]')
+      const wrapper = document.querySelector('[data-rd-tools-panel="1"]')
+      const live = document.querySelector('[data-rd-highlight-status]')
+      if (!(dialog instanceof HTMLElement) || !(live instanceof HTMLElement)) {
+        throw new Error('missing modal or live region')
+      }
+      const dialogRect = box(dialog)
+      const liveRect = box(live)
+      const overlapLeft = Math.max(dialogRect.left, liveRect.left)
+      const overlapRight = Math.min(dialogRect.right, liveRect.right)
+      const overlapTop = Math.max(dialogRect.top, liveRect.top)
+      const overlapBottom = Math.min(dialogRect.bottom, liveRect.bottom)
+      const overlap =
+        overlapRight > overlapLeft && overlapBottom > overlapTop
+          ? {
+              left: round(overlapLeft),
+              top: round(overlapTop),
+              right: round(overlapRight),
+              bottom: round(overlapBottom),
+            }
+          : null
+      const hitInfo = (x, y) => {
+        const hit = document.elementFromPoint(x, y)
+        return {
+          inDialog: hit instanceof Node && dialog.contains(hit),
+          inLiveRegion: hit instanceof Node && live.contains(hit),
+          inTopbar:
+            hit instanceof Node &&
+            document.querySelector('[data-rd-reader-topbar]')?.contains(hit) === true,
+          tag: hit?.tagName?.toLowerCase() ?? null,
+          label:
+            hit instanceof HTMLElement
+              ? (
+                  hit.closest('button')?.getAttribute('aria-label') ??
+                  hit.closest('button')?.textContent ??
+                  hit.textContent ??
+                  ''
+                )
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 24)
+              : null,
+        }
+      }
+      const close = dialog.querySelector('[data-rd-tools-close="1"]')
+      const closeRect = close instanceof HTMLElement ? close.getBoundingClientRect() : null
+      const heading = [...dialog.querySelectorAll('span')].find(
+        (element) => (element.textContent ?? '').trim() === '笔记与摘要',
+      )
+      const headingRect = heading instanceof HTMLElement ? heading.getBoundingClientRect() : null
+      return {
+        dialog: dialogRect,
+        live: liveRect,
+        overlap,
+        wrapperZ: wrapper instanceof HTMLElement ? getComputedStyle(wrapper).zIndex : null,
+        liveZ: getComputedStyle(live).zIndex,
+        dialogZ: getComputedStyle(dialog).zIndex,
+        liveText: (live.textContent ?? '').trim(),
+        liveRole: live.getAttribute('role'),
+        liveAriaLive: live.getAttribute('aria-live'),
+        liveInViewport:
+          liveRect.top >= -0.5 &&
+          liveRect.bottom <= innerHeight + 0.5 &&
+          liveRect.left >= -0.5 &&
+          liveRect.right <= innerWidth + 0.5,
+        closeHit:
+          closeRect !== null
+            ? hitInfo(closeRect.left + closeRect.width / 2, closeRect.top + closeRect.height / 2)
+            : null,
+        headingHit:
+          headingRect !== null
+            ? hitInfo(headingRect.left + 12, headingRect.top + headingRect.height / 2)
+            : null,
+        overlapHit:
+          overlap !== null
+            ? hitInfo((overlap.left + overlap.right) / 2, (overlap.top + overlap.bottom) / 2)
+            : null,
+        activeInside: dialog.contains(document.activeElement),
+        barInert:
+          document.querySelector('[data-rd-reader-topbar="reader"]')?.hasAttribute('inert') ??
+          false,
+      }
+    })
+    // The modal dialog must paint above the pinned notice and every other
+    // reader layer it can overlap (topbar 68, live 72, popover 74, menu 76).
+    assert.equal(open.wrapperZ, '78', `notes modal wrapper z-index: ${open.wrapperZ}`)
+    assert.equal(open.liveZ, '72', `live region keeps its pinned layer: ${open.liveZ}`)
+    assert.ok(
+      Number(open.wrapperZ) > Number(open.liveZ),
+      'modal wrapper stacks above the live region',
+    )
+    assert.ok(Number(open.wrapperZ) > 76, 'modal stacks above selection UI while open')
+    assert.ok(open.activeInside, 'focus is inside the modal dialog')
+    assert.ok(open.barInert, 'topbar stays inert while the modal is open')
+    assert.ok(
+      open.closeHit?.inDialog === true && open.closeHit.inLiveRegion === false,
+      `close control is hit-testable: ${JSON.stringify(open.closeHit)}`,
+    )
+    assert.ok(
+      open.headingHit?.inDialog === true && open.headingHit.inLiveRegion === false,
+      `dialog header stays readable on top of the notice: ${JSON.stringify(open.headingHit)}`,
+    )
+    assert.equal(
+      open.liveText,
+      before.text,
+      'the persistent mismatch notice is not swallowed while the modal is open',
+    )
+    assert.equal(open.liveRole, 'status')
+    assert.equal(open.liveAriaLive, 'polite')
+    assert.ok(
+      open.liveInViewport,
+      'the live region remains in the viewport while the modal is open',
+    )
+    if (open.overlap !== null) {
+      assert.ok(
+        open.overlapHit?.inDialog === true && open.overlapHit.inLiveRegion === false,
+        `where the dialog covers the notice the dialog wins hit-testing: ${JSON.stringify(open.overlapHit)}`,
+      )
+    }
+
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel-body]') === null ? true : null),
+      undefined,
+      { message: 'R06 notes modal closes above the persistent notice', timeout: 4000 },
+    )
+    await page.waitForTimeout(260)
+    const after = await r06ReadNotice(page)
+    const liveLayerAfter = await page.evaluate(() => {
+      const live = document.querySelector('[data-rd-highlight-status]')
+      if (!(live instanceof HTMLElement)) return null
+      const rect = live.getBoundingClientRect()
+      const hit = document.elementFromPoint(rect.left + 12, rect.top + rect.height / 2)
+      return {
+        zIndex: getComputedStyle(live).zIndex,
+        pointerEvents: getComputedStyle(live).pointerEvents,
+        wrapperPresent: document.querySelector('[data-rd-tools-panel="1"]') !== null,
+        modalAtNoticePoint: hit instanceof Element && hit.closest('[data-rd-tools-panel]') !== null,
+        triggerFocused:
+          document.activeElement ===
+          document.querySelector('button[title="笔记与摘要、只读笔记预览"]'),
+      }
+    })
+    assert.equal(after.role, 'status')
+    assert.equal(after.ariaLive, 'polite')
+    assert.ok(
+      after.inViewport,
+      `persistent notice visible again after modal closes: ${JSON.stringify(after.rect)}`,
+    )
+    assert.ok(
+      after.text.includes('未定位') && after.text.includes('原位置不再匹配'),
+      `stale report survives closing the modal: ${after.text}`,
+    )
+    for (const phrase of ['引文已变化或缺失', '未找到对应译文块', '缺少块位置']) {
+      assert.ok(
+        after.text.includes(phrase),
+        `stale report still explains "${phrase}" after closing`,
+      )
+    }
+    assert.equal(liveLayerAfter?.zIndex, '72')
+    assert.equal(liveLayerAfter?.pointerEvents, 'none', 'the notice still never blocks clicks')
+    assert.equal(liveLayerAfter?.wrapperPresent, false)
+    assert.equal(
+      liveLayerAfter?.modalAtNoticePoint,
+      false,
+      'the closed modal no longer covers the notice',
+    )
+    assert.equal(liveLayerAfter?.triggerFocused, true)
+    const mirrorAfter = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-rd-mirror-page]')].map((article) => ({
+        matched: article.getAttribute('data-rd-zh-highlights'),
+        total: article.getAttribute('data-rd-zh-highlight-total'),
+        issues: article.getAttribute('data-rd-zh-highlight-issues'),
+      })),
+    )
+    assert.ok(
+      mirrorAfter.some(
+        (mirror) => mirror.issues === '4' && mirror.matched === '0' && mirror.total === '4',
+      ),
+      `unresolved highlight state persists after the modal closes: ${JSON.stringify(mirrorAfter)}`,
+    )
+    console.log(
+      `  [R06] live-under-modal: wrapperZ=${open.wrapperZ} liveZ=${open.liveZ} overlap=${JSON.stringify(open.overlap)} closeHit=${open.closeHit?.label} afterVisible=${after.inViewport} afterText=${after.text.length}chars`,
+    )
+  })
+})
+
+async function r06ReadFloating(page) {
+  return await page.evaluate(() => {
+    const round = (value) => Math.round(value * 10) / 10
+    const box = (element) => {
+      if (!(element instanceof HTMLElement)) return null
+      const rect = element.getBoundingClientRect()
+      return {
+        left: round(rect.left),
+        top: round(rect.top),
+        right: round(rect.right),
+        bottom: round(rect.bottom),
+        width: round(rect.width),
+        height: round(rect.height),
+        insideViewport:
+          rect.left >= -0.5 &&
+          rect.right <= innerWidth + 0.5 &&
+          rect.top >= -0.5 &&
+          rect.bottom <= innerHeight + 0.5,
+      }
+    }
+    const selection = window.getSelection()
+    const range = selection !== null && selection.rangeCount > 0 ? selection.getRangeAt(0) : null
+    const rangeRect = range?.getBoundingClientRect()
+    return {
+      menu: box(document.querySelector('[data-rd-selection-menu]')),
+      popover: box(document.querySelector('[data-rd-popover="1"]')),
+      bar: box(document.querySelector('[data-rd-reader-topbar="reader"]')),
+      pane: box(document.querySelector('.rd-reader-pane')),
+      selectionRect:
+        rangeRect !== undefined
+          ? {
+              left: round(rangeRect.left),
+              top: round(rangeRect.top),
+              right: round(rangeRect.right),
+              bottom: round(rangeRect.bottom),
+            }
+          : null,
+      popoverText: (document.querySelector('[data-rd-popover="1"]')?.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 60),
+      scrollTop: Math.round(document.querySelector('[data-rd-scroll-root="page"]')?.scrollTop ?? 0),
+    }
+  })
+}
+
+test('R06: selection toolbar and translation popover follow a visible anchor, avoid the sticky bar and close when hidden', async () => {
+  await withPage('r06-selection-follow', async (page) => {
+    await page.setViewportSize({ width: 1366, height: 768 })
+    await r03OpenReader(page, { width: 1366, height: 768, query: '?hl=1' })
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]').length > 0
+          ? true
+          : null,
+      undefined,
+      { message: 'R06 selection mirror translated', timeout: 20000 },
+    )
+    await page.waitForTimeout(700)
+    const pickZh = async () =>
+      await page.evaluate(() => {
+        const blocks = [...document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]')]
+        const candidates = blocks
+          .map((el, index) => ({
+            index,
+            length: (el.textContent ?? '').length,
+            rect: el.getBoundingClientRect(),
+          }))
+          .filter(
+            (item) =>
+              item.length > 40 &&
+              item.rect.height > 18 &&
+              item.rect.top > innerHeight * 0.28 &&
+              item.rect.bottom < innerHeight - 140,
+          )
+        return candidates[0]?.index ?? -1
+      })
+    /**
+     * Select a slice inside one translated block, or (when `right` is given)
+     * from the end of block `index` to the start of block `right`.
+     */
+    const selectZh = async (index, right = null) =>
+      await page.evaluate(
+        ({ index, right }) => {
+          const blocks = [...document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]')]
+          const block = blocks[index]
+          if (block === undefined) return { ok: false }
+          const textNodes = (element) => {
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+            const nodes = []
+            for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+              nodes.push(node)
+            }
+            return nodes
+          }
+          const a = textNodes(block)
+          if (a.length === 0) return { ok: false }
+          const total = a.reduce((sum, node) => sum + (node.textContent?.length ?? 0), 0)
+          const locate = (nodes, offset) => {
+            let acc = 0
+            for (const node of nodes) {
+              const len = node.textContent?.length ?? 0
+              if (offset <= acc + len) return [node, Math.max(0, offset - acc)]
+              acc += len
+            }
+            const last = nodes[nodes.length - 1]
+            return [last, last.textContent?.length ?? 0]
+          }
+          const range = document.createRange()
+          if (right === null) {
+            const [sn, so] = locate(a, Math.floor(total * 0.15))
+            const [en, eo] = locate(a, Math.floor(total * 0.45))
+            range.setStart(sn, so)
+            range.setEnd(en, Math.max(so + 2, eo))
+          } else {
+            const b = textNodes(blocks[right])
+            if (b.length === 0) return { ok: false }
+            const startNode = a[a.length - 1]
+            const startOffset = Math.max(0, (startNode.textContent?.length ?? 0) - 4)
+            range.setStart(startNode, startOffset)
+            range.setEnd(b[0], Math.min(4, b[0].textContent?.length ?? 0))
+          }
+          const selection = window.getSelection()
+          selection?.removeAllRanges()
+          selection?.addRange(range)
+          document.dispatchEvent(new Event('selectionchange'))
+          return { ok: true, text: range.toString().slice(0, 30) }
+        },
+        { index, right },
+      )
+
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop = 180
+    })
+    await page.waitForTimeout(350)
+    let blockIndex = await pickZh()
+    if (blockIndex < 0) {
+      await page.evaluate(() => {
+        const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+        if (scroller instanceof HTMLElement) scroller.scrollTop = 0
+      })
+      await page.waitForTimeout(350)
+      blockIndex = await pickZh()
+    }
+    assert.ok(blockIndex >= 0, 'a visible translated block exists for selection')
+    const zhSelection = await selectZh(blockIndex)
+    assert.ok(zhSelection.ok, 'zh selection created')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-selection-menu]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 zh selection toolbar opens',
+        timeout: 4000,
+      },
+    )
+    await page.waitForTimeout(250)
+    const initial = await r06ReadFloating(page)
+    assert.ok(initial.menu !== null, 'toolbar rendered')
+    assert.ok(
+      initial.menu.insideViewport,
+      `toolbar inside viewport: ${JSON.stringify(initial.menu)}`,
+    )
+    assert.ok(initial.bar !== null, 'sticky topbar measured')
+    assert.ok(
+      initial.menu.top >= initial.bar.bottom - 0.5,
+      `toolbar clears the sticky bar (menu top ${initial.menu.top}, bar bottom ${initial.bar.bottom})`,
+    )
+    assert.ok(initial.menu.left >= 7.5 && initial.menu.right <= 1366 - 7.5)
+    assert.equal(initial.popover, null)
+
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop += 70
+    })
+    await page.waitForTimeout(350)
+    const followed = await r06ReadFloating(page)
+    assert.ok(followed.menu !== null, 'toolbar stays while its selection is still visible')
+    assert.ok(followed.scrollTop >= initial.scrollTop + 60)
+    assert.ok(
+      followed.menu.top < initial.menu.top - 20,
+      `toolbar follows the selection upward (${initial.menu.top} → ${followed.menu.top})`,
+    )
+    assert.ok(
+      followed.menu.top >= followed.bar.bottom - 0.5,
+      `followed toolbar still clears the sticky bar (${followed.menu.top} ≥ ${followed.bar.bottom})`,
+    )
+    assert.ok(followed.menu.insideViewport)
+    assert.ok(
+      followed.selectionRect !== null &&
+        (Math.abs(followed.menu.top - (followed.selectionRect.bottom + 8)) < 2 ||
+          Math.abs(followed.menu.top - (followed.selectionRect.top - 44 - 8)) < 2 ||
+          followed.menu.top >= followed.bar.bottom + 3),
+      `toolbar is anchored near the moved selection (${JSON.stringify(followed.selectionRect)} → menu ${followed.menu.top})`,
+    )
+
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop += 520
+    })
+    await page.waitForTimeout(400)
+    const hidden = await r06ReadFloating(page)
+    assert.equal(
+      hidden.menu,
+      null,
+      'toolbar closes once its selection scrolls behind the topbar/out of view',
+    )
+    assert.equal(await page.locator('[data-rd-selection-menu]').count(), 0)
+
+    // Cross-block selection never shows a floating menu: it writes the pinned live hint.
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop = 0
+    })
+    await page.waitForTimeout(400)
+    const firstBlock = await pickZh()
+    if (firstBlock >= 0) {
+      await selectZh(firstBlock, firstBlock + 1)
+      await page.waitForTimeout(450)
+      assert.equal(await page.locator('[data-rd-selection-menu]').count(), 0)
+      const hint = await r06ReadNotice(page)
+      assert.ok(hint.text.includes('暂不支持跨段'))
+      assert.ok(hint.inViewport)
+    }
+
+    // PDF source selection -> translation popover: follow while visible, close when hidden.
+    await page.evaluate(() => {
+      window.getSelection()?.removeAllRanges()
+      document.dispatchEvent(new Event('selectionchange'))
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop = 0
+    })
+    await page.waitForTimeout(350)
+    const pdfSelection = await page.evaluate(() => {
+      const layer = document.querySelector('[data-rd-page="1"] .textLayer')
+      if (layer === null) return { ok: false, reason: 'no text layer' }
+      const spans = [...layer.querySelectorAll('span')]
+        .map((span) => ({
+          span,
+          text: (span.textContent ?? '').trim(),
+          rect: span.getBoundingClientRect(),
+        }))
+        .filter(
+          (item) =>
+            item.text.length >= 12 &&
+            item.rect.height > 0 &&
+            item.rect.top > 150 &&
+            item.rect.bottom < innerHeight - 140,
+        )
+      const pick = spans[0]
+      if (pick === undefined) return { ok: false, reason: 'no visible span' }
+      const walker = document.createTreeWalker(pick.span, NodeFilter.SHOW_TEXT)
+      let node = walker.nextNode()
+      while (node !== null && (node.textContent ?? '').trim().length < 10) node = walker.nextNode()
+      if (node === null) return { ok: false, reason: 'no text node' }
+      const length = node.textContent?.length ?? 0
+      const start = Math.min(2, Math.max(0, length - 12))
+      const end = Math.min(length, start + 12)
+      const range = document.createRange()
+      range.setStart(node, start)
+      range.setEnd(node, end)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      document.dispatchEvent(new Event('selectionchange'))
+      return { ok: true, text: range.toString(), spanText: pick.text.slice(0, 40) }
+    })
+    assert.ok(pdfSelection.ok, `PDF text selection created: ${JSON.stringify(pdfSelection)}`)
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-selection-menu]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 PDF selection toolbar opens',
+        timeout: 4000,
+      },
+    )
+    const pdfMenu = await r06ReadFloating(page)
+    assert.ok(pdfMenu.menu !== null && pdfMenu.menu.insideViewport)
+    assert.ok(
+      pdfMenu.menu.top >= pdfMenu.bar.bottom - 0.5,
+      'PDF toolbar also clears the sticky bar',
+    )
+    assert.ok((await page.locator('[data-rd-selection-action="translate"]').count()) === 1)
+    await page.locator('[data-rd-selection-action="translate"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-popover="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R06 translation popover opens',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(250)
+    const popStart = await r06ReadFloating(page)
+    assert.ok(popStart.popover !== null, 'translation popover rendered')
+    assert.ok(
+      popStart.popover.insideViewport,
+      `popover inside viewport: ${JSON.stringify(popStart.popover)}`,
+    )
+    assert.ok(
+      popStart.popover.top >= popStart.bar.bottom - 0.5,
+      `popover clears sticky topbar (${popStart.popover.top} ≥ ${popStart.bar.bottom})`,
+    )
+    assert.ok(
+      popStart.popover.left >= popStart.pane.left &&
+        popStart.popover.right <= popStart.pane.right + 1,
+    )
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop += 80
+    })
+    await page.waitForTimeout(350)
+    const popMoved = await r06ReadFloating(page)
+    if (popMoved.popover !== null) {
+      assert.ok(
+        popMoved.popover.top < popStart.popover.top - 20,
+        `popover follows its visible anchor upward (${popStart.popover.top} → ${popMoved.popover.top})`,
+      )
+      assert.ok(popMoved.popover.top >= popMoved.bar.bottom - 0.5)
+      assert.ok(popMoved.popover.insideViewport)
+    }
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop += 1300
+    })
+    await page.waitForTimeout(400)
+    const popHidden = await r06ReadFloating(page)
+    assert.equal(
+      popHidden.popover,
+      null,
+      'translation popover closes safely once its anchor is hidden',
+    )
+    console.log(
+      `  [R06] selection follow: menu ${initial.menu.top}→${followed.menu.top} (bar ${followed.bar.bottom}); popover start=${popStart.popover.top} moved=${popMoved.popover?.top ?? 'closed'} hidden=${popHidden.popover === null} pdfMenu=${pdfMenu.menu?.top}`,
+    )
+  })
+})
+
+// D02 browser additions (for a temporary copy of tests/browser/run.mjs).
+// Existing assertion at the old initial payload `{ sort, order, limit }` must
+// also accept `scopeViewId`; the new client always sends it on first pages.
+// The existing D03 library browser test also still counts five calls to the
+// legacy paper.properties.update endpoint; with D02 it must expect two legacy
+// single-paper updates (quick status + reset confirmation) plus one
+// paper.properties.batch carrying three per-item D03 baselines.
+
+async function openD02Library(page) {
+  await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+  return await poll(
+    page,
+    () => {
+      const snapshot = window.__RD_LIB_TEST__?.snapshot()
+      return snapshot &&
+        snapshot.rows === 50 &&
+        snapshot.papersCount === 120 &&
+        snapshot.queryCalls.length >= 1 &&
+        snapshot.lastScope !== null
+        ? snapshot
+        : null
+    },
+    undefined,
+    { message: 'D02 library fixture ready with selection scope', timeout: 10000 },
+  )
+}
+
+async function clickD02Row(page, id, modifiers = []) {
+  await page.locator(`#lib-row-${id}`).click(modifiers.length > 0 ? { modifiers } : undefined)
+}
+
+async function openD02SelectionDetails(page) {
+  const details = page.locator('[data-rd-batch-selection="1"]')
+  if ((await details.getAttribute('open')) === null) {
+    await details.locator('summary').click()
+  }
+  await poll(
+    page,
+    () => {
+      const element = document.querySelector('[data-rd-batch-selection="1"]')
+      return element instanceof HTMLDetailsElement && element.open ? true : null
+    },
+    undefined,
+    { message: 'D02 selected-paper disclosure opened', timeout: 5000 },
+  )
+  return await details.locator('[data-rd-batch-item]').evaluateAll((items) =>
+    items.map((item) => ({
+      id: item.getAttribute('data-rd-batch-item'),
+      text: item.textContent ?? '',
+    })),
+  )
+}
+
+test('library: D02-1 Ctrl A/B then filter clears stale selection and batch writes only B/C', async () => {
+  await withPage('d02-filter-clears-selection', async (page) => {
+    const loaded = await openD02Library(page)
+    const initialScope = loaded.lastScope
+    await clickD02Row(page, 'p120')
+    await clickD02Row(page, 'p119', ['Control'])
+    await poll(
+      page,
+      () => (document.body.innerText.includes('已选 2 篇') ? true : null),
+      undefined,
+      { message: 'D02 selected p120 and p119', timeout: 5000 },
+    )
+    const initialRows = await openD02SelectionDetails(page)
+    assert.deepEqual(
+      initialRows.map((row) => row.id),
+      ['p120', 'p119'],
+      'selection detail order matches explicit selection',
+    )
+    assert.match(initialRows[0].text, /Fixture Paper 120/)
+    assert.match(initialRows[1].text, /Fixture Paper 119/)
+
+    const search = page.locator('input[aria-label="搜索论文"]')
+    await search.fill('Paper 11')
+    await search.press('Enter')
+    const filtered = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length < 2) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (!snapshot.bodyText.includes('匹配 10 篇')) return null
+        if (document.getElementById('lib-row-p120') !== null) return null
+        if (!snapshot.bodyText.includes('筛选条件已更改，已取消多选，仅保留当前论文。')) {
+          return null
+        }
+        return snapshot
+      },
+      undefined,
+      { message: 'D02 search filter committed and multi-select cleared', timeout: 10000 },
+    )
+    assert.equal(filtered.paperStates.p120.status, '待读')
+    assert.equal(filtered.itemWrites.length, 0, 'filtering itself writes nothing')
+    assert.ok(!filtered.bodyText.includes('已选 2 篇'), 'stale two-paper selection is gone')
+
+    await clickD02Row(page, 'p118', ['Control'])
+    await poll(
+      page,
+      () => (document.body.innerText.includes('已选 2 篇') ? true : null),
+      undefined,
+      { message: 'D02 selected filtered p119 and p118', timeout: 5000 },
+    )
+    const filteredRows = await openD02SelectionDetails(page)
+    assert.deepEqual(
+      filteredRows.map((row) => row.id),
+      ['p119', 'p118'],
+      'details list p119 then p118 in explicit order',
+    )
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    const completed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.itemWrites.length < 2) return null
+        if (!snapshot.batchCalls.some((call) => call.finished)) return null
+        if (!snapshot.logs.every((entry) => entry.finished)) return null
+        if (snapshot.paperStates.p119.status !== '已读') return null
+        if (snapshot.paperStates.p118.status !== '已读') return null
+        return snapshot
+      },
+      undefined,
+      { message: 'D02 filtered batch finished', timeout: 8000 },
+    )
+    assert.equal(completed.batchCalls.length, 1, 'one batch endpoint request')
+    assert.equal(completed.updateCalls, 0, 'no legacy per-paper update RPC')
+    assert.deepEqual(
+      completed.batchCalls[0].payload.selection.ids,
+      ['p119', 'p118'],
+      'batch targets are exactly the explicit filtered selection',
+    )
+    assert.notEqual(completed.batchCalls[0].payload.selection.token, initialScope.token)
+    assert.notEqual(
+      completed.batchCalls[0].payload.selection.criteriaHash,
+      initialScope.criteriaHash,
+    )
+    assert.deepEqual(
+      completed.itemWrites.map((write) => write.id),
+      ['p119', 'p118'],
+    )
+    assert.equal(completed.paperStates.p120.status, '待读')
+    assert.ok(completed.bodyText.includes('Fixture Paper 119'))
+    assert.ok(completed.bodyText.includes('Fixture Paper 118'))
+    assert.deepEqual(completed.errors, [])
+
+    const writesBeforeStale = completed.itemWrites.length
+    const staleResponse = await page.evaluate(
+      async ({ scope }) => {
+        return await window.__RD_LIB_TEST__.sendBatch(
+          { token: scope.token, criteriaHash: scope.criteriaHash, ids: ['p120', 'p119'] },
+          { delta: [{ op: 'add-tag', value: 'stale-must-not-write' }] },
+        )
+      },
+      { scope: initialScope },
+    )
+    assert.equal(staleResponse.ok, false)
+    assert.ok(
+      ['ERR_SELECTION_STALE', 'ERR_SELECTION_INVALID'].includes(staleResponse.error.code),
+      `old token rejected with selection error (got ${staleResponse.error.code})`,
+    )
+    const afterStale = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot())
+    assert.equal(afterStale.itemWrites.length, writesBeforeStale, 'stale token writes nothing')
+    assert.equal(afterStale.paperStates.p120.status, '待读')
+    assert.deepEqual(afterStale.errors, [])
+  })
+})
+
+test('library: D02-7 old Host without selectionScope fails closed with zero batch requests', async () => {
+  await withPage('d02-old-host-fail-closed', async (page) => {
+    await openD02Library(page)
+    await page.evaluate(() => window.__RD_LIB_TEST__.setOmitSelectionScope(true))
+    const before = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().queryCalls.length)
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await poll(
+      page,
+      (count) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.queryCalls.length > count &&
+          snapshot.queryCalls.every((call) => call.finished)
+          ? snapshot
+          : null
+      },
+      before,
+      { message: 'D02-7 old-Host-style query without scope completed', timeout: 8000 },
+    )
+    await clickD02Row(page, 'p120')
+    await clickD02Row(page, 'p119', ['Control'])
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    const failedClosed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.bodyText.includes('不支持安全批量操作') ? snapshot : null
+      },
+      undefined,
+      { message: 'D02-7 batch fails closed visibly on old Host', timeout: 5000 },
+    )
+    assert.equal(failedClosed.batchCalls.length, 0, 'no batch RPC sent')
+    assert.equal(failedClosed.updateCalls, 0, 'never falls back to legacy per-paper writes')
+    assert.equal(failedClosed.itemWrites.length, 0)
+    assert.equal(failedClosed.paperStates.p120.status, '待读')
+    assert.equal(failedClosed.paperStates.p119.status, '待读')
+    assert.deepEqual(failedClosed.errors, [])
+  })
+})
+
+test('library: D02-6 quick status and reset stay single-paper while batch carries each D03 per-item baseline', async () => {
+  await withPage('d02-d03-baselines', async (page) => {
+    await openD02Library(page)
+    await page.evaluate(() => {
+      const api = window.__RD_LIB_TEST__
+      api.setReadingState('p120', '在读', 2)
+      api.setReadingState('p119', '在读', 3)
+      api.setReadingState('p118', '待读', 1)
+      api.setReadingState('p117', '在读', 4)
+      api.setReadingState('p116', '已读', 7)
+    })
+    const before = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().queryCalls.length)
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await poll(
+      page,
+      (count) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.queryCalls.length > count &&
+          snapshot.queryCalls.every((call) => call.finished)
+          ? true
+          : null
+      },
+      before,
+      { message: 'D02-6 reading states refreshed', timeout: 8000 },
+    )
+    const legacyUpdates = async (count) =>
+      await poll(
+        page,
+        (expected) => {
+          const updates = (window.__RD_LIB_TEST__?.snapshot().logs ?? []).filter(
+            (entry) => entry.method === 'paper.properties.update',
+          )
+          return updates.length === expected && updates.every((entry) => entry.finished)
+            ? updates.map((entry) => entry.payload)
+            : null
+        },
+        count,
+        { message: `D02-6 expects ${count} legacy single-paper updates`, timeout: 8000 },
+      )
+
+    await page.locator('#lib-row-p120').click()
+    await poll(
+      page,
+      () => document.querySelector('#lib-row-p120')?.getAttribute('data-focused') === 'true',
+      undefined,
+      { message: 'D02-6 focused p120', timeout: 5000 },
+    )
+    await page
+      .getByRole('group', { name: '阅读状态' })
+      .getByRole('button', { name: '已读', exact: true })
+      .click()
+    const afterQuick = await legacyUpdates(1)
+    assert.equal(afterQuick[0].id, 'p120')
+    assert.deepEqual(afterQuick[0].delta, [
+      { op: 'set-status', status: '已读', expectedStatus: '在读', expectedLastPage: 2 },
+    ])
+
+    await page.locator('#lib-row-p119').click()
+    await poll(
+      page,
+      () => document.querySelector('#lib-row-p119')?.getAttribute('data-focused') === 'true',
+      undefined,
+      { message: 'D02-6 focused p119', timeout: 5000 },
+    )
+    await page
+      .getByRole('group', { name: '阅读状态' })
+      .getByRole('button', { name: '待读', exact: true })
+      .click()
+    await page.getByRole('button', { name: '重置页码并标为待读', exact: true }).click()
+    const afterReset = await legacyUpdates(2)
+    assert.deepEqual(afterReset[1].delta, [
+      {
+        op: 'set-status',
+        status: '待读',
+        resetLastPage: true,
+        expectedStatus: '在读',
+        expectedLastPage: 3,
+      },
+    ])
+
+    await page.locator('#lib-row-p118').click()
+    await page.locator('#lib-row-p117').click({ modifiers: ['Control'] })
+    await page.locator('#lib-row-p116').click({ modifiers: ['Control'] })
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    const completed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.batchCalls.length < 1) return null
+        if (!snapshot.batchCalls.every((call) => call.finished)) return null
+        if (snapshot.lastBatchResult === null) return null
+        if (snapshot.paperStates.p118.status !== '已读') return null
+        return snapshot
+      },
+      undefined,
+      { message: 'D02-6 batch finished with per-item baselines', timeout: 8000 },
+    )
+    assert.equal(completed.updateCalls, 2, 'batch is not implemented by legacy update calls')
+    const batch = completed.batchCalls[0].payload
+    assert.deepEqual(batch.selection.ids, ['p118', 'p117', 'p116'])
+    assert.deepEqual(batch.itemDeltas, [
+      {
+        id: 'p118',
+        delta: [{ op: 'set-status', status: '已读', expectedStatus: '待读', expectedLastPage: 1 }],
+      },
+      {
+        id: 'p117',
+        delta: [{ op: 'set-status', status: '已读', expectedStatus: '在读', expectedLastPage: 4 }],
+      },
+      {
+        id: 'p116',
+        delta: [{ op: 'set-status', status: '已读', expectedStatus: '已读', expectedLastPage: 7 }],
+      },
+    ])
+    assert.equal(
+      batch.delta,
+      undefined,
+      'D03 baseline-carrying batch uses itemDeltas, never one shared status baseline',
+    )
+    assert.deepEqual(
+      completed.itemWrites.map((write) => write.id),
+      ['p118', 'p117'],
+      'already-read p116 is unchanged and not written',
+    )
+    assert.deepEqual(
+      completed.lastBatchResult.items.map((item) => [item.id, item.status]),
+      [
+        ['p118', 'saved'],
+        ['p117', 'saved'],
+        ['p116', 'unchanged'],
+      ],
+    )
+    assert.equal(completed.paperStates.p119.status, '待读')
+    assert.equal(completed.paperStates.p119.lastPage, 1)
+    assert.equal(completed.paperStates.p120.status, '已读')
+    assert.deepEqual(completed.errors, [])
+  })
+})
+
+test('library: D02-2 externally moved-out selected paper is skipped while valid peers save', async () => {
+  await withPage('d02-external-move-out', async (page) => {
+    const loaded = await openD02Library(page)
+    const initial = loaded.lastScope
+    await page.locator('button.lib-side-item', { hasText: '#fixture' }).first().click()
+    await poll(
+      page,
+      (oldToken) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.lastScope === null) return null
+        if (snapshot.lastScope.token === oldToken) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        return snapshot.lastScope
+      },
+      initial.token,
+      { message: 'D02 tag scope issued a new selection token', timeout: 8000 },
+    )
+    await clickD02Row(page, 'p120')
+    await clickD02Row(page, 'p119', ['Control'])
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.mutatePaper('p120', { tags: [] })
+    })
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    const completed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.lastBatchResult === null) return null
+        if (!snapshot.batchCalls.some((call) => call.finished)) return null
+        if (snapshot.paperStates.p119.status !== '已读') return null
+        return snapshot
+      },
+      undefined,
+      { message: 'D02 external-move-out batch finished', timeout: 8000 },
+    )
+    assert.equal(completed.batchCalls.length, 1)
+    assert.deepEqual(completed.batchCalls[0].payload.selection.ids, ['p120', 'p119'])
+    assert.deepEqual(
+      completed.itemWrites.map((write) => write.id),
+      ['p119'],
+      'only the still in-scope paper was written',
+    )
+    const alpha = completed.lastBatchResult.items.find((item) => item.id === 'p120')
+    assert.equal(alpha.status, 'skipped')
+    assert.equal(alpha.reason, 'scope-changed')
+    assert.equal(completed.paperStates.p120.status, '待读')
+    assert.deepEqual(completed.paperStates.p120.tags, [])
+    assert.equal(completed.paperStates.p119.status, '已读')
+    assert.equal(completed.updateCalls, 0)
+    assert.ok(completed.bodyText.includes('Fixture Paper 120'))
+    assert.ok(completed.bodyText.includes('未写入'))
+    assert.deepEqual(completed.errors, [])
+  })
+})
+
+test('library: D02-3 partial batch failure reports each item and continues', async () => {
+  await withPage('d02-partial-failure', async (page) => {
+    await openD02Library(page)
+    await clickD02Row(page, 'p120')
+    await clickD02Row(page, 'p119', ['Control'])
+    await clickD02Row(page, 'p118', ['Control'])
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.failNextBatchItem('p119', {
+        code: 'ERR_INTERNAL',
+        message: '模拟写入失败',
+      })
+    })
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    const completed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.lastBatchResult === null) return null
+        if (!snapshot.batchCalls.some((call) => call.finished)) return null
+        if (snapshot.paperStates.p120.status !== '已读') return null
+        if (snapshot.paperStates.p118.status !== '已读') return null
+        if (!snapshot.bodyText.includes('模拟写入失败')) return null
+        if (!snapshot.bodyText.includes('批量完成：成功 2 篇，失败 1 篇')) return null
+        return snapshot
+      },
+      undefined,
+      { message: 'D02 partial failure report finished', timeout: 8000 },
+    )
+    assert.deepEqual(
+      completed.lastBatchResult.items.map((item) => [item.id, item.status]),
+      [
+        ['p120', 'saved'],
+        ['p119', 'failed'],
+        ['p118', 'saved'],
+      ],
+    )
+    assert.equal(completed.lastBatchResult.items[1].errorCode, 'ERR_INTERNAL')
+    assert.deepEqual(
+      completed.itemWrites.map((write) => write.id),
+      ['p120', 'p118'],
+      'failed item has no write log entry',
+    )
+    assert.equal(completed.paperStates.p119.status, '待读')
+    assert.equal(completed.paperStates.p120.status, '已读')
+    assert.equal(completed.paperStates.p118.status, '已读')
+    assert.equal(completed.batchCalls.length, 1)
+    assert.equal(completed.updateCalls, 0)
+    assert.ok(completed.bodyText.includes('Fixture Paper 119'))
+    assert.deepEqual(completed.errors, [])
+  })
+})
+
+test('library: D02-4 changing scope during an in-flight batch stops remaining writes', async () => {
+  await withPage('d02-mid-batch-scope-change', async (page) => {
+    const loaded = await openD02Library(page)
+    await page.locator('button.lib-side-item', { hasText: '#fixture' }).first().click()
+    await poll(
+      page,
+      (oldToken) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.lastScope === null) return null
+        if (snapshot.lastScope.token === oldToken) return null
+        return snapshot.queryCalls.every((call) => call.finished) ? snapshot : null
+      },
+      loaded.lastScope.token,
+      { message: 'D02 mid-batch tag scope ready', timeout: 8000 },
+    )
+    await clickD02Row(page, 'p120')
+    await clickD02Row(page, 'p119', ['Control'])
+    await clickD02Row(page, 'p118', ['Control'])
+    const queriesBefore = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.evaluate(() => window.__RD_LIB_TEST__.setBatchDelay(180))
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    await poll(
+      page,
+      () => (window.__RD_LIB_TEST__.snapshot().itemWrites.length === 1 ? true : null),
+      undefined,
+      { message: 'first batch item wrote before scope change', timeout: 8000 },
+    )
+    await page.locator('button[title="筛选状态为「待读」的论文"]').click()
+    await poll(
+      page,
+      (before) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length <= before) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        return snapshot
+      },
+      queriesBefore,
+      { message: 'new scope query completed after mid-batch filter change', timeout: 8000 },
+    )
+    await page.waitForTimeout(800)
+    const settled = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot())
+    assert.deepEqual(
+      settled.itemWrites.map((write) => write.id),
+      ['p120'],
+      'only the already-completed first item remains written',
+    )
+    assert.equal(settled.paperStates.p120.status, '已读')
+    assert.equal(settled.paperStates.p119.status, '待读')
+    assert.equal(settled.paperStates.p118.status, '待读')
+    assert.equal(settled.batchCalls.length, 1)
+    assert.equal(settled.updateCalls, 0)
+    assert.ok(
+      settled.lastBatchResult.aborted === 'cancelled' ||
+        settled.lastBatchResult.aborted === 'scope-changed',
+    )
+    assert.deepEqual(settled.errors, [])
+  })
+})
+
+test('library: D02-5 disclosure lists unloaded selected paper after refresh and cross-page batch uses cached baseline', async () => {
+  await withPage('d02-expand-unloaded', async (page) => {
+    await openD02Library(page)
+    await page.getByRole('button', { name: '加载更多', exact: true }).click()
+    await poll(
+      page,
+      () => (window.__RD_LIB_TEST__?.snapshot().rows === 100 ? true : null),
+      undefined,
+      { message: 'D02 second page loaded for cross-page selection', timeout: 8000 },
+    )
+    await clickD02Row(page, 'p120')
+    const p051 = page.locator('#lib-row-p051')
+    await p051.scrollIntoViewIfNeeded()
+    await p051.click({ modifiers: ['Control'] })
+    await poll(
+      page,
+      () => (document.body.innerText.includes('已选 2 篇') ? true : null),
+      undefined,
+      { message: 'D02 selected one loaded page-1 and one loaded page-2 item', timeout: 5000 },
+    )
+    const queriesBefore = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await poll(
+      page,
+      (before) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length <= before) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (snapshot.rows !== 50) return null
+        if (!snapshot.bodyText.includes('已选 2 篇')) return null
+        return snapshot
+      },
+      queriesBefore,
+      { message: 'D02 refresh kept explicit cross-page selection', timeout: 8000 },
+    )
+    const rows = await openD02SelectionDetails(page)
+    assert.deepEqual(
+      rows.map((row) => row.id),
+      ['p120', 'p051'],
+      'disclosure keeps selected order including the unloaded page-2 paper',
+    )
+    assert.match(rows[0].text, /Fixture Paper 120/)
+    assert.match(rows[1].text, /Fixture Paper 051/)
+    assert.ok(rows[1].text.includes('尚未加载'), 'unloaded selected paper is marked explicitly')
+    assert.equal(await page.locator('#lib-row-p051').count(), 0, 'page-2 row is not loaded')
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    const completed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.itemWrites.length < 2) return null
+        if (!snapshot.batchCalls.some((call) => call.finished)) return null
+        if (snapshot.paperStates.p051.status !== '已读') return null
+        return snapshot
+      },
+      undefined,
+      { message: 'D02 cross-page batch finished with cached explicit baselines', timeout: 8000 },
+    )
+    assert.deepEqual(completed.batchCalls[0].payload.selection.ids, ['p120', 'p051'])
+    assert.deepEqual(
+      completed.itemWrites.map((write) => write.id),
+      ['p120', 'p051'],
+    )
+    assert.equal(completed.paperStates.p051.status, '已读')
+    assert.equal(completed.updateCalls, 0)
+    assert.deepEqual(completed.errors, [])
+  })
+})
+
+test('library: D02-8 old batch report is cleared by scope change, refresh, clear selection and normal selection change', async () => {
+  await withPage('d02-report-clear', async (page) => {
+    await openD02Library(page)
+    await clickD02Row(page, 'p120')
+    await clickD02Row(page, 'p119', ['Control'])
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.itemWrites.length === 2 &&
+          snapshot.batchCalls.some((call) => call.finished) &&
+          snapshot.bodyText.includes('批量操作结果')
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-8 first batch report visible', timeout: 8000 },
+    )
+    await page.locator('button.lib-side-item', { hasText: '#fixture' }).first().click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.queryCalls.length >= 2 &&
+          snapshot.queryCalls.every((call) => call.finished) &&
+          !snapshot.bodyText.includes('批量操作结果')
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-8 scope change cleared old report', timeout: 8000 },
+    )
+
+    await clickD02Row(page, 'p120', ['Control'])
+    await poll(
+      page,
+      () => (document.body.innerText.includes('已选 2 篇') ? true : null),
+      undefined,
+      { message: 'D02-8 re-selected two papers in tag scope', timeout: 5000 },
+    )
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.batchCalls.length === 2 &&
+          snapshot.batchCalls.every((call) => call.finished) &&
+          snapshot.bodyText.includes('批量操作结果') &&
+          snapshot.bodyText.includes('未改动')
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-8 unchanged batch still shows a report', timeout: 8000 },
+    )
+    const beforeRefresh = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await poll(
+      page,
+      (before) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.queryCalls.length > before &&
+          snapshot.queryCalls.every((call) => call.finished) &&
+          !snapshot.bodyText.includes('批量操作结果')
+          ? true
+          : null
+      },
+      beforeRefresh,
+      { message: 'D02-8 refresh cleared old report', timeout: 8000 },
+    )
+
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.batchCalls.length === 3 &&
+          snapshot.batchCalls.every((call) => call.finished) &&
+          snapshot.bodyText.includes('批量操作结果')
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-8 third batch report visible', timeout: 8000 },
+    )
+    await page.getByRole('button', { name: '取消选择', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          !snapshot.bodyText.includes('批量操作结果') &&
+          !snapshot.bodyText.includes('已选 2 篇')
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-8 clear selection cleared old report', timeout: 5000 },
+    )
+
+    await clickD02Row(page, 'p120')
+    await clickD02Row(page, 'p119', ['Control'])
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.batchCalls.length === 4 &&
+          snapshot.batchCalls.every((call) => call.finished) &&
+          snapshot.bodyText.includes('批量操作结果')
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-8 fourth batch report visible', timeout: 8000 },
+    )
+    await clickD02Row(page, 'p118')
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.paperStates.p119 && !snapshot.bodyText.includes('批量操作结果')
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-8 explicit selection change cleared old report', timeout: 5000 },
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
+  })
+})
+
+test('library: D02-9 a late rejection from a cancelled batch cannot clear the newer batch busy state', async () => {
+  await withPage('d02-late-reject-busy', async (page) => {
+    await openD02Library(page)
+    await clickD02Row(page, 'p120')
+    await clickD02Row(page, 'p119', ['Control'])
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.rejectNextBatch(650, '模拟旧批次晚到失败')
+      window.__RD_LIB_TEST__.setBatchDelay(1000)
+    })
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    await page.locator('button.lib-side-item', { hasText: '#fixture' }).first().click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.batchCalls.length === 1 &&
+          snapshot.queryCalls.length >= 2 &&
+          snapshot.queryCalls.every((call) => call.finished)
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-9 first scope query finished while old batch rejects late', timeout: 8000 },
+    )
+    await clickD02Row(page, 'p120', ['Control'])
+    await poll(
+      page,
+      () => (document.body.innerText.includes('已选 2 篇') ? true : null),
+      undefined,
+      { message: 'D02-9 new selection ready for batch 2', timeout: 5000 },
+    )
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.batchCalls.length === 2 &&
+          snapshot.batchCalls[0].finished &&
+          !snapshot.batchCalls[1].finished
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D02-9 second batch in flight before old rejection', timeout: 5000 },
+    )
+    // The old request rejects at ~650ms; batch 2 takes two 1000ms item delays.
+    await page.waitForTimeout(600)
+    const during = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot())
+    const button = page.getByRole('button', { name: '将所选全部标为已读', exact: true })
+    assert.equal(
+      await button.isDisabled(),
+      true,
+      'newer batch remains busy after the cancelled batch late rejection',
+    )
+    assert.ok(!during.bodyText.includes('模拟旧批次晚到失败'), 'old error is not shown for batch 2')
+    const final = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.batchCalls.length === 2 &&
+          snapshot.batchCalls.every((call) => call.finished) &&
+          snapshot.paperStates.p119.status === '已读' &&
+          snapshot.paperStates.p120.status === '已读'
+          ? snapshot
+          : null
+      },
+      undefined,
+      { message: 'D02-9 second batch finishes normally', timeout: 8000 },
+    )
+    assert.equal(final.itemWrites.length, 2, 'only the newer batch wrote both selected papers')
+    assert.ok(!final.bodyText.includes('模拟旧批次晚到失败'))
+    assert.deepEqual(final.errors, [])
   })
 })
 

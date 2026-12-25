@@ -19,7 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
-import { appError } from '../../shared/errors.js'
+import { appError, isAppError } from '../../shared/errors.js'
 import {
   effectiveReadingStatus,
   type HighlightEntry,
@@ -34,6 +34,10 @@ import type {
   PropertyPatch,
   PropertyUpdateRequest,
   PropertyUpdateResult,
+  WorkspaceBatchItemResult,
+  WorkspaceBatchSkipReason,
+  WorkspaceBatchUpdateRequest,
+  WorkspaceBatchUpdateResult,
   WorkspaceDetail,
   WorkspaceFacets,
   WorkspaceFlag,
@@ -42,6 +46,7 @@ import type {
   WorkspaceProject,
   WorkspaceProjectRef,
   WorkspaceQuery,
+  WorkspaceSelectionScope,
   WorkspaceStoredSummary,
 } from '../../shared/workspace.js'
 import { isSafePaperId, vaultPaths } from './config.js'
@@ -977,6 +982,59 @@ function matchesQuery(
   return haystack.some((value) => value.toLowerCase().includes(q))
 }
 
+interface ScopeMembership {
+  q: string
+  statuses: ReadingStatus[]
+  tags: string[]
+  projects: string[]
+  flags: WorkspaceFlag[]
+}
+
+/** D02: canonical membership only (never sort, cursor, limit or focus). */
+function normalizeScopeMembership(
+  query: Pick<WorkspaceQuery, 'q' | 'statuses' | 'tags' | 'projects' | 'flags'>,
+): ScopeMembership {
+  const uniqueSorted = (values: readonly string[] | undefined): string[] =>
+    [
+      ...new Set((values ?? []).map((value) => value.trim()).filter((value) => value.length > 0)),
+    ].sort()
+  return {
+    q: (query.q ?? '').trim().slice(0, 200),
+    statuses: STATUSES.filter((status) => query.statuses?.includes(status)),
+    tags: uniqueSorted(query.tags),
+    projects: uniqueSorted(query.projects),
+    flags: FLAGS.filter((flag) => query.flags?.includes(flag)),
+  }
+}
+
+function scopeCriteriaHash(membership: ScopeMembership): string {
+  return createHash('sha256').update(JSON.stringify(membership)).digest('hex').slice(0, 32)
+}
+
+function scopeMembershipQuery(membership: ScopeMembership): WorkspaceQuery {
+  return {
+    q: membership.q,
+    statuses: membership.statuses,
+    tags: membership.tags,
+    projects: membership.projects,
+    flags: membership.flags,
+  }
+}
+
+interface SelectionScopeRecord {
+  token: string
+  root: string
+  viewId?: string
+  membership: ScopeMembership
+  criteriaHash: string
+  matchedIds: Set<string>
+  issuedAt: number
+}
+
+const SCOPE_TTL_MS = 30 * 60_000
+const MAX_SCOPE_TOKENS = 32
+const MAX_BATCH_SELECTION = 500
+
 function matchesFlag(paper: WorkspacePaper, flag: WorkspaceFlag): boolean {
   if (flag === 'with-summary') return paper.hasSummary
   if (flag === 'with-highlights') return paper.highlightCount > 0
@@ -1154,9 +1212,57 @@ export function createWorkspace(options: WorkspaceOptions) {
   const now = options.now ?? (() => new Date())
   const writeConflict = (message: string, hint?: string) =>
     appError('ERR_WRITE_CONFLICT', message, hint)
+  const selectionScopes = new Map<string, SelectionScopeRecord>()
+  const snapshotScopes = new Map<string, string>()
+
+  const deleteScope = (token: string): void => {
+    selectionScopes.delete(token)
+    for (const [sid, mapped] of snapshotScopes) {
+      if (mapped === token) snapshotScopes.delete(sid)
+    }
+  }
+
+  const pruneScopes = (): void => {
+    const nowMs = now().getTime()
+    for (const [token, scope] of selectionScopes) {
+      if (nowMs - scope.issuedAt > SCOPE_TTL_MS) deleteScope(token)
+    }
+    while (selectionScopes.size > MAX_SCOPE_TOKENS) {
+      const oldest = [...selectionScopes.values()].sort((a, b) => a.issuedAt - b.issuedAt)[0]
+      if (oldest === undefined) break
+      deleteScope(oldest.token)
+    }
+  }
+
+  const issueScope = (
+    root: string,
+    viewId: string | undefined,
+    membership: ScopeMembership,
+    matchedIds: readonly string[],
+  ): WorkspaceSelectionScope => {
+    pruneScopes()
+    while (selectionScopes.size >= MAX_SCOPE_TOKENS) {
+      const oldest = [...selectionScopes.values()].sort((a, b) => a.issuedAt - b.issuedAt)[0]
+      if (oldest === undefined) break
+      deleteScope(oldest.token)
+    }
+    const criteriaHash = scopeCriteriaHash(membership)
+    const token = randomUUID()
+    selectionScopes.set(token, {
+      token,
+      root,
+      ...(viewId === undefined ? {} : { viewId }),
+      membership,
+      criteriaHash,
+      matchedIds: new Set(matchedIds),
+      issuedAt: now().getTime(),
+    })
+    return { token, criteriaHash, totalMatched: matchedIds.length }
+  }
 
   const list = (root: string, query: WorkspaceQuery) => {
     let snapshot: Snapshot
+    const isFirstPage = query.cursor === undefined
     if (query.cursor !== undefined) {
       let payload: { sid?: unknown; offset?: unknown; key?: unknown }
       try {
@@ -1189,6 +1295,7 @@ export function createWorkspace(options: WorkspaceOptions) {
         const oldest = [...snapshots.entries()].sort((a, b) => a[1].created - b[1].created)[0]
         if (oldest === undefined) break
         snapshots.delete(oldest[0])
+        snapshotScopes.delete(oldest[0])
       }
     }
     const sid = (snapshot as Snapshot & { sid?: string }).sid ?? ''
@@ -1208,6 +1315,52 @@ export function createWorkspace(options: WorkspaceOptions) {
       sort,
       order,
     )
+    const membership = normalizeScopeMembership(normalized)
+    const criteriaHash = scopeCriteriaHash(membership)
+    let selectionScope: WorkspaceSelectionScope
+    if (isFirstPage) {
+      pruneScopes()
+      if (query.scopeViewId !== undefined) {
+        for (const [token, scope] of selectionScopes) {
+          if (
+            scope.root === root &&
+            scope.viewId === query.scopeViewId &&
+            scope.criteriaHash !== criteriaHash
+          ) {
+            deleteScope(token)
+          }
+        }
+      }
+      selectionScope = issueScope(
+        root,
+        query.scopeViewId,
+        membership,
+        matched.map((paper) => paper.paper.id),
+      )
+      snapshotScopes.set(sid, selectionScope.token)
+    } else {
+      const mappedToken = snapshotScopes.get(sid)
+      const existing = mappedToken === undefined ? undefined : selectionScopes.get(mappedToken)
+      if (
+        existing !== undefined &&
+        existing.root === root &&
+        now().getTime() - existing.issuedAt <= SCOPE_TTL_MS
+      ) {
+        selectionScope = {
+          token: existing.token,
+          criteriaHash: existing.criteriaHash,
+          totalMatched: existing.matchedIds.size,
+        }
+      } else {
+        selectionScope = issueScope(
+          root,
+          query.scopeViewId ?? existing?.viewId,
+          membership,
+          matched.map((paper) => paper.paper.id),
+        )
+        snapshotScopes.set(sid, selectionScope.token)
+      }
+    }
     const limit = Math.min(200, Math.max(1, Math.trunc(query.limit ?? 50)))
     let offset = 0
     if (query.cursor !== undefined) {
@@ -1276,6 +1429,7 @@ export function createWorkspace(options: WorkspaceOptions) {
         source: options.source(),
         checkedAt: now().toISOString(),
       },
+      selectionScope,
       ...(focus === undefined ? {} : { focus }),
     }
   }
@@ -1426,6 +1580,173 @@ export function createWorkspace(options: WorkspaceOptions) {
       return { status: 'saved', detail: detail(root, request.id) }
     }
     throw appError('ERR_INTERNAL', '笔记在保存期间持续被其他程序修改，本次未写入', '请稍后重试。')
+  }
+
+  /**
+   * D02: execute explicit selected ids under a server-issued membership scope.
+   * Preconditions fail before any write; per-item failures are reported and do
+   * not stop later items. The token/abort checks yield between items so a new
+   * membership query or connection cancellation can stop the remainder.
+   */
+  const updatePropertiesBatch = async (
+    root: string,
+    request: WorkspaceBatchUpdateRequest,
+    batchOptions: { signal?: AbortSignal } = {},
+  ): Promise<WorkspaceBatchUpdateResult> => {
+    const selection = request.selection
+    const nowMs = now().getTime()
+    const scope = selectionScopes.get(selection.token)
+    if (scope === undefined || nowMs - scope.issuedAt > SCOPE_TTL_MS) {
+      if (scope !== undefined) deleteScope(scope.token)
+      throw appError(
+        'ERR_SELECTION_STALE',
+        '筛选范围已失效，请刷新论文列表后重新选择。',
+        '未写入任何论文；请刷新列表并重新明确选择。',
+      )
+    }
+    if (scope.root !== root || scope.criteriaHash !== selection.criteriaHash) {
+      deleteScope(scope.token)
+      throw appError(
+        'ERR_SELECTION_STALE',
+        '筛选范围已变化，请刷新论文列表后重新选择。',
+        '未写入任何论文；请刷新列表并重新明确选择。',
+      )
+    }
+    if (request.delta !== undefined && request.itemDeltas !== undefined) {
+      throw appError('ERR_VALIDATION', '批量请求不能同时提供共享 delta 与逐项 itemDeltas')
+    }
+    if (request.delta === undefined && request.itemDeltas === undefined) {
+      throw appError('ERR_VALIDATION', '批量请求缺少 delta')
+    }
+    if (request.delta !== undefined && request.delta.length === 0) {
+      throw appError('ERR_VALIDATION', 'delta 必须是非空数组')
+    }
+    if (
+      !Array.isArray(selection.ids) ||
+      selection.ids.length === 0 ||
+      selection.ids.length > MAX_BATCH_SELECTION
+    ) {
+      throw appError('ERR_VALIDATION', `ids 必须包含 1..${MAX_BATCH_SELECTION} 个论文 id`)
+    }
+    if (new Set(selection.ids).size !== selection.ids.length) {
+      throw appError('ERR_VALIDATION', 'ids 不允许重复')
+    }
+    for (const id of selection.ids) {
+      if (typeof id !== 'string' || !isSafePaperId(id)) {
+        throw appError('ERR_VALIDATION', 'ids 中存在不合法的论文 id')
+      }
+    }
+    if (request.itemDeltas !== undefined) {
+      if (
+        !Array.isArray(request.itemDeltas) ||
+        request.itemDeltas.length !== selection.ids.length
+      ) {
+        throw appError('ERR_VALIDATION', 'itemDeltas 必须与 selection.ids 等长')
+      }
+      for (let index = 0; index < request.itemDeltas.length; index += 1) {
+        const item = request.itemDeltas[index]!
+        if (
+          item.id !== selection.ids[index] ||
+          !Array.isArray(item.delta) ||
+          item.delta.length === 0
+        ) {
+          throw appError('ERR_VALIDATION', 'itemDeltas 必须按 selection.ids 顺序逐项提供非空 delta')
+        }
+      }
+    }
+    for (const id of selection.ids) {
+      if (!scope.matchedIds.has(id)) {
+        throw appError(
+          'ERR_SELECTION_INVALID',
+          '选择集包含当前筛选范围之外的论文，未写入任何论文。',
+          '请刷新论文列表后重新明确选择。',
+        )
+      }
+    }
+
+    const live = readWorkspaceSnapshot(root, true)
+    const liveQuery = scopeMembershipQuery(scope.membership)
+    const liveById = new Map(live.papers.map((paper) => [paper.paper.id, paper]))
+    const liveMatchedIds = new Set(
+      live.papers
+        .filter((paper) => matchesQuery(paper.paper, liveQuery))
+        .map((paper) => paper.paper.id),
+    )
+    const items: WorkspaceBatchItemResult[] = []
+    let aborted: WorkspaceBatchUpdateResult['aborted']
+    const skipRemaining = (
+      from: number,
+      reason: WorkspaceBatchSkipReason,
+      message: string,
+    ): void => {
+      for (let index = from; index < selection.ids.length; index += 1) {
+        const id = selection.ids[index]!
+        const paper = liveById.get(id)
+        items.push({
+          id,
+          ...(paper === undefined ? {} : { title: paper.paper.title }),
+          status: 'skipped',
+          reason,
+          message,
+        })
+      }
+    }
+
+    for (let index = 0; index < selection.ids.length; index += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      if (batchOptions.signal?.aborted) {
+        aborted = 'cancelled'
+        skipRemaining(index, 'cancelled', '批量已取消，未写入')
+        break
+      }
+      const active = selectionScopes.get(scope.token)
+      if (
+        active === undefined ||
+        active.root !== root ||
+        active.criteriaHash !== scope.criteriaHash ||
+        active.issuedAt !== scope.issuedAt ||
+        now().getTime() - active.issuedAt > SCOPE_TTL_MS
+      ) {
+        if (active !== undefined) deleteScope(scope.token)
+        aborted = 'scope-changed'
+        skipRemaining(index, 'scope-invalidated', '筛选范围已变化，未执行剩余批量')
+        break
+      }
+      const id = selection.ids[index]!
+      const livePaper = liveById.get(id)
+      if (!liveMatchedIds.has(id)) {
+        items.push({
+          id,
+          ...(livePaper === undefined ? {} : { title: livePaper.paper.title }),
+          status: 'skipped',
+          reason: livePaper === undefined ? 'missing' : 'scope-changed',
+          message: livePaper === undefined ? '论文已不存在，未写入' : '已不在当前筛选范围，未写入',
+        })
+        continue
+      }
+      const delta =
+        request.itemDeltas === undefined ? request.delta! : request.itemDeltas[index]!.delta
+      try {
+        const result = updateProperties(root, { id, delta })
+        items.push({
+          id,
+          title: result.detail?.title ?? livePaper?.paper.title,
+          status: result.status,
+          ...(result.status === 'conflict'
+            ? { message: '该论文的状态或页码基线已变化，未写入' }
+            : {}),
+        })
+      } catch (error) {
+        items.push({
+          id,
+          ...(livePaper === undefined ? {} : { title: livePaper.paper.title }),
+          status: 'failed',
+          errorCode: isAppError(error) ? error.code : 'ERR_INTERNAL',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+    return { items, ...(aborted === undefined ? {} : { aborted }) }
   }
 
   const normalisePatch = (patch: PropertyPatch, root: string): Record<string, unknown> => {
@@ -1708,6 +2029,10 @@ export function createWorkspace(options: WorkspaceOptions) {
     },
     updateProperties: (request: PropertyUpdateRequest) =>
       updateProperties(options.vaultRoot(), request),
+    updatePropertiesBatch: (
+      request: WorkspaceBatchUpdateRequest,
+      batchOptions?: { signal?: AbortSignal },
+    ) => updatePropertiesBatch(options.vaultRoot(), request, batchOptions),
     createProject: (name: string, template: ProjectNoteTemplate = 'blank') =>
       createProject(options.vaultRoot(), name, template),
     obsidianBaseStatus: () => getBaseAssetStatus(options.vaultRoot()),

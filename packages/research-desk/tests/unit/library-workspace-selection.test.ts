@@ -22,6 +22,7 @@ import {
   applyFocusOutcome,
   batchSelectionIds,
   clickSelection,
+  describeSelectedPapers,
   emptySelection,
   type LibrarySelection,
   pruneSelectionToMatching,
@@ -386,5 +387,49 @@ describe('pruning selections with reliable server facts', () => {
     // A selection pruned to a single paper can only target that paper.
     const pruned = pruneSelectionToMatching(selection, ['b'], true)
     expect(batchSelectionIds(pruned.selection)).toEqual(['b'])
+  })
+
+  it('describes selected papers in order including unloaded rows via cached titles or explicit fallback', () => {
+    const selection: LibrarySelection = {
+      focusedId: 'p070',
+      selectedIds: ['p120', 'p070', 'p999'],
+      anchorId: 'p120',
+    }
+    const loaded = [{ id: 'p120', title: 'Page 1 paper' }]
+    const labels = { p070: 'Page 2 paper' }
+    const rows = describeSelectedPapers(selection, loaded, labels)
+    expect(rows).toEqual([
+      { id: 'p120', title: 'Page 1 paper', loaded: true },
+      { id: 'p070', title: 'Page 2 paper', loaded: false },
+      { id: 'p999', title: '未加载论文（p999）', loaded: false },
+    ])
+    expect(selection.selectedIds).toEqual(['p120', 'p070', 'p999'])
+    expect(labels).toEqual({ p070: 'Page 2 paper' })
+    expect(rows).not.toBe(selection.selectedIds)
+    expect(describeSelectedPapers(emptySelection(), loaded, labels)).toEqual([])
+  })
+
+  it('never treats inherited prototype keys as cached labels and accepts a Map', () => {
+    const rows = describeSelectedPapers(
+      { selectedIds: ['constructor', 'toString', '__proto__', 'p9'] },
+      [],
+      { p9: 'Real title' },
+    )
+    expect(rows).toEqual([
+      { id: 'constructor', title: '未加载论文（constructor）', loaded: false },
+      { id: 'toString', title: '未加载论文（toString）', loaded: false },
+      { id: '__proto__', title: '未加载论文（__proto__）', loaded: false },
+      { id: 'p9', title: 'Real title', loaded: false },
+    ])
+    expect(rows.every((row) => typeof row.title === 'string')).toBe(true)
+    const mapped = describeSelectedPapers(
+      { selectedIds: ['constructor', 'p9'] },
+      [],
+      new Map([['p9', 'Mapped title']]),
+    )
+    expect(mapped).toEqual([
+      { id: 'constructor', title: '未加载论文（constructor）', loaded: false },
+      { id: 'p9', title: 'Mapped title', loaded: false },
+    ])
   })
 })

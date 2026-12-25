@@ -45,6 +45,7 @@ import type {
   PropertyDelta,
   PropertyPatch,
   PropertyUpdateRequest,
+  WorkspaceBatchUpdateRequest,
   WorkspaceQuery,
 } from '../shared/workspace.js'
 import { diag, diagnosticsEnabled } from './diagnostics.js'
@@ -295,6 +296,15 @@ function parseWorkspaceQuery(params: Record<string, unknown>): WorkspaceQuery {
   if (typeof params.cursor === 'string' && params.cursor.length > 0) query.cursor = params.cursor
   if (typeof params.focusId === 'string') query.focusId = params.focusId
   if (params.fresh === true) query.fresh = true
+  if (params.scopeViewId !== undefined) {
+    if (
+      typeof params.scopeViewId !== 'string' ||
+      !/^[A-Za-z0-9_-]{8,128}$/.test(params.scopeViewId)
+    ) {
+      throw appError('ERR_VALIDATION', 'scopeViewId 参数不合法')
+    }
+    query.scopeViewId = params.scopeViewId
+  }
   return query
 }
 
@@ -352,6 +362,138 @@ function parsePropertyUpdate(params: Record<string, unknown>): PropertyUpdateReq
     request.delta = params.delta as PropertyDelta[]
   }
   return request
+}
+
+const MAX_BATCH_SELECTION = 500
+
+function parseBatchDelta(raw: unknown, field: string): PropertyDelta[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw appError('ERR_VALIDATION', `${field} 必须是非空数组`)
+  }
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw appError('ERR_VALIDATION', `${field} 中存在无效项`)
+    }
+    const delta = entry as Record<string, unknown>
+    if (delta.op === 'add-tag' || delta.op === 'remove-tag') {
+      if (
+        typeof delta.value !== 'string' ||
+        delta.value.trim().length === 0 ||
+        delta.value.length > 512
+      ) {
+        throw appError('ERR_VALIDATION', `${field} 中标签参数不合法`)
+      }
+      continue
+    }
+    if (delta.op === 'add-project' || delta.op === 'remove-project') {
+      if (
+        typeof delta.project !== 'string' ||
+        delta.project.trim().length === 0 ||
+        delta.project.length > 512
+      ) {
+        throw appError('ERR_VALIDATION', `${field} 中课题参数不合法`)
+      }
+      continue
+    }
+    if (delta.op === 'set-status') {
+      if (delta.status !== '待读' && delta.status !== '在读' && delta.status !== '已读') {
+        throw appError('ERR_VALIDATION', `${field} 中状态不合法`)
+      }
+      if (
+        delta.expectedStatus !== '待读' &&
+        delta.expectedStatus !== '在读' &&
+        delta.expectedStatus !== '已读'
+      ) {
+        throw appError(
+          'ERR_VALIDATION',
+          '状态修改缺少当前状态或页码基线，本次没有写入。',
+          '请重新读取该论文当前状态后再提交。',
+        )
+      }
+      if (!Object.prototype.hasOwnProperty.call(delta, 'expectedLastPage')) {
+        throw appError(
+          'ERR_VALIDATION',
+          '状态修改缺少当前状态或页码基线，本次没有写入。',
+          '请重新读取该论文当前状态后再提交。',
+        )
+      }
+      if (
+        delta.expectedLastPage !== null &&
+        (typeof delta.expectedLastPage !== 'number' ||
+          !Number.isInteger(delta.expectedLastPage) ||
+          delta.expectedLastPage < 1)
+      ) {
+        throw appError('ERR_VALIDATION', 'expectedLastPage 参数不合法')
+      }
+      if (delta.resetLastPage !== undefined && typeof delta.resetLastPage !== 'boolean') {
+        throw appError('ERR_VALIDATION', 'resetLastPage 参数不合法')
+      }
+      continue
+    }
+    throw appError('ERR_VALIDATION', `${field} 中存在不支持的增量操作`)
+  }
+  return raw as PropertyDelta[]
+}
+
+function parseBatchPropertyUpdate(params: Record<string, unknown>): WorkspaceBatchUpdateRequest {
+  if (params.patch !== undefined || params.base !== undefined) {
+    throw appError('ERR_VALIDATION', '批量只支持快捷增量操作，不接受 patch/base')
+  }
+  if (
+    typeof params.selection !== 'object' ||
+    params.selection === null ||
+    Array.isArray(params.selection)
+  ) {
+    throw appError('ERR_VALIDATION', 'selection 参数不合法')
+  }
+  const raw = params.selection as Record<string, unknown>
+  if (typeof raw.token !== 'string' || raw.token.length === 0 || raw.token.length > 128) {
+    throw appError('ERR_VALIDATION', 'selection.token 参数不合法')
+  }
+  if (typeof raw.criteriaHash !== 'string' || !/^[0-9a-f]{16,64}$/.test(raw.criteriaHash)) {
+    throw appError('ERR_VALIDATION', 'selection.criteriaHash 参数不合法')
+  }
+  if (!Array.isArray(raw.ids) || raw.ids.length === 0 || raw.ids.length > MAX_BATCH_SELECTION) {
+    throw appError('ERR_VALIDATION', `selection.ids 必须包含 1..${MAX_BATCH_SELECTION} 个 id`)
+  }
+  const ids: string[] = []
+  for (const id of raw.ids) {
+    if (typeof id !== 'string' || id.length === 0 || id.length > 160) {
+      throw appError('ERR_VALIDATION', 'selection.ids 中存在不合法的 id')
+    }
+    ids.push(id)
+  }
+  if (new Set(ids).size !== ids.length) {
+    throw appError('ERR_VALIDATION', 'selection.ids 不允许重复')
+  }
+  if (params.delta !== undefined && params.itemDeltas !== undefined) {
+    throw appError('ERR_VALIDATION', '批量请求不能同时提供 delta 与 itemDeltas')
+  }
+  if (params.delta === undefined && params.itemDeltas === undefined) {
+    throw appError('ERR_VALIDATION', '批量请求缺少 delta')
+  }
+  const selection = {
+    token: raw.token,
+    criteriaHash: raw.criteriaHash,
+    ids,
+  }
+  if (params.delta !== undefined) {
+    return { selection, delta: parseBatchDelta(params.delta, 'delta') }
+  }
+  if (!Array.isArray(params.itemDeltas) || params.itemDeltas.length !== ids.length) {
+    throw appError('ERR_VALIDATION', 'itemDeltas 必须与 selection.ids 等长')
+  }
+  const itemDeltas = params.itemDeltas.map((rawItem, index) => {
+    if (typeof rawItem !== 'object' || rawItem === null || Array.isArray(rawItem)) {
+      throw appError('ERR_VALIDATION', 'itemDeltas 中存在无效项')
+    }
+    const item = rawItem as Record<string, unknown>
+    if (item.id !== ids[index]) {
+      throw appError('ERR_VALIDATION', 'itemDeltas 必须按 selection.ids 顺序提供')
+    }
+    return { id: ids[index]!, delta: parseBatchDelta(item.delta, `itemDeltas[${index}]`) }
+  })
+  return { selection, itemDeltas }
 }
 
 function requireString(params: Record<string, unknown>, field: string): string {
@@ -714,6 +856,14 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return {
             ok: true,
             value: await requireWorkspace(deps).updateProperties(parsePropertyUpdate(params)),
+          }
+        case 'paper.properties.batch':
+          return {
+            ok: true,
+            value: await requireWorkspace(deps).updatePropertiesBatch(
+              parseBatchPropertyUpdate(params),
+              { ...(signal === undefined ? {} : { signal }) },
+            ),
           }
         case 'projects.create': {
           const template = params.template

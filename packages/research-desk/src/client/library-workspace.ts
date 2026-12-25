@@ -6,7 +6,7 @@
  * ./library/* as React-free modules.
  */
 import * as React from 'react'
-import type { ClientConnection } from '../shared/rpc.js'
+import { type ClientConnection, ClientRpcError, RPC_CHANNEL } from '../shared/rpc.js'
 import type { ReadingStatus } from '../shared/vault.js'
 import type {
   EditableProperty,
@@ -16,10 +16,12 @@ import type {
   PropertyDelta,
   PropertyPatch,
   PropertyUpdateResult,
+  WorkspaceBatchUpdateResult,
   WorkspaceDetail,
   WorkspaceFlag,
   WorkspacePageResult,
   WorkspacePaper,
+  WorkspaceSelectionScope,
 } from '../shared/workspace.js'
 import { shouldSubmitOnEnter } from './ime.js'
 import {
@@ -67,6 +69,7 @@ import {
   addTagDelta,
   type BatchOperation,
   batchDeltasFor,
+  buildBatchRequest,
   buildDeltaRequest,
   buildPatchRequest,
   EDITABLE_FIELDS,
@@ -136,6 +139,7 @@ import {
   applyFocusOutcome,
   batchSelectionIds,
   clickSelection,
+  describeSelectedPapers,
   emptySelection,
   focusPaperFromDetail,
   isMultiSelected,
@@ -259,7 +263,7 @@ interface RowMenuState {
 interface BatchReportItem {
   id: string
   title: string
-  outcome: 'saved' | 'unchanged' | 'failed'
+  outcome: 'saved' | 'unchanged' | 'conflict' | 'failed' | 'skipped'
   message: string
 }
 interface PendingReset {
@@ -387,6 +391,89 @@ interface ImportBatchMemory {
 /** Latest import result survives LibraryWorkspace unmount while the reader is open. */
 const importBatchMemories = new WeakMap<LibrarySession, ImportBatchMemory>()
 
+interface D02SessionState {
+  scopeViewId: string
+  selectionScope: WorkspaceSelectionScope | null
+  selectionLabels: Map<string, string>
+  selectionBaselines: Map<string, StatusBaseline>
+}
+
+/** D02 session-level scope/titles survive unmount without changing persisted storage. */
+const d02SessionStates = new WeakMap<LibrarySession, D02SessionState>()
+
+function newScopeViewId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID()
+    }
+  } catch {
+    // Fall back to a process-local random view id below.
+  }
+  return `view-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function d02State(session: LibrarySession): D02SessionState {
+  let state = d02SessionStates.get(session)
+  if (state === undefined) {
+    state = {
+      scopeViewId: newScopeViewId(),
+      selectionScope: null,
+      selectionLabels: new Map(),
+      selectionBaselines: new Map(),
+    }
+    d02SessionStates.set(session, state)
+  }
+  return state
+}
+
+function rememberPaperLabels(
+  state: D02SessionState,
+  papers: readonly {
+    id: string
+    title: string
+    status?: ReadingStatus
+    lastPage?: number | null
+  }[],
+): void {
+  for (const paper of papers) {
+    state.selectionLabels.set(paper.id, paper.title)
+    if (paper.status !== undefined) {
+      state.selectionBaselines.set(paper.id, {
+        status: paper.status,
+        lastPage: paper.lastPage ?? null,
+      })
+    }
+  }
+}
+
+/** Preserve structured Host error codes for the batch endpoint without changing old callers. */
+async function callLibraryBatchRpc<T>(
+  connection: ClientConnection | undefined,
+  payload: unknown,
+  signal: AbortSignal,
+): Promise<T> {
+  if (connection === undefined || typeof connection.rpc?.call !== 'function') {
+    throw new Error('工作台服务尚未连接，请稍后重试')
+  }
+  let raw: unknown
+  try {
+    raw = await connection.rpc.call(RPC_CHANNEL, 'paper.properties.batch', payload, signal)
+  } catch (error) {
+    if (error instanceof Error) throw error
+    throw new Error(errorMessage(error))
+  }
+  if (raw !== null && typeof raw === 'object' && 'ok' in raw) {
+    const result = raw as { ok?: unknown; value?: unknown; error?: unknown }
+    if (result.ok === true) return result.value as T
+    const failure = result.error as { code?: unknown; message?: unknown } | undefined
+    throw new ClientRpcError(
+      errorMessage(failure ?? raw),
+      typeof failure?.code === 'string' ? failure.code : undefined,
+    )
+  }
+  return raw as T
+}
+
 export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactElement {
   const propsRef = React.useRef(props)
   propsRef.current = props
@@ -428,6 +515,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   const importBatchFilesRef = React.useRef<readonly File[]>(savedImport?.files ?? [])
   const noticeTimerRef = React.useRef<number | null>(null)
   const dragDepthRef = React.useRef(0)
+  const batchAbortRef = React.useRef<AbortController | null>(null)
+  const batchEpochRef = React.useRef(0)
   const [draggingFiles, setDraggingFiles] = React.useState(false)
   /** Null until the layout effect measures the real root width before paint. */
   const [containerWidth, setContainerWidth] = React.useState<number | null>(null)
@@ -437,6 +526,22 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   // --- helpers -------------------------------------------------------------
   function isCurrentSession(target: LibrarySession): boolean {
     return aliveRef.current && sessionRef.current === target
+  }
+
+  /** D02: a new scope/refresh/clear/unmount invalidates any in-flight batch. */
+  function cancelActiveBatch(): void {
+    const controller = batchAbortRef.current
+    if (controller !== null) {
+      batchAbortRef.current = null
+      batchEpochRef.current += 1
+      controller.abort()
+    }
+    if (
+      aliveRef.current &&
+      (controller !== null || uiRef.current.batchBusy || uiRef.current.batchReport !== null)
+    ) {
+      updateUi({ batchBusy: false, batchReport: null })
+    }
   }
 
   function pushNotice(kind: NoticeKind, text: string): void {
@@ -578,16 +683,21 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       notifyActivity?: boolean
       fresh?: boolean
       reportError?: boolean
+      /** Server-side aborted batch keeps its per-item report while the list refreshes. */
+      preserveBatchReport?: boolean
     } = {},
   ): Promise<boolean> {
+    if (options.preserveBatchReport !== true) cancelActiveBatch()
     const tracker = queryTrackerRef.current as RequestTracker
     const ticket = tracker.begin()
+    const d02 = d02State(target)
+    d02.selectionScope = null
     updateUi({ queryLoading: true, queryError: null, loadingMore: false })
     const focusCandidate = target.selection.focusedId ?? target.lastViewedId
-    const payload = toWorkspaceQuery(
-      target.query,
-      focusCandidate !== undefined ? { focusId: focusCandidate } : {},
-    )
+    const payload = toWorkspaceQuery(target.query, {
+      scopeViewId: d02.scopeViewId,
+      ...(focusCandidate !== undefined ? { focusId: focusCandidate } : {}),
+    })
     try {
       const result = await callLibraryRpc<WorkspacePageResult>(
         propsRef.current.connection,
@@ -599,6 +709,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       target.result = result
       target.firstPage = result
       target.items = [...result.items]
+      d02.selectionScope = result.selectionScope ?? null
+      rememberPaperLabels(d02, result.items)
       target.query = { ...target.query, cursor: result.nextCursor ?? undefined }
 
       let selection: LibrarySelection
@@ -687,6 +799,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
       target.result = result
       target.items = appendUniquePapers(target.items, result.items)
+      const d02 = d02State(target)
+      if (result.selectionScope !== undefined) d02.selectionScope = result.selectionScope
+      rememberPaperLabels(d02, result.items)
       target.query = { ...target.query, cursor: result.nextCursor ?? undefined }
       updateUi({ loadingMore: false, queryError: null })
     } catch (error) {
@@ -697,6 +812,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
 
   function commitQuery(next: LibraryQueryState): void {
     const target = sessionRef.current
+    cancelActiveBatch()
+    d02State(target).selectionScope = null
     const previousScopeKey = selectionScopeKey(target.query)
     target.query = next
     target.scrollTop = 0
@@ -717,6 +834,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
 
   function refresh(): void {
     const target = sessionRef.current
+    cancelActiveBatch()
+    d02State(target).selectionScope = null
     target.query = resetQueryCursor(target.query)
     updateUi({
       focusNotice: null,
@@ -736,6 +855,14 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       previous.selectedIds.length !== next.selectedIds.length ||
       previous.selectedIds.some((id, index) => id !== next.selectedIds[index])
     if (!selectionChanged) return
+    const d02 = d02State(target)
+    for (const id of next.selectedIds) {
+      const loaded =
+        target.items.find((paper) => paper.id === id) ??
+        (target.detail?.id === id ? target.detail : undefined)
+      if (loaded !== undefined) d02.selectionLabels.set(id, loaded.title)
+    }
+    if (uiRef.current.batchReport !== null) updateUi({ batchReport: null })
     target.selection = next
     if (next.focusedId !== undefined) target.lastViewedId = next.focusedId
     const focusedChanged = previous.focusedId !== next.focusedId
@@ -770,6 +897,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     if (target.selection.focusedId !== id) return false
     target.detail = detail
     target.detailId = detail.id
+    rememberPaperLabels(d02State(target), [detail])
     syncFormFromDetail(target, detail, forceFormReset)
     return true
   }
@@ -1400,6 +1528,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function clearSelection(): void {
+    cancelActiveBatch()
     updateUi({ batchError: null, focusNotice: null })
     applySelection(emptySelection())
   }
@@ -1409,11 +1538,47 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const target = sessionRef.current
     const ids = batchSelectionIds(target.selection)
     if (ids.length === 0) return
+    const d02 = d02State(target)
+    const scope = d02.selectionScope
+    if (scope === null || uiRef.current.queryLoading) {
+      updateUi({
+        batchError: '筛选结果正在更新，或当前服务不支持安全批量操作；请刷新论文列表后重试。',
+        batchReport: null,
+      })
+      return
+    }
     const sharedDeltas = operation.kind === 'mark-read' ? undefined : batchDeltasFor(operation)
     if (operation.kind !== 'mark-read' && sharedDeltas === undefined) {
       updateUi({
         batchError: operation.kind === 'add-tag' ? '请输入要追加的标签' : '请选择要追加的课题',
       })
+      return
+    }
+    let payload: ReturnType<typeof buildBatchRequest>
+    if (operation.kind === 'mark-read') {
+      const itemDeltas: Array<{ id: string; delta: PropertyDelta[] }> = []
+      for (const id of ids) {
+        const loadedPaper =
+          target.items.find((paper) => paper.id === id) ??
+          (target.detail?.id === id ? target.detail : undefined)
+        const baseline: StatusBaseline | undefined =
+          loadedPaper === undefined
+            ? d02.selectionBaselines.get(id)
+            : { status: loadedPaper.status, lastPage: loadedPaper.lastPage ?? null }
+        const deltas = baseline === undefined ? undefined : batchDeltasFor(operation, baseline)
+        if (deltas === undefined) {
+          updateUi({
+            batchError: `缺少《${d02.selectionLabels.get(id) ?? id}》的当前状态与页码基线，未发送批量请求。`,
+            batchReport: null,
+          })
+          return
+        }
+        itemDeltas.push({ id, delta: deltas })
+      }
+      payload = buildBatchRequest({ ...scope, ids }, { itemDeltas })
+    } else if (sharedDeltas !== undefined) {
+      payload = buildBatchRequest({ ...scope, ids }, { delta: sharedDeltas })
+    } else {
       return
     }
     const texts =
@@ -1422,69 +1587,92 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         : operation.kind === 'add-tag'
           ? { saved: '已追加标签', unchanged: '已包含该标签，无需更改' }
           : { saved: '已标为已读', unchanged: '原本已是已读' }
+    const controller = new AbortController()
+    batchEpochRef.current += 1
+    const runId = batchEpochRef.current
+    batchAbortRef.current = controller
     updateUi({ batchBusy: true, batchError: null, batchReport: null })
-    const report: BatchReportItem[] = []
-    for (const id of ids) {
-      const loadedPaper =
-        target.items.find((paper) => paper.id === id) ??
-        (target.detail?.id === id ? target.detail : undefined)
-      const title = loadedPaper?.title ?? id
-      const baseline: StatusBaseline | undefined =
-        loadedPaper === undefined
-          ? undefined
-          : { status: loadedPaper.status, lastPage: loadedPaper.lastPage ?? null }
-      const deltas =
-        operation.kind === 'mark-read'
-          ? baseline === undefined
-            ? undefined
-            : batchDeltasFor(operation, baseline)
-          : sharedDeltas
-      if (deltas === undefined) {
-        report.push({
-          id,
-          title,
-          outcome: 'failed',
-          message: '缺少当前状态与页码基线，未写入',
-        })
-        updateUi({ batchReport: [...report] })
-        continue
+    try {
+      const result = await callLibraryBatchRpc<WorkspaceBatchUpdateResult>(
+        propsRef.current.connection,
+        payload,
+        controller.signal,
+      )
+      if (!isCurrentSession(target) || runId !== batchEpochRef.current) return
+      if (batchAbortRef.current === controller) batchAbortRef.current = null
+      const report: BatchReportItem[] = result.items.map((item) => {
+        const loaded =
+          target.items.find((paper) => paper.id === item.id) ??
+          (target.detail?.id === item.id ? target.detail : undefined)
+        const title = item.title ?? d02.selectionLabels.get(item.id) ?? loaded?.title ?? item.id
+        let message = item.message
+        if (message === undefined) {
+          if (item.status === 'saved') message = texts.saved
+          else if (item.status === 'unchanged') message = texts.unchanged
+          else if (item.status === 'conflict') message = '字段基线已变化，未写入'
+          else if (item.status === 'failed') message = item.errorCode ?? '写入失败'
+          else message = '已跳过'
+        } else if (item.status === 'failed' && item.errorCode !== undefined) {
+          message = `${item.errorCode}：${message}`
+        }
+        return { id: item.id, title, outcome: item.status, message }
+      })
+      const savedCount = report.filter((item) => item.outcome === 'saved').length
+      const unchangedCount = report.filter((item) => item.outcome === 'unchanged').length
+      const skippedCount = report.filter((item) => item.outcome === 'skipped').length
+      const conflictCount = report.filter((item) => item.outcome === 'conflict').length
+      const failCount = report.filter((item) => item.outcome === 'failed').length
+      const parts: string[] = []
+      if (savedCount > 0) parts.push(`成功 ${savedCount} 篇`)
+      if (unchangedCount > 0) parts.push(`未改动 ${unchangedCount} 篇`)
+      if (skippedCount > 0) parts.push(`跳过 ${skippedCount} 篇`)
+      if (conflictCount > 0) parts.push(`冲突 ${conflictCount} 篇`)
+      if (failCount > 0) parts.push(`失败 ${failCount} 篇`)
+      updateUi({ batchBusy: false, batchReport: report, batchError: null })
+      if (result.aborted === 'scope-changed') {
+        pushNotice('info', '筛选范围已变化，批量操作已停止。')
+      } else if (result.aborted === 'cancelled') {
+        pushNotice('info', '批量操作已取消，剩余论文未写入。')
+      } else if (failCount > 0 || conflictCount > 0) {
+        pushNotice('error', `批量完成：${parts.join('，')}`)
+      } else if (skippedCount > 0 || unchangedCount > 0) {
+        pushNotice('info', `批量完成：${parts.join('，')}`)
+      } else {
+        pushNotice('success', `批量完成：${savedCount} 篇已处理`)
       }
-      try {
-        const result = await callLibraryRpc<PropertyUpdateResult>(
-          propsRef.current.connection,
-          'paper.properties.update',
-          buildDeltaRequest(id, deltas),
-        )
-        if (!isCurrentSession(target)) return
-        const summary = summarizeUpdateResult(result, texts)
-        report.push({
-          id,
-          title,
-          outcome:
-            result.status === 'saved'
-              ? 'saved'
-              : result.status === 'unchanged'
-                ? 'unchanged'
-                : 'failed',
-          message: summary.message,
+      if (result.aborted === 'scope-changed') {
+        await loadFirstPage(target, {
+          fresh: true,
+          refreshDetail: true,
+          preserveBatchReport: true,
         })
-      } catch (error) {
-        if (!isCurrentSession(target)) return
-        report.push({ id, title, outcome: 'failed', message: errorMessage(error) })
+      } else if (savedCount > 0 || unchangedCount > 0) {
+        await reloadLoadedRange(target, { refreshDetail: true })
       }
-      updateUi({ batchReport: [...report] })
+    } catch (error) {
+      const isActiveController = batchAbortRef.current === controller
+      if (isActiveController) batchAbortRef.current = null
+      const isCurrentRun = isActiveController && runId === batchEpochRef.current
+      if (controller.signal.aborted || !isCurrentRun) {
+        if (isCurrentRun && isCurrentSession(target) && uiRef.current.batchBusy) {
+          updateUi({ batchBusy: false })
+        }
+        return
+      }
+      if (!isCurrentSession(target)) return
+      if (
+        error instanceof ClientRpcError &&
+        (error.code === 'ERR_SELECTION_STALE' || error.code === 'ERR_SELECTION_INVALID')
+      ) {
+        updateUi({ batchBusy: false, batchError: error.message, batchReport: null })
+        pushNotice('error', error.message)
+        d02.selectionScope = null
+        await loadFirstPage(target, { fresh: true, refreshDetail: true })
+        return
+      }
+      updateUi({ batchBusy: false, batchError: errorMessage(error), batchReport: null })
+      pushNotice('error', `批量操作失败：${errorMessage(error)}`)
     }
-    if (!isCurrentSession(target)) return
-    const okCount = report.filter((item) => item.outcome !== 'failed').length
-    const failCount = report.length - okCount
-    updateUi({ batchBusy: false, batchReport: report })
-    pushNotice(
-      failCount > 0 ? 'error' : 'success',
-      failCount > 0
-        ? `批量完成：成功 ${okCount} 篇，失败 ${failCount} 篇`
-        : `批量完成：${okCount} 篇已处理`,
-    )
-    if (okCount > 0) await reloadLoadedRange(target, { refreshDetail: true })
   }
 
   async function copyPaperLink(
@@ -2104,6 +2292,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       if (cached !== null && cached.id === id && sameWorkspaceDetail(cached, detail)) return
       target.detail = detail
       target.detailId = detail.id
+      rememberPaperLabels(d02State(target), [detail])
       syncFormFromDetail(target, detail, false)
       updateUi({ detailError: null })
     } catch {
@@ -2120,12 +2309,15 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   ): Promise<{ snapshot?: LoadedRangeSnapshot; error?: string; stale?: boolean }> {
     let stale = false
     let failure: string | undefined
+    const d02 = d02State(target)
+    d02.selectionScope = null
     const snapshot = await collectLoadedRangeSnapshot(loadedCount, async (request) => {
       let page: WorkspacePageResult
       try {
         const payload: Record<string, unknown> = {
           ...toWorkspaceQuery(target.query, {
             limit: request.limit,
+            ...(request.cursor === undefined ? { scopeViewId: d02.scopeViewId } : {}),
             ...(request.cursor !== undefined ? { cursor: request.cursor } : {}),
             ...(request.cursor === undefined && options.focusCandidate !== undefined
               ? { focusId: options.focusCandidate }
@@ -2167,6 +2359,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     target.result = applied.result
     target.query = { ...target.query, cursor: applied.cursor }
     target.selection = applied.selection
+    const d02 = d02State(target)
+    d02.selectionScope = (applied.firstPage ?? applied.result)?.selectionScope ?? null
+    rememberPaperLabels(d02, applied.items)
     if (applied.selection.focusedId !== undefined) {
       target.lastViewedId = applied.selection.focusedId
     }
@@ -2269,6 +2464,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       target.firstPage = fetched.firstPage
       target.result = fetched.lastResult
       target.query = { ...target.query, cursor: fetched.cursor }
+      const d02 = d02State(target)
+      d02.selectionScope = (fetched.firstPage ?? fetched.lastResult)?.selectionScope ?? null
+      rememberPaperLabels(d02, fetched.items)
     } else {
       const applied = applyLoadedRangeToTarget(target, fetched)
       updateUi({
@@ -2368,6 +2566,18 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     return () => {
       snapshotFormDraft(target)
       aliveRef.current = false
+      const batchController = batchAbortRef.current
+      if (batchController !== null) {
+        batchAbortRef.current = null
+        batchEpochRef.current += 1
+        batchController.abort()
+      }
+      uiRef.current = {
+        ...uiRef.current,
+        batchBusy: false,
+        batchReport: null,
+        batchError: null,
+      }
       ;(queryTrackerRef.current as RequestTracker).invalidate()
       ;(detailTrackerRef.current as RequestTracker).invalidate()
       if (noticeTimerRef.current !== null) {
@@ -3922,12 +4132,22 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
                   color:
                     item.outcome === 'failed'
                       ? COLORS.danger
-                      : item.outcome === 'unchanged'
-                        ? COLORS.muted
-                        : COLORS.success,
+                      : item.outcome === 'conflict'
+                        ? COLORS.accent
+                        : item.outcome === 'unchanged' || item.outcome === 'skipped'
+                          ? COLORS.muted
+                          : COLORS.success,
                 },
               },
-              item.outcome === 'saved' ? '成功' : item.outcome === 'unchanged' ? '跳过' : '失败',
+              item.outcome === 'saved'
+                ? '成功'
+                : item.outcome === 'unchanged'
+                  ? '未改动'
+                  : item.outcome === 'conflict'
+                    ? '冲突'
+                    : item.outcome === 'skipped'
+                      ? '跳过'
+                      : '失败',
             ),
             h(
               'span',
@@ -3942,6 +4162,11 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
 
   function renderBatchPanel(showBack: boolean): React.ReactElement {
     const selectedIds = session.selection.selectedIds
+    const selectedRows = describeSelectedPapers(
+      session.selection,
+      session.items,
+      d02State(session).selectionLabels,
+    )
     const projectOptions = session.result?.projects ?? []
     const effectiveProjectKey = projectOptions.some((project) => project.key === ui.batchProjectKey)
       ? ui.batchProjectKey
@@ -3990,6 +4215,40 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           'button',
           { type: 'button', className: 'lib-btn', disabled: ui.batchBusy, onClick: clearSelection },
           '取消选择',
+        ),
+      ),
+      h(
+        'details',
+        {
+          'data-rd-batch-selection': '1',
+          style: { fontSize: 12, color: COLORS.muted },
+        },
+        h(
+          'summary',
+          { style: { cursor: 'pointer', width: 'fit-content' } },
+          `查看所选 ${selectedRows.length} 篇（含未加载页）`,
+        ),
+        h(
+          'ul',
+          {
+            style: {
+              margin: '6px 0 0',
+              paddingLeft: 18,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              overflowWrap: 'anywhere',
+            },
+          },
+          ...selectedRows.map((row) =>
+            h(
+              'li',
+              { key: row.id, 'data-rd-batch-item': row.id },
+              h('span', null, row.title),
+              row.loaded ? null : h('span', { style: { color: COLORS.muted } }, '（尚未加载）'),
+              h('span', { style: { color: COLORS.muted, fontSize: 11 } }, `  ${row.id}`),
+            ),
+          ),
         ),
       ),
       h(

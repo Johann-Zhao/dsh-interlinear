@@ -1,5 +1,10 @@
 export interface ReaderLayoutInput {
-  /** Measured width of the workbench panel, not window.innerWidth. */
+  /**
+   * Usable reading width in CSS px: the reader pane's content width BEFORE
+   * side-panel reservations (measured pane width + reservedRight). It already
+   * excludes window/sidebar chrome, page-root padding and section padding, so
+   * it is neither the viewport nor the outer page-root box.
+   */
   availableWidth: number
   inlineMode: boolean
   chatOpen: boolean
@@ -17,13 +22,30 @@ export interface ReaderLayoutPlan {
 const THUMB_RAIL_WIDTH = 216
 
 /**
+ * R03: one source for the AI dock width. The CSS dock uses the planned width
+ * verbatim (no separate min-width that could disagree on narrow panels).
+ */
+export const READER_CHAT_DOCK_MIN_WIDTH = 340
+export const READER_CHAT_DOCK_MAX_WIDTH = 420
+
+/**
+ * R03 fallback before the pane ResizeObserver has reported: page-root
+ * horizontal padding (28 × 2) + section padding (20 × 2) + borders (1 × 2).
+ * Only used for the first unmeasured render, never for steady layout.
+ */
+export const READER_PANE_HORIZONTAL_CHROME = 98
+
+/**
  * Decide whether side panels can take real layout width without crushing the
  * reading column. When they cannot, they remain drawers layered over the
  * reader; the text is never scaled down to make room.
  */
 export function planReaderLayout(input: ReaderLayoutInput): ReaderLayoutPlan {
   const width = Math.max(0, input.availableWidth)
-  const dock = Math.min(420, Math.max(320, Math.round(width * 0.36)))
+  const dock = Math.min(
+    READER_CHAT_DOCK_MAX_WIDTH,
+    Math.max(READER_CHAT_DOCK_MIN_WIDTH, Math.round(width * 0.36)),
+  )
   // Two readable Chinese/English pages need roughly 360 px each plus gap and
   // page padding. Single-page reading can remain usable around 420 px.
   const minimumReader = input.inlineMode ? 760 : 420
@@ -36,6 +58,21 @@ export function planReaderLayout(input: ReaderLayoutInput): ReaderLayoutPlan {
     thumbsInFlow,
     reservedRight: (chatInFlow ? dock : 0) + (thumbsInFlow ? THUMB_RAIL_WIDTH : 0),
   }
+}
+
+/**
+ * R03: both side panels may stay open only when both can reserve real in-flow
+ * space. Otherwise the UI keeps one drawer at a time, so the rail and the AI
+ * dock never stack over the reading column or each other.
+ */
+export function readerSidePanelsFitTogether(availableWidth: number, inlineMode: boolean): boolean {
+  const plan = planReaderLayout({
+    availableWidth,
+    inlineMode,
+    chatOpen: true,
+    thumbsOpen: true,
+  })
+  return plan.chatInFlow && plan.thumbsInFlow
 }
 
 export const READER_THUMB_RAIL_WIDTH = THUMB_RAIL_WIDTH

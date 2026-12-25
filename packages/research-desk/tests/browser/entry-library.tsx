@@ -129,8 +129,85 @@ function matches(payload: Record<string, unknown>): PaperSeed[] {
   return list
 }
 
+interface MockSelectionScopeRecord {
+  token: string
+  viewId: string
+  criteriaHash: string
+  membership: Record<string, unknown>
+  matchedIds: Set<string>
+  active: boolean
+}
+
+const mockScopes = new Map<string, MockSelectionScopeRecord>()
+let mockScopeSeq = 0
+
+function mockHash(value: string): string {
+  let out = ''
+  for (let seed = 1; seed <= 8; seed += 1) {
+    let hash = (seed * 2654435761) >>> 0
+    for (let index = 0; index < value.length; index += 1) {
+      hash ^= value.charCodeAt(index)
+      hash = Math.imul(hash, 16777619) >>> 0
+    }
+    out += (hash >>> 0).toString(16).padStart(8, '0')
+  }
+  return out.slice(0, 32)
+}
+
+function mockMembership(payload: Record<string, unknown>): Record<string, unknown> {
+  return {
+    q: typeof payload.q === 'string' ? payload.q.trim().toLowerCase() : '',
+    statuses: Array.isArray(payload.statuses) ? payload.statuses.map(String) : [],
+    tags: Array.isArray(payload.tags) ? payload.tags.map(String) : [],
+    projects: Array.isArray(payload.projects) ? payload.projects.map(String) : [],
+    flags: Array.isArray(payload.flags) ? payload.flags.map(String) : [],
+  }
+}
+
+function issueMockScope(
+  viewId: string,
+  membership: Record<string, unknown>,
+  criteriaHash: string,
+  matched: PaperSeed[],
+): MockSelectionScopeRecord {
+  mockScopeSeq += 1
+  const record: MockSelectionScopeRecord = {
+    token: `mock-scope-${mockScopeSeq}-${viewId.slice(0, 18)}`,
+    viewId,
+    criteriaHash,
+    membership,
+    matchedIds: new Set(matched.map((paper) => paper.id)),
+    active: true,
+  }
+  mockScopes.set(record.token, record)
+  return record
+}
+
 function handleQuery(payload: Record<string, unknown>, sequence: number): WorkspacePageResult {
   const matched = matches(payload)
+  const viewId = typeof payload.scopeViewId === 'string' ? payload.scopeViewId : 'legacy-view'
+  const membership = mockMembership(payload)
+  const criteriaHash = mockHash(JSON.stringify(membership))
+  const isCursor = typeof payload.cursor === 'string'
+  let scope: MockSelectionScopeRecord | undefined
+  if (isCursor) {
+    scope = [...mockScopes.values()]
+      .reverse()
+      .find(
+        (record) =>
+          record.active && record.viewId === viewId && record.criteriaHash === criteriaHash,
+      )
+  }
+  if (scope === undefined) {
+    if (!isCursor) {
+      for (const record of mockScopes.values()) {
+        if (record.active && record.viewId === viewId && record.criteriaHash !== criteriaHash) {
+          record.active = false
+        }
+      }
+    }
+    scope = issueMockScope(viewId, membership, criteriaHash, matched)
+  }
   const limit = Math.min(200, Math.max(1, Number(payload.limit ?? 50) || 50))
   let offset = 0
   if (typeof payload.cursor === 'string' && payload.cursor.startsWith('offset:')) {
@@ -164,6 +241,15 @@ function handleQuery(payload: Record<string, unknown>, sequence: number): Worksp
     issues: [],
     projects: [],
     vault,
+    ...(state.omitSelectionScope
+      ? {}
+      : {
+          selectionScope: {
+            token: scope.token,
+            criteriaHash: scope.criteriaHash,
+            totalMatched: matched.length,
+          },
+        }),
     ...(focus === undefined ? {} : { focus }),
   }
 }
@@ -336,15 +422,42 @@ interface RpcLogEntry {
   finished: boolean
 }
 
+interface MockItemWrite {
+  id: string
+  deltas: Array<Record<string, unknown>>
+}
+
 const state: {
   seq: number
   query: number
   detail: number
   update: number
   failQueries: number
+  itemWrites: MockItemWrite[]
+  batchDelayMs: number
+  failNextBatchItem: { id: string; code: string; message: string } | null
+  lastScope: { token: string; criteriaHash: string; totalMatched: number } | null
+  lastBatchResult: unknown
+  omitSelectionScope: boolean
+  nextBatchReject: { delayMs: number; message: string } | null
   logs: RpcLogEntry[]
   errors: string[]
-} = { seq: 0, query: 0, detail: 0, update: 0, failQueries: 0, logs: [], errors: [] }
+} = {
+  seq: 0,
+  query: 0,
+  detail: 0,
+  update: 0,
+  failQueries: 0,
+  itemWrites: [],
+  batchDelayMs: 0,
+  failNextBatchItem: null,
+  lastScope: null,
+  lastBatchResult: null,
+  omitSelectionScope: false,
+  nextBatchReject: null,
+  logs: [],
+  errors: [],
+}
 
 window.addEventListener('error', (event) => {
   state.errors.push(String(event.message))
@@ -353,14 +466,59 @@ window.addEventListener('unhandledrejection', (event) => {
   state.errors.push(String(event.reason))
 })
 
-function handleRpc(method: string, payload: Record<string, unknown>, seq: number): unknown {
+function applyMockBatchDeltas(paper: PaperSeed, deltas: Array<Record<string, unknown>>): boolean {
+  let changed = false
+  for (const delta of deltas) {
+    if (delta.op === 'set-status') {
+      if (delta.status !== '待读' && delta.status !== '在读' && delta.status !== '已读') {
+        throw new Error('状态不合法')
+      }
+      if (paper.status !== delta.status) {
+        paper.status = delta.status
+        changed = true
+      }
+      if (delta.resetLastPage === true && paper.lastPage !== 1) {
+        paper.lastPage = 1
+        changed = true
+      }
+      continue
+    }
+    if (delta.op === 'add-tag' || delta.op === 'remove-tag') {
+      const tag = String(delta.value ?? '').trim()
+      if (tag.length === 0) throw new Error('标签不能为空')
+      if (delta.op === 'add-tag') {
+        if (!paper.tags.includes(tag)) {
+          paper.tags.push(tag)
+          changed = true
+        }
+      } else if (paper.tags.includes(tag)) {
+        paper.tags = paper.tags.filter((entry) => entry !== tag)
+        changed = true
+      }
+      continue
+    }
+    if (delta.op === 'add-project' || delta.op === 'remove-project') {
+      throw new Error('模拟 fixture 未实现课题批量写入')
+    }
+  }
+  return changed
+}
+
+async function handleRpc(
+  method: string,
+  payload: Record<string, unknown>,
+  seq: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
   if (method === 'library.query') {
     state.query += 1
     if (state.failQueries > 0) {
       state.failQueries -= 1
       return { ok: false, error: { code: 'ERR_INTERNAL', message: '模拟论文库读取失败' } }
     }
-    return { ok: true, value: handleQuery(payload, seq) }
+    const value = handleQuery(payload, seq)
+    if (value.selectionScope !== undefined) state.lastScope = { ...value.selectionScope }
+    return { ok: true, value }
   }
   if (method === 'library.detail') {
     state.detail += 1
@@ -378,6 +536,150 @@ function handleRpc(method: string, payload: Record<string, unknown>, seq: number
     }
     return result
   }
+  if (method === 'paper.properties.batch') {
+    if (state.nextBatchReject !== null) {
+      const reject = state.nextBatchReject
+      state.nextBatchReject = null
+      await new Promise<void>((resolve) => setTimeout(resolve, reject.delayMs))
+      throw new Error(reject.message)
+    }
+    const selection =
+      payload.selection !== null &&
+      typeof payload.selection === 'object' &&
+      !Array.isArray(payload.selection)
+        ? (payload.selection as Record<string, unknown>)
+        : undefined
+    const scope = mockScopes.get(String(selection?.token ?? ''))
+    if (scope === undefined || !scope.active || selection?.criteriaHash !== scope.criteriaHash) {
+      return {
+        ok: false,
+        error: {
+          code: 'ERR_SELECTION_STALE',
+          message: '筛选范围已变化，请刷新论文列表后重新选择。',
+        },
+      }
+    }
+    const ids = Array.isArray(selection?.ids) ? selection.ids.map(String) : []
+    if (
+      ids.length === 0 ||
+      ids.some((id) => !scope.matchedIds.has(id)) ||
+      new Set(ids).size !== ids.length
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'ERR_SELECTION_INVALID',
+          message: '选择集包含当前筛选范围之外的论文，未写入任何论文。',
+        },
+      }
+    }
+    const sharedDelta = Array.isArray(payload.delta)
+      ? (payload.delta as Array<Record<string, unknown>>)
+      : undefined
+    const itemDeltas = Array.isArray(payload.itemDeltas)
+      ? (payload.itemDeltas as Array<{ id?: unknown; delta?: unknown }>)
+      : undefined
+    const results: Array<Record<string, unknown>> = []
+    let aborted: 'scope-changed' | 'cancelled' | undefined
+    for (let index = 0; index < ids.length; index += 1) {
+      const id = ids[index]!
+      await new Promise<void>((resolve) => setTimeout(resolve, state.batchDelayMs))
+      if (signal?.aborted) {
+        aborted = 'cancelled'
+        for (const rest of ids.slice(index)) {
+          results.push({
+            id: rest,
+            status: 'skipped',
+            reason: 'cancelled',
+            message: '批量已取消，未写入',
+          })
+        }
+        break
+      }
+      if (!scope.active) {
+        aborted = 'scope-changed'
+        for (const rest of ids.slice(index)) {
+          results.push({
+            id: rest,
+            status: 'skipped',
+            reason: 'scope-invalidated',
+            message: '筛选范围已变化，未执行剩余批量',
+          })
+        }
+        break
+      }
+      const paper = byId.get(id)
+      if (paper === undefined) {
+        results.push({
+          id,
+          status: 'skipped',
+          reason: 'missing',
+          message: '论文已不存在，未写入',
+        })
+        continue
+      }
+      if (!matches(scope.membership).some((candidate) => candidate.id === id)) {
+        results.push({
+          id,
+          title: paper.title,
+          status: 'skipped',
+          reason: 'scope-changed',
+          message: '已不在当前筛选范围，未写入',
+        })
+        continue
+      }
+      const failure = state.failNextBatchItem
+      if (failure !== null && failure.id === id) {
+        state.failNextBatchItem = null
+        results.push({
+          id,
+          title: paper.title,
+          status: 'failed',
+          errorCode: failure.code,
+          message: failure.message,
+        })
+        continue
+      }
+      const deltas =
+        sharedDelta ??
+        (Array.isArray(itemDeltas)
+          ? (itemDeltas.find((entry) => entry.id === id)?.delta as
+              | Array<Record<string, unknown>>
+              | undefined)
+          : undefined)
+      if (!Array.isArray(deltas) || deltas.length === 0) {
+        results.push({
+          id,
+          title: paper.title,
+          status: 'failed',
+          errorCode: 'ERR_VALIDATION',
+          message: '缺少增量修改',
+        })
+        continue
+      }
+      try {
+        const changed = applyMockBatchDeltas(paper, deltas)
+        if (changed) {
+          state.itemWrites.push({
+            id,
+            deltas: JSON.parse(JSON.stringify(deltas)) as Array<Record<string, unknown>>,
+          })
+        }
+        results.push({ id, title: paper.title, status: changed ? 'saved' : 'unchanged' })
+      } catch (error) {
+        results.push({
+          id,
+          title: paper.title,
+          status: 'failed',
+          errorCode: 'ERR_VALIDATION',
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+    const value = { items: results, ...(aborted === undefined ? {} : { aborted }) }
+    state.lastBatchResult = value
+    return { ok: true, value }
+  }
   if (method.startsWith('import.')) {
     const result = handleUploadRpc(method, payload, seq)
     if (result !== undefined) return result
@@ -387,7 +689,12 @@ function handleRpc(method: string, payload: Record<string, unknown>, seq: number
 
 const connection = {
   rpc: {
-    call: async (_channel: string, method: string, payload?: Record<string, unknown>) => {
+    call: async (
+      _channel: string,
+      method: string,
+      payload?: Record<string, unknown>,
+      signal?: AbortSignal,
+    ) => {
       const seq = ++state.seq
       const entry: RpcLogEntry = {
         seq,
@@ -397,9 +704,14 @@ const connection = {
       }
       state.logs.push(entry)
       await Promise.resolve()
-      const result = handleRpc(method, payload ?? {}, seq)
-      entry.finished = true
-      return result
+      try {
+        const result = await handleRpc(method, payload ?? {}, seq, signal)
+        entry.finished = true
+        return result
+      } catch (error) {
+        entry.finished = true
+        throw error
+      }
     },
   },
 } as unknown as ClientConnection
@@ -508,6 +820,30 @@ interface LibraryTestApi {
   unmount(): void
   rename(id: string, title: string): void
   setReadingState(id: string, status: PaperSeed['status'], lastPage: number): void
+  mutatePaper(
+    id: string,
+    patch: Partial<{
+      title: string
+      tags: string[]
+      status: PaperSeed['status']
+      lastPage: number
+    }>,
+  ): void
+  paperState(id: string): {
+    id: string
+    title: string
+    tags: string[]
+    status: PaperSeed['status']
+    lastPage: number
+  } | null
+  setBatchDelay(ms: number): void
+  setOmitSelectionScope(value: boolean): void
+  rejectNextBatch(delayMs: number, message: string): void
+  failNextBatchItem(id: string, failure: { code: string; message: string }): void
+  sendBatch(
+    selection: { token: string; criteriaHash: string; ids: string[] },
+    payload: { delta?: unknown[]; itemDeltas?: Array<{ id: string; delta: unknown[] }> },
+  ): Promise<unknown>
   failNextQuery(count?: number): void
   snapshot(): {
     queryCalls: RpcLogEntry[]
@@ -522,6 +858,14 @@ interface LibraryTestApi {
     uploadStarts: Array<{ uploadId: string; name: string; size: number }>
     uploadAborts: Array<{ uploadId: string; aborted: boolean }>
     activeUploads: number
+    batchCalls: RpcLogEntry[]
+    itemWrites: MockItemWrite[]
+    lastScope: { token: string; criteriaHash: string; totalMatched: number } | null
+    lastBatchResult: unknown
+    paperStates: Record<
+      string,
+      { id: string; title: string; tags: string[]; status: PaperSeed['status']; lastPage: number }
+    >
     logs: RpcLogEntry[]
   }
 }
@@ -539,6 +883,46 @@ const api: LibraryTestApi = {
       paper.status = status
       paper.lastPage = lastPage
     }
+  },
+  mutatePaper(id, patch) {
+    const paper = byId.get(id)
+    if (paper === undefined) return
+    if (patch.title !== undefined) paper.title = patch.title
+    if (patch.tags !== undefined) paper.tags = [...patch.tags]
+    if (patch.status !== undefined) paper.status = patch.status
+    if (patch.lastPage !== undefined) paper.lastPage = patch.lastPage
+  },
+  paperState(id) {
+    const paper = byId.get(id)
+    return paper === undefined
+      ? null
+      : {
+          id: paper.id,
+          title: paper.title,
+          tags: [...paper.tags],
+          status: paper.status,
+          lastPage: paper.lastPage,
+        }
+  },
+  setBatchDelay(ms) {
+    if (Number.isFinite(ms) && ms >= 0) state.batchDelayMs = Math.trunc(ms)
+  },
+  setOmitSelectionScope(value) {
+    state.omitSelectionScope = value === true
+  },
+  rejectNextBatch(delayMs, message) {
+    if (Number.isFinite(delayMs) && delayMs >= 0) {
+      state.nextBatchReject = { delayMs: Math.trunc(delayMs), message }
+    }
+  },
+  failNextBatchItem(id, failure) {
+    state.failNextBatchItem = { id, code: failure.code, message: failure.message }
+  },
+  async sendBatch(selection, payload) {
+    return await connection.rpc.call('/research-desk', 'paper.properties.batch', {
+      selection,
+      ...payload,
+    })
   },
   failNextQuery(count = 1) {
     state.failQueries = Math.max(0, Math.trunc(count))
@@ -561,6 +945,27 @@ const api: LibraryTestApi = {
       uploadStarts: uploadStarts.map((entry) => ({ ...entry })),
       uploadAborts: uploadAborts.map((entry) => ({ ...entry })),
       activeUploads: uploads.size,
+      batchCalls: state.logs
+        .filter((entry) => entry.method === 'paper.properties.batch')
+        .map((entry) => ({ ...entry })),
+      itemWrites: JSON.parse(JSON.stringify(state.itemWrites)) as MockItemWrite[],
+      lastScope: state.lastScope === null ? null : { ...state.lastScope },
+      lastBatchResult:
+        state.lastBatchResult === null
+          ? null
+          : (JSON.parse(JSON.stringify(state.lastBatchResult)) as unknown),
+      paperStates: Object.fromEntries(
+        [...byId.entries()].map(([id, paper]) => [
+          id,
+          {
+            id: paper.id,
+            title: paper.title,
+            tags: [...paper.tags],
+            status: paper.status,
+            lastPage: paper.lastPage,
+          },
+        ]),
+      ),
       logs: state.logs.map((entry) => ({ ...entry })),
     }
   },

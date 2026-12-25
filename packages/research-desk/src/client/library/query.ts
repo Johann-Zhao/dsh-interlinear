@@ -134,6 +134,8 @@ export interface WorkspaceQueryOptions {
   /** Ask the server whether the previous selection still matches. */
   focusId?: string
   limit?: number
+  /** D02: per-client view id used by the Host to invalidate old membership scopes. */
+  scopeViewId?: string
 }
 
 export function toWorkspaceQuery(
@@ -153,6 +155,9 @@ export function toWorkspaceQuery(
       : {}),
     ...(typeof options.focusId === 'string' && options.focusId.length > 0
       ? { focusId: options.focusId }
+      : {}),
+    ...(typeof options.scopeViewId === 'string' && options.scopeViewId.length > 0
+      ? { scopeViewId: options.scopeViewId }
       : {}),
   }
 }

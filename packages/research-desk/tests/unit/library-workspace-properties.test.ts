@@ -3,6 +3,7 @@ import {
   addProjectDelta,
   addTagDelta,
   batchDeltasFor,
+  buildBatchRequest,
   buildDeltaRequest,
   buildPatchRequest,
   buildPropertyPatch,
@@ -287,6 +288,82 @@ describe('dirty-field patches carry their captured bases', () => {
       id: 'p1',
       delta,
     })
+  })
+
+  it('copies explicit selection ids/tokens and both D02 batch delta shapes', () => {
+    const selection = { token: 'token-1', criteriaHash: 'a'.repeat(32), ids: ['p1', 'p2'] }
+    const addTag = [{ op: 'add-tag' as const, value: 'agents' }]
+    const shared = buildBatchRequest(selection, { delta: addTag })
+    selection.ids.push('p3')
+    addTag.push({ op: 'add-tag', value: 'later' })
+    expect(shared).toEqual({
+      selection: { token: 'token-1', criteriaHash: 'a'.repeat(32), ids: ['p1', 'p2'] },
+      delta: [{ op: 'add-tag', value: 'agents' }],
+    })
+    expect('itemDeltas' in shared).toBe(false)
+
+    const perItem = [
+      {
+        id: 'p1',
+        delta: [
+          {
+            op: 'set-status' as const,
+            status: '已读' as const,
+            expectedStatus: '待读' as const,
+            expectedLastPage: null,
+          },
+        ],
+      },
+      {
+        id: 'p2',
+        delta: [
+          {
+            op: 'set-status' as const,
+            status: '已读' as const,
+            expectedStatus: '在读' as const,
+            expectedLastPage: 3,
+          },
+        ],
+      },
+    ]
+    const markRead = buildBatchRequest(
+      { token: 'token-2', criteriaHash: 'b'.repeat(32), ids: ['p1', 'p2'] },
+      { itemDeltas: perItem },
+    )
+    ;(perItem[0]!.delta as Array<Record<string, unknown>>).push({
+      op: 'set-status',
+      status: '待读',
+      expectedStatus: '已读',
+      expectedLastPage: 4,
+    })
+    expect(markRead).toEqual({
+      selection: { token: 'token-2', criteriaHash: 'b'.repeat(32), ids: ['p1', 'p2'] },
+      itemDeltas: [
+        {
+          id: 'p1',
+          delta: [
+            {
+              op: 'set-status',
+              status: '已读',
+              expectedStatus: '待读',
+              expectedLastPage: null,
+            },
+          ],
+        },
+        {
+          id: 'p2',
+          delta: [
+            {
+              op: 'set-status',
+              status: '已读',
+              expectedStatus: '在读',
+              expectedLastPage: 3,
+            },
+          ],
+        },
+      ],
+    })
+    expect('delta' in markRead).toBe(false)
   })
 })
 

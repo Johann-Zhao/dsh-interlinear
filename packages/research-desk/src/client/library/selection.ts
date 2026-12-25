@@ -102,6 +102,43 @@ export function batchSelectionIds(selection: Pick<LibrarySelection, 'selectedIds
   return [...selection.selectedIds]
 }
 
+export interface SelectedPaperView {
+  id: string
+  title: string
+  loaded: boolean
+}
+
+function readSelectionLabel(
+  labels: ReadonlyMap<string, string> | Readonly<Record<string, string>>,
+  id: string,
+): string | undefined {
+  if (labels instanceof Map) return labels.get(id)
+  if (!Object.prototype.hasOwnProperty.call(labels, id)) return undefined
+  return (labels as Readonly<Record<string, string>>)[id]
+}
+
+/**
+ * D02: describe every explicitly selected paper in selection order, including
+ * items from pages that are not currently loaded. Never reads the server or
+ * treats an unloaded id as missing.
+ */
+export function describeSelectedPapers(
+  selection: Pick<LibrarySelection, 'selectedIds'>,
+  loadedItems: readonly { id: string; title: string }[],
+  labels: ReadonlyMap<string, string> | Readonly<Record<string, string>> = {},
+): SelectedPaperView[] {
+  const loadedById = new Map(loadedItems.map((item) => [item.id, item]))
+  return selection.selectedIds.map((id) => {
+    const loaded = loadedById.get(id)
+    if (loaded !== undefined) return { id, title: loaded.title, loaded: true }
+    const cached = readSelectionLabel(labels, id)
+    if (typeof cached === 'string' && cached.length > 0) {
+      return { id, title: cached, loaded: false }
+    }
+    return { id, title: `未加载论文（${id}）`, loaded: false }
+  })
+}
+
 function unique(values: readonly string[]): string[] {
   const out: string[] = []
   for (const value of values) {

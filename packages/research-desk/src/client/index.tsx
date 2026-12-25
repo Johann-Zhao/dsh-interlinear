@@ -43,7 +43,11 @@ import {
 } from './bilingual/mirror-page.js'
 import type { BilingualPageModel } from './bilingual/model.js'
 import { inlineToolbarModel } from './bilingual/toolbar-status.js'
-import { zhSelectionFromDom } from './bilingual/zh-text.js'
+import {
+  type ZhHighlightIssueReason,
+  type ZhHighlightPaintReport,
+  zhSelectionFromDom,
+} from './bilingual/zh-text.js'
 import {
   buildCitationView,
   citationSearchQueries,
@@ -81,8 +85,15 @@ import {
 import {
   planInlineReadingView,
   planReaderLayout,
+  READER_PANE_HORIZONTAL_CHROME,
   READER_THUMB_RAIL_WIDTH,
+  readerSidePanelsFitTogether,
 } from './reader-layout-plan.js'
+import {
+  clampToolbarWithinBounds,
+  placeReaderMenu,
+  selectionAnchorVisible,
+} from './reader-overlay.js'
 import { inlineReadingSwitch, readerZoomControls } from './reader-toolbar-controls.js'
 import {
   anchoredScrollPosition,
@@ -511,6 +522,8 @@ interface SelectionPopover {
   body: string
   /** Failed states can be retried for the same selection without re-selecting. */
   retry?: { text: string; rect: DOMRect | undefined }
+  /** R06: viewport rect + scroll position when translation started (follow fallback). */
+  anchor?: { rect: DOMRect; scrollTop: number; scroller: 'page' | 'focus' }
   /** Page-margin placement (CSS space relative to the page container). */
   place?:
     | { kind: 'page'; x: number; y: number; width: number; maxHeight: number }
@@ -523,6 +536,38 @@ function currentSelectionRect(): DOMRect | undefined {
   if (selection === null || selection.rangeCount === 0) return undefined
   const rect = selection.getRangeAt(0).getBoundingClientRect()
   return rect.width > 0 || rect.height > 0 ? rect : undefined
+}
+
+const ZH_HIGHLIGHT_ISSUE_LABEL: Record<ZhHighlightIssueReason, string> = {
+  'missing-identity': '高亮记录缺少块位置',
+  'empty-quote': '引文为空',
+  'block-missing': '未找到对应译文块',
+  'offsets-mismatch': '译文已变化，原位置不再匹配',
+  'quote-not-found': '译文引文已变化或缺失',
+  'ambiguous-quote': '文本重复',
+}
+
+/** R06: turn per-page Chinese highlight resolution reports into one polite notice. */
+function describeZhHighlightReports(reports: Record<number, ZhHighlightPaintReport>): string {
+  const parts: string[] = []
+  for (const key of Object.keys(reports)) {
+    const page = Number(key)
+    const report = reports[page]
+    if (report === undefined || report.issues.length === 0) continue
+    const counts = new Map<ZhHighlightIssueReason, number>()
+    for (const issue of report.issues) {
+      counts.set(issue.reason, (counts.get(issue.reason) ?? 0) + 1)
+    }
+    for (const [reason, count] of counts) {
+      const label = ZH_HIGHLIGHT_ISSUE_LABEL[reason]
+      parts.push(
+        reason === 'ambiguous-quote'
+          ? `第 ${page} 页 ${count} 条中文高亮${label}：暂按第一处显示，可重新选择以精确定位`
+          : `第 ${page} 页 ${count} 条中文高亮未定位：${label}`,
+      )
+    }
+  }
+  return parts.join('；')
 }
 
 interface SelectionMenuState {
@@ -642,6 +687,25 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       return { ...current, [status.page]: status }
     })
   }, [])
+  /** R06: per-page Chinese highlight resolution reports (never silent mismatches). */
+  const [zhHighlightReports, setZhHighlightReports] = React.useState<
+    Record<number, ZhHighlightPaintReport>
+  >({})
+  const reportZhHighlights = React.useCallback(
+    (pageNumber: number, report: ZhHighlightPaintReport | undefined) => {
+      setZhHighlightReports((current) => {
+        if (report === undefined) {
+          if (current[pageNumber] === undefined) return current
+          const next = { ...current }
+          delete next[pageNumber]
+          return next
+        }
+        if (JSON.stringify(current[pageNumber]) === JSON.stringify(report)) return current
+        return { ...current, [pageNumber]: report }
+      })
+    },
+    [],
+  )
   /** Recorded PDF drawing bounds (page fractions) used only as fixed obstacles. */
   const [translationGraphicsByPage, setTranslationGraphicsByPage] = React.useState<
     Record<number, Array<{ x: number; y: number; width: number; height: number }>>
@@ -657,8 +721,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   /** Responsive reader header overflow menu (Notes & summary / read-only Markdown preview). */
   const [readerMenuOpen, setReaderMenuOpen] = React.useState(false)
   const readerMenuRef = React.useRef<HTMLDivElement | null>(null)
+  const readerMenuTriggerRef = React.useRef<HTMLButtonElement | null>(null)
+  const [readerMenuPlacement, setReaderMenuPlacement] = React.useState<
+    { left: number; top: number } | undefined
+  >(undefined)
   /** Right-hand notes area (summary / tags / highlights), collapsed by default (T6). */
   const [toolsOpen, setToolsOpen] = React.useState(false)
+  const toolsPanelRef = React.useRef<HTMLDivElement | null>(null)
+  const toolsFocusReturnRef = React.useRef(false)
   const [chatPending, setChatPending] = React.useState(false)
   const [chatInput, setChatInput] = React.useState('')
   const [chatMode, setChatMode] = React.useState<ChatRequestMode>('explain')
@@ -705,8 +775,48 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [])
 
+  const toggleReaderMenu = React.useCallback(() => {
+    if (readerMenuOpen) {
+      setReaderMenuOpen(false)
+      return
+    }
+    const trigger = readerMenuTriggerRef.current
+    if (trigger !== null) {
+      const bar = readerTopbarRef.current?.getBoundingClientRect()
+      // R06: initial estimate; the open effect refines it from the measured menu.
+      setReaderMenuPlacement(
+        placeReaderMenu(
+          trigger.getBoundingClientRect(),
+          { width: 188, height: 84 },
+          { width: window.innerWidth, height: window.innerHeight },
+          bar === undefined ? undefined : { belowTop: bar.bottom + 4 },
+        ),
+      )
+    }
+    setReaderMenuOpen(true)
+  }, [readerMenuOpen])
+
   React.useEffect(() => {
     if (!readerMenuOpen) return
+    const reposition = (): void => {
+      const trigger = readerMenuTriggerRef.current
+      const menu = readerMenuRef.current?.querySelector<HTMLElement>('[role="menu"]')
+      if (trigger === null || menu === null || menu === undefined) return
+      const bar = readerTopbarRef.current?.getBoundingClientRect()
+      const next = placeReaderMenu(
+        trigger.getBoundingClientRect(),
+        { width: menu.offsetWidth || 188, height: menu.offsetHeight || 84 },
+        { width: window.innerWidth, height: window.innerHeight },
+        bar === undefined ? undefined : { belowTop: bar.bottom + 4 },
+      )
+      setReaderMenuPlacement((current) =>
+        current !== undefined &&
+        Math.abs(current.left - next.left) < 0.5 &&
+        Math.abs(current.top - next.top) < 0.5
+          ? current
+          : next,
+      )
+    }
     const onPointerDown = (event: PointerEvent): void => {
       const menu = readerMenuRef.current
       if (menu !== null && event.target instanceof Node && !menu.contains(event.target)) {
@@ -714,13 +824,50 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setReaderMenuOpen(false)
+      const trigger = readerMenuTriggerRef.current
+      const menu = readerMenuRef.current?.querySelector<HTMLElement>('[role="menu"]')
+      if (event.key === 'Escape') {
+        setReaderMenuOpen(false)
+        trigger?.focus({ preventScroll: true })
+        return
+      }
+      if (
+        event.key !== 'ArrowDown' &&
+        event.key !== 'ArrowUp' &&
+        event.key !== 'Home' &&
+        event.key !== 'End'
+      ) {
+        return
+      }
+      if (trigger === null || menu === null || menu === undefined) return
+      const items = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      if (items.length === 0) return
+      const active = document.activeElement
+      const index = active instanceof HTMLElement ? items.indexOf(active) : -1
+      if (active !== trigger && index < 0) return
+      event.preventDefault()
+      const nextIndex =
+        event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? items.length - 1
+            : event.key === 'ArrowUp'
+              ? index < 0
+                ? items.length - 1
+                : (index - 1 + items.length) % items.length
+              : index < 0
+                ? 0
+                : (index + 1) % items.length
+      items[nextIndex]?.focus()
     }
+    reposition()
     document.addEventListener('pointerdown', onPointerDown, true)
     document.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', reposition)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true)
       document.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', reposition)
     }
   }, [readerMenuOpen])
 
@@ -1143,19 +1290,46 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [readerTopbarHeight, setReaderTopbarHeight] = React.useState(0)
   // PDF page links + page-list thumbnails (M8 reading aids).
   const [thumbsOpen, setThumbsOpen] = React.useState(false)
+  // R03/R02: sticky bar height below which overlay docks start. Fixed docks
+  // used to assume a 72 px bar and covered its buttons once the bar wrapped.
+  const readerTopbarDockTop =
+    (focusRect?.top ?? 0) +
+    (focusReading && opened !== undefined ? 10 : 40) +
+    Math.max(readerTopbarHeight, 42) +
+    4
+  // R03: plan from the real reading width. The measured pane already excludes
+  // any in-flow reservation, so add the current reservation back; this is
+  // stable while panels open/close (unlike feeding the reserved pane back in).
+  const reservedRightRef = React.useRef(0)
+  const readerBaseWidth =
+    readerPaneWidth > 0
+      ? readerPaneWidth + reservedRightRef.current
+      : Math.max(0, (focusRect?.width ?? 0) - READER_PANE_HORIZONTAL_CHROME)
   const readerLayout = React.useMemo(
     () =>
       planReaderLayout({
-        availableWidth: focusRect?.width ?? readerPaneWidth,
+        availableWidth: readerBaseWidth,
         inlineMode,
         chatOpen,
         thumbsOpen,
       }),
-    [chatOpen, focusRect?.width, inlineMode, readerPaneWidth, thumbsOpen],
+    [chatOpen, inlineMode, readerBaseWidth, thumbsOpen],
   )
+  reservedRightRef.current = readerLayout.reservedRight
+  // R03: both drawers may stay open only when both can reserve real width.
+  const sidePanelsFitTogether = React.useMemo(
+    () => readerSidePanelsFitTogether(readerBaseWidth, inlineMode),
+    [inlineMode, readerBaseWidth],
+  )
+  // R03: an overlay drawer covers the right side of the pane; decide columns
+  // from the reading width that remains visible, so a two-column spread is
+  // never opened underneath a drawer.
+  const overlayReaderCover =
+    (chatOpen && !readerLayout.chatInFlow ? readerLayout.chatDockWidth : 0) +
+    (thumbsOpen && !readerLayout.thumbsInFlow ? READER_THUMB_RAIL_WIDTH : 0)
   const inlineReadingPlan = React.useMemo(
-    () => planInlineReadingView(inlineMode, readerPaneWidth),
-    [inlineMode, readerPaneWidth],
+    () => planInlineReadingView(inlineMode, Math.max(0, readerPaneWidth - overlayReaderCover)),
+    [inlineMode, overlayReaderCover, readerPaneWidth],
   )
   const narrowInline = inlineReadingPlan.single
   const [thumbs, setThumbs] = React.useState<Record<number, string>>({})
@@ -1198,9 +1372,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     (next: boolean) => {
       if (next === chatOpen) return
       captureLayoutTransition()
+      // R03: opening AI closes the thumbnail rail when both cannot fit in-flow.
+      if (next && thumbsOpen && !sidePanelsFitTogether) setThumbsOpen(false)
       setChatOpen(next)
     },
-    [captureLayoutTransition, chatOpen],
+    [captureLayoutTransition, chatOpen, sidePanelsFitTogether, thumbsOpen],
   )
 
   const toggleInlineMode = React.useCallback(() => {
@@ -1230,9 +1406,20 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   )
 
   const toggleThumbsOpen = React.useCallback(() => {
+    const opening = !thumbsOpen
     captureLayoutTransition()
-    setThumbsOpen((value) => !value)
-  }, [captureLayoutTransition])
+    // R03: opening thumbnails closes AI when both cannot fit in-flow.
+    if (opening && chatOpen && !sidePanelsFitTogether) setChatOpen(false)
+    setThumbsOpen(opening)
+  }, [captureLayoutTransition, chatOpen, sidePanelsFitTogether, thumbsOpen])
+
+  React.useEffect(() => {
+    if (!chatOpen || !thumbsOpen || sidePanelsFitTogether) return
+    // R03: an outer resize/zoom can make two in-flow panels impossible while
+    // both are open. Keep AI and close the rail as the same anchored transition.
+    captureLayoutTransition()
+    setThumbsOpen(false)
+  }, [captureLayoutTransition, chatOpen, sidePanelsFitTogether, thumbsOpen])
 
   React.useLayoutEffect(() => {
     const anchor = chatAnchorRef.current
@@ -4051,6 +4238,98 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     return () => observer.disconnect()
   }, [opened])
 
+  // R06: the notes/summary/highlights overlay is a real modal dialog. Move
+  // focus into it on open, make the background inert, trap Tab/Shift+Tab and
+  // return focus to the topbar trigger when it closes (×, Escape or unmount).
+  const toolsVisible = toolsOpen && !(focusReading && opened !== undefined)
+  const onToolsPanelKeyDown = React.useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>): void => {
+      if (event.key !== 'Tab') return
+      const panel = toolsPanelRef.current
+      if (panel === null) return
+      const focusables = [
+        ...panel.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ].filter((element) => element.tabIndex >= 0 && element.getClientRects().length > 0)
+      if (focusables.length === 0) {
+        event.preventDefault()
+        panel.focus({ preventScroll: true })
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const active = document.activeElement
+      if (first === undefined || last === undefined) return
+      if (event.shiftKey) {
+        if (
+          active === first ||
+          active === panel ||
+          !(active instanceof Node) ||
+          !panel.contains(active)
+        ) {
+          event.preventDefault()
+          last.focus({ preventScroll: true })
+        }
+      } else if (active === last || !(active instanceof Node) || !panel.contains(active)) {
+        event.preventDefault()
+        first.focus({ preventScroll: true })
+      }
+    },
+    [],
+  )
+  React.useEffect(() => {
+    if (!toolsVisible) return
+    const panel = toolsPanelRef.current
+    const section = readerSectionRef.current
+    if (panel === null) return
+    toolsFocusReturnRef.current = true
+    if (!panel.contains(document.activeElement)) {
+      const firstControl = panel.querySelector<HTMLElement>('[data-rd-tools-close]')
+      ;(firstControl ?? panel).focus({ preventScroll: true })
+    }
+    const wrapper = panel.parentElement
+    const madeInert: HTMLElement[] = []
+    const makeInert = (element: Element): void => {
+      if (!(element instanceof HTMLElement)) return
+      if (element === wrapper || element === panel || element.contains(panel)) return
+      element.setAttribute('inert', '')
+      element.setAttribute('aria-hidden', 'true')
+      madeInert.push(element)
+    }
+    if (section !== null) {
+      for (const child of Array.from(section.children)) {
+        if (child !== wrapper && child.getAttribute('data-rd-live-region') !== '1') makeInert(child)
+      }
+    }
+    for (const selector of ['[data-rd-chat="1"]', '[data-rd-thumbs="1"]']) {
+      const element = document.querySelector(selector)
+      if (element !== null && element !== wrapper && !element.contains(panel)) {
+        makeInert(element)
+      }
+    }
+    return () => {
+      for (const element of madeInert) {
+        element.removeAttribute('inert')
+        element.removeAttribute('aria-hidden')
+      }
+    }
+  }, [toolsVisible])
+  React.useEffect(() => {
+    if (toolsVisible) return
+    if (!toolsFocusReturnRef.current) return
+    toolsFocusReturnRef.current = false
+    const trigger = readerMenuTriggerRef.current
+    if (trigger?.isConnected === true) trigger.focus({ preventScroll: true })
+  }, [toolsVisible])
+  // R06: transient highlight feedback is a non-blocking toast; fade it out after
+  // a few seconds instead of leaving a stale message pinned over the text.
+  React.useEffect(() => {
+    if (highlightStatus === '') return
+    const timer = window.setTimeout(() => setHighlightStatus(''), 8000)
+    return () => window.clearTimeout(timer)
+  }, [highlightStatus])
+
   // R05: thumbnails run through one bounded ThumbnailScheduler per open
   // generation. It starts at the current page and grows outward in small
   // batches; a page rendered once is never queued again automatically after it
@@ -4137,9 +4416,27 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [currentPage])
 
   const selectionBounds = React.useCallback(() => {
-    const right = Math.max(240, window.innerWidth - (chatOpen ? readerLayout.chatDockWidth : 0) - 8)
-    return { left: 8, right, top: 72, bottom: Math.max(240, window.innerHeight - 8) }
-  }, [chatOpen, readerLayout.chatDockWidth])
+    // R06: bounds come from the live reader geometry (pane, sticky bar and any
+    // visible overlay docks), never from a hard-coded 72 px topbar or just the
+    // planned AI width. Follows the measured panel when the DSH sidebar shows.
+    const viewportWidth = window.innerWidth
+    const viewportHeight = window.innerHeight
+    const pane = readerPaneRef.current?.getBoundingClientRect()
+    const bar = readerTopbarRef.current?.getBoundingClientRect()
+    const left = Math.max(8, pane !== undefined ? pane.left + 4 : 8)
+    let right = Math.min(viewportWidth - 8, pane !== undefined ? pane.right - 4 : viewportWidth - 8)
+    const top = Math.max(8, bar !== undefined ? bar.bottom + 4 : 72)
+    const bottom = Math.max(top + 120, viewportHeight - 8)
+    for (const selector of ['[data-rd-chat="1"]', '[data-rd-thumbs="1"]']) {
+      const element = document.querySelector(selector)
+      if (!(element instanceof HTMLElement)) continue
+      const rect = element.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) continue
+      // Only docks that actually intrude into the reading area narrow it.
+      if (rect.left > left && rect.left < right) right = Math.max(left + 80, rect.left - 8)
+    }
+    return { left, right: Math.max(left + 80, right), top, bottom }
+  }, [])
 
   const placeForSelection = React.useCallback(
     (rect: DOMRect | undefined): SelectionPopover['place'] => {
@@ -4158,11 +4455,113 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [selectionBounds],
   )
 
+  /**
+   * R06: keep fixed selection UI anchored to the live selection while it is
+   * visible in the reading region; close it safely once its anchor scrolls
+   * behind the sticky bar/out of view or under an overlay dock.
+   */
+  const selectionLayoutKey = [
+    opened?.record.id ?? '',
+    readerScale,
+    inlineMode ? 'inline' : 'source',
+    focusReading ? 'focus' : 'normal',
+    readerTopbarHeight,
+    readerLayout.reservedRight,
+    chatOpen ? 'chat' : '',
+    thumbsOpen ? 'thumbs' : '',
+  ].join('|')
+  const repositionSelectionOverlays = React.useCallback((): void => {
+    void selectionLayoutKey
+    const bounds = selectionBounds()
+    if (selectionMenu !== undefined) {
+      let live: DOMRect | undefined
+      if (selectionMenu.source === 'pdf') {
+        const overlay = pageOverlayRefs.current.get(selectionMenu.page)
+        const info = overlay === undefined ? undefined : chunkRef.current?.selectionInfo?.(overlay)
+        live = info?.rect ?? currentSelectionRect()
+      } else {
+        live = currentSelectionRect()
+      }
+      if (!selectionAnchorVisible(live, bounds)) {
+        setSelectionMenu(undefined)
+      } else {
+        const toolbar = clampToolbarWithinBounds(
+          placeSelectionToolbar(live, bounds),
+          { width: 224, height: 44 },
+          bounds,
+        )
+        setSelectionMenu((current) => {
+          if (current === undefined) return current
+          if (
+            Math.abs(current.left - toolbar.left) < 0.5 &&
+            Math.abs(current.top - toolbar.top) < 0.5 &&
+            Math.abs(current.rect.left - live.left) < 0.5 &&
+            Math.abs(current.rect.top - live.top) < 0.5 &&
+            Math.abs(current.rect.width - live.width) < 0.5 &&
+            Math.abs(current.rect.height - live.height) < 0.5
+          ) {
+            return current
+          }
+          return { ...current, left: toolbar.left, top: toolbar.top, rect: live }
+        })
+      }
+    }
+    if (popover !== undefined && popover.place?.kind === 'fixed') {
+      let live = currentSelectionRect()
+      if (live === undefined && popover.anchor !== undefined) {
+        // The browser may collapse the DOM selection after the toolbar click;
+        // follow the saved anchor through the reader's own scroll offset.
+        const scroller =
+          popover.anchor.scroller === 'focus' ? readerSectionRef.current : pageRootRef.current
+        const delta = (scroller?.scrollTop ?? popover.anchor.scrollTop) - popover.anchor.scrollTop
+        const base = popover.anchor.rect
+        live = new DOMRect(base.x, base.y - delta, base.width, base.height)
+      }
+      if (live !== undefined) {
+        if (!selectionAnchorVisible(live, bounds)) {
+          closeSelectionPopover()
+        } else {
+          const next = placeTranslationPopover(live, bounds, popover.place.width)
+          setPopover((current) => {
+            if (current === undefined || current.place?.kind !== 'fixed') return current
+            if (
+              Math.abs(current.place.x - next.x) < 0.5 &&
+              Math.abs(current.place.y - next.y) < 0.5 &&
+              Math.abs((current.place.maxHeight ?? 0) - next.maxHeight) < 0.5 &&
+              Math.abs(current.place.width - next.width) < 0.5
+            ) {
+              return current
+            }
+            return {
+              ...current,
+              place: {
+                kind: 'fixed',
+                x: next.x,
+                y: next.y,
+                width: next.width,
+                maxHeight: next.maxHeight,
+              },
+            }
+          })
+        }
+      }
+    }
+  }, [closeSelectionPopover, popover, selectionBounds, selectionLayoutKey, selectionMenu])
+
   const autoTranslate = React.useCallback(
     async (text: string, rect: DOMRect | undefined) => {
       const trimmed = text.trim()
       if (trimmed.length < 2) return
       const place = placeForSelection(rect)
+      const anchor =
+        rect === undefined
+          ? undefined
+          : {
+              rect,
+              scrollTop:
+                (focusReading ? readerSectionRef.current : pageRootRef.current)?.scrollTop ?? 0,
+              scroller: (focusReading ? 'focus' : 'page') as 'focus' | 'page',
+            }
       // A new selection request invalidates the previous one both locally and
       // at the transport layer. Its late reply is rejected by requestSeq.
       selectionAbortRef.current?.abort()
@@ -4199,7 +4598,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       try {
         // Single words are answered by the bundled offline dictionary: no model call.
         if (isWordLikeSelection(trimmed)) {
-          setPopover({ text: trimmed, body: '查词中…', place })
+          setPopover({
+            text: trimmed,
+            body: '查词中…',
+            place,
+            ...(anchor === undefined ? {} : { anchor }),
+          })
           try {
             const hit = await rpc<{
               layer: string
@@ -4251,7 +4655,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           fail('翻译超时')
           return
         }
-        setPopover({ text: trimmed, body: '翻译中…', place })
+        setPopover({
+          text: trimmed,
+          body: '翻译中…',
+          place,
+          ...(anchor === undefined ? {} : { anchor }),
+        })
         try {
           const result = await rpc<{
             translation: string
@@ -4321,7 +4730,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         if (selectionAbortRef.current === controller) selectionAbortRef.current = undefined
       }
     },
-    [diagnostics, placeForSelection, rpc],
+    [diagnostics, focusReading, placeForSelection, rpc],
   )
 
   // Dismiss the translation panel when clicking any blank area.
@@ -4378,7 +4787,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setSelectionMenu(undefined)
         return
       }
-      const place = placeSelectionToolbar(selection.rect, selectionBounds())
+      const bounds = selectionBounds()
+      const place = clampToolbarWithinBounds(
+        placeSelectionToolbar(selection.rect, bounds),
+        { width: 224, height: 44 },
+        bounds,
+      )
       // Same selection as a saved highlight → the toolbar offers "取消高亮".
       // Matching (offset overlap + token fallback) lives in highlight-match.ts.
       const existing =
@@ -4408,30 +4822,33 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [chatOpen, closeSelectionPopover, selectionBounds],
   )
 
-  // The PDF face is CSS-scaled as a whole during a zoom preview. Native
-  // selection ranges follow that transform automatically, but the toolbar is
-  // position:fixed, so re-anchor it to the live (already transformed) rect.
+  // R06: the PDF face is CSS-scaled during a zoom preview and layout toggles
+  // (inline mode, focus mode, docks, topbar wrap) move the live selection and
+  // sticky bar. Re-anchor the fixed toolbar (and translation card) from the
+  // live rect after every layout commit, and follow scroll/resize through rAF.
   React.useLayoutEffect(() => {
-    if (selectionMenu === undefined || selectionMenu.source !== 'pdf') return
-    const overlay = pageOverlayRefs.current.get(selectionMenu.page)
-    const info = overlay === undefined ? undefined : chunkRef.current?.selectionInfo?.(overlay)
-    if (info === undefined) {
-      setSelectionMenu(undefined)
-      return
+    if (selectionMenu === undefined && popover === undefined) return
+    repositionSelectionOverlays()
+  }, [popover, repositionSelectionOverlays, selectionMenu])
+
+  React.useEffect(() => {
+    if (selectionMenu === undefined && popover === undefined) return
+    let frame = 0
+    const schedule = (): void => {
+      if (frame !== 0) return
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        repositionSelectionOverlays()
+      })
     }
-    const place = placeSelectionToolbar(info.rect, selectionBounds())
-    if (
-      Math.abs(selectionMenu.left - place.left) < 0.5 &&
-      Math.abs(selectionMenu.top - place.top) < 0.5
-    ) {
-      return
+    document.addEventListener('scroll', schedule, true)
+    window.addEventListener('resize', schedule)
+    return () => {
+      if (frame !== 0) window.cancelAnimationFrame(frame)
+      document.removeEventListener('scroll', schedule, true)
+      window.removeEventListener('resize', schedule)
     }
-    setSelectionMenu((current) =>
-      current === undefined || current.source !== 'pdf'
-        ? current
-        : { ...current, rect: info.rect, left: place.left, top: place.top },
-    )
-  }, [readerScale, inlineMode, focusReading, selectionBounds, selectionMenu])
+  }, [popover, repositionSelectionOverlays, selectionMenu])
 
   const openChatPanel = React.useCallback(
     (selection?: SelectionMenuState) => {
@@ -4999,6 +5416,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const inFocus = focusReading && opened !== undefined
   /** Reading mode hides the page header/bridge; diagnostics live in a disclosure. */
   const inReading = opened !== undefined
+  // R06: highlight actions, Chinese-highlight mismatches and cross-block
+  // selection hints all surface in one viewport-pinned polite live region.
+  const zhHighlightNoticeText = describeZhHighlightReports(zhHighlightReports)
+  const liveNoticeText =
+    highlightStatus.length === 0
+      ? zhHighlightNoticeText
+      : zhHighlightNoticeText.length === 0
+        ? highlightStatus
+        : `${highlightStatus} · ${zhHighlightNoticeText}`
 
   return h(
     'div',
@@ -5210,7 +5636,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                     padding: '8px 20px',
                     position: 'sticky',
                     top: 0,
-                    zIndex: 6,
+                    // R03: the bar stays clickable above overlay AI/thumbnail drawers
+                    // (65/66) and below selection UI (76) / self-test (80).
+                    zIndex: 68,
                     background: 'var(--dsw-alias-bg-base, #fff)',
                     borderBottom: `1px solid ${colors.border}`,
                     flexWrap: 'wrap',
@@ -5475,7 +5903,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                     'button',
                     {
                       type: 'button',
-                      onClick: () => setReaderMenuOpen((value) => !value),
+                      ref: readerMenuTriggerRef,
+                      onClick: toggleReaderMenu,
                       'aria-haspopup': 'menu',
                       'aria-expanded': readerMenuOpen,
                       title: '笔记与摘要、只读笔记预览',
@@ -5499,9 +5928,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                           role: 'menu',
                           'aria-label': '笔记与摘要',
                           style: {
-                            position: 'absolute',
-                            right: 0,
-                            top: 'calc(100% + 4px)',
+                            // R06: fixed + viewport-clamped (840×900 wrapped bar used
+                            // to push the right-aligned menu 40 px off-screen).
+                            position: 'fixed',
+                            left: readerMenuPlacement?.left ?? 8,
+                            top: readerMenuPlacement?.top ?? 8,
                             zIndex: 50,
                             minWidth: 188,
                             padding: 6,
@@ -5612,25 +6043,45 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             },
             readerStatus.length > 0 ? readerStatus : '\u00a0',
           ),
-          // Fixed-height status slot so highlight saves/deletes never shift the page.
-          h(
-            'div',
-            {
-              'data-rd-highlight-status': '1',
-              title: highlightStatus,
-              style: {
-                height: 18,
-                lineHeight: '18px',
-                margin: '0 0 6px',
-                fontSize: 12,
-                color: colors.muted,
-                whiteSpace: 'nowrap',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-              },
-            },
-            highlightStatus,
-          ),
+          // R06: replaces the in-flow status slot (which scrolled off-screen at
+          // depth). A fixed polite live region below the sticky bar is visible
+          // at any scroll position and never changes document height.
+          liveNoticeText.length > 0
+            ? h(
+                'div',
+                {
+                  'data-rd-highlight-status': '1',
+                  'data-rd-live-region': '1',
+                  role: 'status',
+                  'aria-live': 'polite',
+                  'aria-atomic': 'true',
+                  style: {
+                    position: 'fixed',
+                    left: Math.max(8, (focusRect?.left ?? 0) + 16),
+                    top: readerTopbarDockTop,
+                    zIndex: 72,
+                    maxWidth: Math.max(
+                      220,
+                      (focusRect?.width ?? window.innerWidth) -
+                        32 -
+                        (chatOpen && !readerLayout.chatInFlow ? readerLayout.chatDockWidth : 0) -
+                        (thumbsOpen && !readerLayout.thumbsInFlow ? 188 : 0),
+                    ),
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    border: `1px solid ${colors.border}`,
+                    background: 'rgba(255, 255, 255, 0.97)',
+                    boxShadow: '0 4px 14px rgba(15, 23, 42, 0.14)',
+                    color: colors.fg,
+                    fontSize: 12,
+                    lineHeight: 1.5,
+                    pointerEvents: 'none',
+                    whiteSpace: 'normal',
+                  },
+                },
+                liveNoticeText,
+              )
+            : null,
           h(
             'div',
             {
@@ -5843,7 +6294,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                     position: 'sticky',
                     top: readerTopbarHeight + 4,
                     height: 0,
-                    zIndex: 30,
+                    // R06 review: the modal notes dialog sits above the pinned
+                    // highlight/toast live region (72), selection UI (74/76)
+                    // and docks so a persistent Chinese-highlight notice can
+                    // never paint over its header; note preview/self-test (80)
+                    // remain higher. The notice itself stays mounted and
+                    // reappears unchanged once this modal closes.
+                    zIndex: 78,
                     overflow: 'visible',
                   },
                 },
@@ -5852,6 +6309,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   {
                     role: 'dialog',
                     'aria-label': '笔记与摘要',
+                    'aria-modal': 'true',
+                    ref: toolsPanelRef,
+                    tabIndex: -1,
+                    onKeyDown: onToolsPanelKeyDown,
                     'data-rd-tools-panel-body': '1',
                     style: {
                       position: 'absolute',
@@ -5870,6 +6331,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                       overflowY: 'auto',
                       boxSizing: 'border-box',
                       fontSize: 12,
+                      outline: 'none',
                     },
                   },
                   h(
@@ -6401,30 +6863,49 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                         let attempts = 0
                                         const reveal = (): void => {
                                           if (!isOpenActive(paperId, openEpoch)) return
-                                          const target = [
+                                          // R06: only translated Chinese blocks of this page
+                                          // count; never jump to an untranslated English source
+                                          // block or a same-id block from another page.
+                                          const pageBlocks = [
                                             ...document.querySelectorAll<HTMLElement>(
-                                              '[data-rd-block]',
+                                              `[data-rd-mirror-page="${highlight.page}"] [data-rd-zh="1"][data-rd-block]`,
                                             ),
-                                          ].find((element) => element.dataset.rdBlock === targetId)
+                                          ]
+                                          const target =
+                                            pageBlocks.find(
+                                              (element) => element.dataset.rdBlock === targetId,
+                                            ) ??
+                                            [
+                                              ...document.querySelectorAll<HTMLElement>(
+                                                '[data-rd-zh="1"][data-rd-block]',
+                                              ),
+                                            ].find(
+                                              (element) => element.dataset.rdBlock === targetId,
+                                            )
                                           if (target === undefined) {
                                             attempts += 1
                                             if (attempts < 24) window.setTimeout(reveal, 100)
                                             else
                                               setHighlightStatus(
-                                                `已到第 ${highlight.page} 页，但未找到对应译文块（可能已重译或布局改变）`,
+                                                `已到第 ${highlight.page} 页，但未找到对应中文译文块（可能未开启对照、已重译或译文尚未完成）`,
                                               )
                                             return
                                           }
                                           const previousOutline = target.style.outline
                                           const previousOffset = target.style.outlineOffset
-                                          target.tabIndex = -1
                                           target.style.outline = `2px solid ${colors.accent}`
                                           target.style.outlineOffset = '4px'
                                           target.scrollIntoView({
                                             block: 'center',
                                             behavior: 'smooth',
                                           })
-                                          target.focus({ preventScroll: true })
+                                          // While the modal notes dialog is open the page behind
+                                          // it is inert: keep focus on the dialog's jump button
+                                          // so Escape/× still return focus to the topbar trigger.
+                                          if (!toolsOpen) {
+                                            target.tabIndex = -1
+                                            target.focus({ preventScroll: true })
+                                          }
                                           window.setTimeout(() => {
                                             target.style.outline = previousOutline
                                             target.style.outlineOffset = previousOffset
@@ -6582,6 +7063,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         extract: extractBilingual,
                         onHeight: reportInlineHeight,
                         onStatus: reportInlineStatus,
+                        onZhHighlightReport: reportZhHighlights,
                         memoCache: mirrorMemoCacheRef.current,
                         diagnostics,
                       }),
@@ -6943,7 +7425,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             style: {
               position: 'fixed',
               right: chatOpen ? readerLayout.chatDockWidth + 12 : 16,
-              top: 72,
+              // R03: start below the measured sticky bar so the rail never sits over
+              // the topbar controls at any wall/zoom width.
+              top: readerTopbarDockTop,
               bottom: 16,
               width: 204,
               zIndex: 66,
@@ -7295,11 +7779,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             style: {
               position: 'fixed',
               right: 0,
-              top: focusRect?.top ?? 0,
+              // R03: an in-flow dock is a real column beside the bar; an overlay
+              // drawer starts below the measured sticky bar and lets every control
+              // there stay visible and clickable.
+              top: readerLayout.chatInFlow ? (focusRect?.top ?? 0) : readerTopbarDockTop,
               bottom: 0,
               width: readerLayout.chatDockWidth,
-              maxWidth: '45vw',
-              minWidth: 340,
               zIndex: 65,
               display: 'flex',
               flexDirection: 'column',
@@ -7873,7 +8358,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               position: 'fixed',
               left: selectionMenu.left,
               top: selectionMenu.top,
-              zIndex: 70,
+              zIndex: 76,
               display: 'flex',
               alignItems: 'center',
               gap: 6,
@@ -7977,7 +8462,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               maxWidth: 'calc(100vw - 24px)',
               maxHeight: popover.place.maxHeight ?? '40vh',
               overflowY: 'auto',
-              zIndex: 60,
+              zIndex: 74,
               background: 'rgba(255,255,255,0.96)',
               border: `1px solid ${colors.border}`,
               borderRadius: 8,

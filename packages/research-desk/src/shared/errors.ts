@@ -7,6 +7,8 @@ export const ERROR_CODES = [
   'ERR_FILE_MISSING',
   'ERR_DOCUMENT_CHANGED',
   'ERR_WRITE_CONFLICT',
+  'ERR_SELECTION_STALE',
+  'ERR_SELECTION_INVALID',
   'ERR_LEGACY_RPC_DISABLED',
   'ERR_VAULT_PUBLISH',
   'ERR_NOTE_CORRUPT',
@@ -37,6 +39,8 @@ export const ERROR_HINTS: Record<ErrorCode, string> = {
   ERR_FILE_MISSING: 'PDF 文件不在此路径，请重新定位文件。',
   ERR_DOCUMENT_CHANGED: '原始 PDF 已变化或与当前阅读版本不一致，请从论文库重新打开该篇后再继续。',
   ERR_WRITE_CONFLICT: '要保存的进度或状态已被其他程序修改，本次没有写入；请先查看最新内容再决定。',
+  ERR_SELECTION_STALE: '筛选范围已变化，请刷新论文列表后重新选择。',
+  ERR_SELECTION_INVALID: '当前选择已不属于该筛选范围，请刷新后重新选择。',
   ERR_LEGACY_RPC_DISABLED: '旧的全量覆盖入口已停用；请改用按字段增量更新，保留其他程序的修改。',
   ERR_VAULT_PUBLISH: '笔记发布到 Obsidian 失败；重试导入同一文件会补发布，不会丢失已入库的 PDF。',
   ERR_NOTE_CORRUPT:

@@ -11,6 +11,8 @@ import type {
   PropertyPatch,
   PropertyUpdateRequest,
   PropertyUpdateResult,
+  WorkspaceBatchSelection,
+  WorkspaceBatchUpdateRequest,
   WorkspaceDetail,
 } from '../../shared/workspace.js'
 
@@ -346,6 +348,33 @@ export function planPropertySave(
 
 export function buildDeltaRequest(id: string, delta: PropertyDelta[]): PropertyUpdateRequest {
   return { id, delta }
+}
+
+/** D02: copy the explicit selection and one of the supported batch delta shapes. */
+export function buildBatchRequest(
+  selection: WorkspaceBatchSelection,
+  payload:
+    | { delta: PropertyDelta[]; itemDeltas?: undefined }
+    | { itemDeltas: Array<{ id: string; delta: PropertyDelta[] }>; delta?: undefined },
+): WorkspaceBatchUpdateRequest {
+  const copiedSelection: WorkspaceBatchSelection = {
+    token: selection.token,
+    criteriaHash: selection.criteriaHash,
+    ids: [...selection.ids],
+  }
+  if (payload.delta !== undefined) {
+    return {
+      selection: copiedSelection,
+      delta: payload.delta.map((delta) => ({ ...delta })),
+    }
+  }
+  return {
+    selection: copiedSelection,
+    itemDeltas: payload.itemDeltas.map((item) => ({
+      id: item.id,
+      delta: item.delta.map((delta) => ({ ...delta })),
+    })),
+  }
 }
 
 export function buildPatchRequest(

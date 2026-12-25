@@ -27,6 +27,7 @@ import type {
   ProjectCreateResult,
   PropertyUpdateRequest,
   PropertyUpdateResult,
+  WorkspaceBatchUpdateResult,
   WorkspaceDetail,
   WorkspacePageResult,
   WorkspaceQuery,
@@ -83,6 +84,7 @@ export const RPC_METHODS = [
   'note.meta.set',
   'note.preview',
   'paper.properties.update',
+  'paper.properties.batch',
   'projects.create',
   'obsidian.base.status',
   'obsidian.base.install',
@@ -164,6 +166,7 @@ export interface RpcResults {
   'note.meta.set': NoteMeta
   'note.preview': string
   'paper.properties.update': PropertyUpdateResult
+  'paper.properties.batch': WorkspaceBatchUpdateResult
   'projects.create': ProjectCreateResult
   'obsidian.base.status': ObsidianBaseStatus
   'obsidian.base.install': ObsidianBaseStatus

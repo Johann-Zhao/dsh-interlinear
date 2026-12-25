@@ -96,6 +96,17 @@ export interface WorkspaceQuery {
   focusId?: string
   /** Bypass the short in-process read cache (manual refresh / window focus). */
   fresh?: boolean
+  /** D02: per-client view id used only to invalidate old membership tokens. */
+  scopeViewId?: string
+}
+
+/** D02 server-issued capability for batching against one full matched result set. */
+export interface WorkspaceSelectionScope {
+  token: string
+  /** SHA-256 of the Host-normalized membership criteria (not sort/cursor/limit). */
+  criteriaHash: string
+  /** Full matched count including pages the client has not loaded. */
+  totalMatched: number
 }
 
 export interface WorkspacePageResult {
@@ -120,6 +131,8 @@ export interface WorkspacePageResult {
     neighborId?: string
     reason?: 'filtered-out' | 'missing'
   }
+  /** New Host always emits; omission means the Host cannot safely batch (fail closed). */
+  selectionScope?: WorkspaceSelectionScope
 }
 
 export interface WorkspaceStoredSummary {
@@ -202,6 +215,51 @@ export interface PropertyUpdateResult {
   status: 'saved' | 'unchanged' | 'conflict'
   detail?: WorkspaceDetail
   conflicts?: PropertyConflict[]
+}
+
+export interface WorkspaceBatchSelection {
+  token: string
+  criteriaHash: string
+  /** Explicit, unique, ordered ids; may include unloaded pages of this scope. */
+  ids: string[]
+}
+
+export interface WorkspaceBatchItemDelta {
+  id: string
+  delta: PropertyDelta[]
+}
+
+export interface WorkspaceBatchUpdateRequest {
+  selection: WorkspaceBatchSelection
+  /** Shared delta for every selected paper (e.g. tag/project quick operations). */
+  delta?: PropertyDelta[]
+  /**
+   * D03-compatible per-paper deltas: one entry per id in selection.ids, in the
+   * same order. Used when each paper needs its own explicit status/page baseline.
+   */
+  itemDeltas?: WorkspaceBatchItemDelta[]
+}
+
+export type WorkspaceBatchItemStatus = 'saved' | 'unchanged' | 'conflict' | 'failed' | 'skipped'
+export type WorkspaceBatchSkipReason =
+  | 'scope-changed'
+  | 'missing'
+  | 'scope-invalidated'
+  | 'cancelled'
+
+export interface WorkspaceBatchItemResult {
+  id: string
+  title?: string
+  status: WorkspaceBatchItemStatus
+  reason?: WorkspaceBatchSkipReason
+  errorCode?: string
+  message?: string
+}
+
+export interface WorkspaceBatchUpdateResult {
+  /** Same order and length as request.selection.ids. */
+  items: WorkspaceBatchItemResult[]
+  aborted?: 'scope-changed' | 'cancelled'
 }
 
 /** D03 result of `paper.lastPage.set`, including the freshly saved note detail. */

@@ -69,16 +69,55 @@ export function rangeForTextOffsets(root: Node, start: number, end: number): Ran
   return range.collapsed ? undefined : range
 }
 
-/** Resolve a saved Chinese highlight against the block's current text. */
-export function locateZhHighlightRange(
+/**
+ * Why a saved Chinese highlight could not be restored (or was restored with a
+ * caveat). Reported through the reader's polite live region instead of being
+ * silently painted wrong or dropped without a trace (R06).
+ */
+export type ZhHighlightIssueReason =
+  | 'missing-identity'
+  | 'empty-quote'
+  | 'block-missing'
+  | 'offsets-mismatch'
+  | 'quote-not-found'
+  | 'ambiguous-quote'
+
+export interface ZhHighlightIssue {
+  id: string
+  reason: ZhHighlightIssueReason
+}
+
+export interface ZhHighlightPaintReport {
+  /** Ranges resolved and painted on this page (ambiguous legacy matches included). */
+  matched: number
+  /** Saved highlights that target this page's Chinese translation. */
+  total: number
+  issues: ZhHighlightIssue[]
+}
+
+export interface ZhHighlightResolution {
+  range: Range | undefined
+  /** Set when the highlight is ambiguous or cannot be located. */
+  issue?: ZhHighlightIssueReason
+}
+
+/**
+ * Resolve a saved Chinese highlight and, when it cannot be trusted, say why.
+ * Offsets are authoritative: if the block text changed and they no longer
+ * match, nothing is painted (never tint an unrelated sentence). Legacy
+ * highlights without offsets still paint the first occurrence, but a repeated
+ * quote is flagged as ambiguous so the reader can tell the user.
+ */
+export function resolveZhHighlight(
   block: Node,
   highlight: Pick<HighlightEntry, 'zhQuote' | 'zhStart' | 'zhEnd'>,
-): Range | undefined {
+): ZhHighlightResolution {
   const quote = highlight.zhQuote ?? ''
-  if (quote.trim() === '') return undefined
+  if (quote.trim() === '') return { range: undefined, issue: 'empty-quote' }
   const text = block.textContent ?? ''
   let start: number | undefined
   let end: number | undefined
+  let issue: ZhHighlightIssueReason | undefined
   if (highlight.zhStart !== undefined || highlight.zhEnd !== undefined) {
     // Offsets were captured from this exact rendering. If the translation
     // changed and they no longer match, do not paint an unrelated sentence.
@@ -89,18 +128,29 @@ export function locateZhHighlightRange(
       !Number.isInteger(highlight.zhEnd) ||
       text.slice(highlight.zhStart, highlight.zhEnd) !== quote
     ) {
-      return undefined
+      return { range: undefined, issue: 'offsets-mismatch' }
     }
     start = highlight.zhStart
     end = highlight.zhEnd
   } else {
     // Backward compatibility for highlights saved before offsets existed.
     const index = text.indexOf(quote)
-    if (index < 0) return undefined
+    if (index < 0) return { range: undefined, issue: 'quote-not-found' }
     start = index
     end = index + quote.length
+    if (text.indexOf(quote, end) >= 0) issue = 'ambiguous-quote'
   }
-  return rangeForTextOffsets(block, start, end)
+  const range = rangeForTextOffsets(block, start, end)
+  if (range === undefined) return { range: undefined, issue: issue ?? 'quote-not-found' }
+  return issue === undefined ? { range } : { range, issue }
+}
+
+/** Resolve a saved Chinese highlight against the block's current text. */
+export function locateZhHighlightRange(
+  block: Node,
+  highlight: Pick<HighlightEntry, 'zhQuote' | 'zhStart' | 'zhEnd'>,
+): Range | undefined {
+  return resolveZhHighlight(block, highlight).range
 }
 
 function boundaryWithinBlock(block: HTMLElement, node: Node, offset: number): number | undefined {
@@ -215,21 +265,30 @@ export function paintZhHighlights(
   paperId: string,
   page: number,
   highlights: readonly HighlightEntry[],
+  onReport?: (report: ZhHighlightPaintReport | undefined) => void,
 ): () => void {
   const keys: string[] = []
   let matched = 0
+  let total = 0
+  const issues: ZhHighlightIssue[] = []
   for (const highlight of highlights) {
-    if (
-      highlight.page !== page ||
-      highlight.zhQuote === undefined ||
-      highlight.zhBlockId === undefined
-    )
+    if (highlight.page !== page) continue
+    // PDF-only highlights (no Chinese quote/block) never participate here.
+    if (highlight.zhQuote === undefined && highlight.zhBlockId === undefined) continue
+    total += 1
+    if (highlight.zhQuote === undefined || highlight.zhBlockId === undefined) {
+      issues.push({ id: highlight.id, reason: 'missing-identity' })
       continue
+    }
     const block = [...article.querySelectorAll<HTMLElement>('[data-rd-zh="1"]')].find(
       (element) => element.dataset.rdBlock === highlight.zhBlockId,
     )
-    if (block === undefined) continue
-    const range = locateZhHighlightRange(block, highlight)
+    if (block === undefined) {
+      issues.push({ id: highlight.id, reason: 'block-missing' })
+      continue
+    }
+    const { range, issue } = resolveZhHighlight(block, highlight)
+    if (issue !== undefined) issues.push({ id: highlight.id, reason: issue })
     if (range === undefined) continue
     matched += 1
     const key = `rd-zh:${paperId}:${page}:${highlight.id}`
@@ -239,8 +298,14 @@ export function paintZhHighlights(
     publishRange(key, range)
   }
   article.dataset.rdZhHighlights = String(matched)
+  article.dataset.rdZhHighlightTotal = String(total)
+  article.dataset.rdZhHighlightIssues = String(issues.length)
+  onReport?.({ matched, total, issues })
   return () => {
     for (const key of keys) publishRange(key, undefined)
     article.dataset.rdZhHighlights = '0'
+    article.dataset.rdZhHighlightTotal = '0'
+    article.dataset.rdZhHighlightIssues = '0'
+    onReport?.(undefined)
   }
 }

@@ -153,6 +153,59 @@ const thumbState: { calls: ThumbCall[] } = { calls: [] }
 // `?hl=1` seeds one saved highlight so the notes/highlights overlay has content.
 const tallMirror = params.get('tallMirror') === '1'
 const withHighlights = params.get('hl') === '1'
+/**
+ * R06 Chinese-highlight replay fixtures. The mirror of the 2-page fixture gives
+ * block `p1-b468` the text 〔测试占位译文〕We draw the page geometry … and the
+ * title block `p1-b0` contains "Re" twice; `?zhhl=` seeds one scenario.
+ */
+const zhHighlightScenario = params.get('zhhl')
+const ZH_ENGLISH_QUOTE =
+  'Reading reproducible papers helps us check each claim against the original evidence.'
+const ZH_VALID_QUOTE = '位译文〕We draw the pa'
+function zhHighlightFixtureEntries(scenario: string): Array<Record<string, unknown>> {
+  const base = { quote: ZH_ENGLISH_QUOTE, page: 1 }
+  if (scenario === 'valid') {
+    return [
+      {
+        ...base,
+        id: 'zh-valid',
+        zhQuote: ZH_VALID_QUOTE,
+        zhBlockId: 'p1-b468',
+        zhStart: 4,
+        zhEnd: 22,
+      },
+    ]
+  }
+  if (scenario === 'ambiguous') {
+    return [{ ...base, id: 'zh-dup', zhQuote: 'Re', zhBlockId: 'p1-b0' }]
+  }
+  if (scenario === 'stale') {
+    return [
+      {
+        ...base,
+        id: 'zh-offsets-shifted',
+        zhQuote: ZH_VALID_QUOTE,
+        zhBlockId: 'p1-b468',
+        zhStart: 5,
+        zhEnd: 23,
+      },
+      {
+        ...base,
+        id: 'zh-old-quote',
+        zhQuote: '上一轮旧译文：这是一句已经不存在的话',
+        zhBlockId: 'p1-b468',
+      },
+      {
+        ...base,
+        id: 'zh-block-missing',
+        zhQuote: '旧译文块里的另一句话',
+        zhBlockId: 'p1-missing',
+      },
+      { ...base, id: 'zh-no-block-id', zhQuote: '只有中文引文没有块位置' },
+    ]
+  }
+  return []
+}
 
 const DEFAULT_DELAYS: Record<string, number> = {
   'library.page': 180,
@@ -762,6 +815,7 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       return ok(response)
     }
     case 'highlight.list':
+      if (zhHighlightScenario !== null) return ok(zhHighlightFixtureEntries(zhHighlightScenario))
       return ok(
         withHighlights
           ? [

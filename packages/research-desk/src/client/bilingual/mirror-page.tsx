@@ -27,7 +27,7 @@ import {
 } from './page-session.js'
 import { applyTableContinuationLinks } from './table-regions.js'
 import { errorMessageOf, translationContextForBatch } from './translation.js'
-import { paintZhHighlights } from './zh-text.js'
+import { paintZhHighlights, type ZhHighlightPaintReport } from './zh-text.js'
 
 const h = React.createElement
 
@@ -201,6 +201,11 @@ export interface BilingualMirrorPageProps {
   extract: (input: { bytes: Uint8Array; pageNumber: number }) => Promise<BilingualPageModel>
   onHeight: (page: number, height: number) => void
   onStatus: (status: BilingualPageStatus) => void
+  /**
+   * R06: Chinese highlight resolution report (matched/unmatched/ambiguous).
+   * Undefined clears the page's notice (unmount or retranslation in progress).
+   */
+  onZhHighlightReport?: (page: number, report: ZhHighlightPaintReport | undefined) => void
   memoCache: Map<number, BilingualMirrorMemo>
   /** Opt-in timing reporter; undefined or disabled keeps this component silent. */
   diagnostics?: ClientDiagnostics
@@ -458,6 +463,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     extract,
     onHeight,
     onStatus,
+    onZhHighlightReport,
     memoCache,
     diagnostics,
   } = props
@@ -894,8 +900,27 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   React.useEffect(() => {
     const article = rootRef.current
     if (article === null) return
-    return paintZhHighlights(article, paperId, page, highlights)
-  }, [paperId, page, highlights, translation, model, includeReferences])
+    // R06: do not raise a mismatch alarm while this page is still translating
+    // (blocks are not in the DOM yet); report only once translation settled.
+    const reportable = pendingCount === 0 && translatedCount > 0
+    return paintZhHighlights(article, paperId, page, highlights, (report) => {
+      if (report === undefined) {
+        onZhHighlightReport?.(page, undefined)
+        return
+      }
+      if (reportable) onZhHighlightReport?.(page, report)
+    })
+  }, [
+    paperId,
+    page,
+    highlights,
+    translation,
+    model,
+    includeReferences,
+    onZhHighlightReport,
+    pendingCount,
+    translatedCount,
+  ])
 
   React.useEffect(() => {
     const status: BilingualPageStatus = {

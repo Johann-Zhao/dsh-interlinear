@@ -40,6 +40,7 @@ import {
   projectFacetCount,
   queryKey,
   queryStateKey,
+  selectionScopeKey,
   setLibraryOrder,
   setLibrarySort,
   setSearchDraft,
@@ -336,6 +337,18 @@ describe('library query state', () => {
     expect(next.cursor).toBe('next-cursor')
     expect(next.limit).toBe(25)
     expect(next.focusId).toBeUndefined()
+  })
+
+  it('passes scopeViewId through without changing membership or query identity', () => {
+    const state = createDefaultQueryState()
+    const beforeScope = selectionScopeKey(state)
+    const beforeQuery = queryStateKey(state)
+    expect(toWorkspaceQuery(state, { scopeViewId: 'view-12345678' })).toMatchObject({
+      scopeViewId: 'view-12345678',
+    })
+    expect('scopeViewId' in toWorkspaceQuery(state)).toBe(false)
+    expect(selectionScopeKey(state)).toBe(beforeScope)
+    expect(queryStateKey(state)).toBe(beforeQuery)
   })
 })
 
