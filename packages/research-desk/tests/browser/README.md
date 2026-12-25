@@ -20,8 +20,8 @@ npm run test:browser
 ```
 
 2026-12-25 审计时（HEAD `34747a4`）本套件使用随包 Chromium 161.0.8219.4 与自生成的 2 页、4730 字节
-fixture，**10/10 通过**；合入 A04 后为 **15/15 通过**（新增 5 项跨篇/迟到/取消回放）；预期总数由
-`run.mjs` 的 `test(...)` 注册数决定。新增、拆分或移动用例时同步更新
+fixture，**10/10 通过**；完成 A04（5）、T09（1）、R05（4）、R01/R02（7）、L02（2）整改后为
+**29/29 通过**；预期总数由 `run.mjs` 的 `test(...)` 注册数决定。新增、拆分或移动用例时同步更新
 本文件清单与 [35 项状态矩阵](../../../../docs/verification/2026-12-25-closure-matrix.md)。
 
 ## 实际运行内容
@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（15 项；A04 合入后）
+## 已覆盖用例（29 项；2026-12-25 整改后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -70,6 +70,20 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 13 | `A04: delayed A1 summary/context/meta replies cannot overwrite reopened A2` | workbench | A→B→A 后，A1 的迟到 `summary.get`/`context.prepare`/`note.meta.get` 不得覆盖 A2 的摘要、上下文与标签 |
 | 14 | `A04: a late A1 highlight list cannot overwrite reopened A2 highlights` | workbench | A→B→A 后，A1 的迟到高亮列表不得覆盖 A2；过期 open 不再启动后续摘要读取 |
 | 15 | `A04: closing the AI dock preserves a pending question; leaving cancels the Host chat job` | workbench | 关闭 AI 停靠栏只隐藏、保留当前问题；返回论文库才失效代次并发送 `chat.cancel`，迟到 poll 不重开面板 |
+| 16 | `workbench: immediate refill after stop waits for the aborted run and rejects its late reply` | workbench | 停止后立即补译必须等旧 runner settle（旧请求 `signal` 已 abort、不物理并发），旧回包晚到成功也不发布；新代次只补缺失并完成 |
+| 17 | `R05: 100-page thumbnail drawer starts at page 80, stops in bounded batches and reloads only the new focus window` | workbench | 100 页虚拟书从第 80 页打开缩略图：25 批×4 页后停止，每页只渲染一次，仅保留距焦点最近 24 张；改焦点到第 20 页只重载新窗口 24 页 |
+| 18 | `R05: closing the drawer cancels the in-flight batch and reopening starts a fresh generation` | workbench | 在途批次关闭抽屉后不再发新批、迟到结果不发布；重开从当前页开始新代次，旧位图不冒充新结果 |
+| 19 | `R05: switching papers cancels the old thumbnail generation and the new paper starts clean at its page 80` | workbench | A 篇在途时返回论文库不再发批；打开 B 后抽屉初始为空，B 从自身第 80 页附近按新代次加载，无 A 位图混入 |
+| 20 | `R05: a failed thumbnail batch only marks its own pages; the rest continue and failures retry explicitly` | workbench | 某批失败只标记该批 4 页，其余页继续加载；可单页重试或点「重试失败页」，成功页不重发 |
+| 21 | `R01: viewport and outer-container width changes keep the page-2 reading anchor` | workbench | 改视口/外容器宽度时锚点在第 2 页的块内比例保持，逐帧漂移有界；只保存第 2 页，无过渡页请求/保存 |
+| 22 | `R01: Escape closes the in-flow thumbnail rail without losing the reading anchor` | workbench | 缩略图抽屉占流内 216px 时按 Esc 关闭，阅读锚点不丢 |
+| 23 | `R01: a wheel gesture during a layout transition takes over and cancels pending restores` | workbench | 布局事务中用户滚轮接管，后续 320/700ms 恢复定时器不再把视口拉回 |
+| 24 | `R01: async translated-page growth does not jump the anchor row during the restore` | workbench | 进入对照后右页异步长高，正文锚点保持原像素位置，不被旧比例甩到新高度；只翻译当前页 |
+| 25 | `R01: a late translated page above the anchor does not push the reading text down` | workbench | 锚点上方页面的延迟译文到达后补偿滚动，当前阅读行不下移/不回退 |
+| 26 | `R02: focus compare status stays pinned and progress changes never move the page` | workbench | 专注对照状态行位于吸顶顶栏内并真实贴顶；从在途到停止的状态变化不移动正文；退出专注回到普通吸顶栏 |
+| 27 | `R02: notes and highlights opened from the sticky bar at depth are visible and closable` | workbench | 滚到深处从吸顶栏打开笔记与摘要浮层，面板完整可见可滚动，×/Esc 可关，全程正文不位移 |
+| 28 | `library: import reports all selected files and retries only failed uploads` | library | 1 成功+1 重复+1 失败+1 非 PDF：计数和=4、不报全成功；失败项显示原因并可「仅重试失败项」，只重传失败 File，最终不重复入库 |
+| 29 | `library: import list refresh failure is separate and "重新刷新" does not reupload` | library | 刷新失败与导入失败分开显示；「重新刷新」只重新读取列表、不重传文件，成功后列表恢复且计数守恒 |
 
 ## 边界
 
@@ -79,8 +93,10 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
   （见 `docs/verification/2026-12-25-closure-matrix.md`）。
 - 不读取或写入任何真实用户的论文、笔记、缓存或 vault 路径；mock 里出现的路径只是 `/isolated/...`
   形式的标签。
-- 不是像素级视觉基线、可访问性审计或性能基准。fixture 刻意很小（2 页），因此 100/300 页真实长文、
-  125% DPR、真实输入法、焦点归还、D01–D03 零目标写入等未在此层覆盖；增加它们需要新增入口/用例。
+- 不是像素级视觉基线、可访问性审计或性能基准。fixture 刻意很小（2 页）；R05 的 100 页是
+  `entry-workbench` 的虚拟多页夹具 + mock `renderThumbnails`（记录页序/次数/延迟/失败），不验证真实
+  100 页 PDF 的绘制性能或缩略图物理中止（在途 4 页会渲染完再由调度器拒收）。125% DPR、真实输入法、
+  完整焦点循环、D01–D03 零目标写入/并发、真实 Host/模型/桌面仍未在此层覆盖。
 - 本套件不属于 `npm run check` 与生产构建；`src` 不导入 `tests/` 下任何内容。`npm run check` 只跑
   Vitest 单元/集成/golden/manual 文件。
 

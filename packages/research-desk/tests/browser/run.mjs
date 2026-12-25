@@ -35,19 +35,16 @@ for (const name of ['openjpeg.wasm', 'jbig2.wasm', 'qcms_bg.wasm']) {
 
 /**
  * Provide the same generated pdf.js assets the production build inlines,
- * without relying on src/client/generated (gitignored) or the local-only
- * sample paper. The sample base64 is deliberately empty.
+ * without relying on src/client/generated (gitignored). No local sample PDF
+ * module exists any more; an unexpected import fails the bundle loudly.
  */
 const generatedAssetsPlugin = {
   name: 'rd-browser-generated-assets',
   setup(builder) {
-    builder.onResolve(
-      { filter: /^\.\.\/generated\/(worker-source|pdf-wasm|sample-pdf)\.js$/ },
-      (args) => ({
-        path: args.path,
-        namespace: 'rd-generated',
-      }),
-    )
+    builder.onResolve({ filter: /^\.\.\/generated\/(worker-source|pdf-wasm)\.js$/ }, (args) => ({
+      path: args.path,
+      namespace: 'rd-generated',
+    }))
     builder.onLoad({ filter: /.*/, namespace: 'rd-generated' }, (args) => {
       const file = args.path.split('/').pop()
       if (file === 'worker-source.js') {
@@ -59,13 +56,6 @@ const generatedAssetsPlugin = {
       if (file === 'pdf-wasm.js') {
         return {
           contents: `export const PDF_WASM_ASSETS = ${JSON.stringify(pdfjsWasm)}\n`,
-          loader: 'js',
-        }
-      }
-      if (file === 'sample-pdf.js') {
-        return {
-          contents:
-            "export const SAMPLE_PDF_BASE64 = ''\nexport const SAMPLE_PDF_NAME = 'none.pdf'\n",
           loader: 'js',
         }
       }
