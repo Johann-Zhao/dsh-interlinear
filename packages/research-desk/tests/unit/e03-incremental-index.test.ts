@@ -38,6 +38,10 @@ function note(id: string): string {
   ].join('\n')
 }
 
+function retitledNote(id: string, title: string): string {
+  return note(id).split(`Paper ${id}`).join(title)
+}
+
 function newVault(count: number): {
   root: string
   vault: string
@@ -191,4 +195,98 @@ describe('E03 incremental snapshot after note-only saves', () => {
       status: '在读',
     })
   })
+})
+
+describe('E03 external edits around internal note-only saves', () => {
+  it('does not hide an unrelated external edit behind a saved reading position', () => {
+    const { vault, service } = newVault(3)
+    expect(service.query({}).totalAll).toBe(3)
+    const externalTitle = 'External title saved by Obsidian before progress save'
+    const externalFile = path.join(vault, 'Research', 'Papers', 'p002', 'p002.md')
+    writeFileSync(externalFile, retitledNote('p002', externalTitle), 'utf8')
+
+    // Internal save on a different note must not pair the old p002 snapshot
+    // with a freshly computed fingerprint that already contains p002's new stat.
+    expect(service.recordReadingPosition('p000', 4)).toBe(4)
+    expect(readFileSync(externalFile, 'utf8')).toContain(externalTitle)
+
+    const fresh = service.query({ limit: 50, fresh: true })
+    expect(fresh.items.find((item) => item.id === 'p002')?.title).toBe(externalTitle)
+    expect(fresh.items.find((item) => item.id === 'p000')).toMatchObject({
+      lastPage: 4,
+      status: '在读',
+    })
+    const ordinary = service.query({ limit: 50 })
+    expect(ordinary.items.find((item) => item.id === 'p002')?.title).toBe(externalTitle)
+
+    // A cold reload must read the external title from the persisted index,
+    // not merely from a repaired in-memory snapshot.
+    invalidateWorkspaceSnapshot(vault)
+    const parseSpy = vi.spyOn(noteModule, 'parseNote')
+    parseSpy.mockClear()
+    const reloaded = service.query({ limit: 50 })
+    expect(reloaded.items.find((item) => item.id === 'p002')?.title).toBe(externalTitle)
+    expect(reloaded.items.find((item) => item.id === 'p000')).toMatchObject({
+      lastPage: 4,
+      status: '在读',
+    })
+    expect(parseSpy.mock.calls.length).toBe(0)
+    expect(readFileSync(externalFile, 'utf8')).toContain(externalTitle)
+  }, 30_000)
+
+  it('rebuilds on the next ordinary query when the internal save follows an external edit', () => {
+    const { vault, service } = newVault(3)
+    expect(service.query({}).totalAll).toBe(3)
+    const externalTitle = 'External title must survive the warm-TTL path'
+    const externalFile = path.join(vault, 'Research', 'Papers', 'p002', 'p002.md')
+    writeFileSync(externalFile, retitledNote('p002', externalTitle), 'utf8')
+
+    expect(service.recordReadingPosition('p000', 4)).toBe(4)
+    // Deliberately no `fresh: true`: fallback must have dropped the warm
+    // snapshot so even the short-TTL ordinary read sees the external title.
+    const ordinary = service.query({})
+    expect(ordinary.items.find((item) => item.id === 'p002')?.title).toBe(externalTitle)
+    expect(readFileSync(externalFile, 'utf8')).toContain(externalTitle)
+  }, 30_000)
+
+  it('falls back when another note is added or removed before an internal save', () => {
+    const { vault, service } = newVault(3)
+    expect(service.query({}).totalAll).toBe(3)
+    const addedDir = path.join(vault, 'Research', 'Papers', 'p003')
+    mkdirSync(addedDir, { recursive: true })
+    writeFileSync(path.join(addedDir, 'p003.md'), note('p003'), 'utf8')
+
+    expect(service.recordReadingPosition('p000', 2)).toBe(2)
+    const afterAdd = service.query({ fresh: true })
+    expect(afterAdd.totalAll).toBe(4)
+    expect(afterAdd.items.find((item) => item.id === 'p003')?.title).toBe('Paper p003')
+
+    rmSync(addedDir, { recursive: true, force: true })
+    expect(service.recordReadingPosition('p001', 3)).toBe(3)
+    const afterRemove = service.query({ fresh: true })
+    expect(afterRemove.totalAll).toBe(3)
+    expect(afterRemove.items.some((item) => item.id === 'p003')).toBe(false)
+  }, 30_000)
+
+  it('keeps an external same-note edit when a progress save conflicts with it', () => {
+    const { vault, service } = newVault(3)
+    expect(service.query({}).totalAll).toBe(3)
+    const frozenNow = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(frozenNow)
+    const externalTitle = 'External same-note edit wins over stale cache'
+    const externalFile = path.join(vault, 'Research', 'Papers', 'p002', 'p002.md')
+    writeFileSync(externalFile, retitledNote('p002', externalTitle), 'utf8')
+
+    // The warm snapshot is still inside its TTL and holds the old note body,
+    // so writeNoteAtomic's expectedContent guard must reject every retry.
+    expect(() => service.recordReadingPosition('p002', 5)).toThrow(/本次没有写入/)
+    expect(readFileSync(externalFile, 'utf8')).toContain(externalTitle)
+
+    // Once the stale warm snapshot expires, the external edit is discovered
+    // and remains intact in the rebuilt snapshot.
+    nowSpy.mockReturnValue(frozenNow + 1000)
+    const refreshed = service.query({})
+    expect(refreshed.items.find((item) => item.id === 'p002')?.title).toBe(externalTitle)
+    expect(readFileSync(externalFile, 'utf8')).toContain(externalTitle)
+  }, 30_000)
 })

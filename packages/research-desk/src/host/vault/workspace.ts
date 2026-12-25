@@ -627,15 +627,22 @@ export function scanWorkspace(vaultRoot: string): ScanResult {
 
 const WORKSPACE_INDEX_VERSION = 1
 
-function workspaceFingerprint(root: string): string {
-  const parts: string[] = []
+interface WorkspaceFingerprint {
+  /** Exact per-file fingerprint parts, keyed by category + relative path. */
+  entries: Map<string, string>
+  digest: string
+}
+
+function collectWorkspaceFingerprint(root: string): WorkspaceFingerprint {
+  const entries = new Map<string, string>()
   for (const directory of ['Papers', 'Projects']) {
     for (const found of listFiles(path.join(root, 'Research', directory), { skipHidden: true })) {
+      const key = `${directory}:${found.relative}`
       try {
         const stat = statSync(found.file)
-        parts.push(`${directory}:${found.relative}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`)
+        entries.set(key, `${key}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`)
       } catch {
-        parts.push(`${directory}:${found.relative}:unreadable`)
+        entries.set(key, `${key}:unreadable`)
       }
     }
   }
@@ -643,14 +650,20 @@ function workspaceFingerprint(root: string): string {
   // resolved PDFs too, not only on notes. Any PDF change invalidates the index.
   for (const found of listFiles(path.join(root, 'Research'), { skipHidden: true })) {
     if (!found.file.toLowerCase().endsWith('.pdf')) continue
+    const key = `PDF:${found.relative}`
     try {
       const stat = statSync(found.file, { bigint: true })
-      parts.push(`PDF:${found.relative}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`)
+      entries.set(key, `${key}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`)
     } catch {
-      parts.push(`PDF:${found.relative}:unreadable`)
+      entries.set(key, `${key}:unreadable`)
     }
   }
-  return createHash('sha256').update(parts.join('\n')).digest('hex')
+  return {
+    entries,
+    digest: createHash('sha256')
+      .update([...entries.values()].join('\n'))
+      .digest('hex'),
+  }
 }
 
 interface StoredWorkspaceIndex {
@@ -698,6 +711,8 @@ interface WarmSnapshot {
   root: string
   snapshot: Snapshot
   fingerprint: string
+  /** Per-file stat parts behind `fingerprint`; see syncWorkspaceSnapshotNote. */
+  entries: Map<string, string>
   checkedAt: number
 }
 
@@ -737,6 +752,36 @@ function writeStoredWorkspaceIndex(root: string, snapshot: Snapshot, fingerprint
   }
 }
 
+function workspaceNoteKey(root: string, notePath: string): string {
+  const papersDir = path.join(root, 'Research', 'Papers')
+  return `Papers:${toPosix(path.relative(papersDir, notePath))}`
+}
+
+/** High-resolution identity used to prove the bytes read are still on disk. */
+function noteFileIdentity(file: string): string {
+  const stat = statSync(file, { bigint: true })
+  return `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`
+}
+
+/**
+ * True only when the saved note is the sole fingerprint entry that changed.
+ * A size difference, an added/removed file, or any other changed part means
+ * the old snapshot cannot be patched without risking stale external content.
+ */
+function onlyNoteEntryChanged(
+  previous: ReadonlyMap<string, string>,
+  current: ReadonlyMap<string, string>,
+  targetKey: string,
+): boolean {
+  if (previous.size !== current.size) return false
+  if (!previous.has(targetKey) || !current.has(targetKey)) return false
+  for (const [key, part] of previous) {
+    if (key === targetKey) continue
+    if (current.get(key) !== part) return false
+  }
+  return true
+}
+
 /**
  * E03: after a note-only internal write (progress, properties, highlights,
  * AI excerpt), patch the warm snapshot instead of throwing it away. The next
@@ -745,8 +790,9 @@ function writeStoredWorkspaceIndex(root: string, snapshot: Snapshot, fingerprint
  * Only one already-loaded paper may change. Anything that could alter paper
  * membership, project definitions or duplicate detection falls back to the
  * existing full-scan invalidation, as does a missing/foreign warm snapshot.
- * The external-change fingerprint is still recomputed and stored so a later
- * refresh detects edits made outside Research Desk.
+ * Before pairing old snapshot entries with a new fingerprint, every other
+ * fingerprint entry must still match the disk. Otherwise an unrelated
+ * external edit would be hidden behind the freshly stored fingerprint.
  */
 function syncWorkspaceSnapshotNote(root: string, notePath: string): void {
   const fallback = (): void => invalidateWorkspaceSnapshot(root)
@@ -776,7 +822,29 @@ function syncWorkspaceSnapshotNote(root: string, notePath: string): void {
       fallback()
       return
     }
+    const targetKey = workspaceNoteKey(root, notePath)
+    if (!warm.entries.has(targetKey)) {
+      fallback()
+      return
+    }
+    const beforeRead = noteFileIdentity(notePath)
     const content = readFileSync(notePath, 'utf8')
+    const afterRead = noteFileIdentity(notePath)
+    if (beforeRead !== afterRead) {
+      fallback()
+      return
+    }
+    const current = collectWorkspaceFingerprint(root)
+    if (!onlyNoteEntryChanged(warm.entries, current.entries, targetKey)) {
+      fallback()
+      return
+    }
+    // The directory scan must describe the same target bytes we just read;
+    // an external writer may have replaced this note during the scan.
+    if (noteFileIdentity(notePath) !== afterRead) {
+      fallback()
+      return
+    }
     const parsed = parseNote(content)
     // A renamed/moved or re-identified note changes the membership of the
     // scan; let the authoritative full scan handle that rare case.
@@ -816,9 +884,14 @@ function syncWorkspaceSnapshotNote(root: string, notePath: string): void {
         left.paper.id.localeCompare(right.paper.id),
     )
     const snapshot: Snapshot = { ...existing, papers, issues, created: Date.now() }
-    const fingerprint = workspaceFingerprint(root)
-    warmSnapshot = { root, snapshot, fingerprint, checkedAt: Date.now() }
-    writeStoredWorkspaceIndex(root, snapshot, fingerprint)
+    warmSnapshot = {
+      root,
+      snapshot,
+      fingerprint: current.digest,
+      entries: current.entries,
+      checkedAt: Date.now(),
+    }
+    writeStoredWorkspaceIndex(root, snapshot, current.digest)
   } catch {
     fallback()
   }
@@ -834,7 +907,7 @@ function readWorkspaceSnapshot(root: string, force = false): Snapshot {
   ) {
     return warmSnapshot.snapshot
   }
-  const fingerprint = workspaceFingerprint(root)
+  const { entries, digest: fingerprint } = collectWorkspaceFingerprint(root)
   if (
     warmSnapshot !== undefined &&
     warmSnapshot.root === root &&
@@ -850,7 +923,7 @@ function readWorkspaceSnapshot(root: string, force = false): Snapshot {
       fingerprint,
     )
     if (cached !== undefined) {
-      warmSnapshot = { root, snapshot: cached, fingerprint, checkedAt: now }
+      warmSnapshot = { root, snapshot: cached, fingerprint, entries, checkedAt: now }
       return cached
     }
   } catch {
@@ -858,7 +931,7 @@ function readWorkspaceSnapshot(root: string, force = false): Snapshot {
   }
   const scanned = scanWorkspace(root)
   const snapshot: Snapshot = { ...scanned, created: Date.now() }
-  warmSnapshot = { root, snapshot, fingerprint, checkedAt: now }
+  warmSnapshot = { root, snapshot, fingerprint, entries, checkedAt: now }
   writeStoredWorkspaceIndex(root, snapshot, fingerprint)
   return snapshot
 }
