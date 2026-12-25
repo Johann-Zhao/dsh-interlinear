@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（33 项；2026-12-25 第二批续作后）
+## 已覆盖用例（46 项；2026-12-25 第三批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -88,6 +88,19 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 31 | `D04: a page reply carrying a mismatched document key is discarded before a new canvas is published` | workbench | `paper.page` 返回的 `document`/`documentKey` 与 pinned 身份不一致时丢弃回包，不发布新画布/不混用旧页面数据 |
 | 32 | `D04: a search request pinned to the old PDF is rejected and returns to the library` | workbench | 文档已变化后以旧 `expectedDocumentKey` 发 `paper.search` 被 Host 以 `ERR_DOCUMENT_CHANGED` 拒绝，界面清态回论文库提示重新打开 |
 | 33 | `D04: chat.start for the old PDF is rejected before creating a job or showing an answer` | workbench | 文档变化后旧键 `chat.start` 被拒绝，不创建聊天任务/不进入 poll/不显示旧回答；重新打开新文档后才允许新提问 |
+| 34 | `D01: A manual draft survives A→B→A without showing or saving on B` | workbench | A 手动编辑草稿在 A→B→A 后仍在 A 恢复，B 不显示不保存；保存请求仅针对 A 且带正确写入意图 |
+| 35 | `D01: a late A1 summary reply is ignored on B and A2 shows the current summary` | workbench | A→B→A 期间迟到的 A1 `summary.get` 回包不在 B 应用；A2 打开后显示当前摘要基线 |
+| 36 | `D01: a late A1 summary draft and late conflict reply do not appear or prompt on B` | workbench | A1 迟到摘要草稿/迟到冲突响应不在 B 显示或弹确认；B 的冲突回包在 A 打开时也不误弹/不覆盖 |
+| 37 | `D01: manual override uses the confirmed token and re-conflicts after another external rewrite` | workbench | 首次冲突→用户确认→再次外部改写返回第二次冲突并重新确认→仅第三次带新基线成功；断言每次请求基线与最终落盘 |
+| 38 | `D01: a rebind rejects the old document summary save and never sends the restored draft to the new document` | workbench | 等后台 page2 落定→换 PDF→保存旧摘要被 `ERR_DOCUMENT_CHANGED` 拒绝并回库；重新打开恢复手动草稿后本地拒绝发送，旧原文草稿未写入新文档、无第二次 save RPC |
+| 39 | `D03: external tag/status during the 600ms debounce is preserved with visible conflicts` | workbench | 翻页 600ms 防抖期间外部改状态/标签：进度保存冲突可见并刷新基线；已读状态更新仍冲突不覆盖；清状态草稿后仅重试标签，最终外部标签/状态/页码均保留 |
+| 40 | `T01: real MirrorPage sends only two table captions and nine prose blocks for two tables in four batches` | bilingual | 真实 MirrorPage 合成两表夹具：只发送 2 表题+9 段正文共 11 块、4 批，所有表格数字不发送，2 表完整渲染且正常完成 |
+| 41 | `T01: fallback translates text first, flags the missing media, then late graphics hide the covered row without another request` | bilingual | 初始 graphics 缺失：250ms 宽限内 0 请求；800ms 后 fallback 送译并显示“图像未就绪，先译正文”；晚到 rules graphics 后覆盖数字行隐藏、保留未覆盖译文，无额外请求/重复 id |
+| 42 | `T01: media grace timers are cleared on deactivation and unmount` | bilingual | 失活后 1000ms 无请求；恢复后重新宽限再 fallback；卸载/切页后旧 timer 不发起请求 |
+| 43 | `T05: real MirrorPage links the cached page-8 table to the page-9 continuation and shows one badge only on the continued table` | bilingual | 两页共享 memoCache：仅第 9 页续表显示“续表”徽标，首表 `data-rd-table-continued="0"` 不改写；关联 id/outgoing link 正确，两页仍各只 1 个单位送译（各 1 次 RPC） |
+| 44 | `D03: overlapping progress saves are single-flight and send only the latest page with the refreshed baseline` | workbench | page2 进度 RPC 延迟 1300ms 在途时滚到 page3：仍只 1 个在途请求，前一个返回后用刷新基线只发 page3；共 2 次请求，最终磁盘 page3、状态/标签保留 |
+| 45 | `D03: a progress conflict refreshes status/page baselines, stops automatic retry, and the next explicit page uses the external baseline` | workbench | page2 在途外部改状态/页码：冲突可见、停止自动重试并重读刷新基线；随后显式到 page3 用外部基线成功，外部标签/状态保留 |
+| 46 | `D03: library quick status, reset and batch send each paper explicit observed baselines` | library | 真实 LibraryWorkspace 快捷状态/待读重置/多选批量逐篇发送打开时基线与各自论文状态匹配，不依赖共享 remembered 基线；批量跨多条各自携带自身基线 |
 
 ## 边界
 
@@ -100,7 +113,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - 不是像素级视觉基线、可访问性审计或性能基准。fixture 刻意很小（2 页）；R05 的 100 页是
   `entry-workbench` 的虚拟多页夹具 + mock `renderThumbnails`（记录页序/次数/延迟/失败），不验证真实
   100 页 PDF 的绘制性能或缩略图物理中止（在途 4 页会渲染完再由调度器拒收）。125% DPR、真实输入法、
-  完整焦点循环、D01–D03 零目标写入/并发、真实 Host/模型/桌面仍未在此层覆盖。D04 的 4 条回放只覆盖
+  完整焦点循环、D01–D03 真实 Host/模型/Obsidian 并发、真实 DSH 桌面仍未在此层覆盖。D01/D03 的新回放使用真实 Workbench/LibraryWorkspace 组件与 mock RPC：覆盖确认二次外部改写、A→B→A 迟到摘要、换绑拒写、600ms 并发冲突/单飞、库逐项基线；真实临时 vault 单测另证磁盘不变量。T01/T05 回放使用合成两表/两页模型，不验证真实 K1/Fast-RUA PDF 抽取或父级任意跳页缓存；真实模型官方 API 最小 smoke（DSH headless）见实施记录 §6，不是本套件用例。D04 的 4 条回放只覆盖
   分块/页/搜索/`chat.start` 的 mock 响应拒绝与重新打开；摘要/高亮/进度拒绝写入由 Host 真实临时 vault
   单测覆盖；L05 的容器宽度/外层侧栏真实浏览器验收仍未补。真实模型官方 API 最小 smoke（DSH headless）
   见实施记录 §6，不是本套件用例。

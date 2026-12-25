@@ -37,6 +37,18 @@
 > - **T10 仍未开始**（并发实验需真实顺序基线/费用授权）；真实 DSH 桌面与真实 Obsidian 并发验收仍未执行。
 > - **最终自动状态**：**10 项自动验收完成 / 24 项部分完成 / 1 项未开始（T10）**（10+24+1=35）。模型路由改 `deepseek-flash`/`deepseek-official` 属新增用户要求，不计入 35 项完成数；DSH headless 官方 API 最小 smoke 返回「可用」，但 Research Desk 桌面真实模型质量/费用未验收。
 
+## 第三批续作与独立复核（代码/测试提交至 e4858d1）
+
+> 本批聚焦 D01/D03 数据保护与 T01/T05 双语，并经独立复核 + 修订。详细证据见 [整改实施记录](2026-12-25-implementation.md) §8–§9、[review-wave3](2026-12-25-review-wave3.md)、[recheck](2026-12-25-review-wave3-recheck.md)、[reader-measurements](2026-12-25-reader-measurements.md) 与 [old-fail/new-pass browser](2026-12-25-oldfail-newpass-browser.md)。
+>
+> - **D01（部分完成 → 自动验收完成）**：`e4858d1`。`saveSummaryEdit`/`commitSummaryDraft` 所有路径强制完整 `writeIntent`（vaultRoot/paperId/documentKey/sourceFingerprint/baseSignature）；无/伪造/跨库/跨篇/旧基线拒绝；override 确认后再次外部改写重新冲突，旧 token 不写；客户端确认循环/异步回包绑定 paperId+openEpoch+pinnedDocumentKey+vaultRoot；A→B、A→B→A、迟到摘要/冲突回放；旧 `summary.save`/`summary.generate` RPC 封存 `ERR_LEGACY_RPC_DISABLED`（内部 helper 仅内部/单测，不在 RPC 表面）。残余：跨 PDF/笔记文件极小窗口；原生确认与真实 Obsidian 未验；内部 helper 不走 RPC。
+> - **D03（部分完成 → 自动验收完成）**：`e4858d1`。状态 delta 必填 `expectedStatus/expectedLastPage`，workspace 删除共享 `observedState`；每次重读最新磁盘，状态冲突不写、标签 delta 独立合并；库快捷/待读重置/批量逐项基线；600ms 进度单飞，只发最新页并以返回 detail 刷新 refs；冲突停止自动重试并刷新基线；旧 `note.meta.set`/`library.update` 封存。3 条新浏览器回放 + 真实并发单测。残余：状态冲突仅拒绝不自动合并；返回库按钮独立进度 RPC 未纳入单飞；库冲突不自动重载其他行。
+> - **T01（部分完成 → 自动验收完成（合成证据））**：`e4858d1`。800ms 宽限媒体未就绪 fallback（先译可确定正文+标注“图像未就绪，先译正文”）；晚到图形隐藏覆盖块、保留未覆盖译文且不追加请求；正常就绪只发最终可见块；repair 移除块不留下假错误/halt；同 id 改文旧回包不污染新文。11 条 media fallback + 12 条 source guard + 4 条真实 MirrorPage 回放。真实 K1/Fast-RUA 样本/真实模型未验，仍是合成夹具边界。
+> - **T05（部分完成 → 仍部分完成）**：`e4858d1`。当前会话 `memoCache` 范围 WeakMap 缓存已挂载页面基础模型；晚到/对称注册自动重算 `applyTableContinuationLinks`；`ArtBlock` 仅对 `continued` 表显示“续表”徽标，首表不改写；3 条单测 + 1 条两页 MirrorPage 回放。残余：直接跳到上页未挂载时无关联，需父级 index.tsx 提供缓存/预取；真实 K1/Fast-RUA 样本未验。
+> - **E04（部分完成 → 仍部分完成）**：`43d39bd` 及后续文档加入 A04 5/5（旧 f671071→新 4a8619e）、R01 4/5（第 5 条两版均过）、D04 4/4（旧 ed1153b→新 aee2e3b）真实浏览器旧败新成，并附旧版诊断快照。P0 仍缺 T01、D01、D02、D03、E01 的旧败新成；均为 mock RPC/探针，不是真实桌面。
+> - **R03/R04/R06 未实施但已有实测/设计**：[reader-measurements](2026-12-25-reader-measurements.md)。D02/L05b 已有只读设计 [d02-l05b-design](2026-12-25-d02-l05b-design.md)。
+> - **最终自动状态**：**13 项自动验收完成 / 21 项部分完成 / 1 项未开始（T10）**（13+21+1=35）。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |

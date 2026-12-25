@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -129,3 +129,51 @@
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **442.3 KB**、`lib/client.js` **1031.5 KB**、`lib/client.pdf.js` **2762.0 KB**。构建后已通过 `plugin_manager` 重载插件；其后 `e7ec3b2`/`499e7d3` 仅格式化/修正浏览器断言，不改生产源码（重载后的 `lib/` 仍对应当前生产代码）。
 - `npm run verify:clean`：在 `499e7d3` 的干净克隆中 **exit 0**（`.tmp/audit/final-clean-verify-batch2.log`）：**318 个跟踪文件、0 个 PDF、0 个 CRLF 文本**；`npm ci`、`check`（103 文件/1041 条通过）、`build`（同上）、`test:browser`（33/33）全部成功，临时检出已自动清理。第一次在 `e7ec3b2` 的干净复验发现首条浏览器测试仍断言旧文案“论文库”，已由 `499e7d3` 修正后重跑通过。
 - **35 项最终状态**：审计基线 4/29/2 → 第一批 9/24/2 → 第二批 **10 / 24 / 1**（完成 T02/T04/T06/T08/A02/A04/R05/L02/E05/D04；未开始仅 T10）。真实 DSH 桌面/Obsidian 与 Research Desk 桌面真实模型质量/费用/延迟仍未验收；DSH headless 官方 API smoke 仅作路由/密钥/模型可用性证据。
+
+
+## 8. 第三批：D01/D03 数据保护、T01/T05 双语与独立复核修复（代码/测试 `e4858d1`）
+
+第三批由 4 个并行子代理推进：数据安全（audit-safety）实现 D01+D03，翻译（audit-translation）实现 T01+T05，发布（audit-release）补 E04 浏览器旧败新成，阅读器（audit-reader）做 R03/R04/R06 只读测量；数据库（audit-library）做 D02/L05b 只读设计并独立复核第三批。代码/测试提交为 `e4858d1`（另 `43d39bd` 先提交 E04 浏览器证据文档）。
+
+### 8.1 落盘改动
+
+- **D01**：`SummaryWriteIntent`（`vaultRoot/paperId/documentKey/sourceFingerprint/baseSignature`）；`summary.get` 返回当前摘要写意图，`summary.draft` 返回草稿来源基线；`summary.saveEdit`、`summary.commitDraft` **所有路径**要求完整且匹配当前 vault/paper/文档/摘要基线的 `writeIntent`，无/伪造/跨库/跨篇/旧基线拒绝；`override:true` 必须回传用户确认时看到的基线，写入前重读摘要/PDF，确认后再次外部改写返回新 `conflict+baseSignature+writeIntent`，旧 token 不能写；RPC 旧 `summary.save`/`summary.generate` 与 `note.meta.set`/`library.update` 返回 `ERR_LEGACY_RPC_DISABLED`、零写入（内部 gateway helper 保留仅内部/单测，不可达 RPC）。客户端确认循环、摘要读取/生成/草稿/冲突回包绑定 `paperId+openEpoch+pinnedDocumentKey+vaultRoot`；手动草稿恢复后在文档换绑时本地拒绝发送。`d01-d03-data-protection.test.ts` 12 条真实临时 vault 测试 + 6 条 D01 Workbench 浏览器回放（草稿 A→B→A、迟到摘要、迟到草稿/冲突、确认后二次外部改写、换绑拒写且恢复草稿不发送）；D04 真实/RPC 测试按强制 token 迁移。残余：内部 helper 不经 RPC；PDF 与笔记跨文件非原子 CAS 极小窗口；原生确认/真实 Obsidian 并发未验。
+- **D03**：workspace 删除共享 `observedState/rememberedState`；`set-status` 必填 `expectedStatus/expectedLastPage`，重读最新磁盘后不一致返回 `conflict(reason:'baseline-mismatch', currentLastPage, draftLastPage)` 不写；标签 delta 仍独立合并保留外部标签/状态/页码；`recordReadingPosition`/`paper.lastPage.set` 缺基线返回 `ERR_WRITE_CONFLICT`；返回 `{status,page,detail}`。库快捷/待读重置/批量逐项按每篇 `baseline:{status,lastPage}` 发送。600ms 进度保存单飞：timer 到期才取当前页与最新基线，在途期间滚动只记 pending，前一个返回后刷新 `noteMetaRef/noteLastPageRef` 再发最新页；冲突停止自动重试并重读 meta/进度刷新 refs；状态/标签保存成功取消并重排 pending 进度。新增 3 条浏览器回放（单飞 page3、冲突后显式页用外部基线、LibraryWorkspace 逐项基线）及真实并发测试。残余见 §8.4。
+- **T01**：`planBilingualMedia`（`extracting/waiting/ready/fallback`，`MEDIA_FALLBACK_GRACE_MS=800`）；MirrorPage 仅在 active+正文模型稳定+waiting 时计时，失活/切页/卸载清除 timer；`ready` 只按最终可见块（正常优先不提前发送），`fallback` 用可用图形/无图形按确定文本送译并上报 `mediaFallback`；工具条显示“图像未就绪，先译正文”，完成态不显示正常可读版式；晚到图形 `setUnits` 后隐藏覆盖块、保留未覆盖同 id 同文译文、不重复请求、不整页 refresh。会话层：`mergeAcceptedResponse` 只接受请求时与当前同 id 同 text 的译文，missing/pending/failed/rejected/zh 均按当前源文计算；repair 前/回包/catch 后按当前 units 同文过滤，被移除/改文块不再留下假 error/halt；`pendingRepair` 存 id→text，改文后旧 token 不复用。11 条 media fallback、12 条 source guard、4 条真实 MirrorPage 回放（含 2 表 11 块/4 批只发表题+正文、不含数字；fallback 晚到覆盖；失活/卸载无请求；T05 两页续表）。真实 K1/Fast-RUA 样本与真实模型未验。
+- **T05**：用 `memoCache` 对象身份作会话级 `WeakMap` 作用域、按 `(paperId, bytes)` 过滤已挂载页面基础模型；`clearBilingualMemoCache` 清理附件缓存而不替换作用域身份；`useSyncExternalStore` 订阅使上页后到/更新时当前页重算 `applyTableContinuationLinks`；`ArtBlock` 输出 `data-rd-table-continued/continuation-of/continued-to`，仅 `continued` 表显示“续表”徽标及 aria-label，首表只得到 outgoing link、不改 caption/kind/rect；不同 bytes/paperId/缓存/无关 Table 1 不串篇。3 条单测 + 1 条真实 MirrorPage 两页回放。**仍部分完成**：仅当前会话已挂载并缓存的上页可用；直接跳到第 9 页而第 8 页从未挂载时需父级 `index.tsx` 提供前页模型/图形缓存；真实 K1 p8/p27、Fast-RUA p5/p8 逐行人工样本未验。
+
+### 8.2 独立复核与修订（必须修 6 项）
+
+- 提交前由 audit-library 在 `.tmp/review-wave3/` 干净副本复核未提交 diff（[review-wave3](2026-12-25-review-wave3.md)），发现 6 个 must-fix：
+  1. D01 普通 `saveSummaryEdit(override=false)` 无 `writeIntent` 仍可把 A 摘要写入 B；
+  2. D03 库快捷状态/重置/批量不带显式基线且共享 `observedState` 可被另一客户端 fresh query 更新，旧窗口可覆盖外部状态；
+  3. D03 600ms 进度 RPC 可重叠：page2 在途时滚到 page3，第二个请求捕获旧基线；回包后不刷新 refs；冲突后继续旧基线报错；
+  4. T01 repair 在途时晚到图形移除被覆盖块，repair 回包仍报该块 missing，最终 complete 却保留 error/halt；
+  5. T01 同 id 源文由 OLD 改 NEW 后旧在途回包被当新文译文；
+  6. D01 rebind 浏览器回放 flake：旋转后后台 `paper.page(2)` 旧 key 失败使产品回库卸载 panel，测试点击 detach。
+- 修复：M1 强制所有路径 writeIntent；M2 删除共享 observedState、类型/入口/RPC 必填、库逐项基线；M3 进度单飞/最新页/detail 刷新/冲突刷新、状态标签保存后重排；M4/M5 repair 与回包按当前同文过滤 + pendingRepair 存 text；M6 测试等待后台 page2 完成且首次预期卸载用 `dispatchEvent('click')`（不改产品退出行为）。之后 rebind 连续 8/8 次单跑通过。
+- 复审 [review-wave3-recheck](2026-12-25-review-wave3-recheck.md)：M1–M6 全部 resolved；复本 10 文件/105 条、D03 新三条 3/3、D01|T01|T05 9/9、rebind 3/3；无阻塞新回归。非阻塞残余：普通保存缺 intent 文案原偏“覆盖确认”，已改通用（`host/index.ts`）；返回库按钮仍独立进度 RPC 不走单飞；库冲突不自动重载其他行；T05 仍部分。
+
+### 8.3 验收归类
+
+- **D01 → 自动验收完成**：强制写入意图/跨篇/跨库/换绑/二次外部改写/迟到摘要回放齐全；残余为原生确认与跨文件原子窗口等边界。
+- **D03 → 自动验收完成**：状态/进度显式基线、并发冲突不覆盖、库逐项基线、进度单飞与旧入口封存均有真实 Host 测试与真实 Workbench/LibraryWorkspace 回放；残余为冲突只拒绝不自动合并、返回库按钮独立进度 RPC 与真实 Obsidian 并发未验。
+- **T01 → 自动验收完成（合成证据）**：媒体未就绪降级、晚到覆盖、失活/卸载清理、会话源文守卫、两表 11 块/4 批真实组件回放；保留真实 K1/Fast-RUA PDF 抽取样本未复核的边界（与 T04 的合成证据口径一致）。
+- **T05 → 仍部分完成**：当前会话已挂钩接与回放成立，但任意跳页前页未挂载、真实样本逐行验收仍缺。
+- **E04 → 仍部分完成**：`43d39bd` + 本轮文档新增浏览器旧败新成（A04 5/5、R01 4/5、D04 4/4）；P0 仍缺 T01、D01、D02、D03、E01。
+- **R03/R04/R06 → 未开始实施**：真实测量/设计归档于 [reader-measurements](2026-12-25-reader-measurements.md)；D02/L05b 设计归档于 [d02-l05b-design](2026-12-25-d02-l05b-design.md)。
+
+### 8.4 残余与下一步（第三批结束后）
+
+- **D02**：服务端选择集/作用域校验、可展开所选范围、批中作用域（设计已完成，尚未实现）。
+- **A03**：搜索跳转绘制代次与引文恢复回放未做。
+- **R03/R04/R06**：真实无头测量显示无水平滚动但 AI 抽屉在 840–1126 宽覆盖顶栏/正文、双抽屉叠加；滚动 20/100/300 页 stub 无掉帧但含 64 段 Markdown 长回答后输入约 8.62–9.46 ms/键（p95 12.8–14.8ms）；浮层焦点落 body、Tab 逃逸、关闭不归还触发按钮、840 菜单左侧 −40.3px；中文高亮无 offset 重复文本静默取首选、失配/跨块提示滚出不可见、选区菜单与顶栏重叠且不随滚动。修复建议（拆 ChatComposer/Markdown memo、统一 pane/dock 数值与布局、焦点陷阱/归还、高亮失配与菜单边界）尚未落地。
+- **T05** 任意跳页/父级缓存与真实样本；**E04** 剩余 P0 旧败新成；**L05b** 全局页头去重与容器宽度浏览器验收；**L01/L03/L04/E03/E06**；**T07/T09/T03/E01/E02**；**T10** 未开始；真实桌面/Obsidian/Research Desk 桌面模型验收仍未执行。
+
+## 9. 第三批最终自动验证（代码/测试 `e4858d1`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **107 测试文件通过 / 3 skipped（110）**，**1074 条通过 / 10 skipped（1084）**；TypeScript 通过；Biome **219 files，0 error、136 warnings、137 infos**（`.tmp/audit/b3-check-final2.log` 为主工作区全量结果；最终干净克隆 `verify:clean` 同样为 107 文件 / 1074 条通过，涵盖该文案修订）。
+- `npm run -w @local/research-desk test:browser`：**46/46 通过**（原 33 + D01 6 + D03 4 + T01 3 + T05 1；`.tmp/audit/b3-browser-final2.log`）。其中 D01 rebind 修复后连续 8/8 次单跑通过（`.tmp/audit/b3-r2-rebind-final-{1..8}.log`）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **455.9 KB**、`lib/client.js` **1063.5 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `e4858d1` 的干净克隆中 **exit 0**（`.tmp/audit/b3-clean-verify.log`）：克隆 **323 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser` 全部成功并清理临时检出。
+- **最终状态**：35 项 = **13 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01）、21 项部分完成、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收；DSH headless 官方 API 最小 smoke（§6）仅证明路由/模型/密钥可用。
