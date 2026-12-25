@@ -67,8 +67,13 @@ export interface LibraryGateway {
   uploadAbort(uploadId: string): Promise<UploadAbortResult>
   updateMeta(id: string, patch: Record<string, unknown>): Promise<PaperRecord>
   open(id: string): Promise<unknown>
-  openPage(id: string, page: number): Promise<unknown>
-  pdfChunk(id: string, offset: number, length: number): Promise<unknown>
+  openPage(id: string, page: number, expectedDocumentKey?: string): Promise<unknown>
+  pdfChunk(
+    id: string,
+    offset: number,
+    length: number,
+    expectedDocumentKey?: string,
+  ): Promise<unknown>
   translate(
     input: {
       text: string
@@ -101,7 +106,7 @@ export interface LibraryGateway {
     },
     options?: { signal?: AbortSignal },
   ): Promise<unknown>
-  highlights(id: string): Promise<HighlightEntry[]>
+  highlights(id: string, expectedDocumentKey?: string): Promise<HighlightEntry[]>
   addHighlight(
     id: string,
     input: {
@@ -113,23 +118,34 @@ export interface LibraryGateway {
       zhBlockId?: string
       note?: string
     },
+    expectedDocumentKey?: string,
   ): Promise<HighlightEntry[]>
-  removeHighlight(id: string, highlightId: string): Promise<HighlightEntry[]>
-  prepareContext(id: string): Promise<ContextSummary>
-  askPaper(id: string, question: ChatQuestion): Promise<ChatAnswer>
-  startChat(id: string, question: ChatQuestion): Promise<ChatJob>
+  removeHighlight(
+    id: string,
+    highlightId: string,
+    expectedDocumentKey?: string,
+  ): Promise<HighlightEntry[]>
+  prepareContext(id: string, expectedDocumentKey?: string): Promise<ContextSummary>
+  askPaper(id: string, question: ChatQuestion, expectedDocumentKey?: string): Promise<ChatAnswer>
+  startChat(id: string, question: ChatQuestion, expectedDocumentKey?: string): Promise<ChatJob>
   pollChat(jobId: string): Promise<ChatJobStatus>
   cancelChat?(jobId: string): Promise<{ cancelled: boolean }>
   getSummary(id: string): Promise<StoredSummary>
-  generateSummary(id: string): Promise<StoredSummary>
-  saveSummary(id: string, markdown: string): Promise<StoredSummary>
-  generateSummaryDraft?(id: string): Promise<SummaryDraft>
-  commitSummaryDraft?(id: string, draftId: string, override?: boolean): Promise<SummaryWriteResult>
+  generateSummary(id: string, expectedDocumentKey?: string): Promise<StoredSummary>
+  saveSummary(id: string, markdown: string, expectedDocumentKey?: string): Promise<StoredSummary>
+  generateSummaryDraft?(id: string, expectedDocumentKey?: string): Promise<SummaryDraft>
+  commitSummaryDraft?(
+    id: string,
+    draftId: string,
+    override?: boolean,
+    expectedDocumentKey?: string,
+  ): Promise<SummaryWriteResult>
   saveSummaryEdit?(
     id: string,
     markdown: string,
     baseSignature: string,
     override?: boolean,
+    expectedDocumentKey?: string,
   ): Promise<SummaryWriteResult>
   saveAiExcerpt?(
     id: string,
@@ -140,6 +156,7 @@ export interface LibraryGateway {
       citations?: ChatAnswer['citations']
       savedAt: string
     },
+    expectedDocumentKey?: string,
   ): Promise<{ created: boolean; marker: string }>
   getNoteMeta(id: string): Promise<NoteMeta>
   setNoteMeta(
@@ -148,8 +165,12 @@ export interface LibraryGateway {
   ): Promise<NoteMeta>
   previewNote(id: string): Promise<string>
   getLastPage(id: string): Promise<number | null>
-  setLastPage(id: string, page: number): Promise<number>
-  searchPaper(id: string, query: string): Promise<SearchHit[]>
+  setLastPage(id: string, page: number, expectedDocumentKey?: string): Promise<number>
+  searchPaper(
+    id: string,
+    query: string,
+    expectedDocumentKey?: string,
+  ): Promise<Array<SearchHit & { documentKey?: string }>>
 }
 
 /** Vault operations (Obsidian data layer) implemented in host/index.ts. */
@@ -317,6 +338,19 @@ function requirePaperId(params: Record<string, unknown>, field = 'id'): string {
     throw appError('ERR_VALIDATION', `${field} 参数不合法`)
   }
   return id
+}
+
+/**
+ * Optional pin carried by new clients. Omission keeps old clients working;
+ * when present the Host proves the current PDF content key before read/write.
+ */
+function readExpectedDocumentKey(params: Record<string, unknown>): string | undefined {
+  const value = params.expectedDocumentKey
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256) {
+    throw appError('ERR_VALIDATION', 'expectedDocumentKey 参数不合法')
+  }
+  return value
 }
 
 /**
@@ -660,9 +694,14 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
             throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
           }
+          const expectedDocumentKey = readExpectedDocumentKey(params)
           return {
             ok: true,
-            value: await requireLibrary(deps).openPage(requireString(params, 'id'), page),
+            value: await requireLibrary(deps).openPage(
+              requireString(params, 'id'),
+              page,
+              expectedDocumentKey,
+            ),
           }
         }
         case 'paper.pdfChunk': {
@@ -671,9 +710,15 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(length) || length <= 0) {
             throw appError('ERR_VALIDATION', 'offset/length 参数不合法')
           }
+          const expectedDocumentKey = readExpectedDocumentKey(params)
           return {
             ok: true,
-            value: await requireLibrary(deps).pdfChunk(requireString(params, 'id'), offset, length),
+            value: await requireLibrary(deps).pdfChunk(
+              requireString(params, 'id'),
+              offset,
+              length,
+              expectedDocumentKey,
+            ),
           }
         }
         case 'translate.selection': {
@@ -796,10 +841,14 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         case 'highlight.list':
           return {
             ok: true,
-            value: await requireLibrary(deps).highlights(requireString(params, 'id')),
+            value: await requireLibrary(deps).highlights(
+              requireString(params, 'id'),
+              readExpectedDocumentKey(params),
+            ),
           }
         case 'highlight.add': {
           const id = requireString(params, 'id')
+          const expectedDocumentKey = readExpectedDocumentKey(params)
           const quote = requireString(params, 'quote')
           const page = params.page
           if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
@@ -833,16 +882,20 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           const note = typeof params.note === 'string' ? params.note.trim() : undefined
           return {
             ok: true,
-            value: await requireLibrary(deps).addHighlight(id, {
-              quote,
-              page,
-              ...(validSpan ? { start: start as number, end: end as number } : {}),
-              ...(zhQuote === undefined ? {} : { zhQuote }),
-              ...(zhBlockId === undefined ? {} : { zhBlockId }),
-              ...(zhStart === undefined ? {} : { zhStart }),
-              ...(zhEnd === undefined ? {} : { zhEnd }),
-              ...(note === undefined || note.length === 0 ? {} : { note }),
-            }),
+            value: await requireLibrary(deps).addHighlight(
+              id,
+              {
+                quote,
+                page,
+                ...(validSpan ? { start: start as number, end: end as number } : {}),
+                ...(zhQuote === undefined ? {} : { zhQuote }),
+                ...(zhBlockId === undefined ? {} : { zhBlockId }),
+                ...(zhStart === undefined ? {} : { zhStart }),
+                ...(zhEnd === undefined ? {} : { zhEnd }),
+                ...(note === undefined || note.length === 0 ? {} : { note }),
+              },
+              expectedDocumentKey,
+            ),
           }
         }
         case 'highlight.remove': {
@@ -850,20 +903,31 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           const highlightId = requireString(params, 'highlightId')
           return {
             ok: true,
-            value: await requireLibrary(deps).removeHighlight(id, highlightId),
+            value: await requireLibrary(deps).removeHighlight(
+              id,
+              highlightId,
+              readExpectedDocumentKey(params),
+            ),
           }
         }
         case 'context.prepare':
           return {
             ok: true,
-            value: await requireLibrary(deps).prepareContext(requireString(params, 'id')),
+            value: await requireLibrary(deps).prepareContext(
+              requireString(params, 'id'),
+              readExpectedDocumentKey(params),
+            ),
           }
         case 'chat.ask': {
           const id = requirePaperId(params)
           const { id: _ignored, ...question } = parseChatQuestion(params, id)
           return {
             ok: true,
-            value: await requireLibrary(deps).askPaper(id, question),
+            value: await requireLibrary(deps).askPaper(
+              id,
+              question,
+              readExpectedDocumentKey(params),
+            ),
           }
         }
         case 'paper.lastPage.get':
@@ -877,14 +941,25 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
             throw appError('ERR_VALIDATION', 'page 参数必须是正整数')
           }
-          return { ok: true, value: await requireLibrary(deps).setLastPage(id, page) }
+          return {
+            ok: true,
+            value: await requireLibrary(deps).setLastPage(
+              id,
+              page,
+              readExpectedDocumentKey(params),
+            ),
+          }
         }
         case 'chat.start': {
           const id = requirePaperId(params)
           const { id: _ignored, ...question } = parseChatQuestion(params, id)
           return {
             ok: true,
-            value: await requireLibrary(deps).startChat(id, question),
+            value: await requireLibrary(deps).startChat(
+              id,
+              question,
+              readExpectedDocumentKey(params),
+            ),
           }
         }
         case 'chat.poll':
@@ -935,7 +1010,14 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           if (query.length === 0 || query.length > 120) {
             throw appError('ERR_VALIDATION', '搜索词长度需在 1–120 之间')
           }
-          return { ok: true, value: await requireLibrary(deps).searchPaper(id, query) }
+          return {
+            ok: true,
+            value: await requireLibrary(deps).searchPaper(
+              id,
+              query,
+              readExpectedDocumentKey(params),
+            ),
+          }
         }
         case 'summary.get':
           return {
@@ -945,14 +1027,21 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         case 'summary.generate':
           return {
             ok: true,
-            value: await requireLibrary(deps).generateSummary(requireString(params, 'id')),
+            value: await requireLibrary(deps).generateSummary(
+              requireString(params, 'id'),
+              readExpectedDocumentKey(params),
+            ),
           }
         case 'summary.save': {
           const id = requireString(params, 'id')
           const markdown = requireString(params, 'markdown')
           return {
             ok: true,
-            value: await requireLibrary(deps).saveSummary(id, markdown),
+            value: await requireLibrary(deps).saveSummary(
+              id,
+              markdown,
+              readExpectedDocumentKey(params),
+            ),
           }
         }
         case 'summary.draft': {
@@ -962,7 +1051,10 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           }
           return {
             ok: true,
-            value: await gateway.generateSummaryDraft(requireString(params, 'id')),
+            value: await gateway.generateSummaryDraft(
+              requireString(params, 'id'),
+              readExpectedDocumentKey(params),
+            ),
           }
         }
         case 'summary.commitDraft': {
@@ -976,6 +1068,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               requireString(params, 'id'),
               requireString(params, 'draftId'),
               params.override === true,
+              readExpectedDocumentKey(params),
             ),
           }
         }
@@ -991,6 +1084,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               requireString(params, 'markdown'),
               requireString(params, 'baseSignature'),
               params.override === true,
+              readExpectedDocumentKey(params),
             ),
           }
         }
@@ -1002,17 +1096,21 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           const savedAt = now().toISOString()
           return {
             ok: true,
-            value: await gateway.saveAiExcerpt(requireString(params, 'id'), {
-              question: requireString(params, 'question'),
-              answer: requireString(params, 'answer'),
-              ...(params.mode === 'explain' || params.mode === 'evidence'
-                ? { mode: params.mode }
-                : {}),
-              ...(Array.isArray(params.citations)
-                ? { citations: params.citations as ChatAnswer['citations'] }
-                : {}),
-              savedAt,
-            }),
+            value: await gateway.saveAiExcerpt(
+              requireString(params, 'id'),
+              {
+                question: requireString(params, 'question'),
+                answer: requireString(params, 'answer'),
+                ...(params.mode === 'explain' || params.mode === 'evidence'
+                  ? { mode: params.mode }
+                  : {}),
+                ...(Array.isArray(params.citations)
+                  ? { citations: params.citations as ChatAnswer['citations'] }
+                  : {}),
+                savedAt,
+              },
+              readExpectedDocumentKey(params),
+            ),
           }
         }
         default:

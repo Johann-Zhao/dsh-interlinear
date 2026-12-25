@@ -484,6 +484,15 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
     )
     assert.deepEqual(rendered.snapshot.errors, [], 'no in-page runtime errors')
 
+    // L05: the library pane switches from its pre-measure wide fallback to the
+    // measured container layout in a layout effect; wait for the worklist
+    // region to be painted before sampling the whole page text.
+    await poll(
+      page,
+      () => document.body.innerText.includes('工作清单'),
+      undefined,
+      { message: 'library worklist pane label becomes visible', timeout: 3000 },
+    )
     const bodyText = await page.locator('body').innerText()
     assert.ok(bodyText.includes(TITLE), 'library list/detail shows the fixture title')
     assert.ok(bodyText.includes('Ada Lovelace'), 'library detail shows fixture authors')
@@ -589,6 +598,7 @@ test('workbench: opening the fixture uses real PDF.js for the painted canvas and
       id: 'fixture-paper',
       offset: 0,
       length: 1024 * 1024,
+      expectedDocumentKey: 'fixture-parser:fixture-paper-v1',
     })
     assert.equal(chunkLogs[0].ok, true)
     assert.ok(
@@ -2042,7 +2052,7 @@ test('library: import reports all selected files and retries only failed uploads
     )
     assert.match(
       retried.bodyText,
-        /已加载 50 \/ 共 122 篇/,
+      /已加载 50 \/ 共 122 篇/,
       'list refresh shows both imported papers',
     )
     assert.equal(retried.activeUploads, 0, 'no mock upload session remains after retry')
@@ -4356,6 +4366,307 @@ test('R02: notes and highlights opened from the sticky bar at depth are visible 
     const final = await measureR01Anchor(page, 2)
     assert.equal(final.currentPage, 2, 'still on page 2 after closing the overlay')
     assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// D04 replay: pinned document identity across chunks/page/search/chat.
+// ---------------------------------------------------------------------------
+async function waitD04Postload(page) {
+  await poll(
+    page,
+    () => {
+      const snapshot = window.__RD_TEST__?.snapshot()
+      if (!snapshot) return null
+      const required = ['context.prepare', 'summary.get', 'note.meta.get']
+      const done = required.every((method) =>
+        snapshot.logs.some((log) => log.method === method && log.finishedAt !== undefined),
+      )
+      return done ? true : null
+    },
+    undefined,
+    { message: 'D04 post-open note/context reads settled', timeout: 10000 },
+  )
+}
+
+test('D04: changing the PDF between chunks aborts assembly and a reopen loads the new document', async () => {
+  await withPage('workbench-d04-chunks', async (page) => {
+    await page.goto(
+      `${origin}/workbench.html?d04=1&chunkLimit=1800&delay=paper.open:20,paper.pdfChunk:120`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await poll(
+      page,
+      () => (window.__RD_TEST__?.snapshot().ready === true ? true : null),
+      undefined,
+      { message: 'D04 workbench ready', timeout: 15000 },
+    )
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.rotateAfterChunks('fixture-paper', 1, 'v2')
+    })
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    const rejected = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const chunks = snapshot.logs.filter((log) => log.method === 'paper.pdfChunk')
+        const failedChunk = chunks.find((log) => log.ok === false)
+        const body = document.body.innerText
+        if (
+          failedChunk === undefined ||
+          failedChunk.errorCode !== 'ERR_DOCUMENT_CHANGED' ||
+          document.querySelector('[data-rd-reader-back]') !== null ||
+          document.querySelector('[data-rd-page]') !== null ||
+          !body.includes('原文已变化')
+        ) {
+          return null
+        }
+        return { chunks, body, errors: snapshot.errors }
+      },
+      undefined,
+      { message: 'D04 chunk mismatch returns to library with recovery notice', timeout: 15000 },
+    )
+    assert.equal(rejected.chunks.length, 2, 'the second chunk is requested and rejected')
+    assert.equal(rejected.chunks[0].ok, true, 'the first chunk was accepted by the mock')
+    assert.equal(rejected.chunks[0].payload.expectedDocumentKey, 'fixture-parser:fixture-paper-v1')
+    assert.equal(rejected.chunks[1].ok, false, 'the second chunk is rejected')
+    assert.equal(
+      rejected.chunks[1].payload.expectedDocumentKey,
+      'fixture-parser:fixture-paper-v1',
+      'the second chunk still carries the old pinned key',
+    )
+    assert.deepEqual(rejected.errors, [], 'the mismatch is handled, not an unhandled error')
+
+    // Reopen from the library: the new open pins the current (v2) document.
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-reader-back]') !== null &&
+        document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'reopened reader paints the new document page 1', timeout: 30000 },
+    )
+    const reopened = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__?.snapshot()
+      return snapshot
+    })
+    assert.ok(reopened)
+    const chunks = reopened.logs.filter((log) => log.method === 'paper.pdfChunk')
+    const after = chunks.slice(2)
+    assert.ok(after.length >= 2, 'reopen transfers the new document in multiple chunks')
+    for (const chunk of after) {
+      assert.equal(chunk.payload.expectedDocumentKey, 'fixture-parser:fixture-paper-v2')
+      assert.equal(chunk.ok, true)
+    }
+    assert.equal(reopened.documents['fixture-paper']?.contentKey, 'fixture-parser:fixture-paper-v2')
+    assert.deepEqual(reopened.errors, [])
+  })
+})
+
+test('D04: a page reply carrying a mismatched document key is discarded before a new canvas is published', async () => {
+  await withPage('workbench-d04-page', async (page) => {
+    await page.goto(
+      `${origin}/workbench.html?d04=1&delay=paper.open:20,paper.pdfChunk:20,paper.page:120`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await poll(
+      page,
+      () => (window.__RD_TEST__?.snapshot().ready === true ? true : null),
+      undefined,
+      { message: 'D04 page replay workbench ready', timeout: 15000 },
+    )
+    // Queue the forged reply before opening: page 2 may be prefetched as soon
+    // as page 1 paints, which makes queueing after the reader opens racy.
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.queue('paper.page', 'fixture-paper', [
+        {
+          value: {
+            page: {
+              page: 2,
+              width: 600,
+              height: 800,
+              text: 'FORGED_DOCUMENT_PAGE',
+              lines: [],
+              blocks: [],
+            },
+            pageCount: 2,
+            contentSha256: 'sha256-forged-document',
+            document: {
+              paperId: 'fixture-paper',
+              contentKey: 'fixture-parser:fixture-paper-forged',
+              contentSha256: 'sha256-forged-document',
+            },
+          },
+        },
+      ])
+    })
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    const next = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const pageCalls = snapshot.logs.filter((log) => log.method === 'paper.page')
+        const returned = pageCalls.find((log) => log.ok === true && log.finishedAt !== undefined)
+        const back = document.querySelector('[data-rd-reader-back]')
+        const body = document.body.innerText
+        if (returned !== undefined && back === null && body.includes('原文已变化')) return 'left'
+        if (back !== null) {
+          const wrapper = document.querySelector('[data-rd-page="2"]')
+          const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+          if (wrapper && scroller) return 'scroll'
+        }
+        return null
+      },
+      undefined,
+      { message: 'D04 reader is ready to request neighbor page 2', timeout: 15000 },
+    )
+    if (next === 'scroll') await scrollR01To(page, 2, 0)
+    const rejected = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const pageCalls = snapshot.logs.filter((log) => log.method === 'paper.page')
+        const returned = pageCalls.find((log) => log.ok === true && log.finishedAt !== undefined)
+        const body = document.body.innerText
+        if (
+          returned === undefined ||
+          returned.payload.expectedDocumentKey !== 'fixture-parser:fixture-paper-v1' ||
+          document.querySelector('[data-rd-reader-back]') !== null ||
+          !body.includes('原文已变化')
+        ) {
+          return null
+        }
+        return { snapshot, pageCalls }
+      },
+      undefined,
+      { message: 'D04 page mismatch leaves the reader with notice', timeout: 15000 },
+    )
+    assert.equal(
+      rejected.pageCalls.every(
+        (log) => log.payload.expectedDocumentKey === 'fixture-parser:fixture-paper-v1',
+      ),
+      true,
+    )
+    assert.equal(
+      rejected.pageCalls.some((log) => log.ok === true),
+      true,
+      'the mock returned a successful page RPC with a forged document identity',
+    )
+    assert.equal(
+      await page.locator('[data-rd-page="2"] canvas[data-painted="1"]').count(),
+      0,
+      'no page-2 canvas is published from the rejected page reply',
+    )
+    assert.deepEqual(rejected.snapshot.errors, [])
+  })
+})
+
+test('D04: a search request pinned to the old PDF is rejected and returns to the library', async () => {
+  await withPage('workbench-d04-search', async (page) => {
+    await openR01Reader(page, '?d04=1&delay=paper.open:20,paper.pdfChunk:20,paper.search:160')
+    await waitD04Postload(page)
+    // Let the 600ms last-page debounce settle before rotating, so the search
+    // RPC is the first request that hits the stale document key.
+    await page.waitForTimeout(750)
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.rotateDocument('fixture-paper', 'v2')
+    })
+    await page.locator('input[placeholder="全文搜索…"]').fill('D04 search')
+    await page.locator('input[placeholder="全文搜索…"]').press('Enter')
+    const rejected = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const searchCalls = snapshot.logs.filter((log) => log.method === 'paper.search')
+        const failed = searchCalls.find((log) => log.ok === false)
+        const body = document.body.innerText
+        if (
+          failed === undefined ||
+          failed.errorCode !== 'ERR_DOCUMENT_CHANGED' ||
+          document.querySelector('[data-rd-reader-back]') !== null ||
+          !body.includes('原文已变化')
+        ) {
+          return null
+        }
+        return { snapshot, searchCalls }
+      },
+      undefined,
+      { message: 'D04 search mismatch returns to library', timeout: 15000 },
+    )
+    assert.equal(rejected.searchCalls.length, 1)
+    assert.equal(
+      rejected.searchCalls[0].payload.expectedDocumentKey,
+      'fixture-parser:fixture-paper-v1',
+    )
+    assert.deepEqual(rejected.snapshot.errors, [])
+  })
+})
+
+test('D04: chat.start for the old PDF is rejected before creating a job or showing an answer', async () => {
+  await withPage('workbench-d04-chat', async (page) => {
+    await openR01Reader(page, '?d04=1&delay=paper.open:20,paper.pdfChunk:20,chat.start:160')
+    await waitD04Postload(page)
+    // Settle the last-page debounce before rotating; chat.start is the target.
+    await page.waitForTimeout(750)
+    await page.evaluate(() => {
+      const topbar = document.querySelector('[data-rd-reader-topbar="reader"]')
+      const button = Array.from(topbar?.querySelectorAll('button') ?? []).find(
+        (item) => item.textContent?.trim() === '问 AI',
+      )
+      if (!(button instanceof HTMLButtonElement)) throw new Error('missing ask AI button')
+      button.click()
+    })
+    const dock = page.locator('[data-rd-chat]')
+    await dock.waitFor({ state: 'visible', timeout: 10000 })
+    await dock.locator('textarea').fill('D04_STALE_CHAT_QUESTION')
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.rotateDocument('fixture-paper', 'v2')
+    })
+    await dock.getByRole('button', { name: '发送', exact: true }).click()
+    const rejected = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const start = snapshot.logs.find((log) => log.method === 'chat.start')
+        const body = document.body.innerText
+        if (
+          !start ||
+          start.ok !== false ||
+          start.errorCode !== 'ERR_DOCUMENT_CHANGED' ||
+          document.querySelector('[data-rd-reader-back]') !== null ||
+          document.querySelector('[data-rd-chat]') !== null ||
+          !body.includes('原文已变化')
+        ) {
+          return null
+        }
+        return { snapshot, start }
+      },
+      undefined,
+      { message: 'D04 chat.start mismatch returns to library', timeout: 15000 },
+    )
+    assert.equal(rejected.start.payload.expectedDocumentKey, 'fixture-parser:fixture-paper-v1')
+    assert.equal(
+      rejected.snapshot.logs.some((log) => log.method === 'chat.poll'),
+      false,
+      'a rejected chat.start never enters polling',
+    )
+    assert.deepEqual(rejected.snapshot.errors, [])
   })
 })
 

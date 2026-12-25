@@ -24,6 +24,7 @@ import type {
   LibraryQuery,
   NoteMeta,
   ReadingStatus,
+  SearchHit,
   SummaryDraft,
   SummaryWriteConflict,
   SummaryWriteResult,
@@ -33,6 +34,7 @@ import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from './c
 import { DEFAULT_PHM_GLOSSARY } from './content/phm-glossary.js'
 import { configureDiagnostics, diag, diagnosticsEnabled } from './diagnostics.js'
 import type { HttpClient } from './ingest/metadata.js'
+import { PARSER_VERSION } from './ingest/parse.js'
 import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
 import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
 import { collectCompleteStreamText } from './llm/stream-answer.js'
@@ -60,7 +62,7 @@ import {
 } from './vault/chat.js'
 import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
 import { prepareContext, summarizeContext } from './vault/context.js'
-import type { DocumentRef } from './vault/document-identity.js'
+import { type DocumentRef, readCurrentDocument } from './vault/document-identity.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
 import { collectLibraryItems, queryLibrary } from './vault/library.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
@@ -121,7 +123,9 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   let llm: ReturnType<typeof createDshLlmPort> | undefined
   let llmService: DshLlmService | undefined
   let llmModel = ''
-  const provider = 'deepseek-account'
+  // User requirement: Research Desk uses the DeepSeek official API route
+  // (API-key provider registered by DSH `dsh-llm-deepseek-api-key`).
+  const provider = 'deepseek-official'
   const model = config.model
   const translationModel = config.translationModel?.trim() || config.model
 
@@ -574,6 +578,39 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const vaultReader = () => createVaultReader(vaultState.vaultRoot)
   const identifyVaultDocument = (id: string, root = vaultState.vaultRoot): Promise<DocumentRef> =>
     identifyWith(createVaultReader(root), id)
+  const documentChangedError = (
+    message = '原文已变化，请从论文库重新打开该篇。',
+  ): ReturnType<typeof appError> =>
+    appError(
+      'ERR_DOCUMENT_CHANGED',
+      message,
+      '已停止使用旧原文的读取或写入。请返回论文库，重新打开这篇论文后再继续。',
+    )
+  /** Strict current-byte check for operations pinned to a client-open document. */
+  const assertExpectedDocument = async (
+    id: string,
+    expectedDocumentKey: string | undefined,
+  ): Promise<DocumentRef | undefined> => {
+    if (expectedDocumentKey === undefined) return undefined
+    let current: DocumentRef
+    try {
+      current = await readCurrentDocument(vaultState.vaultRoot, id, PARSER_VERSION)
+    } catch (error) {
+      if (isAppError(error) && error.code === 'ERR_DOCUMENT_CHANGED') throw error
+      throw documentChangedError()
+    }
+    if (current.contentKey !== expectedDocumentKey) throw documentChangedError()
+    return current
+  }
+  const assertDocumentKey = (
+    document: DocumentRef | undefined,
+    expectedDocumentKey: string | undefined,
+  ): void => {
+    if (expectedDocumentKey === undefined) return
+    if (document === undefined || document.contentKey !== expectedDocumentKey) {
+      throw documentChangedError()
+    }
+  }
   const workspace = createWorkspace({
     vaultRoot: () => vaultState.vaultRoot,
     source: () => vaultState.source,
@@ -902,19 +939,28 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `当前知识库没有可阅读的论文：${id}`)
       return reader.open(id)
     },
-    openPage: async (id: string, pageNumber: number) => {
+    openPage: async (id: string, pageNumber: number, expectedDocumentKey?: string) => {
       await healVaultPdf(id)
+      await assertExpectedDocument(id, expectedDocumentKey)
       const reader = vaultReader()
       if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `当前知识库没有可阅读的论文：${id}`)
-      return reader.page(id, pageNumber)
+      const page = await reader.page(id, pageNumber)
+      assertDocumentKey(page.document, expectedDocumentKey)
+      return page
     },
-    pdfChunk: async (id: string, offset: number, length: number) => {
+    pdfChunk: async (id: string, offset: number, length: number, expectedDocumentKey?: string) => {
       await healVaultPdf(id)
+      await assertExpectedDocument(id, expectedDocumentKey)
       const reader = vaultReader()
       if (!reader.has(id)) throw appError('ERR_NOT_FOUND', `当前知识库没有可阅读的论文：${id}`)
-      return reader.pdfChunk(id, offset, length)
+      const part = await reader.pdfChunk(id, offset, length)
+      const after = await assertExpectedDocument(id, expectedDocumentKey)
+      return expectedDocumentKey === undefined || after === undefined
+        ? part
+        : { ...part, documentKey: after.contentKey }
     },
-    highlights: async (id: string) => {
+    highlights: async (id: string, expectedDocumentKey?: string) => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       return workspace.highlights(id)
     },
     addHighlight: async (
@@ -928,15 +974,20 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         zhBlockId?: string
         note?: string
       },
+      expectedDocumentKey?: string,
     ) => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       return workspace.addHighlight(id, input)
     },
-    removeHighlight: async (id: string, highlightId: string) => {
+    removeHighlight: async (id: string, highlightId: string, expectedDocumentKey?: string) => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       return workspace.removeHighlight(id, highlightId)
     },
-    prepareContext: async (id: string) => {
+    prepareContext: async (id: string, expectedDocumentKey?: string) => {
       await healVaultPdf(id)
       const result = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      assertDocumentKey(result.document, expectedDocumentKey)
+      await assertExpectedDocument(id, expectedDocumentKey)
       diag('context-prepared', {
         id,
         pageCount: result.context.pageCount,
@@ -945,13 +996,15 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       })
       return summarizeContext(result.context, result.cached)
     },
-    askPaper: async (id: string, question: ChatQuestion) => {
+    askPaper: async (id: string, question: ChatQuestion, expectedDocumentKey?: string) => {
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
       }
       await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      assertDocumentKey(prepared.document, expectedDocumentKey)
+      await assertExpectedDocument(id, expectedDocumentKey)
       const answer = await askPaper(prepared.context, question, { llm: activeLlm })
       diag('chat-answered', {
         id,
@@ -960,7 +1013,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       })
       return answer
     },
-    startChat: async (id: string, question: ChatQuestion) => {
+    startChat: async (id: string, question: ChatQuestion, expectedDocumentKey?: string) => {
       pruneChatJobs()
       const service = getLlmService()
       if (service === undefined) {
@@ -968,6 +1021,8 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }
       await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
+      assertDocumentKey(prepared.document, expectedDocumentKey)
+      await assertExpectedDocument(id, expectedDocumentKey)
       const prompt = buildChatPrompt(prepared.context, question)
       const jobId = randomUUID()
       const quote = chatQuoteFromQuestion(question)
@@ -1115,7 +1170,8 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       return readFileSync(workspace.detail(id).notePath, 'utf8')
     },
     getSummary: async (id: string) => readStoredSummary(vaultState.vaultRoot, id),
-    generateSummary: async (id: string) => {
+    generateSummary: async (id: string, expectedDocumentKey?: string) => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
         throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
@@ -1124,10 +1180,16 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const root = vaultState.vaultRoot
       const reader = createVaultReader(root)
       const prepared = await prepareContext(root, id, reader)
+      assertDocumentKey(prepared.document, expectedDocumentKey)
       const generated = await generateSummary(prepared.context, activeLlm)
       // Never write a summary derived from old bytes if the PDF changed while
       // the model was generating it.
-      if (prepared.document !== undefined) {
+      if (expectedDocumentKey !== undefined) {
+        const current = await assertExpectedDocument(id, expectedDocumentKey)
+        if (current === undefined || current.contentKey !== prepared.document?.contentKey) {
+          throw documentChangedError('原文已在生成摘要期间变化，本次摘要未写入笔记。')
+        }
+      } else if (prepared.document !== undefined) {
         let current: DocumentRef | undefined
         try {
           current = await identifyWith(reader, id)
@@ -1151,7 +1213,8 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       })
       return notice === undefined ? stored : { ...stored, notice }
     },
-    saveSummary: async (id: string, markdown: string) => {
+    saveSummary: async (id: string, markdown: string, expectedDocumentKey?: string) => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       return writeStoredSummary(vaultState.vaultRoot, id, markdown, 'edited')
     },
     saveAiExcerpt: async (
@@ -1163,8 +1226,17 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         citations?: ChatAnswer['citations']
         savedAt: string
       },
+      expectedDocumentKey?: string,
     ) => {
       pruneChatJobs()
+      let currentDocument: DocumentRef
+      if (expectedDocumentKey === undefined) {
+        currentDocument = await identifyVaultDocument(id)
+      } else {
+        const current = await assertExpectedDocument(id, expectedDocumentKey)
+        if (current === undefined) throw documentChangedError()
+        currentDocument = current
+      }
       const answer = input.answer.trim()
       const matching = [...chatJobs.values()].filter(
         (job) =>
@@ -1184,7 +1256,6 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }
       // AI excerpts are citations of one concrete PDF content. Refuse to write
       // an answer from old bytes after the paper was replaced/rebound.
-      const currentDocument = await identifyVaultDocument(id)
       const completed = matching.some(
         (job) => job.documentKey !== undefined && job.documentKey === currentDocument.contentKey,
       )
@@ -1205,7 +1276,11 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       diag('ai-excerpt-saved', { id, created: result.created })
       return result
     },
-    generateSummaryDraft: async (id: string): Promise<SummaryDraft> => {
+    generateSummaryDraft: async (
+      id: string,
+      expectedDocumentKey?: string,
+    ): Promise<SummaryDraft> => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       // Bind the vault before any await. A draft is only memory: generating it
       // must not change the note, title, summary marker, or backups.
       const root = vaultState.vaultRoot
@@ -1226,8 +1301,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const reader = createVaultReader(root)
       const prepared = await prepareContext(root, id, reader)
       if (prepared.document === undefined) {
+        if (expectedDocumentKey !== undefined) throw documentChangedError()
         throw appError('ERR_FILE_MISSING', '无法确认原始 PDF 的内容身份，摘要未生成')
       }
+      assertDocumentKey(prepared.document, expectedDocumentKey)
       const sourceFingerprint = prepared.document.contentSha256
       const documentKey = prepared.document.contentKey
       const generated = await generateSummary(prepared.context, activeLlm)
@@ -1238,18 +1315,25 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           '请回到原知识库后重试。',
         )
       }
-      let currentAfterModel: DocumentRef | undefined
-      try {
-        currentAfterModel = await identifyWith(reader, id)
-      } catch {
-        currentAfterModel = undefined
-      }
-      if (currentAfterModel === undefined || currentAfterModel.contentKey !== documentKey) {
-        throw appError(
-          'ERR_VALIDATION',
-          '原始 PDF 在生成摘要期间已变化，本次草稿未生成，请重试。',
-          '请重新打开论文确认当前原文后再生成摘要。',
-        )
+      if (expectedDocumentKey !== undefined) {
+        const currentAfterModel = await assertExpectedDocument(id, expectedDocumentKey)
+        if (currentAfterModel === undefined || currentAfterModel.contentKey !== documentKey) {
+          throw documentChangedError('原文在生成摘要期间已变化，本次草稿未生成。')
+        }
+      } else {
+        let currentAfterModel: DocumentRef | undefined
+        try {
+          currentAfterModel = await identifyWith(reader, id)
+        } catch {
+          currentAfterModel = undefined
+        }
+        if (currentAfterModel === undefined || currentAfterModel.contentKey !== documentKey) {
+          throw appError(
+            'ERR_VALIDATION',
+            '原始 PDF 在生成摘要期间已变化，本次草稿未生成，请重试。',
+            '请重新打开论文确认当前原文后再生成摘要。',
+          )
+        }
       }
       const draftId = randomUUID()
       const notice = (generated as { notice?: string }).notice
@@ -1269,6 +1353,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       id: string,
       draftId: string,
       override = false,
+      expectedDocumentKey?: string,
     ): Promise<SummaryWriteResult> => {
       const draft = summaryDrafts.get(draftId)
       if (draft === undefined || draft.id !== id) {
@@ -1279,9 +1364,25 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }
       const selected = workspace.detail(id)
       if (selected.pdfPath === undefined || !selected.pdfAvailable) {
+        if (expectedDocumentKey !== undefined) {
+          throw documentChangedError('原始 PDF 已变化或不可用，这份摘要草稿没有写入。')
+        }
         throw appError('ERR_FILE_MISSING', '原始 PDF 已不可用，草稿未写入')
       }
-      const currentDocument = await identifyVaultDocument(id)
+      let currentDocument: DocumentRef
+      if (expectedDocumentKey === undefined) {
+        currentDocument = await identifyVaultDocument(id)
+      } else {
+        const current = await assertExpectedDocument(id, expectedDocumentKey)
+        if (current === undefined) throw documentChangedError()
+        if (
+          current.contentKey !== draft.documentKey ||
+          current.contentSha256 !== draft.sourceFingerprint
+        ) {
+          throw documentChangedError('原文已变化，这份 AI 摘要草稿基于旧版本，不能写入。')
+        }
+        currentDocument = current
+      }
       const current = storedAt(selected.notePath)
       const currentSignature = current.signature ?? ''
       const summaryChanged = currentSignature !== draft.baseSignature
@@ -1331,7 +1432,9 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       markdown: string,
       baseSignature: string,
       override = false,
+      expectedDocumentKey?: string,
     ): Promise<SummaryWriteResult> => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       const selected = workspace.detail(id)
       const current = storedAt(selected.notePath)
       if ((current.signature ?? '') !== baseSignature && !override) {
@@ -1380,14 +1483,25 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         return null
       }
     },
-    setLastPage: async (id: string, page: number) => {
+    setLastPage: async (id: string, page: number, expectedDocumentKey?: string) => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       // Store only the page. Effective "在读" is derived on read, so older
       // 待读 notes promote visually without overwriting a concurrent 已读 mark.
       return workspace.recordReadingPosition(id, page)
     },
-    searchPaper: async (id: string, query: string) => {
+    searchPaper: async (
+      id: string,
+      query: string,
+      expectedDocumentKey?: string,
+    ): Promise<Array<SearchHit & { documentKey?: string }>> => {
+      await assertExpectedDocument(id, expectedDocumentKey)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
-      return searchContext(prepared.context, query)
+      assertDocumentKey(prepared.document, expectedDocumentKey)
+      const hits = searchContext(prepared.context, query)
+      if (expectedDocumentKey === undefined) return hits
+      const after = await assertExpectedDocument(id, expectedDocumentKey)
+      const documentKey = after?.contentKey ?? expectedDocumentKey
+      return hits.map((hit) => ({ ...hit, documentKey }))
     },
     translate: (
       input: { text: string; context?: string; paperId?: string; requestId?: string },

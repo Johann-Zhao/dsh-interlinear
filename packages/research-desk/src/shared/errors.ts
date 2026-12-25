@@ -5,6 +5,7 @@ export const ERROR_CODES = [
   'ERR_PARSE_FAILED',
   'ERR_DUPLICATE',
   'ERR_FILE_MISSING',
+  'ERR_DOCUMENT_CHANGED',
   'ERR_VAULT_PUBLISH',
   'ERR_NOTE_CORRUPT',
   'ERR_MODEL_TIMEOUT',
@@ -32,6 +33,7 @@ export const ERROR_HINTS: Record<ErrorCode, string> = {
   ERR_PARSE_FAILED: '解析失败：已保留元数据，可以先手动阅读 PDF，稍后重试解析。',
   ERR_DUPLICATE: '这篇论文已经在库里了，直接打开已有条目即可。',
   ERR_FILE_MISSING: 'PDF 文件不在此路径，请重新定位文件。',
+  ERR_DOCUMENT_CHANGED: '原始 PDF 已变化或与当前阅读版本不一致，请从论文库重新打开该篇后再继续。',
   ERR_VAULT_PUBLISH: '笔记发布到 Obsidian 失败；重试导入同一文件会补发布，不会丢失已入库的 PDF。',
   ERR_NOTE_CORRUPT:
     '笔记的 YAML frontmatter 损坏，已拒绝自动写入以免覆盖你的内容；请先修复或恢复备份。',

@@ -25,6 +25,7 @@ interface RpcLogEntry {
   durationMs?: number
   ok?: boolean
   error?: string
+  errorCode?: string
   /** T09: the Workbench wrapper forwarded an AbortSignal to the connection. */
   signalProvided?: boolean
   /** T09 fixture deliberately finishes the old reply; record whether the caller had aborted it. */
@@ -48,6 +49,7 @@ interface WorkbenchTestApi {
     delays: Record<string, number>
     pdfStats: { documentLoads: number; pageRenders: number }
     thumbs: { calls: ThumbCall[] }
+    documents: Record<string, { contentKey: string; contentSha256: string }>
   }
   /** A04 browser replay controls: override one method/paper delay at runtime. */
   setDelay(method: string, paperId: string | null, ms: number): void
@@ -57,6 +59,10 @@ interface WorkbenchTestApi {
     paperId: string | null,
     entries: Array<{ delay?: number; value: unknown }>,
   ): void
+  /** D04 replay: switch the mock PDF identity for one paper. */
+  rotateDocument(paperId: string, suffix: string): { contentKey: string; contentSha256: string }
+  /** D04 replay: rotate after N successful pdfChunk replies for that paper. */
+  rotateAfterChunks(paperId: string, count: number, suffix: string): void
 }
 
 interface TestWindow {
@@ -68,6 +74,10 @@ const testWindow = window as unknown as TestWindow
 const fixtureMeta = testWindow.__RD_FIXTURE_META__
 const params = new URL(location.href).searchParams
 const a04Mode = params.get('a04') === '1'
+const d04Mode = params.get('d04') === '1'
+const chunkLimitParam = Number(params.get('chunkLimit') ?? '0')
+const chunkTestLimit =
+  Number.isInteger(chunkLimitParam) && chunkLimitParam > 0 ? chunkLimitParam : undefined
 // R05 replay mode: `?thumbs=N` presents an N-page book to the real Workbench
 // while the thumbnail renderer is mocked in-page (no N-page PDF is generated).
 const thumbsPages = Number(params.get('thumbs') ?? 'NaN')
@@ -143,6 +153,31 @@ const state = {
   errors: [] as string[],
   jobs: new Map<string, { paperId: string; question: string; mode: string }>(),
   jobSeq: 0,
+  documents: new Map<string, { suffix: string; contentKey: string; contentSha256: string }>(),
+  chunkRotations: [] as Array<{ paperId: string; remaining: number; suffix: string }>,
+}
+
+function documentFor(paperId: string) {
+  let document = state.documents.get(paperId)
+  if (document === undefined) {
+    document = {
+      suffix: 'v1',
+      contentKey: `fixture-parser:${paperId}-v1`,
+      contentSha256: `sha256-${paperId}-v1`,
+    }
+    state.documents.set(paperId, document)
+  }
+  return document
+}
+
+function rotateDocument(paperId: string, suffix: string) {
+  const document = {
+    suffix,
+    contentKey: `fixture-parser:${paperId}-${suffix}`,
+    contentSha256: `sha256-${paperId}-${suffix}`,
+  }
+  state.documents.set(paperId, document)
+  return document
 }
 
 window.addEventListener('error', (event) => {
@@ -376,11 +411,26 @@ function parsedPage(pageNumber: number, paperId?: string): ParsedPage {
   }
 }
 
-type RpcResponse = { ok: true; value: unknown } | { ok: false; error: { message: string } }
+type RpcResponse =
+  | { ok: true; value: unknown }
+  | { ok: false; error: { message: string; code?: string } }
 
 const ok = (value: unknown): RpcResponse => ({ ok: true, value })
 
 function handleRpc(method: string, payload: Record<string, unknown>): RpcResponse {
+  const expectedDocumentKey = payload.expectedDocumentKey
+  if (typeof expectedDocumentKey === 'string') {
+    const paperId = typeof payload.id === 'string' ? payload.id : PAPER_ID
+    if (expectedDocumentKey !== documentFor(paperId).contentKey) {
+      return {
+        ok: false,
+        error: {
+          code: 'ERR_DOCUMENT_CHANGED',
+          message: '原文已变化，请从论文库重新打开该篇后再继续。',
+        },
+      }
+    }
+  }
   switch (method) {
     case 'ping':
       return ok({
@@ -422,12 +472,20 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
         return { ok: false, error: { message: `missing paper ${id}` } }
       }
       const title = paper?.title ?? TITLE
+      const document = documentFor(id)
       return ok({
         record: { id: paper?.id ?? PAPER_ID, title, authors: AUTHORS, year: YEAR },
         pageCount: bookMeta.pageCount,
         page: parsedPage(1, paper?.id),
         pageSizes: bookMeta.pages,
         pdfSize: state.bytes.length,
+        contentSha256: document.contentSha256,
+        document: {
+          paperId: id,
+          contentKey: document.contentKey,
+          contentSha256: document.contentSha256,
+          parserVersion: 'fixture-parser',
+        },
       })
     }
     case 'paper.lastPage.get':
@@ -438,9 +496,19 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       return ok(method === 'paper.lastPage.set' ? Number(payload.page ?? 1) : undefined)
     case 'paper.page': {
       const requested = Number(payload.page ?? 1)
-      const paperId = a04Mode ? String(payload.id ?? '') : undefined
+      const rawId = String(payload.id ?? PAPER_ID)
+      const paperId = a04Mode ? rawId : undefined
+      const document = documentFor(rawId)
       return ok({
         page: parsedPage(Number.isFinite(requested) ? requested : 1, paperId),
+        pageCount: bookMeta.pageCount,
+        contentSha256: document.contentSha256,
+        document: {
+          paperId: rawId,
+          contentKey: document.contentKey,
+          contentSha256: document.contentSha256,
+          parserVersion: 'fixture-parser',
+        },
       })
     }
     case 'translate.attempt': {
@@ -467,10 +535,28 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
     case 'paper.pdfChunk': {
       const offset = Number(payload.offset ?? 0)
       const length = Number(payload.length ?? 1024 * 1024)
+      const paperId = String(payload.id ?? PAPER_ID)
       const from = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0
-      const size = Number.isFinite(length) ? Math.max(0, Math.floor(length)) : 1024 * 1024
+      const requestedSize = Number.isFinite(length) ? Math.max(0, Math.floor(length)) : 1024 * 1024
+      const size =
+        chunkTestLimit === undefined ? requestedSize : Math.min(requestedSize, chunkTestLimit)
       const part = state.bytes.subarray(from, Math.min(state.bytes.length, from + size))
-      return ok({ base64: base64Of(part), bytesRead: part.length })
+      const document = documentFor(paperId)
+      const response = {
+        base64: base64Of(part),
+        bytesRead: part.length,
+        documentKey: document.contentKey,
+        contentSha256: document.contentSha256,
+      }
+      const plan = state.chunkRotations.find((entry) => entry.paperId === paperId)
+      if (plan !== undefined) {
+        plan.remaining -= 1
+        if (plan.remaining <= 0) {
+          state.chunkRotations = state.chunkRotations.filter((entry) => entry !== plan)
+          rotateDocument(paperId, plan.suffix)
+        }
+      }
+      return ok(response)
     }
     case 'highlight.list':
       return ok(
@@ -552,8 +638,21 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
         year: YEAR,
       })
     }
-    case 'paper.search':
-      return ok([])
+    case 'paper.search': {
+      if (!d04Mode) return ok([])
+      const paperId = String(payload.id ?? PAPER_ID)
+      const document = documentFor(paperId)
+      const snippet = `D04 document ${document.suffix} search match`
+      return ok([
+        {
+          page: 1,
+          count: 1,
+          snippet,
+          occurrences: [{ ordinal: 0, snippet }],
+          documentKey: document.contentKey,
+        },
+      ])
+    }
     case 'note.preview': {
       if (a04Mode) {
         const paper = a04PaperById(String(payload.id ?? ''))
@@ -615,6 +714,8 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
     }
     case 'chat.cancel':
       return ok({ cancelled: true })
+    case 'aiExcerpt.save':
+      return ok({ created: true, marker: 'd04-fixture-marker' })
     default:
       return ok(undefined)
   }
@@ -678,7 +779,10 @@ async function callRpc(
     log.durationMs = log.finishedAt - log.startedAt
     log.ok = response.ok
     log.signalAbortedAtFinish = signal?.aborted === true
-    if (!response.ok) log.error = response.error.message
+    if (!response.ok) {
+      log.error = response.error.message
+      if (response.error.code !== undefined) log.errorCode = response.error.code
+    }
     return response
   } catch (error) {
     log.finishedAt = performance.now()
@@ -752,6 +856,12 @@ const api: WorkbenchTestApi = {
     thumbs: {
       calls: thumbState.calls.map((call) => ({ ...call, pages: [...call.pages] })),
     },
+    documents: Object.fromEntries(
+      [...state.documents.entries()].map(([paperId, document]) => [
+        paperId,
+        { contentKey: document.contentKey, contentSha256: document.contentSha256 },
+      ]),
+    ),
   }),
   setDelay: (method, paperId, ms) => {
     if (!Number.isFinite(ms) || ms < 0) return
@@ -762,6 +872,11 @@ const api: WorkbenchTestApi = {
     const existing = responseQueues.get(key) ?? []
     existing.push(...entries)
     responseQueues.set(key, existing)
+  },
+  rotateDocument: (paperId, suffix) => rotateDocument(paperId, suffix),
+  rotateAfterChunks: (paperId, count, suffix) => {
+    if (!Number.isInteger(count) || count < 1) return
+    state.chunkRotations.push({ paperId, remaining: count, suffix })
   },
 }
 testWindow.__RD_TEST__ = api
