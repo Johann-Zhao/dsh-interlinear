@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。代码提交截至 `f0361f7`。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -45,7 +45,7 @@
 - 复核发现 A02 保存只按“引用前缀 + 尾问题”匹配，可被伪造 `引用 p.99` 绕过 → `5e3b903` 绑定任务实际 quoteText/quotePage/完整显示问题，并覆盖截断边界、多行/CRLF。
 - 复核同时指出 L03 多页行为目前主要是纯 helper 单测，R05 的关闭只使调度结果作废而非物理中止 `renderThumbnails`，A02 客户端单次 RPC 仍无超时——均保留在残余边界。
 
-## 4. 当前自动验证（代码提交 `f0361f7`）
+## 4. 第一批自动验证（代码提交 `f0361f7`）
 
 - `npm run -w @local/research-desk check`：**exit 0**。TypeScript 通过；Biome 检查 211 files，**0 error、95 warnings、137 infos**；Vitest **100 测试文件通过 / 3 skipped（103）**，**1011 条通过 / 10 skipped（1021）**。
 - `npm run -w @local/research-desk test:browser`：**29/29 通过**（真实 React 18 + 真实 PDF.js + mock RPC；原有 10 项 + A04 5 + T09 1 + R05 4 + R01/R02 7 + L02 2）。清单与边界见 [tests/browser/README.md](../../packages/research-desk/tests/browser/README.md)。
@@ -58,7 +58,7 @@
 - 克隆内容：313 个跟踪文件，无 `node_modules`、无本机 PDF、CRLF 0；`npm ci` 安装 292 包；`check` 100 测试文件通过 / 3 skipped、1011 条通过 / 10 skipped；`build` Host 435.1 KB / Client 1014.5 KB / PDF chunk 2762.0 KB；`test:browser` 29/29；成功清理临时检出。
 - 该命令从已提交 HEAD 重新克隆，不读取本机 PDF、node_modules、审查清单或真实 vault。其后只补充本复验段落到文档，代码与测试未变。
 
-## 5. 35 项状态更新
+## 5. 35 项状态更新（第一批结束后：9/24/2）
 
 审计基线（`34747a4`）：**4 项完成 / 29 项部分 / 2 项未开始**。整改后：
 
@@ -91,3 +91,41 @@
   10. **E06** 三笔纯抽离行为等价但主体仍大（`index.tsx` 约 7.5k 行、`library-workspace.ts` 约 6.0k 行），整项按部分完成。
   11. **A01** 真实微软拼音/输入法的桌面 IME 验收未做。
 - 真实桌面与真实模型验收**仍未执行**：未知或未授权额度、未做隔离 desktop profile 覆盖/重载；运行中桌面实例直接操作会落入真实 vault。详见 `.tmp/audit/release.md` 第 5 节的可逆隔离方案与费用/授权条件。本轮所有“通过”均指自动测试/合成 PDF/mock RPC，不能替代真实模型质量、延迟、费用与真实 Obsidian/桌面验收。
+
+
+## 6. 第二批续作（2026-12-25 晚，代码/测试截至 `499e7d3`）
+
+用户追问“未闭环部分为何不继续完成”后，确认除真实桌面/模型需隔离与授权外，其余多数并非技术上不能做，于是继续第二批；随后用户追加要求：**科研工作台涉及到的模型全部改为 `deepseek-flash`，使用 DeepSeek 官方 API**。本轮提交（`482b43d..499e7d3`，8 个）：
+
+| 提交 | 条目 | 落盘内容 |
+| --- | --- | --- |
+| `13f0576` | 模型默认 | `DEFAULT_TRANSLATION_MODEL`、`CRITIQUE_MODEL` → `deepseek-flash`（`DEFAULT_MODEL` 原已相同）；更新 chat/gateway/adapter/rpc 测试期望，保留显式配置覆盖能力（当前 desktop profile 未配置 Research Desk 覆盖）。 |
+| `2cc71ad` | T09b | `selectTranslationStatusError` 保证错误字符串与 code 同源；`PageTranslationSnapshot` 新增 `errorCode/refreshErrorCode`，attempt/repair/refresh/抛错路径保留对应 code，成功/重试/取消/刷新清空；`BilingualPageStatus.errorCode` 与 `classifyInlineTranslationError`；`ERR_MODEL_UNAVAILABLE` 与鉴权/配置类（AUTH/CONFIG/CREDENTIAL/PERMISSION/FORBIDDEN/API_KEY 等）在 `inlineToolbarModel` 返回固定中文安全文案、`canRetry:false/canRedo:false`，超时/格式非法/内部/未知码仍可重试；取消态优先。定向 90 条通过。残余：`preparePaperBrief` 父 signal 未接（需 `host/index.ts` 调用处传连接 signal）；Host/provider 尚未产出专门鉴权/配置码，现有 DSH 适配器仍把失败映射为超时/不可用。 |
+| `e72cf9e` | L05a | 新 `client/library/layout.ts`：`planLibraryColumns(width)`（≥1000 三栏、760–999 两栏、<760 单栏紧凑；null 预测量回退 1280，0/非法为紧凑）、`formatMatchCount`、`planLibraryFooter`、空态文案 helper；`library-workspace.ts` 用根容器 `ResizeObserver` + `useLayoutEffect` 测量，彻底移除 `window.innerWidth` 决策；库内面包屑/标题去重，列表头只显示“匹配 N 篇”，页脚仅确有下一页才显示“已加载 X / 共 Y 篇”，空库/无匹配/空详情压缩；更新 4 处旧浏览器页脚断言；新增 `library-layout.test.ts` 8 条。残余：全局 `page.title/page.subtitle` 仍在 `client/index.tsx` 重复；未有容器宽度/侧栏开合/840/1024/1366/1600/125% 真实浏览器验收；中宽段工作清单在抽屉；旧 `library-view.ts` 仅单测使用未清理。 |
+| `7c055fc` | E04 证据 | 新 [旧版失败/新版通过对照证据](2026-12-25-oldfail-newpass.md)。在两个 `git archive` 干净归档（旧 `34747a4`、新 `482b43d`）中实际运行探针：A02 静默 EOF/`finish(kind=length)`（旧 2/2 失败，新 2/2 通过）、E03 外部修改回收（旧失败，新通过）、T07 部分命中（旧 500ms 超时、新约 8ms 返回缓存 A 且无模型调用）、R05 100 页焦点 80（旧 800 批不收敛、maxRenders 794；新 `ThumbnailScheduler` 25 批终止、每页一次）、T03 idle/empty 子缺陷（旧误报 0/10、新准备态）。边界：R05 旧版是按旧循环语义的精确模拟；是确定性组件/调度探针，不是浏览器/桌面；P0 仍缺 T01、D01–D03、R01、E01 的旧败新成记录，E04 仍部分完成。 |
+| `aee2e3b` | D04 + provider | **D04**：Gateway `openPage/pdfChunk/highlights/…/prepareContext/askPaper/startChat/generateSummary/saveSummary/saveAiExcerpt/generateSummaryDraft/commitSummaryDraft/setLastPage/searchPaper` 等新增可选 `expectedDocumentKey`；`assertExpectedDocument/assertDocumentKey/documentChangedError` 按真实路径、当前笔记/PDF 内容哈希、文档身份校验，重复 ID/缺失/换绑/替换 fail closed；`pdfChunk` 读取前后各校验并返回文档键，`searchPaper` 每条带 `documentKey`，`commitSummaryDraft` 还要求草稿自身 `documentKey/sourceFingerprint` 一致（旧草稿 override 也不可写）；RPC 校验字段（字符串、≤256）；`errors.ts` 新增 `ERR_DOCUMENT_CHANGED`。客户端：`openPaper` 校验返回 `document.paperId/contentKey/contentSha256` 并固定 `pinnedDocumentRef`；分块/页/搜索/`chat.start`/上下文/摘要生成保存提交/摘录/高亮/进度全部带期望键并核对响应键；`leaveAfterDocumentChange` 递增 epoch、清缓存/字节/高亮/摘要/聊天并回论文库提示“原文已变化，请从论文库重新打开该篇后再继续。”，不自动重试。新增 `d04-document-chain.test.ts` 4 条真实临时 vault 测试与 4 条真实 Workbench 回放（分块中途换文重开、页面伪造 documentKey 丢弃、搜索旧键拒绝、chat 旧键拒绝且不建 job/poll）。**模型 provider**：`const provider='deepseek-official'`（原 `deepseek-account`），其余模型默认见 `13f0576`/`version.ts`；`aee2e3b` 同时包含 `13f0576` 之后仍需落盘的 provider 行。 | 
+| `ed1153b` | 模型文档 | README/使用手册将当前模型路由改为 `deepseek-flash`/`deepseek-official`，说明不再走账号路由与 v4-pro；旧说明保留为历史。 |
+| `e7ec3b2`、`499e7d3` | 浏览器断言 | L05 去重后更新第一项测试：在取 `bodyText` 前等待“工作清单”出现（`poll`），并把断言从过时的 `论文库` 改成可见的 `工作清单`（`499e7d3`）；`e7ec3b2` 为 Biome 格式化。 |
+
+### 6.1 模型路由与官方 API 的实际验证
+
+- 当前默认：`DEFAULT_MODEL='deepseek-flash'`、`DEFAULT_TRANSLATION_MODEL='deepseek-flash'`、`CRITIQUE_MODEL='deepseek-flash'`；Gateway provider `'deepseek-official'`。`model`/`translationModel` 仍可通过 Host 配置显式覆盖，但本机 desktop profile 的 `cordis.patch.yml` 没有 Research Desk 覆盖项，因此桌面默认全部 `deepseek-flash`。
+- 安装的 DSH 包 `@deepseek-ai/dsh-llm-deepseek-api-key`（0.3.0-rc.5 目录内的源码）把官方 API-key provider 注册为 **`deepseek-official`**（displayName "DeepSeek API"），使用官方 origin 与 API-key 凭据。`cordis_inspect` 确认运行中 Host 挂载了 `include:llm-deepseek`（`@deepseek-ai/dsh-llm-deepseek-api-key`）；desktop profile 的凭据文档 `~/.dsh/.credentials.yaml` 存在非空 `refs.DEEPSEEK_API_KEY`（未在文档/日志中记录值）。
+- **实际官方 API smoke**：用安装的 DSH CLI 以默认 `headless` 配置（dump-config 显示默认 `agent-default-model` 即 `provider: deepseek-official, model: deepseek-flash`）运行 `dsh headless --json '请只回复两个字：可用。不要调用任何工具。'`。headless preset 禁用了 `credentials` 插件（`@deepseek-ai/dsh-headless` patch 将 `@deepseek-ai/dsh-credentials-local` 设为 disabled），直接运行返回 `MISSING_CREDENTIAL`；因此把凭据库已有 `DEEPSEEK_API_KEY` 仅注入该验证子进程环境变量；随后 exit 0，`final.text = "可用"`，usage `9571 input / 2 output / 9573 total tokens`（`.tmp/audit/official-api-smoke2.ndjson`）。这证明 **DeepSeek 官方 API + `deepseek-official` provider + `deepseek-flash` 模型 + 凭据可用**；它是 DSH headless 的独立调用，不是 Research Desk 桌面 UI/真实 vault 端到端验收，不能据此评价译文质量、费用或延迟。
+- **桌面重载与构建**：`npm run build` 通过（Host 442.3 KB / Client 1031.5 KB / PDF chunk 2762.0 KB）；用 `plugin_manager` 对 `include:research-desk` 执行 `enabled:false` 再 `enabled:true`，两次 `application:"applied"`，插件已重载到新构建。未通过桌面 Research Desk UI 发真实模型请求，未触碰真实 vault。
+
+### 6.2 第二批残余边界（不写成已闭环）
+
+- **D04**：客户端只在打开成功且 `paper.open` 返回完整 `document` 时建立 pinned 身份；旧 Host 缺字段时新客户端拒绝打开并提示重开（旧客户端不带 expected 时仍走旧协议，无新保护）。空闲期外部变化不会主动推送，直到下一次受保护 RPC 才退出；`summary.get`、`paper.lastPage.get`、`note.meta.*`、`note.preview`、`paper.properties.update`、标签、翻译 `translate.*`、selection/lookup、双语内联链、`vault.*` 等非核心/非 PDF 派生接口尚未加 expectedDocumentKey；校验是请求边界前后哈希，不是文件系统原子 CAS。摘要/高亮/进度拒绝写入由真实临时 vault 单测覆盖，未逐项做浏览器回放。
+- **T09b**：brief 准备阶段父 signal 未接（`host/index.ts` 调用 `preparePaperBrief` 处由 D04 占用，本轮未改）；Host 尚未从 provider 层产生专门鉴权/配置错误码，现有 DSH 适配器把多数失败映射为 `ERR_MODEL_TIMEOUT`/`ERR_MODEL_UNAVAILABLE`；未知/新增码默认可按 retryable 重试；错误码只作用于工具条显示，`session.retry()/refresh()` 编程接口仍可调用；未做真实组件按钮隐藏的浏览器回放。
+- **L05a**：仅库组件内部布局/文案/计数去重；外层 `client/index.tsx` 的全局标题与副标题仍与库内标题并存；尚未用真实浏览器验证容器宽度变化、外层 DSH 侧栏开合、840/1024/1366/1600 与 125% DPR，也未验证三栏在真实 DSH 外壳可用宽度；中宽段（760–999）工作清单仍收进抽屉；阈值需真实桌面复核；旧 `client/library-view.ts` 未删。
+- **E04**：见上；P0 对照矩阵仍缺 T01、D01–D03、R01、E01；D04/A02/A04 浏览器旧败新成未做；旧/新归档验证是确定性探针，不是真实桌面。
+- **T10** 仍未开始；真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/延迟/费用仍未验收。
+
+## 7. 第二批最终自动验证（代码/测试 `499e7d3`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **103 测试文件通过 / 3 skipped（106）**，**1041 条通过 / 10 skipped（1051）**；TypeScript 通过；Biome **215 files，0 error、100 warnings、137 infos**（`.tmp/audit/final-check-batch2.log`）。
+- `npm run -w @local/research-desk test:browser`：**33/33 通过**（新增 4 条 D04 回放，其余 29 条保留；`.tmp/audit/lead-final-browser.log`）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **442.3 KB**、`lib/client.js` **1031.5 KB**、`lib/client.pdf.js` **2762.0 KB**。构建后已通过 `plugin_manager` 重载插件；其后 `e7ec3b2`/`499e7d3` 仅格式化/修正浏览器断言，不改生产源码（重载后的 `lib/` 仍对应当前生产代码）。
+- `npm run verify:clean`：在 `499e7d3` 的干净克隆中 **exit 0**（`.tmp/audit/final-clean-verify-batch2.log`）：**318 个跟踪文件、0 个 PDF、0 个 CRLF 文本**；`npm ci`、`check`（103 文件/1041 条通过）、`build`（同上）、`test:browser`（33/33）全部成功，临时检出已自动清理。第一次在 `e7ec3b2` 的干净复验发现首条浏览器测试仍断言旧文案“论文库”，已由 `499e7d3` 修正后重跑通过。
+- **35 项最终状态**：审计基线 4/29/2 → 第一批 9/24/2 → 第二批 **10 / 24 / 1**（完成 T02/T04/T06/T08/A02/A04/R05/L02/E05/D04；未开始仅 T10）。真实 DSH 桌面/Obsidian 与 Research Desk 桌面真实模型质量/费用/延迟仍未验收；DSH headless 官方 API smoke 仅作路由/密钥/模型可用性证据。

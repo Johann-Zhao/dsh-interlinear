@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（29 项；2026-12-25 整改后）
+## 已覆盖用例（33 项；2026-12-25 第二批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -84,6 +84,10 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 27 | `R02: notes and highlights opened from the sticky bar at depth are visible and closable` | workbench | 滚到深处从吸顶栏打开笔记与摘要浮层，面板完整可见可滚动，×/Esc 可关，全程正文不位移 |
 | 28 | `library: import reports all selected files and retries only failed uploads` | library | 1 成功+1 重复+1 失败+1 非 PDF：计数和=4、不报全成功；失败项显示原因并可「仅重试失败项」，只重传失败 File，最终不重复入库 |
 | 29 | `library: import list refresh failure is separate and "重新刷新" does not reupload` | library | 刷新失败与导入失败分开显示；「重新刷新」只重新读取列表、不重传文件，成功后列表恢复且计数守恒 |
+| 30 | `D04: changing the PDF between chunks aborts assembly and a reopen loads the new document` | workbench | 打开中途 PDF 内容变化/分块返回不匹配的文档键：立即停止装配、不发布半份画布，回库提示“原文已变化，请从论文库重新打开该篇后再继续。”；手动重新打开加载新文档 |
+| 31 | `D04: a page reply carrying a mismatched document key is discarded before a new canvas is published` | workbench | `paper.page` 返回的 `document`/`documentKey` 与 pinned 身份不一致时丢弃回包，不发布新画布/不混用旧页面数据 |
+| 32 | `D04: a search request pinned to the old PDF is rejected and returns to the library` | workbench | 文档已变化后以旧 `expectedDocumentKey` 发 `paper.search` 被 Host 以 `ERR_DOCUMENT_CHANGED` 拒绝，界面清态回论文库提示重新打开 |
+| 33 | `D04: chat.start for the old PDF is rejected before creating a job or showing an answer` | workbench | 文档变化后旧键 `chat.start` 被拒绝，不创建聊天任务/不进入 poll/不显示旧回答；重新打开新文档后才允许新提问 |
 
 ## 边界
 
@@ -96,7 +100,10 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - 不是像素级视觉基线、可访问性审计或性能基准。fixture 刻意很小（2 页）；R05 的 100 页是
   `entry-workbench` 的虚拟多页夹具 + mock `renderThumbnails`（记录页序/次数/延迟/失败），不验证真实
   100 页 PDF 的绘制性能或缩略图物理中止（在途 4 页会渲染完再由调度器拒收）。125% DPR、真实输入法、
-  完整焦点循环、D01–D03 零目标写入/并发、真实 Host/模型/桌面仍未在此层覆盖。
+  完整焦点循环、D01–D03 零目标写入/并发、真实 Host/模型/桌面仍未在此层覆盖。D04 的 4 条回放只覆盖
+  分块/页/搜索/`chat.start` 的 mock 响应拒绝与重新打开；摘要/高亮/进度拒绝写入由 Host 真实临时 vault
+  单测覆盖；L05 的容器宽度/外层侧栏真实浏览器验收仍未补。真实模型官方 API 最小 smoke（DSH headless）
+  见实施记录 §6，不是本套件用例。
 - 本套件不属于 `npm run check` 与生产构建；`src` 不导入 `tests/` 下任何内容。`npm run check` 只跑
   Vitest 单元/集成/golden/manual 文件。
 
