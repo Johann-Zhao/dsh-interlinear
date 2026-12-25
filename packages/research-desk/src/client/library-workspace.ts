@@ -42,7 +42,6 @@ import {
   formatPaperWikiLink,
   formatPdfPageLink,
   formatReadingProgress,
-  formatResultSummary,
   formatSummaryProvenance,
   formatVaultSource,
   formatYear,
@@ -56,6 +55,13 @@ import {
   STATUS_VALUES,
   sanitizeWikiAlias,
 } from './library/format.js'
+import {
+  formatDetailEmptyHint,
+  formatMatchCount,
+  libraryListEmptyCopy,
+  planLibraryColumns,
+  planLibraryFooter,
+} from './library/layout.js'
 import {
   addProjectDelta,
   addTagDelta,
@@ -406,6 +412,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   const ui = uiRef.current
 
   const searchRef = React.useRef<HTMLInputElement | null>(null)
+  const rootRef = React.useRef<HTMLElement | null>(null)
   const searchComposingRef = React.useRef(false)
   const infoButtonRef = React.useRef<HTMLButtonElement | null>(null)
   const importButtonRef = React.useRef<HTMLButtonElement | null>(null)
@@ -420,12 +427,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   const noticeTimerRef = React.useRef<number | null>(null)
   const dragDepthRef = React.useRef(0)
   const [draggingFiles, setDraggingFiles] = React.useState(false)
-  const [viewportWidth, setViewportWidth] = React.useState<number>(() =>
-    typeof window === 'undefined' ? 1280 : window.innerWidth,
-  )
-
-  const isWide = viewportWidth >= 1180
-  const isNarrow = viewportWidth < 900
+  /** Null until the layout effect measures the real root width before paint. */
+  const [containerWidth, setContainerWidth] = React.useState<number | null>(null)
+  const layout = planLibraryColumns(containerWidth)
   const connection = props.connection
 
   // --- helpers -------------------------------------------------------------
@@ -1783,7 +1787,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const next = clickSelection(target.selection, id, orderedIds, { toggle, range })
     updateUi({ focusNotice: null })
     applySelection(next)
-    if (!toggle && !range && viewportWidth < 900) updateUi({ narrowDetailOpen: true })
+    if (!toggle && !range && layout.narrow) updateUi({ narrowDetailOpen: true })
   }
 
   function focusRow(id: string): void {
@@ -1830,9 +1834,13 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const width = 210
     const height = 150
     const maxX =
-      typeof window === 'undefined' ? position.x : Math.max(8, window.innerWidth - width - 8)
+      typeof document === 'undefined'
+        ? position.x
+        : Math.max(8, document.documentElement.clientWidth - width - 8)
     const maxY =
-      typeof window === 'undefined' ? position.y : Math.max(8, window.innerHeight - height - 8)
+      typeof document === 'undefined'
+        ? position.y
+        : Math.max(8, document.documentElement.clientHeight - height - 8)
     updateUi({
       rowMenu: {
         paperId,
@@ -2257,11 +2265,38 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   // --- effects -------------------------------------------------------------
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return undefined
-    const onResize = (): void => setViewportWidth(window.innerWidth)
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
+  React.useLayoutEffect(() => {
+    const element = rootRef.current
+    if (element === null) return undefined
+    const applyWidth = (raw: number): void => {
+      if (!Number.isFinite(raw) || raw <= 0) return
+      const next = Math.round(raw * 100) / 100
+      setContainerWidth((previous) => {
+        if (previous !== null && Math.abs(previous - next) < 0.5) return previous
+        return next
+      })
+    }
+    const measure = (): void => {
+      applyWidth(element.getBoundingClientRect().width || element.clientWidth)
+    }
+    // Measure synchronously before paint so the first visible frame already
+    // uses the real content width instead of flashing a wide placeholder.
+    measure()
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries[0]
+        applyWidth(
+          entry !== undefined ? entry.contentRect.width : element.getBoundingClientRect().width,
+        )
+      })
+      observer.observe(element)
+      return () => observer.disconnect()
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', measure)
+      return () => window.removeEventListener('resize', measure)
+    }
+    return undefined
   }, [])
 
   React.useEffect(() => {
@@ -2330,7 +2365,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const desired = target.scrollTop
     if (Math.abs(element.scrollTop - desired) > 1) element.scrollTop = desired
     if (Math.abs(element.scrollTop - target.scrollTop) > 1) target.scrollTop = element.scrollTop
-  }, [session.result?.snapshotId, session.items.length, viewportWidth, ui.narrowDetailOpen])
+  }, [session.result?.snapshotId, session.items.length, layout.mode, ui.narrowDetailOpen])
 
   React.useEffect(() => {
     if (typeof window === 'undefined') return undefined
@@ -2743,29 +2778,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         style: {
           display: 'flex',
           alignItems: 'center',
-          gap: 8,
+          gap: layout.topbarGap,
           flexWrap: 'wrap',
           minWidth: 0,
           position: 'relative',
         },
       },
-      h(
-        'nav',
-        {
-          'aria-label': '面包屑',
-          style: {
-            display: 'flex',
-            alignItems: 'center',
-            gap: 4,
-            fontSize: 12,
-            color: COLORS.muted,
-            whiteSpace: 'nowrap',
-          },
-        },
-        h('span', null, '科研工作台'),
-        h('span', { 'aria-hidden': true }, '/'),
-        h('span', { style: { color: COLORS.fg, fontWeight: 600 } }, '论文库'),
-      ),
       h(
         'div',
         { key: 'info', style: { position: 'relative', minWidth: 0, maxWidth: '100%' } },
@@ -2787,7 +2805,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
               textOverflow: 'ellipsis',
             },
           },
-          `${libraryName} · Research `,
+          `${libraryName} `,
           h('span', { 'aria-hidden': true, style: { marginLeft: 3, color: COLORS.muted } }, '▾'),
         ),
         ui.infoOpen ? renderInfoPopover() : null,
@@ -2807,7 +2825,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
             gap: 6,
             flex: '1 1 230px',
             minWidth: 0,
-            maxWidth: isWide ? 520 : '100%',
+            maxWidth: layout.wide ? 520 : '100%',
           },
         },
         h('input', {
@@ -3276,27 +3294,6 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       h(
         'div',
         {
-          style: {
-            fontSize: 11,
-            color: COLORS.muted,
-            lineHeight: 1.55,
-            padding: '0 4px',
-            overflowWrap: 'anywhere',
-          },
-        },
-        result === null
-          ? connection === undefined
-            ? '尚未连接论文库服务'
-            : '正在读取论文库…'
-          : formatResultSummary(
-              result.totalMatched,
-              result.totalAll,
-              hasActiveCriteria(effectiveQuery(query)),
-            ),
-      ),
-      h(
-        'div',
-        {
           role: 'group',
           'aria-label': '工作清单',
           style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 },
@@ -3612,7 +3609,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       h(
         'div',
         { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
-        !isWide
+        !layout.wide
           ? h(
               'button',
               {
@@ -3642,11 +3639,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
               : listState === 'error'
                 ? '读取失败'
                 : '正在读取…'
-            : formatResultSummary(
-                result.totalMatched,
-                result.totalAll,
-                hasActiveCriteria(effectiveQuery(query)),
-              ),
+            : formatMatchCount(result.totalMatched),
         ),
         h('span', { style: { flex: '1 1 auto' } }),
         h(
@@ -3936,7 +3929,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           background: showBack ? 'transparent' : COLORS.surface,
         },
       },
-      showBack && isNarrow
+      showBack && layout.narrow
         ? h(
             'button',
             {
@@ -4103,34 +4096,39 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function renderListEmpty(state: ListViewState): React.ReactNode {
-    const box = (title: string, text: string, actions?: React.ReactNode): React.ReactElement =>
+    const box = (
+      copy: { title: string; hint: string },
+      actions?: React.ReactNode,
+    ): React.ReactElement =>
       h(
         'div',
         {
           style: {
-            padding: '28px 18px',
+            padding: layout.compact ? '22px 12px' : '28px 18px',
             textAlign: 'center',
             display: 'flex',
             flexDirection: 'column',
-            gap: 8,
+            gap: 6,
             alignItems: 'center',
             minWidth: 0,
           },
         },
-        h('strong', { style: { fontSize: 14, color: COLORS.fg } }, title),
-        h(
-          'div',
-          {
-            style: {
-              fontSize: 12,
-              color: COLORS.muted,
-              lineHeight: 1.7,
-              maxWidth: 420,
-              overflowWrap: 'anywhere',
-            },
-          },
-          text,
-        ),
+        h('strong', { style: { fontSize: 14, color: COLORS.fg } }, copy.title),
+        copy.hint.length > 0
+          ? h(
+              'div',
+              {
+                style: {
+                  fontSize: 12,
+                  color: COLORS.muted,
+                  lineHeight: 1.55,
+                  maxWidth: 420,
+                  overflowWrap: 'anywhere',
+                },
+              },
+              copy.hint,
+            )
+          : null,
         actions === undefined
           ? null
           : h(
@@ -4160,26 +4158,29 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       )
     switch (state) {
       case 'no-connection':
-        return box(
-          '尚未连接到工作台服务',
-          '论文库服务还未就绪。连接恢复后会自动读取，不需要重新输入筛选条件。',
-        )
-      case 'loading':
+        return box(libraryListEmptyCopy('no-connection'))
+      case 'loading': {
+        const copy = libraryListEmptyCopy('loading')
         return h(
           'div',
           {
             role: 'status',
             'aria-live': 'polite',
-            style: { padding: '28px 18px', textAlign: 'center', fontSize: 12, color: COLORS.muted },
+            style: {
+              padding: layout.compact ? '22px 12px' : '28px 18px',
+              textAlign: 'center',
+              fontSize: 12,
+              color: COLORS.muted,
+            },
           },
-          '正在读取论文库…',
+          copy.title,
         )
+      }
       case 'error':
-        return box('读取论文库失败', ui.queryError ?? '请求失败，请稍后重试。', retry())
+        return box(libraryListEmptyCopy('error', ui.queryError), retry())
       case 'empty-library':
         return box(
-          '论文库还是空的',
-          `把 PDF 拖到工作区任意位置，或使用「导入」选择文件、文件夹或按路径导入。${session.result?.vault !== undefined ? `当前库位置：${session.result.vault.root}` : ''}`,
+          libraryListEmptyCopy('empty-library'),
           h(
             React.Fragment,
             null,
@@ -4208,8 +4209,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         )
       case 'filter-empty':
         return box(
-          '没有符合当前筛选的论文',
-          '可以逐个移除上方条件，或清除全部筛选条件后重新查看全库。',
+          libraryListEmptyCopy('filter-empty'),
           h(
             'button',
             {
@@ -4221,11 +4221,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           ),
         )
       case 'no-results':
-        return box(
-          '暂时没有可显示的论文',
-          '当前库中有论文记录，但这次返回的列表为空。可以重试读取。',
-          retry('重试'),
-        )
+        return box(libraryListEmptyCopy('no-results'), retry('重试'))
       case 'ready':
         return null
     }
@@ -4235,8 +4231,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const result = session.result
     if (result === null) return null
     const loaded = session.items.length
-    const hasMore = session.query.cursor !== undefined
-    if (loaded === 0 && !hasMore) return null
+    const footer = planLibraryFooter(
+      loaded,
+      result.totalMatched,
+      session.query.cursor !== undefined,
+    )
+    if (!footer.show) return null
     return h(
       'div',
       {
@@ -4253,23 +4253,17 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           minWidth: 0,
         },
       },
-      hasMore
-        ? h(
-            'button',
-            {
-              type: 'button',
-              className: 'lib-btn',
-              disabled: ui.loadingMore || ui.queryLoading,
-              onClick: () => void loadMore(),
-            },
-            ui.loadingMore ? '正在加载更多…' : '加载更多',
-          )
-        : h('span', null, `已显示全部 ${loaded} 篇`),
       h(
-        'span',
-        { style: { fontVariantNumeric: 'tabular-nums' } },
-        `已显示 ${loaded} / 共 ${result.totalMatched} 篇`,
+        'button',
+        {
+          type: 'button',
+          className: 'lib-btn',
+          disabled: ui.loadingMore || ui.queryLoading,
+          onClick: () => void loadMore(),
+        },
+        ui.loadingMore ? '正在加载更多…' : '加载更多',
       ),
+      h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, footer.text),
     )
   }
 
@@ -4286,12 +4280,18 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       hasFilters: filtersActive,
     })
     const multi = isMultiSelected(session.selection)
-    const showInlineBatch = isNarrow && !ui.narrowDetailOpen && multi
+    const showInlineBatch = layout.narrow && !ui.narrowDetailOpen && multi
     return h(
       'div',
       {
         key: 'list-pane',
-        style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, maxWidth: '100%' },
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: layout.compact ? 6 : 8,
+          minWidth: 0,
+          maxWidth: '100%',
+        },
       },
       renderListHeader(listState),
       showInlineBatch ? renderBatchPanel(false) : null,
@@ -5763,29 +5763,20 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   function renderDetailPane(): React.ReactElement {
     const focusedId = session.selection.focusedId
     const detail = session.detail
-    const emptyBox = (title: string, text: string): React.ReactElement =>
-      h(
+    if (focusedId === undefined) {
+      return h(
         'div',
         {
+          'data-rd-detail-empty': '1',
           style: {
-            border: `1px solid ${COLORS.border}`,
-            borderRadius: 10,
-            padding: '22px 16px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6,
-            minWidth: 0,
+            padding: layout.compact ? '10px 4px' : '12px 4px',
+            fontSize: 12,
+            color: COLORS.muted,
+            lineHeight: 1.55,
+            overflowWrap: 'anywhere',
           },
         },
-        h('strong', { style: { fontSize: 14 } }, title),
-        h('div', { style: SMALL_TEXT }, text),
-      )
-    if (focusedId === undefined) {
-      return emptyBox(
-        '未选中论文',
-        session.result !== null && session.result.totalAll === 0
-          ? '论文库为空。导入 PDF 后，选中一篇查看笔记、高亮和属性。'
-          : '从列表选择一篇论文查看笔记、高亮和属性。单击只读取详情，不会打开 PDF 或修改状态。',
+        formatDetailEmptyHint(session.result !== null && session.result.totalAll > 0),
       )
     }
     if (detail === null || detail.id !== focusedId) {
@@ -5847,8 +5838,15 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     }
     return h(
       'div',
-      { style: { display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 } },
-      isNarrow
+      {
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: layout.compact ? 8 : 10,
+          minWidth: 0,
+        },
+      },
+      layout.narrow
         ? h(
             'button',
             {
@@ -5914,14 +5912,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   // --- render: root --------------------------------------------------------
   const focusedId = session.selection.focusedId
   const multiSelected = isMultiSelected(session.selection)
-  const narrowShowingDetail = isNarrow && ui.narrowDetailOpen && focusedId !== undefined
-  const showListPane = !isNarrow || !narrowShowingDetail
-  const showDetailPane = !isNarrow || narrowShowingDetail
-  const columns = isWide
-    ? '196px minmax(0, 1fr) 340px'
-    : !isNarrow
-      ? 'minmax(0, 1fr) 340px'
-      : 'minmax(0, 1fr)'
+  const narrowShowingDetail = layout.narrow && ui.narrowDetailOpen && focusedId !== undefined
+  const showListPane = !layout.narrow || !narrowShowingDetail
+  const showDetailPane = !layout.narrow || narrowShowingDetail
   const dropOverlay = draggingFiles
     ? h(
         'div',
@@ -5961,16 +5954,19 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   return h(
     'section',
     {
+      ref: rootRef,
       className: 'lib-root',
       'aria-label': '论文库工作台',
+      'data-layout-mode': layout.mode,
+      'data-layout-compact': layout.compact ? 'true' : 'false',
       style: {
         position: 'relative',
         display: 'flex',
         flexDirection: 'column',
-        gap: 8,
+        gap: layout.compact ? 6 : 8,
         minWidth: 0,
         maxWidth: '100%',
-        padding: '2px 0 12px',
+        padding: layout.compact ? '0 0 8px' : '2px 0 12px',
       },
       onDragEnter: handleDragEnter,
       onDragOver: handleDragOver,
@@ -5997,14 +5993,14 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         key: 'lib-layout',
         style: {
           display: 'grid',
-          gridTemplateColumns: columns,
-          gap: 12,
+          gridTemplateColumns: layout.gridTemplateColumns,
+          gap: layout.gap,
           alignItems: 'start',
           minWidth: 0,
           maxWidth: '100%',
         },
       },
-      isWide
+      layout.wide
         ? h(
             'aside',
             {
@@ -6035,7 +6031,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
               style: {
                 border: `1px solid ${COLORS.border}`,
                 borderRadius: 10,
-                padding: 12,
+                padding: layout.panePadding,
                 minWidth: 0,
                 maxWidth: '100%',
                 maxHeight: 'calc(100vh - 190px)',
@@ -6046,7 +6042,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
             multiSelected ? renderBatchPanel(true) : renderDetailPane(),
           )
         : null,
-      !isWide && ui.drawerOpen ? renderDrawer() : null,
+      !layout.wide && ui.drawerOpen ? renderDrawer() : null,
     ),
     renderRowMenu(),
     renderResetDialog(),

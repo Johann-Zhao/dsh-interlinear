@@ -1754,7 +1754,7 @@ test('library: returning keeps loaded pages, scroll, selection and property draf
       { message: 'first library page loaded (50 rows)', timeout: 10000 },
     )
     assert.deepEqual(loaded.errors, [], 'no in-page runtime errors on first load')
-    assert.match(loaded.bodyText, /已显示 50 \/ 共 120 篇/, 'first page reports loaded/total')
+    assert.match(loaded.bodyText, /已加载 50 \/ 共 120 篇/, 'first page reports loaded/total')
 
     await page.getByRole('button', { name: '加载更多' }).click()
     const twoPages = await poll(
@@ -1766,7 +1766,7 @@ test('library: returning keeps loaded pages, scroll, selection and property draf
       undefined,
       { message: 'second page appended (100 rows)', timeout: 10000 },
     )
-    assert.match(twoPages.bodyText, /已显示 100 \/ 共 120 篇/, 'both loaded pages remain visible')
+    assert.match(twoPages.bodyText, /已加载 100 \/ 共 120 篇/, 'both loaded pages remain visible')
 
     const row = page.locator('#lib-row-p051')
     await row.scrollIntoViewIfNeeded()
@@ -2042,7 +2042,7 @@ test('library: import reports all selected files and retries only failed uploads
     )
     assert.match(
       retried.bodyText,
-      /已显示 50 \/ 共 122 篇/,
+        /已加载 50 \/ 共 122 篇/,
       'list refresh shows both imported papers',
     )
     assert.equal(retried.activeUploads, 0, 'no mock upload session remains after retry')
@@ -2139,7 +2139,7 @@ test('library: import list refresh failure is separate and "重新刷新" does n
         if (!snapshot || snapshot.uploadStarts.length !== beforeStarts) return null
         if (document.querySelector('[data-rd-import-refresh-error]') !== null) return null
         if (document.querySelector('[data-rd-import-refresh]') !== null) return null
-        if (!snapshot.bodyText.includes('已显示 50 / 共 121 篇')) return null
+        if (!snapshot.bodyText.includes('已加载 50 / 共 121 篇')) return null
         return snapshot
       },
       failedRefresh.uploadStarts.length,
