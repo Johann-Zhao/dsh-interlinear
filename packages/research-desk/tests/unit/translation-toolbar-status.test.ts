@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import type { BilingualPageStatus } from '../../src/client/bilingual/mirror-page'
-import { inlineToolbarModel } from '../../src/client/bilingual/toolbar-status'
+import {
+  classifyInlineTranslationError,
+  inlineToolbarModel,
+} from '../../src/client/bilingual/toolbar-status'
 
 function status(overrides: Partial<BilingualPageStatus> = {}): BilingualPageStatus {
   return {
@@ -168,6 +171,230 @@ describe('T03 inline toolbar model', () => {
       retryLabel: '补译剩余 4 段',
       canRedo: false,
       detail: '模拟翻译服务暂不可用',
+    })
+  })
+
+  it('classifies unavailable/auth/config codes as non-retryable and transient/unknown codes as retryable', () => {
+    expect(classifyInlineTranslationError('ERR_MODEL_UNAVAILABLE')).toBe('unavailable')
+    for (const code of [
+      'ERR_MODEL_AUTH',
+      'ERR_AUTH_REQUIRED',
+      'ERR_UNAUTHORIZED',
+      'ERR_FORBIDDEN',
+      'ERR_MODEL_CONFIG',
+      'ERR_INVALID_API_KEY',
+      'ERR_MODEL_KEY_MISSING',
+      'ERR_MODEL_NOT_CONFIGURED',
+    ]) {
+      expect(classifyInlineTranslationError(code), code).toBe('configuration')
+    }
+    for (const code of [
+      'ERR_MODEL_TIMEOUT',
+      'ERR_MODEL_RESPONSE_INVALID',
+      'ERR_INTERNAL',
+      'ERR_VALIDATION',
+      'ERR_NOT_FOUND',
+      'ERR_UNKNOWN_FUTURE_CODE',
+      '',
+      undefined,
+    ]) {
+      expect(classifyInlineTranslationError(code), String(code)).toBe('retryable')
+    }
+  })
+
+  it('does not offer retry, refill or redo for ERR_MODEL_UNAVAILABLE and hides the raw error detail', () => {
+    const secret = 'provider said: invalid key sk-live-secret-123'
+    const model = inlineToolbarModel(
+      status({
+        state: 'waitingRetry',
+        phase: 'error',
+        translated: 7,
+        pending: 3,
+        failed: 1,
+        total: 11,
+        error: secret,
+        errorCode: 'ERR_MODEL_UNAVAILABLE',
+      }),
+    )
+    expect(model).toMatchObject({
+      label: '翻译模型不可用 · 请检查账号或模型配置后重开',
+      tone: 'error',
+      busy: false,
+      canStop: false,
+      canRetry: false,
+      canRedo: false,
+      detail: '翻译模型暂不可用，请检查账号登录、模型与接口配置后重开本页；也可稍后重试。',
+    })
+    expect(model.retryLabel).toBeUndefined()
+    expect(JSON.stringify(model)).not.toContain(secret)
+    expect(JSON.stringify(model)).not.toContain('sk-live')
+  })
+
+  it.each(['ERR_MODEL_AUTH', 'ERR_MODEL_CONFIG', 'ERR_INVALID_API_KEY', 'ERR_UNAUTHORIZED'])(
+    'hides retry/refill and redo actions for auth/config code %s, including failed redo drafts',
+    (code) => {
+      const partial = inlineToolbarModel(
+        status({
+          state: 'waitingRetry',
+          phase: 'error',
+          translated: 7,
+          pending: 3,
+          failed: 1,
+          total: 11,
+          error: 'provider raw detail: key=secret',
+          errorCode: code,
+        }),
+      )
+      expect(partial).toMatchObject({
+        label: '翻译模型鉴权或配置有误 · 请检查账号与模型后重开',
+        tone: 'error',
+        busy: false,
+        canStop: false,
+        canRetry: false,
+        canRedo: false,
+        detail: '模型鉴权或配置有误，请检查账号权限、模型与接口配置后重开本页；也可稍后重试。',
+      })
+      expect(partial.retryLabel).toBeUndefined()
+      expect(JSON.stringify(partial)).not.toContain('provider raw detail')
+
+      const failedRedo = inlineToolbarModel(
+        status({
+          state: 'complete',
+          phase: 'ready',
+          translated: 10,
+          pending: 0,
+          failed: 0,
+          total: 10,
+          refreshing: false,
+          error: 'provider raw detail: key=secret',
+          errorCode: code,
+        }),
+      )
+      expect(failedRedo).toMatchObject({
+        label: '翻译模型鉴权或配置有误 · 请检查账号与模型后重开',
+        tone: 'error',
+        busy: false,
+        canStop: false,
+        canRetry: false,
+        canRedo: false,
+        detail: '模型鉴权或配置有误，请检查账号权限、模型与接口配置后重开本页；也可稍后重试。',
+      })
+      expect(failedRedo.retryLabel).toBeUndefined()
+      expect(failedRedo.label).not.toContain('重译失败')
+    },
+  )
+
+  it.each(['ERR_MODEL_TIMEOUT', 'ERR_MODEL_RESPONSE_INVALID', 'ERR_INTERNAL'])(
+    'keeps retry/refill/redo actions for recoverable code %s',
+    (code) => {
+      const partial = inlineToolbarModel(
+        status({
+          state: 'waitingRetry',
+          phase: 'error',
+          translated: 7,
+          pending: 3,
+          failed: 1,
+          total: 11,
+          error: '模型超时摘要',
+          errorCode: code,
+        }),
+      )
+      expect(partial).toMatchObject({
+        label: '已保留 7 段 · 还有 4 段',
+        tone: 'error',
+        busy: false,
+        canRetry: true,
+        retryLabel: '补译剩余 4 段',
+        detail: '模型超时摘要',
+      })
+
+      const noneAccepted = inlineToolbarModel(
+        status({
+          state: 'waitingRetry',
+          phase: 'error',
+          translated: 0,
+          pending: 0,
+          failed: 4,
+          total: 4,
+          error: '模型超时摘要',
+          errorCode: code,
+        }),
+      )
+      expect(noneAccepted).toMatchObject({
+        label: '翻译未完成 · 还有 4 段',
+        tone: 'error',
+        busy: false,
+        canRetry: true,
+        retryLabel: '补译剩余 4 段',
+        detail: '模型超时摘要',
+      })
+
+      const failedRedo = inlineToolbarModel(
+        status({
+          state: 'complete',
+          phase: 'ready',
+          translated: 10,
+          pending: 0,
+          failed: 0,
+          total: 10,
+          refreshing: false,
+          error: '模型超时摘要',
+          errorCode: code,
+        }),
+      )
+      expect(failedRedo).toMatchObject({
+        label: '重译失败 · 已保留旧稿 10/10 段',
+        tone: 'error',
+        busy: false,
+        canRetry: true,
+        retryLabel: '重试重译',
+        canRedo: false,
+        detail: '模型超时摘要',
+      })
+    },
+  )
+
+  it('keeps the old retryable behavior when waitingRetry has no error code (legacy snapshots)', () => {
+    const legacy = inlineToolbarModel(
+      status({
+        state: 'waitingRetry',
+        phase: 'error',
+        translated: 7,
+        pending: 3,
+        failed: 1,
+        total: 11,
+        error: '翻译模型尚不可用',
+      }),
+    )
+    expect(legacy).toMatchObject({
+      label: '已保留 7 段 · 还有 4 段',
+      tone: 'error',
+      busy: false,
+      canRetry: true,
+      retryLabel: '补译剩余 4 段',
+      detail: '翻译模型尚不可用',
+    })
+  })
+
+  it('keeps cancelled semantics even if a stale structured code is present', () => {
+    const cancelled = inlineToolbarModel(
+      status({
+        state: 'cancelled',
+        phase: 'ready',
+        translated: 0,
+        pending: 4,
+        failed: 0,
+        total: 4,
+        error: '旧错误',
+        errorCode: 'ERR_MODEL_UNAVAILABLE',
+      }),
+    )
+    expect(cancelled).toMatchObject({
+      label: '已停止 · 还有 4 段',
+      tone: 'muted',
+      busy: false,
+      canRetry: true,
+      retryLabel: '补译剩余 4 段',
     })
   })
 

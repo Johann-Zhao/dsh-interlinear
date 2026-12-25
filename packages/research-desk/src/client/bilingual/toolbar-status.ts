@@ -21,6 +21,37 @@ export interface InlineToolbarModel {
   detail?: string
 }
 
+export type InlineTranslationErrorClass = 'retryable' | 'unavailable' | 'configuration'
+
+const CONFIGURATION_CODE_PATTERN =
+  /(?:AUTH|CONFIG|CREDENTIAL|PERMISSION|FORBIDDEN|API_?KEY|UNAUTHORIZED|ACCESS_DENIED|ACCOUNT|DISABLED|(?:^|_)KEY(?:_|$))/i
+
+/**
+ * T09b: only well-known model/config/auth codes are treated as non-retryable.
+ * Missing or unknown codes stay retryable, preserving T03 behavior for old
+ * snapshots and transient timeouts/format/internal failures.
+ */
+export function classifyInlineTranslationError(
+  code: string | undefined,
+): InlineTranslationErrorClass {
+  if (typeof code !== 'string') return 'retryable'
+  const normalized = code.trim().toUpperCase()
+  if (normalized.length === 0) return 'retryable'
+  if (normalized === 'ERR_MODEL_UNAVAILABLE') return 'unavailable'
+  if (CONFIGURATION_CODE_PATTERN.test(normalized)) return 'configuration'
+  return 'retryable'
+}
+
+const UNAVAILABLE_NOTICE = {
+  label: '翻译模型不可用 · 请检查账号或模型配置后重开',
+  detail: '翻译模型暂不可用，请检查账号登录、模型与接口配置后重开本页；也可稍后重试。',
+} as const
+
+const CONFIGURATION_NOTICE = {
+  label: '翻译模型鉴权或配置有误 · 请检查账号与模型后重开',
+  detail: '模型鉴权或配置有误，请检查账号权限、模型与接口配置后重开本页；也可稍后重试。',
+} as const
+
 export function inlineToolbarModel(status: BilingualPageStatus | undefined): InlineToolbarModel {
   if (status === undefined) {
     return {
@@ -32,7 +63,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
       canRedo: false,
     }
   }
-  const { translated, pending, failed, total, state, refreshing, error } = status
+  const { translated, pending, failed, total, state, refreshing, error, errorCode } = status
   const remaining = pending + failed
   const inFlight = status.inFlight ?? (state === 'translating' || state === 'repairing' ? 1 : 0)
   const working = inFlight > 0
@@ -100,6 +131,20 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
       label: `正在准备翻译 · 共 ${total} 段`,
       tone: 'busy',
       busy: false,
+    }
+  }
+  const errorClass = classifyInlineTranslationError(errorCode)
+  if (errorClass !== 'retryable') {
+    const notice = errorClass === 'unavailable' ? UNAVAILABLE_NOTICE : CONFIGURATION_NOTICE
+    return {
+      ...base,
+      label: notice.label,
+      tone: 'error',
+      busy: false,
+      canStop: false,
+      canRetry: false,
+      canRedo: false,
+      detail: notice.detail,
     }
   }
   // A forced refresh can finish with every old block still displayed while

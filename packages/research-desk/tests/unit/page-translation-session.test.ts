@@ -499,9 +499,11 @@ describe('PageTranslationSession', () => {
         failedCount: 1,
         pending: 0,
         error: hostError.message,
+        errorCode: hostError.code,
         zh: { a: '已保留的译文 a' },
         failed: { b: hostError.message },
       })
+      expect(snapshot.refreshErrorCode).toBeUndefined()
       expect(snapshot.failed.b).not.toBe('模型没有返回全部译文')
       expect(batches).toEqual([['a', 'b']])
 
@@ -519,14 +521,28 @@ describe('PageTranslationSession', () => {
         refreshing: snapshot.refreshing,
         inFlight: snapshot.inFlight,
         error: snapshot.error,
+        errorCode: snapshot.errorCode,
       })
-      expect(toolbar).toMatchObject({
-        label: '已保留 1 段 · 还有 1 段',
-        tone: 'error',
-        busy: false,
-        canRetry: true,
-        detail: hostError.message,
-      })
+      if (hostError.code === 'ERR_MODEL_UNAVAILABLE') {
+        expect(toolbar).toMatchObject({
+          label: '翻译模型不可用 · 请检查账号或模型配置后重开',
+          tone: 'error',
+          busy: false,
+          canStop: false,
+          canRetry: false,
+          canRedo: false,
+          detail: '翻译模型暂不可用，请检查账号登录、模型与接口配置后重开本页；也可稍后重试。',
+        })
+        expect(toolbar.retryLabel).toBeUndefined()
+      } else {
+        expect(toolbar).toMatchObject({
+          label: '已保留 1 段 · 还有 1 段',
+          tone: 'error',
+          busy: false,
+          canRetry: true,
+          detail: hostError.message,
+        })
+      }
       expect(toolbar.label).not.toContain('已译')
 
       session.retry()
@@ -540,6 +556,8 @@ describe('PageTranslationSession', () => {
         zh: { a: '已保留的译文 a', b: '补译 b' },
       })
       expect(session.getSnapshot().error).toBeUndefined()
+      expect(session.getSnapshot().errorCode).toBeUndefined()
+      expect(session.getSnapshot().refreshErrorCode).toBeUndefined()
     },
   )
 
@@ -790,6 +808,159 @@ describe('PageTranslationSession', () => {
       translated: 2,
       failedCount: 0,
       zh: { a: '缓存 a', b: '补译 b' },
+    })
+  })
+
+  it('keeps a thrown request error code and clears it on cancel and successful retry', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    let fail = true
+    session.configure(async (batch) => {
+      if (fail) {
+        throw Object.assign(new Error('模型鉴权失败'), { code: 'ERR_MODEL_AUTH' })
+      }
+      return resultFor(batch, '补译')
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    let snapshot = session.getSnapshot()
+    expect(snapshot).toMatchObject({
+      phase: 'waitingRetry',
+      error: '模型鉴权失败',
+      errorCode: 'ERR_MODEL_AUTH',
+      failed: { a: '模型鉴权失败' },
+      failedCount: 1,
+    })
+    expect(snapshot.refreshErrorCode).toBeUndefined()
+
+    session.cancel()
+    snapshot = session.getSnapshot()
+    expect(snapshot).toMatchObject({ phase: 'cancelled' })
+    expect(snapshot.errorCode).toBeUndefined()
+    expect(snapshot.refreshErrorCode).toBeUndefined()
+
+    fail = false
+    session.retry()
+    await session.idle()
+    snapshot = session.getSnapshot()
+    expect(snapshot).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      zh: { a: '补译 a' },
+    })
+    expect(snapshot.error).toBeUndefined()
+    expect(snapshot.errorCode).toBeUndefined()
+    expect(snapshot.refreshErrorCode).toBeUndefined()
+  })
+
+  it('tracks refresh error codes and clears both on the next successful refresh', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    let mode: 'ok' | 'fail' = 'ok'
+    session.configure(async (batch, options) => {
+      if (!options.force) return resultFor(batch, '旧稿')
+      if (mode === 'fail') {
+        throw Object.assign(new Error('翻译返回格式不合法'), {
+          code: 'ERR_MODEL_RESPONSE_INVALID',
+        })
+      }
+      return resultFor(batch, '新稿')
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({ phase: 'complete', zh: { a: '旧稿 a' } })
+
+    mode = 'fail'
+    session.refresh()
+    await session.idle()
+    let snapshot = session.getSnapshot()
+    expect(snapshot).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      refreshing: false,
+      zh: { a: '旧稿 a' },
+      error: '翻译返回格式不合法',
+      errorCode: 'ERR_MODEL_RESPONSE_INVALID',
+      refreshError: '翻译返回格式不合法',
+      refreshErrorCode: 'ERR_MODEL_RESPONSE_INVALID',
+    })
+
+    mode = 'ok'
+    session.refresh()
+    await session.idle()
+    snapshot = session.getSnapshot()
+    expect(snapshot).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      refreshing: false,
+      zh: { a: '新稿 a' },
+    })
+    expect(snapshot.error).toBeUndefined()
+    expect(snapshot.errorCode).toBeUndefined()
+    expect(snapshot.refreshError).toBeUndefined()
+    expect(snapshot.refreshErrorCode).toBeUndefined()
+  })
+
+  it('prefers the repair error code over an earlier attempt error when repair still leaves blocks missing', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    session.configure(
+      async () => ({
+        page: 1,
+        units: [{ ...unit('a'), zh: '保留 a' }],
+        missingIds: ['b'],
+        rejected: [{ id: 'b', issues: [{ code: 'missing_chinese', message: '首轮校验拒绝' }] }],
+        repairToken: 'token-mixed',
+        cached: false,
+        error: { code: 'ERR_MODEL_TIMEOUT', message: '首轮后批超时' },
+      }),
+      async () => ({
+        page: 1,
+        units: [],
+        missingIds: ['b'],
+        rejected: [{ id: 'b', issues: [{ code: 'missing_chinese', message: '返修仍未通过' }] }],
+        cached: false,
+        error: { code: 'ERR_MODEL_UNAVAILABLE', message: '返修模型不可用' },
+      }),
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      failedCount: 1,
+      error: '返修模型不可用',
+      errorCode: 'ERR_MODEL_UNAVAILABLE',
+      failed: { b: '返修模型不可用' },
+    })
+  })
+
+  it('uses the thrown repair error code when the repair call itself fails', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    session.configure(
+      async () => ({
+        page: 1,
+        units: [{ ...unit('a'), zh: '保留 a' }],
+        missingIds: ['b'],
+        rejected: [{ id: 'b', issues: [{ code: 'missing_chinese', message: '首轮校验拒绝' }] }],
+        repairToken: 'token-throw',
+        cached: false,
+        error: { code: 'ERR_MODEL_TIMEOUT', message: '首轮后批超时' },
+      }),
+      async () => {
+        throw Object.assign(new Error('返修鉴权失败'), { code: 'ERR_MODEL_AUTH' })
+      },
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      failedCount: 1,
+      error: '返修鉴权失败',
+      errorCode: 'ERR_MODEL_AUTH',
+      failed: { b: '返修鉴权失败' },
     })
   })
 })

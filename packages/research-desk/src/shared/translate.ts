@@ -13,6 +13,36 @@ export const SELECTION_TRANSLATE_TIMEOUT_MS = 60_000
 /** Deadline for the Host's optional model fallback when looking up one term. */
 export const LOOKUP_MODEL_TIMEOUT_MS = 30_000
 
+export interface TranslationStatusErrorInput {
+  extractError?: string
+  error?: string
+  errorCode?: string
+  refreshError?: string
+  refreshErrorCode?: string
+  firstFailedMessage?: string
+}
+
+export interface TranslationStatusError {
+  error?: string
+  errorCode?: string
+}
+
+/**
+ * Pick the error text shown by the mirror page together with the structured
+ * code of that exact source. Old snapshots have no codes and still yield the
+ * same error string as before; a code is never attached to a different error.
+ */
+export function selectTranslationStatusError(
+  input: TranslationStatusErrorInput,
+): TranslationStatusError {
+  const translationError = input.refreshError ?? input.error
+  const error = input.extractError ?? translationError ?? input.firstFailedMessage
+  if (error === undefined) return {}
+  if (input.extractError !== undefined || translationError === undefined) return { error }
+  const code = input.refreshError !== undefined ? input.refreshErrorCode : input.errorCode
+  return code === undefined ? { error } : { error, errorCode: code }
+}
+
 export type InlineUnitKind = 'title' | 'heading' | 'body' | 'caption'
 
 /** Policy for a terminology item extracted for one paper. */

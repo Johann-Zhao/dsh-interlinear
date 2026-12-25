@@ -45,8 +45,12 @@ export interface PageTranslationSnapshot extends PageTranslationState {
   readonly failedCount: number
   readonly pending: number
   readonly error?: string
+  /** Structured code of `error`, when the Host supplied one (T09b). */
+  readonly errorCode?: string
   readonly refreshing: boolean
   readonly refreshError?: string
+  /** Structured code of `refreshError`, when the Host supplied one (T09b). */
+  readonly refreshErrorCode?: string
   /** Optional Host brief status; absent for legacy responses (T07). */
   readonly briefStatus?: TranslationBriefStatus
   /** Random id correlating opt-in timing diagnostics for the current run. */
@@ -75,6 +79,22 @@ const EMPTY_UNITS: readonly InlineSourceUnit[] = []
 
 function recordBriefStatus(value: unknown): TranslationBriefStatus | undefined {
   return value === 'ready' || value === 'missing' || value === 'failed' ? value : undefined
+}
+
+function normalizedError(
+  error: { code?: string; message?: string } | undefined,
+): { message: string; code?: string } | undefined {
+  if (error === undefined) return undefined
+  const message = typeof error.message === 'string' ? error.message.trim() : ''
+  if (message.length === 0) return undefined
+  const code = typeof error.code === 'string' ? error.code.trim() : ''
+  return { message, ...(code.length === 0 ? {} : { code }) }
+}
+
+function errorCodeOf(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' && code.trim().length > 0 ? code.trim() : undefined
 }
 
 /**
@@ -128,8 +148,10 @@ export class PageTranslationSession {
   private cancelled = false
   private refreshing = false
   private refreshError: string | undefined
+  private refreshErrorCode: string | undefined
   private briefStatus: TranslationBriefStatus | undefined
   private error: string | undefined
+  private errorCode: string | undefined
   private runningIds: string[] = []
   private running = 0
   private runSequence = 0
@@ -227,8 +249,10 @@ export class PageTranslationSession {
     this.halted = false
     this.cancelled = false
     this.error = undefined
+    this.errorCode = undefined
     this.refreshing = true
     this.refreshError = undefined
+    this.refreshErrorCode = undefined
     this.runningIds = []
     this.running = 0
     this.repairing = false
@@ -246,7 +270,9 @@ export class PageTranslationSession {
     this.halted = false
     this.cancelled = false
     this.error = undefined
+    this.errorCode = undefined
     this.repairing = false
+    this.refreshErrorCode = undefined
     if (this.refreshError !== undefined) {
       this.refreshError = undefined
       this.refreshing = true
@@ -266,6 +292,8 @@ export class PageTranslationSession {
     this.pendingRepair = undefined
     this.halted = true
     this.cancelled = true
+    this.errorCode = undefined
+    this.refreshErrorCode = undefined
     this.runningIds = []
     this.running = 0
     this.repairing = false
@@ -296,6 +324,8 @@ export class PageTranslationSession {
     this.pendingRepair = undefined
     this.halted = true
     this.cancelled = true
+    this.errorCode = undefined
+    this.refreshErrorCode = undefined
     this.runningIds = []
     this.running = 0
     this.repairing = false
@@ -373,6 +403,7 @@ export class PageTranslationSession {
         this.running = 1
         this.repairing = true
         this.error = undefined
+        this.errorCode = undefined
         this.emit()
         let repaired: InlineTranslationRepairResult | undefined
         try {
@@ -415,8 +446,10 @@ export class PageTranslationSession {
             const rejection = repaired.rejected.find((item) =>
               remaining.some((unit) => unit.id === item.id),
             )
+            const repairedFailure = normalizedError(repaired.error)
             const message =
-              repaired.error?.message ?? rejection?.issues[0]?.message ?? '模型没有返回全部译文'
+              repairedFailure?.message ?? rejection?.issues[0]?.message ?? '模型没有返回全部译文'
+            const code = repairedFailure !== undefined ? repairedFailure.code : undefined
             const failedState = applyTranslationFailure(
               this.currentState(),
               remaining.map((unit) => unit.id),
@@ -424,8 +457,10 @@ export class PageTranslationSession {
             )
             this.ingestState(failedState)
             this.error = message
+            this.errorCode = code
             if (this.refreshing) {
               this.refreshError = message
+              this.refreshErrorCode = code
               this.refreshing = false
             }
             this.halted = true
@@ -450,6 +485,7 @@ export class PageTranslationSession {
       for (const id of this.runningIds) attempted.add(id)
       this.running = 1
       this.error = undefined
+      this.errorCode = undefined
       this.emit()
       let result: InlineTranslationResult
       try {
@@ -460,8 +496,13 @@ export class PageTranslationSession {
         const state = this.currentState()
         const next = applyTranslationFailure(state, this.runningIds, message)
         this.ingestState(next)
+        const code = errorCodeOf(error)
         this.error = message
-        if (this.refreshing) this.refreshError = message
+        this.errorCode = code
+        if (this.refreshing) {
+          this.refreshError = message
+          this.refreshErrorCode = code
+        }
         this.halted = true
         this.running = 0
         this.runningIds = []
@@ -497,14 +538,11 @@ export class PageTranslationSession {
       if (realMissing.length === 0 && pending.size > 0) continue
       missing = realMissing
       let repairError: string | undefined
+      let repairErrorCode: string | undefined
       const attemptResult = result as Partial<InlineTranslationAttemptResult>
       const repairToken =
         typeof attemptResult.repairToken === 'string' ? attemptResult.repairToken : undefined
-      const attemptError =
-        typeof attemptResult.error?.message === 'string' &&
-        attemptResult.error.message.trim().length > 0
-          ? attemptResult.error.message.trim()
-          : undefined
+      const attemptError = normalizedError(attemptResult.error)
       if (!this.active && missing.length > 0) {
         // Passive deactivation (page flip/unmount) is not a failure. Keep
         // accepted blocks, do not call repair in the background, and retain a
@@ -561,11 +599,18 @@ export class PageTranslationSession {
             const rejection = repaired.rejected.find((item) =>
               missing.some((unit) => unit.id === item.id),
             )
-            repairError =
-              repaired.error?.message ??
-              rejection?.issues[0]?.message ??
-              attemptError ??
-              '模型没有返回全部译文'
+            const repairedFailure = normalizedError(repaired.error)
+            if (repairedFailure !== undefined) {
+              repairError = repairedFailure.message
+              repairErrorCode = repairedFailure.code
+            } else if (rejection?.issues[0]?.message !== undefined) {
+              repairError = rejection.issues[0].message
+            } else if (attemptError !== undefined) {
+              repairError = attemptError.message
+              repairErrorCode = attemptError.code
+            } else {
+              repairError = '模型没有返回全部译文'
+            }
           }
         } catch (error) {
           if (runId !== this.runSequence || this.disposed || signal.aborted) return
@@ -579,6 +624,7 @@ export class PageTranslationSession {
             return
           }
           repairError = errorMessageOf(error)
+          repairErrorCode = errorCodeOf(error)
         }
         this.repairing = false
       } else if (missing.length > 0) {
@@ -586,10 +632,14 @@ export class PageTranslationSession {
           'rejected' in result && Array.isArray(result.rejected)
             ? (result.rejected as InlineTranslationAttemptResult['rejected'])
             : undefined
-        repairError =
-          stalled.size > 0
-            ? '翻译服务重复返回待处理段落，已停止等待；请重试'
-            : (attemptError ?? rejection?.[0]?.issues[0]?.message ?? '模型没有返回全部译文')
+        if (stalled.size > 0) {
+          repairError = '翻译服务重复返回待处理段落，已停止等待；请重试'
+        } else if (attemptError !== undefined) {
+          repairError = attemptError.message
+          repairErrorCode = attemptError.code
+        } else {
+          repairError = rejection?.[0]?.issues[0]?.message ?? '模型没有返回全部译文'
+        }
       }
       this.running = 0
       this.runningIds = []
@@ -601,8 +651,10 @@ export class PageTranslationSession {
         )
         this.ingestState(failedState)
         this.error = repairError ?? '模型没有返回全部译文'
+        this.errorCode = repairErrorCode
         if (this.refreshing) {
           this.refreshError = this.error
+          this.refreshErrorCode = this.errorCode
           this.refreshing = false
         }
         this.halted = true
@@ -617,6 +669,7 @@ export class PageTranslationSession {
     ) {
       this.refreshing = false
       this.error = undefined
+      this.errorCode = undefined
       this.emit()
     }
     if (runId === this.runSequence && this.running > 0) {
@@ -727,8 +780,14 @@ export class PageTranslationSession {
       failedCount,
       pending,
       ...(this.error === undefined ? {} : { error: this.error }),
+      ...(this.error === undefined || this.errorCode === undefined
+        ? {}
+        : { errorCode: this.errorCode }),
       refreshing: this.refreshing,
       ...(this.refreshError === undefined ? {} : { refreshError: this.refreshError }),
+      ...(this.refreshError === undefined || this.refreshErrorCode === undefined
+        ? {}
+        : { refreshErrorCode: this.refreshErrorCode }),
       ...(this.briefStatus === undefined ? {} : { briefStatus: this.briefStatus }),
       attemptId: this.attemptId,
       revision: this.revision,

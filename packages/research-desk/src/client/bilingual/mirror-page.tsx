@@ -1,11 +1,12 @@
 import * as React from 'react'
 import { newDiagnosticRequestId } from '../../shared/diagnostics.js'
-import type {
-  InlineTranslationAttemptResult,
-  InlineTranslationRepairRequest,
-  InlineTranslationRepairResult,
-  InlineTranslationRequest,
-  TranslationBriefStatus,
+import {
+  type InlineTranslationAttemptResult,
+  type InlineTranslationRepairRequest,
+  type InlineTranslationRepairResult,
+  type InlineTranslationRequest,
+  selectTranslationStatusError,
+  type TranslationBriefStatus,
 } from '../../shared/translate.js'
 import type { HighlightEntry } from '../../shared/vault.js'
 import type { ClientDiagnostics } from '../client-diagnostics.js'
@@ -42,6 +43,8 @@ export interface BilingualPageStatus {
   /** Requests currently awaiting the Host; drives busy/stop affordances (T03). */
   inFlight?: number
   error?: string
+  /** Structured code matching `error`, when supplied by the Host (T09b). */
+  errorCode?: string
   /** T07: ready/missing/failed paper-brief state; absent on legacy replies. */
   briefStatus?: TranslationBriefStatus
 }
@@ -593,12 +596,20 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   const translatedCount = translation.translated
   const failedCount = translation.failedCount
   const pendingCount = translation.pending
-  const translationError = translation.refreshError ?? translation.error
   const hasReferences = model?.blocks.some((block) => block.reference) ?? false
   const firstFailedId = units.find((unit) => translation.failed[unit.id] !== undefined)?.id
   const firstFailedMessage =
     firstFailedId === undefined ? undefined : translation.failed[firstFailedId]
-  const error = extractError ?? translationError ?? firstFailedMessage
+  const statusError = selectTranslationStatusError({
+    extractError,
+    error: translation.error,
+    errorCode: translation.errorCode,
+    refreshError: translation.refreshError,
+    refreshErrorCode: translation.refreshErrorCode,
+    firstFailedMessage,
+  })
+  const error = statusError.error
+  const errorCode = statusError.errorCode
   const translating = translation.inFlight > 0 || (active && translation.phase === 'queued')
   const showSkeleton =
     active &&
@@ -697,6 +708,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       refreshing: translation.refreshing,
       inFlight: translation.inFlight,
       ...(error === undefined ? {} : { error }),
+      ...(errorCode === undefined ? {} : { errorCode }),
       ...(translation.briefStatus === undefined ? {} : { briefStatus: translation.briefStatus }),
     }
     onStatus(status)
@@ -710,6 +722,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     units.length,
     hasReferences,
     error,
+    errorCode,
     displayModel,
     translation.phase,
     translation.refreshing,
