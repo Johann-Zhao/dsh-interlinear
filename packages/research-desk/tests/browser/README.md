@@ -1,76 +1,97 @@
-# Browser-layer tests (`tests/browser`)
+# 浏览器层测试（`tests/browser`）
 
-Deterministic, offline browser smoke/regression tests for the real React 18 components and real PDF.js.
-This is the only browser-test layer in the repo (no Vitest browser mode).
+本目录是仓库中**唯一**的浏览器测试层（不使用 Vitest 浏览器模式）：用真实 React 18 组件与真实 PDF.js，
+在无头 Chromium 中运行可离线重复的组件/交互回归。它不是真实 DSH 桌面、真实模型或真实 Obsidian 的验收。
 
-## Run
+## 运行
 
 ```powershell
-# from the repo root (same as: npm run test:browser -w @local/research-desk)
+# 在仓库根目录（等价于 npm run test:browser -w @local/research-desk）
 npm run test:browser
 ```
 
-Exit code is `0` only when every case passes; failures return `1` and print the assertion plus any
-browser diagnostics. The Playwright Chromium build is downloaded once with `npx playwright install chromium`
-(installed and verified on this machine). If that download is unavailable, use the system browser instead:
+全部用例通过时才以 `0` 退出；任一断言失败返回 `1`，并打印断言与浏览器诊断。默认按顺序尝试 Playwright
+随包 Chromium（可用 `npx playwright install chromium` 安装随包浏览器）→ 系统 `chrome` → `msedge`；
+也可用环境变量强制指定已安装的通道：
 
 ```powershell
-$env:RD_BROWSER_CHANNEL = 'chrome'   # or 'msedge'; the default order is bundled Chromium -> chrome -> msedge
+$env:RD_BROWSER_CHANNEL = 'chrome'   # 可选 chrome / msedge；chromium 或不设置则优先随包 Chromium
 npm run test:browser
 ```
 
-## What runs
+2026-12-25 审计时（HEAD `34747a4`）本套件使用随包 Chromium 161.0.8219.4 与自生成的 2 页、4730 字节
+fixture，**10/10 通过**；合入 A04 后为 **15/15 通过**（新增 5 项跨篇/迟到/取消回放）；预期总数由
+`run.mjs` 的 `test(...)` 注册数决定。新增、拆分或移动用例时同步更新
+本文件清单与 [35 项状态矩阵](../../../../docs/verification/2026-12-25-closure-matrix.md)。
 
-`run.mjs` uses the existing esbuild to bundle `entry-workbench.tsx` / `entry-bilingual.tsx` with the real
-`src/client` components, React 18.3.1, ReactDOM and the real PDF.js chunk (`src/client/pdf/entry.ts`, including
-the inlined pdf.js worker/wasm assets) into an OS temp directory. A local `127.0.0.1` HTTP server (ephemeral port)
-serves the HTML, bundles and the generated fixture PDF; headless Playwright drives a fresh browser context per case.
-The temp directory is removed on success and kept on failure (screenshot + page text) for inspection.
+## 实际运行内容
 
-Only the RPC transport is mocked, in-page:
+`run.mjs` 用仓库已有的 esbuild 把三个入口及真实 `src/client` 组件、React 18.3.1、ReactDOM 与真实
+PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm 资源）打包到系统临时目录。
+本地 `127.0.0.1` 临时端口 HTTP 服务提供 HTML、bundle 与生成的 fixture PDF；每条用例起一个全新的
+无头浏览器上下文。成功时删除临时目录，失败时保留目录并打印路径及截图/页面文本供排查。
 
-- `tests/helpers/mini-pdf.mjs` — pure-source, deterministic 2-page PDF (4.7 KB): title/authors/abstract,
-  two-column prose, a formula-like display line in a separate math face, a vector figure, caption and page-2 prose.
-  Standard Type 1 fonts only; no external/copyright PDF is read, committed or served. All prose is written for this fixture.
-- `entry-workbench.tsx` — seeds fake vault records and simulates latency per RPC method (`?delay=method:ms,...`).
-- `entry-bilingual.tsx` — real `renderPage` + `translationGraphics` paints the source page and records drawing bounds,
-  then mounts `BilingualMirrorPage` with real `extractBilingualPage`; `translate.inline` replies are delayed and the
-  N-th call can be forced to fail (`?delay=...,failCall=N`). Its returned Chinese is a deterministic test placeholder.
+`buildSuites()` 注册的 **3 个入口**：
 
-Covered cases (4):
+| 入口文件 | 套件名 | 用途 |
+|---|---|---|
+| `entry-workbench.tsx` | `workbench` | 真实 `Workbench` / 阅读器 / 吸顶工具条 / 对照状态与窄窗切换；种子 mock 论文库与按方法延迟的 mock RPC |
+| `entry-bilingual.tsx` | `bilingual` | 真实 `renderPage` + `translationGraphics` + `BilingualMirrorPage` + 真实 `extractBilingualPage`；合成段落，可延迟或强制某次 `translate.inline` 失败 |
+| `entry-library.tsx` | `library` | 真实 `LibraryWorkspace` + 120 篇 mock 分页论文库；卸载重挂后保留滚动、选中与未保存属性草稿 |
 
-1. **Workbench library browsing** — shell renders while `library.query` is delayed; paper is absent until the reply;
-   then the seeded title/authors and reader action appear, with the query/detail payloads and measured delay asserted.
-2. **Workbench reader** — clicking the real open button transfers fixture bytes via `paper.pdfChunk`; real PDF.js paints
-   page 1 (`canvas[data-painted="1"]`, non-empty dark pixels) and exposes the first-page selectable text layer; request
-   order/payloads, page count and PDF.js counters are asserted.
-3. **Bilingual mirror, progressive batches** — real PDF.js extraction yields two source columns (10 units); a display
-   formula is preserved as cropped original pixels (real source canvas) and excluded from requests; with a delayed
-   RPC the first 6-unit batch renders while the second is still pending, and the page settles when both return.
-4. **Bilingual mirror, failure/retry** — when the second batch fails, the first batch stays translated, failed blocks fall
-   back to source text and the retry banner appears; clicking retry requests only the failed units (no successful
-   block is requested twice) and clears failures.
+浏览器内只 mock RPC 传输和确定性 fixture 数据/占位中文；组件行为、DOM、React 与 PDF.js 绘制均为真实执行：
 
-## Boundaries
+- `tests/helpers/mini-pdf.mjs`：纯源码确定性生成的 2 页 PDF（4730 字节），含标题/作者/摘要、双栏正文、
+  独立数学字体显示公式行、矢量图、图注与第 2 页正文；只用标准 Type 1 字体，不读取、不入库、不提供任何
+  外部或版权 PDF。`tests/fixtures/*.pdf` 不参与本套件，测试内全部正文均为本 fixture 自写。
+- `entry-workbench.tsx`：注入假 vault 记录与按方法延迟（`?delay=method:ms,...`）；对应用例还会按需要
+  注入单次 `translate.inline` 延迟/失败。
+- `entry-bilingual.tsx`：真实 PDF.js 抽取/渲染 + `BilingualMirrorPage`；支持延迟与可选失败
+  （`?delay=...,failCall=N`）。占位中文只供测试。
+- `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
+  阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-- Not the real DSH desktop: the plugin loader, Host process, slot/locale services, Obsidian vault, file system side
-  effects and real network are not exercised. RPC replies/errors are deterministic in-page mocks; component behavior,
-  DOM and PDF.js rendering are real.
-- No real model calls and no evaluation of translation/answer quality; placeholder Chinese is not a model output.
-- No real user papers, notes, caches or vault paths are touched; paths in the mock are `/isolated/...` labels only.
-- Not a pixel-perfect visual baseline, accessibility audit or performance benchmark. The PDF is deliberately tiny.
-- These tests are not part of `npm run check` / production builds; `src` does not import anything under `tests/`.
+## 已覆盖用例（15 项；A04 合入后）
 
-## Adding a regression
+| 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
+|---:|---|---|---|
+| 1 | `workbench: delayed library.query keeps the shell empty then renders the seeded paper` | workbench | `library.query` 延迟时先出现工作台空壳，不提前渲染论文；查询/详情调用计数与延迟结束后才显示种子论文标题、作者与打开入口 |
+| 2 | `workbench: opening the fixture uses real PDF.js for the painted canvas and selectable text` | workbench | 点击打开后经真实 `paper.pdfChunk` 取得 fixture，真实 PDF.js 绘制第 1 页（`canvas[data-painted="1"]` 非空深色像素）并生成可选文字层；核对 RPC 顺序/载荷、页数与 PDF.js 计数 |
+| 3 | `bilingual: opt-in diagnostics correlate client stages and stay silent when off` | bilingual | 关闭诊断时无 `diagnostics.record` 且载荷无 `requestId`；开启后真实组件上报 `request-start/layout-ready/queue-start/first-paint/page-end` 等同 requestId 阶段、顺序正确、字段受白名单限制且不泄漏论文/译文文本 |
+| 4 | `bilingual: real extraction keeps lanes/formula and renders delayed batches progressively` | bilingual | 真实 PDF.js 抽取保留双栏（首批 6 块 + 剩余 4 块）；公式显示行保留为原图裁片且不送译；延迟下首批先出现中文，第二批未回时已有部分中文，随后补齐；断言请求批与送译单元 |
+| 5 | `bilingual: a failed second batch keeps completed blocks and retry requests only unfinished units` | bilingual | 第二批 `translate.inline` 失败时已成功块保留、失败块出现占位/重试入口；点重试只请求未完成单元，不重发成功块并清除失败状态 |
+| 6 | `bilingual: leaving during a batch keeps accepted text and returning skips it` | bilingual | 真实组件离页期间在途回包被接受并保留（6 块）；返页只补剩余（4 块），已接受块不重复请求（无重复 id） |
+| 7 | `workbench: inline translation toolbar shows real progress and stops safely` | workbench | 点「中英对照」后吸顶栏内真实进度/在途文案出现；点「停止」后晚到回包不发布、保留已接受段；点补译只补缺失并完成；错误不再使页面永远显示忙碌 |
+| 8 | `workbench: sticky reader bar keeps primary actions in view on a scrolled page` | workbench | 1440 宽长页滚动 900 px 后单条吸顶栏仍在视口顶部且含「← 论文库 / 中英对照 / 问 AI」，页码/缩放/滑块在视口且唯一；进入对照时状态区与停止可见、退出后消失；900×900 下返回/适配/对照/AI 仍可见 |
+| 9 | `workbench: narrow bilingual reading switches between one full-width page` | workbench | 真实组件在 900↔1440 宽切换：窄窗对照只渲一页且可切 `原文/中文`、`aria-pressed` 与显示内容同步，宽窗恢复双栏并保留选择；断言页面宽度与布局 |
+| 10 | `library: returning keeps loaded pages, scroll, selection and property draft` | library | 真实 `LibraryWorkspace` 在 120 篇 mock 库中加载/滚动/选中/修改属性草稿后卸载重挂（后台校验与返回）；保留已加载多页、滚动、选中与草稿，外部改名不覆盖草稿且不丢未保存输入 |
+| 11 | `A04: a slow paper.open(A) reply cannot replace the fast paper B that was opened last` | workbench | 慢的 `paper.open(A)` 迟到不能覆盖已打开的 B；旧 open 不继续请求分页或 PDF 字节 |
+| 12 | `A04: B loading window shows no A answer/citation/input and an early B question survives PDF load` | workbench | B 的 PDF 字节加载中：不显示 A 的回答/引文/输入草稿；B 加载中发出的问题不会被随后完成的加载清掉，请求历史不含 A |
+| 13 | `A04: delayed A1 summary/context/meta replies cannot overwrite reopened A2` | workbench | A→B→A 后，A1 的迟到 `summary.get`/`context.prepare`/`note.meta.get` 不得覆盖 A2 的摘要、上下文与标签 |
+| 14 | `A04: a late A1 highlight list cannot overwrite reopened A2 highlights` | workbench | A→B→A 后，A1 的迟到高亮列表不得覆盖 A2；过期 open 不再启动后续摘要读取 |
+| 15 | `A04: closing the AI dock preserves a pending question; leaving cancels the Host chat job` | workbench | 关闭 AI 停靠栏只隐藏、保留当前问题；返回论文库才失效代次并发送 `chat.cancel`，迟到 poll 不重开面板 |
 
-1. Add a `test('area: expected behavior', async () => { ... })` case in `run.mjs` using the existing
-   `withPage('artifact-name', async (page) => { ... })` and `poll(page, fn, arg, { message, timeout })` helpers.
-2. Drive the real component through DOM/Playwright interactions and assert user-visible DOM plus the recorded
-   `window.__RD_TEST__.snapshot()` RPC logs. Prefer specific, stable selectors (`data-rd-*`, button title) and
-   wait on state, never fixed sleeps.
-3. If new RPC methods are needed, add deterministic responses in the relevant entry's `handleRpc` (plus a default
-   delay in `DEFAULT_DELAYS`), keeping all values as fixture data. Extend `mini-pdf.mjs` and its `MINI_PDF_META` if a new
-   PDF layout is needed; keep it self-generated and deterministic.
-4. A new entry/suite also needs registration in `buildSuites()` and `htmlDocument()`/`startServer()` in `run.mjs`.
-5. Re-run `npm run test:browser` (and `npm run typecheck`); keep failure artifacts out of git (`tests/browser` has no
-   generated output; temp files live under the OS temp directory).
+## 边界
+
+- **不是真实 DSH 桌面**：不经过插件加载器、Host 进程、slot/locale 服务、Obsidian vault、真实文件系统
+  副作用或真实网络；RPC 回复/错误为页内确定性 mock，组件行为、DOM 与 PDF.js 绘制为真实。
+- **不调用真实模型**：占位中文不是模型输出，不评价译文/回答质量。真实 DSH 桌面与真实模型验收仍未完成
+  （见 `docs/verification/2026-12-25-closure-matrix.md`）。
+- 不读取或写入任何真实用户的论文、笔记、缓存或 vault 路径；mock 里出现的路径只是 `/isolated/...`
+  形式的标签。
+- 不是像素级视觉基线、可访问性审计或性能基准。fixture 刻意很小（2 页），因此 100/300 页真实长文、
+  125% DPR、真实输入法、焦点归还、D01–D03 零目标写入等未在此层覆盖；增加它们需要新增入口/用例。
+- 本套件不属于 `npm run check` 与生产构建；`src` 不导入 `tests/` 下任何内容。`npm run check` 只跑
+  Vitest 单元/集成/golden/manual 文件。
+
+## 新增回归用例
+
+1. 在 `run.mjs` 增加 `test('区域: 期望行为', async () => { ... })`，复用 `withPage('临时产物名', async (page) => { ... })`
+   与 `poll(page, fn, arg, { message, timeout })`；同步更新预期用例数与本文件表格。
+2. 通过真实 DOM/Playwright 交互驱动组件，断言用户可见 DOM 与 `window.__RD_TEST__.snapshot()` 记录的 RPC 日志。
+   优先使用稳定的 `data-rd-*`/按钮 `title` 选择器并按状态轮询等待，不用固定 sleep。
+3. 若需新 RPC，在对应入口的 `handleRpc` 增加确定性响应（并在 `DEFAULT_DELAYS` 加默认延迟），值始终为
+   fixture 数据。需要新 PDF 版式时扩展 `mini-pdf.mjs` 及 `MINI_PDF_META`，保持自生成/确定性（或新增生成
+   辅助函数）；绝不读取 `tests/fixtures/*.pdf`。
+4. 新增入口/套件时还要在 `buildSuites()`、`htmlDocument()` 与 `startServer()`（`run.mjs`）注册。
+5. 重跑 `npm run test:browser` 与 `npm run typecheck`；失败产物留在系统临时目录，不提交到仓库。
