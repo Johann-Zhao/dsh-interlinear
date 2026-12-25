@@ -12,18 +12,20 @@ import type { HighlightEntry } from '../../shared/vault.js'
 import type { ClientDiagnostics } from '../client-diagnostics.js'
 import { prioritizeFirstPageUnits } from './first-page-priority.js'
 import {
-  attachMedia,
   BILINGUAL_MODEL_VERSION,
   type BilingualBlock,
   type BilingualGraphicBox,
   type BilingualPageModel,
   bilingualSourceUnits,
+  MEDIA_FALLBACK_GRACE_MS,
+  planBilingualMedia,
 } from './model.js'
 import {
   type PageTranslationPhase,
   PageTranslationSession,
   type PageTranslationSnapshot,
 } from './page-session.js'
+import { applyTableContinuationLinks } from './table-regions.js'
 import { errorMessageOf, translationContextForBatch } from './translation.js'
 import { paintZhHighlights } from './zh-text.js'
 
@@ -45,6 +47,8 @@ export interface BilingualPageStatus {
   error?: string
   /** Structured code matching `error`, when supplied by the Host (T09b). */
   errorCode?: string
+  /** T01: media/graphics were not ready; text translates first, final crops refine later. */
+  mediaFallback?: boolean
   /** T07: ready/missing/failed paper-brief state; absent on legacy replies. */
   briefStatus?: TranslationBriefStatus
 }
@@ -60,6 +64,113 @@ export interface BilingualMirrorMemo {
 export function clearBilingualMemoCache(cache: Map<number, BilingualMirrorMemo>): void {
   for (const memo of cache.values()) memo.translation?.dispose()
   cache.clear()
+  const attachments = tableAttachmentStores.get(cache)
+  if (attachments !== undefined) {
+    attachments.pages.clear()
+    attachments.version += 1
+    for (const listener of [...attachments.listeners]) {
+      try {
+        listener()
+      } catch {
+        // A stale mounted page must not prevent clearing the paper cache.
+      }
+    }
+  }
+}
+
+interface BilingualPageAttachment {
+  paperId: string
+  bytes: Uint8Array
+  page: number
+  model: BilingualPageModel
+}
+
+/**
+ * T05: cross-page table continuation links are scoped by the existing per-paper
+ * memoCache identity and then by (paperId, bytes, page). Nothing is global: a
+ * cleared cache drops its attachments and a different document's bytes/paperId
+ * can never provide a previous table for this page.
+ */
+interface TableAttachmentStore {
+  pages: Map<number, BilingualPageAttachment>
+  listeners: Set<() => void>
+  version: number
+  subscribe: (listener: () => void) => () => void
+  getVersion: () => number
+}
+
+const tableAttachmentStores = new WeakMap<Map<number, BilingualMirrorMemo>, TableAttachmentStore>()
+
+function createTableAttachmentStore(): TableAttachmentStore {
+  const store: TableAttachmentStore = {
+    pages: new Map(),
+    listeners: new Set(),
+    version: 0,
+    subscribe: (listener) => {
+      store.listeners.add(listener)
+      return () => {
+        store.listeners.delete(listener)
+      }
+    },
+    getVersion: () => store.version,
+  }
+  return store
+}
+
+function tableAttachmentStore(memoCache: Map<number, BilingualMirrorMemo>): TableAttachmentStore {
+  let store = tableAttachmentStores.get(memoCache)
+  if (store === undefined) {
+    store = createTableAttachmentStore()
+    tableAttachmentStores.set(memoCache, store)
+  }
+  return store
+}
+
+function notifyTableAttachmentStore(store: TableAttachmentStore): void {
+  store.version += 1
+  for (const listener of [...store.listeners]) {
+    try {
+      listener()
+    } catch {
+      // One page's render failure must not stop other pages' link refresh.
+    }
+  }
+}
+
+export function registerTablePageAttachment(
+  memoCache: Map<number, BilingualMirrorMemo>,
+  attachment: { paperId: string; bytes: Uint8Array; page: number; model: BilingualPageModel },
+): void {
+  const store = tableAttachmentStore(memoCache)
+  const previous = store.pages.get(attachment.page)
+  if (
+    previous !== undefined &&
+    previous.paperId === attachment.paperId &&
+    previous.bytes === attachment.bytes &&
+    previous.model === attachment.model
+  ) {
+    return
+  }
+  store.pages.set(attachment.page, { ...attachment })
+  notifyTableAttachmentStore(store)
+}
+
+/** Pure link resolution over the same document's cached pages plus this page's fresh model. */
+export function linkedTablePageModel(
+  memoCache: Map<number, BilingualMirrorMemo>,
+  input: { paperId: string; bytes: Uint8Array; page: number; base: BilingualPageModel },
+): BilingualPageModel {
+  const store = tableAttachmentStore(memoCache)
+  const models = new Map<number, BilingualPageModel>()
+  for (const attachment of store.pages.values()) {
+    if (attachment.paperId !== input.paperId || attachment.bytes !== input.bytes) continue
+    models.set(attachment.page, attachment.model)
+  }
+  models.set(input.page, input.base)
+  const linked = applyTableContinuationLinks(
+    [...models.values()].sort((first, second) => first.page - second.page),
+  )
+  return linked.find((model) => model.page === input.page) ?? input.base
 }
 
 export interface BilingualMirrorPageProps {
@@ -217,13 +328,43 @@ function ArtBlock(props: {
     maxWidth: '100%',
     breakInside: 'avoid',
   }
+  const continuedTable = block.kind === 'table' && block.continued === true
   return h(
     'figure',
     {
       'data-rd-block': block.id,
       'data-rd-kind': block.kind,
       style: { ...style },
+      ...(block.kind === 'table'
+        ? {
+            'data-rd-table-continued': continuedTable ? '1' : '0',
+            ...(block.continuationOf === undefined
+              ? {}
+              : { 'data-rd-table-continuation-of': block.continuationOf }),
+            ...(block.continuedTo === undefined
+              ? {}
+              : { 'data-rd-table-continued-to': block.continuedTo }),
+          }
+        : {}),
     },
+    continuedTable
+      ? h(
+          'span',
+          {
+            'data-rd-continuation-badge': '1',
+            style: {
+              display: 'inline-block',
+              marginBottom: 4,
+              padding: '1px 8px',
+              borderRadius: 999,
+              background: '#f2f4f7',
+              color: '#475467',
+              fontSize: Math.max(11, bodyPx * 0.75),
+            },
+          },
+          '续表',
+        )
+      : null,
     hasSource
       ? h('canvas', {
           ref: canvasRef,
@@ -236,7 +377,9 @@ function ArtBlock(props: {
           'aria-label': isFormula
             ? '原论文公式（原文）'
             : block.kind === 'table'
-              ? '原论文表格（原文）'
+              ? continuedTable
+                ? '原论文续表（原文）'
+                : '原论文表格（原文）'
               : '原论文插图（原文）',
           style: {
             display: 'block',
@@ -345,10 +488,34 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   const lastForceToken = React.useRef(forceToken)
   const lastRetryToken = React.useRef(retryToken)
   const lastCancelToken = React.useRef(cancelToken)
-  const displayModel = React.useMemo(
-    () => (model === undefined ? undefined : attachMedia(model, graphics)),
-    [model, graphics],
+  const [mediaFallbackReady, setMediaFallbackReady] = React.useState(false)
+  const previousModelRef = React.useRef(model)
+  const mediaPlan = React.useMemo(
+    () =>
+      planBilingualMedia({
+        ...(model === undefined ? {} : { model }),
+        ...(graphics === undefined ? {} : { graphics }),
+        hasSourceCanvas: sourceCanvas !== undefined,
+        fallbackElapsed: mediaFallbackReady && previousModelRef.current === model,
+      }),
+    [graphics, mediaFallbackReady, model, sourceCanvas],
   )
+  const baseDisplayModel = mediaPlan.displayModel
+  const mediaFallback = mediaPlan.mode === 'fallback'
+  const attachmentStore = tableAttachmentStore(memoCache)
+  const attachmentVersion = React.useSyncExternalStore(
+    attachmentStore.subscribe,
+    attachmentStore.getVersion,
+    attachmentStore.getVersion,
+  )
+  const displayModel = React.useMemo(() => {
+    // Read the registry version so a sibling page's registration invalidates
+    // this cached link even though the store object itself is stable.
+    void attachmentVersion
+    return baseDisplayModel === undefined
+      ? undefined
+      : linkedTablePageModel(memoCache, { paperId, bytes, page, base: baseDisplayModel })
+  }, [attachmentVersion, baseDisplayModel, bytes, memoCache, page, paperId])
   const blocks = displayModel?.blocks ?? []
   const units = React.useMemo(
     () => (displayModel === undefined ? [] : bilingualSourceUnits(displayModel, includeReferences)),
@@ -372,6 +539,40 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     ended?: boolean
     batchCount?: number
   }>({})
+
+  React.useEffect(() => {
+    if (previousModelRef.current === model) return
+    previousModelRef.current = model
+    setMediaFallbackReady(false)
+  }, [model])
+
+  React.useEffect(() => {
+    if (model === undefined) return
+    if (mediaPlan.mode === 'ready') {
+      setMediaFallbackReady(false)
+      return
+    }
+    if (mediaPlan.mode !== 'waiting' || !active) return
+    // Bounded grace only while this page is active and its text is stable.
+    // Unmount/page switches or an inactive page clear this timer; no setState
+    // can arrive for another page or an abandoned wait.
+    const timer = setTimeout(() => {
+      setMediaFallbackReady(true)
+    }, MEDIA_FALLBACK_GRACE_MS)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [active, mediaPlan.mode, model])
+
+  React.useEffect(() => {
+    if (
+      baseDisplayModel === undefined ||
+      (mediaPlan.mode !== 'ready' && mediaPlan.mode !== 'fallback')
+    ) {
+      return
+    }
+    registerTablePageAttachment(memoCache, { paperId, bytes, page, model: baseDisplayModel })
+  }, [baseDisplayModel, bytes, mediaPlan.mode, memoCache, page, paperId])
 
   const diagReport = React.useCallback(
     (data: Record<string, unknown>): void => {
@@ -464,9 +665,11 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   }, [bytes, extract, memo, page, extractNonce])
 
   React.useEffect(() => {
-    if (model === undefined || graphics === undefined || sourceCanvas === undefined) {
-      // Media boundaries come from the painted source page. Sending prose
-      // earlier would spend a request on table cells that the crop covers.
+    if (model === undefined || mediaPlan.mode === 'extracting' || mediaPlan.mode === 'waiting') {
+      // Normal path: media boundaries come from the painted source page and
+      // sending prose earlier could spend requests on cells the crop covers.
+      // After the bounded grace, fallback mode intentionally sends the stable
+      // text-only block set and refines it when late graphics arrive.
       session.setActive(false)
       return
     }
@@ -543,14 +746,13 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     active,
     beginAttempt,
     diagReport,
-    graphics,
     includeReferences,
+    mediaPlan.mode,
     model,
     paperId,
     page,
     rpc,
     session,
-    sourceCanvas,
     units,
   ])
 
@@ -709,6 +911,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       inFlight: translation.inFlight,
       ...(error === undefined ? {} : { error }),
       ...(errorCode === undefined ? {} : { errorCode }),
+      ...(mediaFallback ? { mediaFallback: true } : {}),
       ...(translation.briefStatus === undefined ? {} : { briefStatus: translation.briefStatus }),
     }
     onStatus(status)
@@ -723,6 +926,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     hasReferences,
     error,
     errorCode,
+    mediaFallback,
     displayModel,
     translation.phase,
     translation.refreshing,
@@ -941,7 +1145,9 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
           block.kind === 'formula'
             ? '原公式保留'
             : block.kind === 'table'
-              ? '原表保留'
+              ? block.continued === true
+                ? '续表保留'
+                : '原表保留'
               : '原图保留',
         ),
       })

@@ -275,9 +275,17 @@ describe('dirty-field patches carry their captured bases', () => {
       patch: { title: 'X' },
       base: { title: 'Old' },
     })
-    expect(buildDeltaRequest('p1', [{ op: 'set-status', status: '已读' }])).toEqual({
+    const delta = [
+      {
+        op: 'set-status' as const,
+        status: '已读' as const,
+        expectedStatus: '在读' as const,
+        expectedLastPage: 5,
+      },
+    ]
+    expect(buildDeltaRequest('p1', delta)).toEqual({
       id: 'p1',
-      delta: [{ op: 'set-status', status: '已读' }],
+      delta,
     })
   })
 })
@@ -287,31 +295,47 @@ describe('待读 reset confirmation and property save plan', () => {
     expect(planStatusChange('在读', '在读', 5)).toEqual({ kind: 'unchanged' })
     expect(planStatusChange('已读', '在读', 5)).toEqual({
       kind: 'apply',
-      delta: [{ op: 'set-status', status: '已读' }],
+      delta: [{ op: 'set-status', status: '已读', expectedStatus: '在读', expectedLastPage: 5 }],
     })
     expect(planStatusChange('待读', '在读', 1)).toEqual({
       kind: 'apply',
-      delta: [{ op: 'set-status', status: '待读' }],
+      delta: [{ op: 'set-status', status: '待读', expectedStatus: '在读', expectedLastPage: 1 }],
     })
     expect(planStatusChange('待读', '在读', undefined)).toEqual({
       kind: 'apply',
-      delta: [{ op: 'set-status', status: '待读' }],
+      delta: [{ op: 'set-status', status: '待读', expectedStatus: '在读', expectedLastPage: null }],
     })
     expect(planStatusChange('待读', '在读', 5)).toEqual({
       kind: 'confirm-reset',
-      delta: [{ op: 'set-status', status: '待读' }],
+      delta: [{ op: 'set-status', status: '待读', expectedStatus: '在读', expectedLastPage: 5 }],
     })
     expect(planStatusChange('待读', '已读', 2)).toEqual({
       kind: 'confirm-reset',
-      delta: [{ op: 'set-status', status: '待读' }],
+      delta: [{ op: 'set-status', status: '待读', expectedStatus: '已读', expectedLastPage: 2 }],
     })
-    expect(quickStatusDelta('待读', { resetLastPage: true })).toEqual([
-      { op: 'set-status', status: '待读', resetLastPage: true },
+    expect(
+      quickStatusDelta('待读', {
+        resetLastPage: true,
+        baseline: { status: '在读', lastPage: 5 },
+      }),
+    ).toEqual([
+      {
+        op: 'set-status',
+        status: '待读',
+        resetLastPage: true,
+        expectedStatus: '在读',
+        expectedLastPage: 5,
+      },
     ])
-    expect(quickStatusDelta('待读')).toEqual([{ op: 'set-status', status: '待读' }])
-    expect(quickStatusDelta('在读', { resetLastPage: true })).toEqual([
-      { op: 'set-status', status: '在读' },
+    expect(quickStatusDelta('待读', { baseline: { status: '在读', lastPage: null } })).toEqual([
+      { op: 'set-status', status: '待读', expectedStatus: '在读', expectedLastPage: null },
     ])
+    expect(
+      quickStatusDelta('在读', {
+        resetLastPage: true,
+        baseline: { status: '已读', lastPage: 2 },
+      }),
+    ).toEqual([{ op: 'set-status', status: '在读', expectedStatus: '已读', expectedLastPage: 2 }])
     expect(needsResetPagePrompt('待读', 2)).toBe(true)
     expect(needsResetPagePrompt('待读', 1)).toBe(false)
     expect(needsResetPagePrompt('待读', undefined)).toBe(false)
@@ -327,14 +351,20 @@ describe('待读 reset confirmation and property save plan', () => {
     )
     expect(plan.kind).toBe('ask-reset')
     if (plan.kind !== 'ask-reset') throw new Error('expected ask-reset')
-    expect(plan.statusDelta).toEqual([{ op: 'set-status', status: '待读' }])
+    expect(plan.statusDelta).toEqual([
+      { op: 'set-status', status: '待读', expectedStatus: '在读', expectedLastPage: 5 },
+    ])
+    expect(plan.statusBaseline).toEqual({ status: '在读', lastPage: 5 })
     expect(plan.patch).toEqual({ title: 'New Title' })
     expect(plan.base).toEqual({ title: 'Old Title' })
     expect(plan.fields).toEqual(['title'])
     const onlyStatus = planPropertySave(current, current.bases, formOf({ status: '待读' }))
     expect(onlyStatus).toMatchObject({
       kind: 'ask-reset',
-      statusDelta: [{ op: 'set-status', status: '待读' }],
+      statusDelta: [
+        { op: 'set-status', status: '待读', expectedStatus: '在读', expectedLastPage: 5 },
+      ],
+      statusBaseline: { status: '在读', lastPage: 5 },
     })
     expect(onlyStatus.kind === 'ask-reset' ? onlyStatus.patch : 'unexpected').toBeUndefined()
   })
@@ -397,7 +427,13 @@ describe('quick deltas and batch operations', () => {
       { op: 'add-tag', value: 'agents' },
     ])
     expect(batchDeltasFor({ kind: 'add-tag', tag: '  ' })).toBeUndefined()
-    expect(batchDeltasFor({ kind: 'mark-read' })).toEqual([{ op: 'set-status', status: '已读' }])
+    expect(batchDeltasFor({ kind: 'mark-read' })).toBeUndefined()
+    expect(batchDeltasFor({ kind: 'mark-read' }, { status: '在读', lastPage: 5 })).toEqual([
+      { op: 'set-status', status: '已读', expectedStatus: '在读', expectedLastPage: 5 },
+    ])
+    expect(batchDeltasFor({ kind: 'mark-read' }, { status: '待读', lastPage: null })).toEqual([
+      { op: 'set-status', status: '已读', expectedStatus: '待读', expectedLastPage: null },
+    ])
   })
 
   it('summarises per-item outcomes, including conflicts and failures', () => {

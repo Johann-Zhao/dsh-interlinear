@@ -219,6 +219,19 @@ export interface ChatAnswer {
   context?: ContextCoverage
 }
 
+/**
+ * D01 write intent: the exact vault/paper/document/summary version a user saw.
+ * Override requests must send this baseline back; the Host rechecks all parts
+ * against the current disk state before replacing an existing summary.
+ */
+export interface SummaryWriteIntent {
+  vaultRoot: string
+  paperId: string
+  documentKey: string
+  sourceFingerprint: string
+  baseSignature: string
+}
+
 /** Summary stored in the note's `## 摘要` section. */
 export interface StoredSummary {
   markdown: string
@@ -229,12 +242,16 @@ export interface StoredSummary {
   hasContent?: boolean
   /** Snapshot token required to save over the exact section the user read. */
   signature?: string
+  /** Baseline captured by `summary.get`; not stored in the note itself. */
+  writeIntent?: SummaryWriteIntent
 }
 
 export interface SummaryDraft {
   draftId: string
   markdown: string
   notice?: string
+  /** Source baseline this AI draft is bound to. */
+  writeIntent?: SummaryWriteIntent
 }
 
 export interface SummaryWriteConflict {
@@ -242,6 +259,10 @@ export interface SummaryWriteConflict {
   sourceChanged: boolean
   current: StoredSummary
   draftMarkdown: string
+  /** The disk baseline the user is asked to confirm before an override. */
+  baseSignature: string
+  /** Confirmed baseline; echoed back on `override:true`. */
+  writeIntent: SummaryWriteIntent
 }
 
 export type SummaryWriteResult =

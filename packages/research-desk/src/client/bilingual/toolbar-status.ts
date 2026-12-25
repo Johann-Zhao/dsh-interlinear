@@ -64,6 +64,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
     }
   }
   const { translated, pending, failed, total, state, refreshing, error, errorCode } = status
+  const mediaNote = status.mediaFallback === true ? ' · 图像未就绪，先译正文' : ''
   const remaining = pending + failed
   const inFlight = status.inFlight ?? (state === 'translating' || state === 'repairing' ? 1 : 0)
   const working = inFlight > 0
@@ -84,9 +85,9 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
     return {
       ...base,
       label:
-        translated > 0
+        (translated > 0
           ? `已停止 · 已保留 ${translated} 段${remaining > 0 ? ` · 还有 ${remaining} 段` : ''}`
-          : `已停止 · 还有 ${remaining} 段`,
+          : `已停止 · 还有 ${remaining} 段`) + mediaNote,
       tone: 'muted',
       busy: false,
       ...(remaining > 0
@@ -97,7 +98,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   if (refreshing) {
     return {
       ...base,
-      label: `正在重译本页 · 旧稿仍保留 ${translated}/${total} 段`,
+      label: `正在重译本页 · 旧稿仍保留 ${translated}/${total} 段${mediaNote}`,
       tone: 'busy',
       busy: working,
       canStop: working,
@@ -106,7 +107,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   if (working && state === 'repairing') {
     return {
       ...base,
-      label: `正在核对 ${inFlight} 段 · 已通过 ${translated}/${total} 段`,
+      label: `正在核对 ${inFlight} 段 · 已通过 ${translated}/${total} 段${mediaNote}`,
       tone: 'busy',
       busy: true,
       canStop: true,
@@ -115,7 +116,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   if (working) {
     return {
       ...base,
-      label: `正在翻译 ${inFlight} 段 · 已完成 ${translated}/${total} 段`,
+      label: `正在翻译 ${inFlight} 段 · 已完成 ${translated}/${total} 段${mediaNote}`,
       tone: 'busy',
       busy: true,
       canStop: true,
@@ -128,7 +129,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   if (state === 'queued' || state === 'idle' || state === 'empty') {
     return {
       ...base,
-      label: `正在准备翻译 · 共 ${total} 段`,
+      label: `正在准备翻译 · 共 ${total} 段${mediaNote}`,
       tone: 'busy',
       busy: false,
     }
@@ -138,7 +139,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
     const notice = errorClass === 'unavailable' ? UNAVAILABLE_NOTICE : CONFIGURATION_NOTICE
     return {
       ...base,
-      label: notice.label,
+      label: `${notice.label}${mediaNote}`,
       tone: 'error',
       busy: false,
       canStop: false,
@@ -153,7 +154,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   if (error !== undefined && pending === 0 && failed === 0 && translated === total) {
     return {
       ...base,
-      label: `重译失败 · 已保留旧稿 ${translated}/${total} 段`,
+      label: `重译失败 · 已保留旧稿 ${translated}/${total} 段${mediaNote}`,
       tone: 'error',
       busy: false,
       canRetry: true,
@@ -163,7 +164,10 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   if (state === 'complete') {
     return {
       ...base,
-      label: `右页已译 ${translated}/${total} 段 · 可读中文版式`,
+      label:
+        status.mediaFallback === true
+          ? `右页已译 ${translated}/${total} 段 · 图像未就绪，先译正文`
+          : `右页已译 ${translated}/${total} 段 · 可读中文版式`,
       tone: 'normal',
       busy: false,
       canRedo: true,
@@ -173,7 +177,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
     if (translated === 0) {
       return {
         ...base,
-        label: `翻译未完成 · 还有 ${remaining} 段`,
+        label: `翻译未完成 · 还有 ${remaining} 段${mediaNote}`,
         tone: error === undefined ? 'normal' : 'error',
         busy: false,
         ...(state === 'waitingRetry' || state === 'paused'
@@ -184,7 +188,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
     if (state === 'paused') {
       return {
         ...base,
-        label: `已暂停 · 已保留 ${translated} 段 · 还有 ${remaining} 段`,
+        label: `已暂停 · 已保留 ${translated} 段 · 还有 ${remaining} 段${mediaNote}`,
         tone: 'muted',
         busy: false,
         canRetry: true,
@@ -193,7 +197,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
     }
     return {
       ...base,
-      label: `已保留 ${translated} 段 · 还有 ${remaining} 段`,
+      label: `已保留 ${translated} 段 · 还有 ${remaining} 段${mediaNote}`,
       tone: error === undefined && failed === 0 ? 'normal' : 'error',
       busy: false,
       ...(state === 'waitingRetry'
@@ -203,7 +207,10 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   }
   return {
     ...base,
-    label: `右页已译 ${translated}/${total} 段 · 可读中文版式`,
+    label:
+      status.mediaFallback === true
+        ? `右页已译 ${translated}/${total} 段 · 图像未就绪，先译正文`
+        : `右页已译 ${translated}/${total} 段 · 可读中文版式`,
     tone: error === undefined ? 'normal' : 'error',
     busy: false,
     ...(error === undefined ? { canRedo: true } : {}),

@@ -172,7 +172,11 @@ describe('D04 real-vault document pin chain', () => {
     expect(hits.every((hit) => hit.documentKey === key1)).toBe(true)
 
     await gateway.saveSummary(PAPER_ID, 'V1 summary', key1)
-    await gateway.setLastPage(PAPER_ID, 2, key1)
+    await gateway.setLastPage(PAPER_ID, 2, key1, {
+      expectedStatus: '待读',
+      expectedLastPage: null,
+      hasExpectedLastPage: true,
+    })
     const highlighted = await gateway.addHighlight(
       PAPER_ID,
       { quote: 'v1 page one', page: 1 },
@@ -200,7 +204,7 @@ describe('D04 real-vault document pin chain', () => {
     })
     await expect(
       gateway.saveSummaryEdit?.(PAPER_ID, 'V1 manual override', 'stale-signature', true, key1),
-    ).rejects.toMatchObject({ code: 'ERR_DOCUMENT_CHANGED' })
+    ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
     await expect(gateway.saveSummary(PAPER_ID, 'stale summary', key1)).rejects.toMatchObject({
       code: 'ERR_DOCUMENT_CHANGED',
     })
@@ -231,7 +235,11 @@ describe('D04 real-vault document pin chain', () => {
     const newHits = await gateway.searchPaper(PAPER_ID, 'v2', key2)
     expect(newHits.length).toBeGreaterThan(0)
     expect(newHits.every((hit) => hit.documentKey === key2)).toBe(true)
-    await gateway.setLastPage(PAPER_ID, 1, key2)
+    await gateway.setLastPage(PAPER_ID, 1, key2, {
+      expectedStatus: '在读',
+      expectedLastPage: 2,
+      hasExpectedLastPage: true,
+    })
     await gateway.saveSummary(PAPER_ID, 'V2 summary', key2)
     expect(readFileSync(note, 'utf8')).toContain('V2 summary')
 
@@ -258,7 +266,13 @@ describe('D04 real-vault document pin chain', () => {
 
     const draft = await gateway.generateSummaryDraft?.(PAPER_ID, key1)
     expect(draft).toBeDefined()
-    const committed = await gateway.commitSummaryDraft?.(PAPER_ID, draft!.draftId, false, key1)
+    const committed = await gateway.commitSummaryDraft?.(
+      PAPER_ID,
+      draft!.draftId,
+      false,
+      key1,
+      draft!.writeIntent,
+    )
     expect(committed?.status).toBe('saved')
     expect(readFileSync(note, 'utf8')).toContain('D04摘要结论')
     const callsAfterDraft = requests.length
@@ -286,10 +300,23 @@ describe('D04 real-vault document pin chain', () => {
     expect(key2).not.toBe(key1)
 
     await expect(
-      gateway.commitSummaryDraft?.(PAPER_ID, staleDraft!.draftId, true, key2),
+      gateway.commitSummaryDraft?.(
+        PAPER_ID,
+        staleDraft!.draftId,
+        false,
+        key2,
+        staleDraft!.writeIntent,
+      ),
     ).rejects.toMatchObject({ code: 'ERR_DOCUMENT_CHANGED' })
     await expect(
-      gateway.saveSummaryEdit?.(PAPER_ID, 'stale edit', 'old-signature', true, key1),
+      gateway.saveSummaryEdit?.(
+        PAPER_ID,
+        'stale edit',
+        draft!.writeIntent!.baseSignature,
+        true,
+        key1,
+        draft!.writeIntent,
+      ),
     ).rejects.toMatchObject({ code: 'ERR_DOCUMENT_CHANGED' })
     await expect(
       gateway.saveAiExcerpt?.(
@@ -451,7 +478,18 @@ describe('D04 real-vault document pin chain', () => {
     const draft = await rpc('summary.draft', { id: PAPER_ID, expectedDocumentKey: key1 }, signal)
     expect(draft.ok).toBe(true)
     if (!draft.ok) return
-    const draftId = (draft.value as { draftId: string }).draftId
+    const draftValue = draft.value as {
+      draftId: string
+      writeIntent?: {
+        vaultRoot: string
+        paperId: string
+        documentKey: string
+        sourceFingerprint: string
+        baseSignature: string
+      }
+    }
+    const draftId = draftValue.draftId
+    const draftIntent = draftValue.writeIntent
 
     writeFileSync(pdfFilePath(vault, PAPER_ID), makePdf('v2'))
     const afterReplace = readFileSync(noteFilePath(vault, PAPER_ID), 'utf8')
@@ -481,24 +519,53 @@ describe('D04 real-vault document pin chain', () => {
       { id: PAPER_ID, markdown: 'stale via rpc', expectedDocumentKey: key1 },
       signal,
     )
-    expect(staleSummary).toMatchObject({ ok: false, error: { code: 'ERR_DOCUMENT_CHANGED' } })
+    expect(staleSummary).toMatchObject({
+      ok: false,
+      error: {
+        code: 'ERR_LEGACY_RPC_DISABLED',
+        details: { hint: expect.stringContaining('summary.saveEdit') },
+      },
+    })
+    const legacyGenerate = await rpc(
+      'summary.generate',
+      { id: PAPER_ID, expectedDocumentKey: key1 },
+      signal,
+    )
+    expect(legacyGenerate).toMatchObject({
+      ok: false,
+      error: {
+        code: 'ERR_LEGACY_RPC_DISABLED',
+        details: { hint: expect.stringContaining('summary.commitDraft') },
+      },
+    })
     for (const [method, payload] of [
       ['paper.search', { id: PAPER_ID, query: 'v2', expectedDocumentKey: key1 }],
       ['context.prepare', { id: PAPER_ID, expectedDocumentKey: key1 }],
       ['highlight.list', { id: PAPER_ID, expectedDocumentKey: key1 }],
       ['highlight.add', { id: PAPER_ID, quote: 'stale', page: 1, expectedDocumentKey: key1 }],
       ['highlight.remove', { id: PAPER_ID, highlightId: 'hl-01', expectedDocumentKey: key1 }],
-      ['summary.generate', { id: PAPER_ID, expectedDocumentKey: key1 }],
       ['summary.draft', { id: PAPER_ID, expectedDocumentKey: key1 }],
-      ['summary.commitDraft', { id: PAPER_ID, draftId, override: true, expectedDocumentKey: key1 }],
+      [
+        'summary.commitDraft',
+        {
+          id: PAPER_ID,
+          draftId,
+          override: true,
+          expectedDocumentKey: key1,
+          ...(draftIntent === undefined
+            ? {}
+            : { writeIntent: draftIntent, baseSignature: draftIntent.baseSignature }),
+        },
+      ],
       [
         'summary.saveEdit',
         {
           id: PAPER_ID,
           markdown: 'stale edit',
-          baseSignature: 'old',
+          baseSignature: draftIntent?.baseSignature ?? 'old',
           override: true,
           expectedDocumentKey: key1,
+          ...(draftIntent === undefined ? {} : { writeIntent: draftIntent }),
         },
       ],
       [
@@ -539,6 +606,9 @@ describe('D04 real-vault document pin chain', () => {
       )
     }
     const oldProgress = await rpc('paper.lastPage.set', { id: PAPER_ID, page: 2 }, signal)
-    expect(oldProgress).toMatchObject({ ok: true, value: 2 })
+    expect(oldProgress).toMatchObject({
+      ok: false,
+      error: { code: 'ERR_WRITE_CONFLICT' },
+    })
   })
 })

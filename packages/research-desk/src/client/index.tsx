@@ -25,9 +25,16 @@ import type {
   ReadingStatus,
   SearchHit,
   StoredSummary,
+  SummaryWriteConflict,
+  SummaryWriteIntent,
+  SummaryWriteResult,
   VaultInfo,
 } from '../shared/vault.js'
-import type { PropertyDelta, PropertyUpdateResult } from '../shared/workspace.js'
+import type {
+  LastPageUpdateResult,
+  PropertyDelta,
+  PropertyUpdateResult,
+} from '../shared/workspace.js'
 import {
   type BilingualMirrorMemo,
   BilingualMirrorPage,
@@ -114,6 +121,10 @@ const DOCUMENT_CHANGED_MESSAGE = '原文已变化，请从论文库重新打开�
 
 function isDocumentChangedError(error: unknown): boolean {
   return error instanceof ClientRpcError && error.code === 'ERR_DOCUMENT_CHANGED'
+}
+
+function isWriteConflictError(error: unknown): boolean {
+  return error instanceof ClientRpcError && error.code === 'ERR_WRITE_CONFLICT'
 }
 
 function documentChangedClientError(): ClientRpcError {
@@ -890,6 +901,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   )
   const summaryDraftsRef = React.useRef(new SummaryEditDraftStore())
   const summaryEditRef = React.useRef<SummaryEditDraft | undefined>(undefined)
+  /** D01: confirmed baseline for the currently displayed summary of this open. */
+  const summaryBaselineRef = React.useRef<SummaryWriteIntent | undefined>(undefined)
+  /** D01: source baseline for the current server-side AI summary draft. */
+  const summaryDraftIntentRef = React.useRef<SummaryWriteIntent | undefined>(undefined)
   const [summaryStatus, setSummaryStatus] = React.useState('')
   const [notePreview, setNotePreview] = React.useState<string | undefined>(undefined)
 
@@ -899,6 +914,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [metaStatusDraft, setMetaStatusDraft] = React.useState<ReadingStatus | undefined>(undefined)
   const [noteLastPage, setNoteLastPage] = React.useState<number | undefined>(undefined)
   const [metaStatus, setMetaStatus] = React.useState('')
+  const noteMetaRef = React.useRef<NoteMeta | undefined>(undefined)
+  const noteLastPageRef = React.useRef<number | undefined>(undefined)
+  noteMetaRef.current = noteMeta
+  noteLastPageRef.current = noteLastPage
   const metaStatusDraftRef = React.useRef<ReadingStatus | undefined>(undefined)
   metaStatusDraftRef.current = metaStatusDraft
 
@@ -965,6 +984,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const renderEpochRef = React.useRef(0)
   const scrollRafRef = React.useRef(0)
   const lastPageTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  /** D03: one progress request in flight; later writes coalesce to the latest page. */
+  const progressSaveRef = React.useRef<{ inFlight: boolean; pending: boolean }>({
+    inFlight: false,
+    pending: false,
+  })
   const openTargetRef = React.useRef<{ page: number; highlightId?: string } | undefined>(undefined)
   const [pageSizes, setPageSizes] = React.useState<PageSize[]>([])
   const [pageLinksByPage, setPageLinksByPage] = React.useState<Record<number, PageLinkBox[]>>({})
@@ -1017,6 +1041,17 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         : undefined
     },
     [],
+  )
+  /** D01: epoch + current paper + pinned document must all still identify this open. */
+  const isPinnedSessionActive = React.useCallback(
+    (paperId: string, epoch: number, expectedDocumentKey?: string): boolean => {
+      if (!isOpenActive(paperId, epoch)) return false
+      return (
+        expectedDocumentKey === undefined ||
+        expectedDocumentKeyFor(paperId, epoch) === expectedDocumentKey
+      )
+    },
+    [expectedDocumentKeyFor, isOpenActive],
   )
   /** Reader zoom multiplier on top of the fit-to-width scale. */
   const zoomRef = React.useRef(1)
@@ -1372,6 +1407,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
    */
   const resetPaperSessionUi = React.useCallback((): void => {
     pinnedDocumentRef.current = undefined
+    if (lastPageTimerRef.current !== undefined) clearTimeout(lastPageTimerRef.current)
+    lastPageTimerRef.current = undefined
+    progressSaveRef.current.pending = false
     chatGenerationRef.current += 1
     chatAbortRef.current?.abort()
     chatAbortRef.current = undefined
@@ -1410,6 +1448,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     setSummaryPending(false)
     setSummaryStatus('')
     summaryEditRef.current = undefined
+    summaryBaselineRef.current = undefined
+    summaryDraftIntentRef.current = undefined
 
     setNoteMeta(undefined)
     setTagsInput('')
@@ -1495,6 +1535,148 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       void chunkRef.current?.releaseDocument?.()
     },
     [resetPaperSessionUi],
+  )
+
+  /**
+   * D03: progress writes are single-flight. The debounce timer only enqueues a
+   * flush; page and baseline are read when the request is actually sent, never
+   * captured at scroll time. A page changed during an in-flight save waits for
+   * that save's fresh detail baseline before the latest page is sent.
+   */
+  const runProgressQueue = React.useCallback(async (): Promise<void> => {
+    const queue = progressSaveRef.current
+    if (queue.inFlight) {
+      queue.pending = true
+      return
+    }
+    while (true) {
+      const paperId = activePaperRef.current
+      if (paperId === undefined) return
+      const epoch = openEpochRef.current
+      const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
+      if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
+      const page = currentPageRef.current
+      const meta = noteMetaRef.current
+      if (meta === undefined || meta.id !== paperId) {
+        setMetaStatus('阅读进度未保存：尚未读取当前状态基线，请刷新后再试。')
+        return
+      }
+      if (page === (noteLastPageRef.current ?? null)) {
+        queue.pending = false
+        return
+      }
+      const baselineStatus = meta.status
+      const baselineLastPage = noteLastPageRef.current ?? null
+      queue.inFlight = true
+      queue.pending = false
+      try {
+        const result = await rpc<LastPageUpdateResult | number>('paper.lastPage.set', {
+          id: paperId,
+          page,
+          ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+          expectedStatus: baselineStatus,
+          expectedLastPage: baselineLastPage,
+        })
+        if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
+        if (typeof result === 'number') {
+          noteLastPageRef.current = result
+          setNoteLastPage(result)
+          const current = noteMetaRef.current
+          if (
+            result > 1 &&
+            current !== undefined &&
+            current.id === paperId &&
+            current.status === '待读' &&
+            metaStatusDraftRef.current === undefined
+          ) {
+            const next = { ...current, status: '在读' as ReadingStatus }
+            noteMetaRef.current = next
+            setNoteMeta((state) => (state?.id === paperId ? next : state))
+          }
+        } else if (result?.detail !== undefined) {
+          const detail = result.detail
+          const current = noteMetaRef.current
+          if (current !== undefined && current.id === paperId) {
+            const next = { ...current, tags: [...detail.tags], status: detail.status }
+            noteMetaRef.current = next
+            setNoteMeta((state) =>
+              state === undefined || state.id !== paperId
+                ? state
+                : { ...state, tags: [...detail.tags], status: detail.status },
+            )
+          }
+          noteLastPageRef.current = detail.lastPage
+          setNoteLastPage(detail.lastPage)
+        } else {
+          noteLastPageRef.current = page
+          setNoteLastPage(page)
+        }
+        if (queue.pending) continue
+        return
+      } catch (error) {
+        if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
+        if (isDocumentChangedError(error)) {
+          leaveAfterDocumentChange(error)
+          return
+        }
+        if (isWriteConflictError(error)) {
+          if (lastPageTimerRef.current !== undefined) {
+            clearTimeout(lastPageTimerRef.current)
+            lastPageTimerRef.current = undefined
+          }
+          queue.pending = false
+          try {
+            const [freshMeta, freshLast] = await Promise.all([
+              rpc<NoteMeta>('note.meta.get', { id: paperId }),
+              rpc<number | null>('paper.lastPage.get', { id: paperId }).catch(() => null),
+            ])
+            if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
+            if (freshMeta !== undefined && freshMeta.id === paperId) {
+              noteMetaRef.current = freshMeta
+              noteLastPageRef.current = typeof freshLast === 'number' ? freshLast : undefined
+              setNoteMeta((state) =>
+                state === undefined || state.id !== paperId ? state : freshMeta,
+              )
+              setNoteLastPage(typeof freshLast === 'number' ? freshLast : undefined)
+              setTagsInput((current) => {
+                const typed = current
+                  .split(/[,，]/)
+                  .map((tag) => tag.trim())
+                  .filter((tag) => tag.length > 0)
+                return [...new Set([...freshMeta.tags, ...typed])].join(', ')
+              })
+            }
+          } catch (refreshError) {
+            if (
+              isDocumentChangedError(refreshError) &&
+              isPinnedSessionActive(paperId, epoch, expectedDocumentKey)
+            ) {
+              leaveAfterDocumentChange(refreshError)
+              return
+            }
+          }
+          setMetaStatus(
+            '阅读进度未保存：其他程序已修改状态或页码，已保留外部修改并刷新基线；请确认当前页后再继续。',
+          )
+          return
+        }
+        setMetaStatus(`阅读进度未保存：${error instanceof Error ? error.message : String(error)}`)
+        return
+      } finally {
+        queue.inFlight = false
+      }
+    }
+  }, [expectedDocumentKeyFor, isPinnedSessionActive, leaveAfterDocumentChange, rpc])
+
+  const scheduleProgressSave = React.useCallback(
+    (delayMs = 600): void => {
+      if (lastPageTimerRef.current !== undefined) clearTimeout(lastPageTimerRef.current)
+      lastPageTimerRef.current = setTimeout(() => {
+        lastPageTimerRef.current = undefined
+        void runProgressQueue()
+      }, delayMs)
+    },
+    [runProgressQueue],
   )
 
   const rpcRef = React.useRef(rpc)
@@ -1768,36 +1950,81 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   /** Load the stored summary (note `## 摘要`) into state. */
   const refreshSummary = React.useCallback(
     async (paperId: string, epoch: number = openEpochRef.current): Promise<void> => {
-      if (!isOpenActive(paperId, epoch)) return
+      const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
+      if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
       try {
-        const stored = await rpc<StoredSummary>('summary.get', { id: paperId })
-        if (stored === undefined || !isOpenActive(paperId, epoch)) return
+        const stored = await rpc<StoredSummary>('summary.get', {
+          id: paperId,
+          ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+        })
+        if (stored === undefined || !isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
+          return
+        }
+        const intent = stored.writeIntent
+        if (intent !== undefined) {
+          if (intent.paperId !== paperId) return
+          if (expectedDocumentKey !== undefined && intent.documentKey !== expectedDocumentKey) {
+            leaveAfterDocumentChange(documentChangedClientError())
+            return
+          }
+          const previous = summaryBaselineRef.current
+          if (previous !== undefined && previous.vaultRoot !== intent.vaultRoot) {
+            leaveAfterDocumentChange(documentChangedClientError())
+            return
+          }
+          summaryBaselineRef.current = intent
+        }
         setSummary(stored)
       } catch (error) {
-        if (!isOpenActive(paperId, epoch)) return
+        if (isDocumentChangedError(error)) {
+          if (isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
+            leaveAfterDocumentChange(error)
+          }
+          return
+        }
+        if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
         setSummaryStatus(`读取摘要失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [isOpenActive, rpc],
+    [expectedDocumentKeyFor, isPinnedSessionActive, leaveAfterDocumentChange, rpc],
   )
 
   const generateSummaryForPaper = React.useCallback(async () => {
     if (opened === undefined) return
     const paperId = opened.record.id
     const epoch = openEpochRef.current
-    if (!isOpenActive(paperId, epoch)) return
     const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
+    if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
     const highlightHint =
       highlights.length === 0 ? '（未划高亮，基于全文生成；先划几句关键句会更贴合你的关注点）' : ''
     setSummaryPending(true)
     setSummaryStatus(`正在生成摘要${highlightHint}…`)
     try {
-      const draft = await rpc<{ draftId: string; markdown: string; notice?: string }>(
-        'summary.draft',
-        { id: paperId, ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }) },
-      )
-      if (!isOpenActive(paperId, epoch)) return
+      const draft = await rpc<{
+        draftId: string
+        markdown: string
+        notice?: string
+        writeIntent?: SummaryWriteIntent
+      }>('summary.draft', {
+        id: paperId,
+        ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+      })
+      if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
       if (draft !== undefined) {
+        const intent = draft.writeIntent
+        if (intent !== undefined) {
+          if (intent.paperId !== paperId) return
+          if (expectedDocumentKey !== undefined && intent.documentKey !== expectedDocumentKey) {
+            leaveAfterDocumentChange(documentChangedClientError())
+            return
+          }
+          const knownVaultRoot = summaryBaselineRef.current?.vaultRoot
+          if (knownVaultRoot !== undefined && knownVaultRoot !== intent.vaultRoot) {
+            leaveAfterDocumentChange(documentChangedClientError())
+            return
+          }
+        }
+        summaryDraftIntentRef.current = intent
         setSummaryDraftId(draft.draftId)
         setSummary({
           markdown: draft.markdown,
@@ -1811,20 +2038,22 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }
     } catch (error) {
       if (isDocumentChangedError(error)) {
-        if (isOpenActive(paperId, epoch)) leaveAfterDocumentChange(error)
+        if (isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
+          leaveAfterDocumentChange(error)
+        }
         return
       }
-      if (!isOpenActive(paperId, epoch)) return
+      if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
       const message = `生成摘要失败：${error instanceof Error ? error.message : String(error)}`
       setSummaryStatus(message)
       pushDebug(message)
     } finally {
-      if (isOpenActive(paperId, epoch)) setSummaryPending(false)
+      if (isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) setSummaryPending(false)
     }
   }, [
     expectedDocumentKeyFor,
     highlights.length,
-    isOpenActive,
+    isPinnedSessionActive,
     leaveAfterDocumentChange,
     opened,
     pushDebug,
@@ -1832,93 +2061,141 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   ])
 
   const adoptSummaryDraft = React.useCallback(
-    async (override = false): Promise<void> => {
+    async (confirmed?: SummaryWriteIntent): Promise<void> => {
       if (opened === undefined || summaryDraftId === undefined) return
       const paperId = opened.record.id
       const draftId = summaryDraftId
       const epoch = openEpochRef.current
-      if (!isOpenActive(paperId, epoch)) return
       const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
-      try {
-        const result = await rpc<
-          | { status: 'saved'; summary: StoredSummary }
-          | {
-              status: 'conflict'
-              conflict: {
-                summaryChanged: boolean
-                sourceChanged: boolean
-                current: StoredSummary
-                draftMarkdown: string
-              }
-            }
-        >('summary.commitDraft', {
-          id: paperId,
-          draftId,
-          override,
-          ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
-        })
-        if (result === undefined || !isOpenActive(paperId, epoch)) return
-        if (result.status === 'conflict') {
+      if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
+      const draftIntent = summaryDraftIntentRef.current
+      let confirmedIntent = confirmed
+      while (true) {
+        if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
+        const override = confirmedIntent !== undefined
+        try {
+          const sentIntent = override ? confirmedIntent : draftIntent
+          const result = await rpc<SummaryWriteResult>('summary.commitDraft', {
+            id: paperId,
+            draftId,
+            override,
+            ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+            ...(sentIntent === undefined
+              ? {}
+              : {
+                  writeIntent: sentIntent,
+                  baseSignature: sentIntent.baseSignature,
+                }),
+          })
+          if (result === undefined || !isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
+            return
+          }
+          if (result.status === 'saved') {
+            summaryBaselineRef.current = result.summary.writeIntent ?? summaryBaselineRef.current
+            summaryDraftIntentRef.current = undefined
+            setSummary(result.summary)
+            setSummaryDraftId(undefined)
+            setSummaryStatus('已采用 AI 草稿')
+            return
+          }
+          const conflict = result.conflict
+          const fresh = conflict.writeIntent
+          const previousRoot = summaryBaselineRef.current?.vaultRoot
+          if (
+            fresh !== undefined &&
+            (fresh.paperId !== paperId ||
+              (expectedDocumentKey !== undefined && fresh.documentKey !== expectedDocumentKey) ||
+              (previousRoot !== undefined && fresh.vaultRoot !== previousRoot))
+          ) {
+            setSummaryStatus('草稿未写入：写入基线已失效，请重新打开该篇后再操作。')
+            return
+          }
+          const currentSummary =
+            fresh === undefined ? conflict.current : { ...conflict.current, writeIntent: fresh }
+          setSummary(currentSummary)
+          if (fresh !== undefined) summaryBaselineRef.current = fresh
+          if (conflict.sourceChanged) {
+            setSummaryStatus('草稿未写入：原始 PDF 已变化，AI 草稿仍保留但不会覆盖当前原文。')
+            return
+          }
           const reasons = [
-            result.conflict.summaryChanged ? '摘要已被修改' : '',
-            result.conflict.sourceChanged ? '原始 PDF 已变化' : '',
+            conflict.summaryChanged ? '摘要已被修改' : '',
+            conflict.sourceChanged ? '原始 PDF 已变化' : '',
           ]
             .filter(Boolean)
             .join('、')
-          setSummary(result.conflict.current)
           setSummaryStatus(`草稿未写入：${reasons}。草稿仍保留，可比较后明确覆盖。`)
           if (
-            isOpenActive(paperId, epoch) &&
-            window.confirm(
-              `检测到${reasons}，草稿没有写入。\n\n当前磁盘摘要：\n${result.conflict.current.markdown || '（空）'}\n\n本次草稿：\n${result.conflict.draftMarkdown}\n\n确认用草稿覆盖当前摘要吗？`,
+            fresh === undefined ||
+            (conflict.baseSignature !== undefined &&
+              conflict.baseSignature !== fresh.baseSignature) ||
+            !isPinnedSessionActive(paperId, epoch, expectedDocumentKey) ||
+            !window.confirm(
+              `检测到${reasons}，草稿没有写入。\n\n当前磁盘摘要：\n${conflict.current.markdown || '（空）'}\n\n本次草稿：\n${conflict.draftMarkdown}\n\n确认用草稿覆盖当前摘要吗？`,
             )
           ) {
-            await adoptSummaryDraft(true)
+            if (fresh === undefined) {
+              setSummaryStatus('草稿未写入：服务器没有返回可确认的写入基线，已拒绝覆盖。')
+            }
+            return
           }
+          confirmedIntent = { ...fresh }
+        } catch (error) {
+          if (isDocumentChangedError(error)) {
+            if (isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
+              leaveAfterDocumentChange(error)
+            }
+            return
+          }
+          if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
+          setSummaryStatus(
+            `采用摘要失败：${error instanceof Error ? error.message : String(error)}`,
+          )
           return
         }
-        setSummary(result.summary)
-        setSummaryDraftId(undefined)
-        setSummaryStatus('已采用 AI 草稿')
-      } catch (error) {
-        if (isDocumentChangedError(error)) {
-          if (isOpenActive(paperId, epoch)) leaveAfterDocumentChange(error)
-          return
-        }
-        if (!isOpenActive(paperId, epoch)) return
-        setSummaryStatus(`采用摘要失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [expectedDocumentKeyFor, isOpenActive, leaveAfterDocumentChange, opened, rpc, summaryDraftId],
+    [
+      expectedDocumentKeyFor,
+      isPinnedSessionActive,
+      leaveAfterDocumentChange,
+      opened,
+      rpc,
+      summaryDraftId,
+    ],
   )
 
   /** Load editable note metadata (tags / reading status). */
   const refreshNoteMeta = React.useCallback(
     async (paperId: string, epoch: number = openEpochRef.current): Promise<void> => {
-      if (!isOpenActive(paperId, epoch)) return
+      const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
+      if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
       try {
         const [meta, lastPage] = await Promise.all([
           rpc<NoteMeta>('note.meta.get', { id: paperId }),
           rpc<number | null>('paper.lastPage.get', { id: paperId }).catch(() => null),
         ])
-        if (meta === undefined || !isOpenActive(paperId, epoch)) return
+        if (meta === undefined || !isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
+          return
+        }
         setNoteMeta(meta)
         setTagsInput(meta.tags.join(', '))
         setMetaStatusDraft(undefined)
         setNoteLastPage(typeof lastPage === 'number' ? lastPage : undefined)
       } catch (error) {
-        if (!isOpenActive(paperId, epoch)) return
+        if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
         setMetaStatus(`读取元数据失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [isOpenActive, rpc],
+    [expectedDocumentKeyFor, isPinnedSessionActive, rpc],
   )
 
   const saveNoteMeta = React.useCallback(async () => {
     if (opened === undefined || noteMeta === undefined || noteMeta.id !== opened.record.id) return
     const paperId = opened.record.id
     const epoch = openEpochRef.current
-    if (!isOpenActive(paperId, epoch)) return
+    const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
+    if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
     const tags = [
       ...new Set(
         tagsInput
@@ -1949,9 +2226,20 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           setMetaStatus('未修改：退回待读需要确认是否清除续读页码。')
           return
         }
-        delta.push({ op: 'set-status', status: '待读', resetLastPage: true })
+        delta.push({
+          op: 'set-status',
+          status: '待读',
+          resetLastPage: true,
+          expectedStatus: noteMeta.status,
+          expectedLastPage: noteLastPage ?? null,
+        })
       } else {
-        delta.push({ op: 'set-status', status: desiredStatus })
+        delta.push({
+          op: 'set-status',
+          status: desiredStatus,
+          expectedStatus: noteMeta.status,
+          expectedLastPage: noteLastPage ?? null,
+        })
       }
     }
     if (delta.length === 0) {
@@ -1963,107 +2251,179 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       const result = await rpc<PropertyUpdateResult>('paper.properties.update', {
         id: paperId,
         delta,
+        ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
       })
-      if (result === undefined || !isOpenActive(paperId, epoch)) return
+      if (result === undefined || !isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
+        return
+      }
       if (result.status === 'conflict') {
-        setMetaStatus('保存冲突：笔记已被其他程序修改，请刷新后再改。')
+        setMetaStatus(
+          '保存冲突：笔记的标签、状态或页码已被其他程序修改，本次没有写入；请重新打开或刷新后再改。',
+        )
         return
       }
       const detail = result.detail
       if (detail !== undefined) {
-        setNoteMeta((current) =>
-          current === undefined || current.id !== paperId
-            ? current
-            : { ...current, tags: detail.tags, status: detail.status },
-        )
+        const current = noteMetaRef.current
+        if (current !== undefined && current.id === paperId) {
+          const next = {
+            ...current,
+            tags: [...detail.tags],
+            status: detail.status,
+          }
+          noteMetaRef.current = next
+          setNoteMeta((state) => (state === undefined || state.id !== paperId ? state : next))
+        }
         setTagsInput(detail.tags.join(', '))
+        noteLastPageRef.current = detail.lastPage
         setNoteLastPage(detail.lastPage)
+        if (lastPageTimerRef.current !== undefined) {
+          clearTimeout(lastPageTimerRef.current)
+          lastPageTimerRef.current = undefined
+        }
+        const savedLastPage = detail.lastPage ?? null
+        if (
+          (savedLastPage !== null && currentPageRef.current !== savedLastPage) ||
+          (savedLastPage === null && currentPageRef.current > 1)
+        ) {
+          scheduleProgressSave(600)
+        }
       }
       setMetaStatusDraft(undefined)
       setMetaStatus(result.status === 'saved' ? '已保存标签和状态' : '没有需要保存的改动')
       if (result.status === 'saved') await refreshVault()
     } catch (error) {
-      if (!isOpenActive(paperId, epoch)) return
+      if (isDocumentChangedError(error)) {
+        if (isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
+          leaveAfterDocumentChange(error)
+        }
+        return
+      }
+      if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
       setMetaStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [isOpenActive, metaStatusDraft, noteLastPage, noteMeta, opened, refreshVault, rpc, tagsInput])
+  }, [
+    expectedDocumentKeyFor,
+    isPinnedSessionActive,
+    leaveAfterDocumentChange,
+    metaStatusDraft,
+    noteLastPage,
+    noteMeta,
+    opened,
+    refreshVault,
+    rpc,
+    scheduleProgressSave,
+    tagsInput,
+  ])
 
   const saveSummaryEdit = React.useCallback(async () => {
     const edit = summaryEditRef.current
     const epoch = openEpochRef.current
-    if (edit === undefined || !isOpenActive(edit.paperId, epoch)) return
+    if (edit === undefined) return
+    const expectedDocumentKey = expectedDocumentKeyFor(edit.paperId, epoch)
+    if (!isPinnedSessionActive(edit.paperId, epoch, expectedDocumentKey)) return
     const latest = summaryDraftsRef.current.get(edit.paperId) ?? edit
     const paperId = edit.paperId
-    const baseSignature = edit.baseSignature
     const markdown = latest.markdown
-    const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
-    const targetStillActive = (): boolean => isOpenActive(paperId, epoch)
-    try {
-      const result = await rpc<
-        | { status: 'saved'; summary: StoredSummary }
-        | {
-            status: 'conflict'
-            conflict: {
-              summaryChanged: boolean
-              sourceChanged: boolean
-              current: StoredSummary
-              draftMarkdown: string
-            }
-          }
-      >('summary.saveEdit', {
-        id: paperId,
-        markdown,
-        baseSignature,
-        ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
-      })
-      if (result === undefined || !targetStillActive()) return
-      if (result.status === 'conflict') {
-        summaryDraftsRef.current.save({ paperId, baseSignature, markdown })
-        setSummary(result.conflict.current)
+    const targetStillActive = (): boolean =>
+      isPinnedSessionActive(paperId, epoch, expectedDocumentKey)
+    const editIntent = edit.writeIntent ?? latest.writeIntent
+    if (editIntent !== undefined) {
+      if (
+        editIntent.paperId !== paperId ||
+        (expectedDocumentKey !== undefined && editIntent.documentKey !== expectedDocumentKey)
+      ) {
+        setSummaryStatus('这份摘要草稿属于旧原文版本，本次没有发送保存请求。')
+        return
+      }
+      const knownRoot = summaryBaselineRef.current?.vaultRoot
+      if (knownRoot !== undefined && knownRoot !== editIntent.vaultRoot) {
+        setSummaryStatus('这份摘要草稿属于原来的知识库，当前知识库已切换，未保存。')
+        return
+      }
+    }
+    let confirmedIntent: SummaryWriteIntent | undefined
+    while (true) {
+      if (!targetStillActive()) return
+      const override = confirmedIntent !== undefined
+      const sentIntent = confirmedIntent ?? editIntent
+      const baseSignature = confirmedIntent?.baseSignature ?? edit.baseSignature
+      try {
+        const result = await rpc<
+          | { status: 'saved'; summary: StoredSummary }
+          | { status: 'conflict'; conflict: SummaryWriteConflict }
+        >('summary.saveEdit', {
+          id: paperId,
+          markdown,
+          baseSignature,
+          ...(override ? { override: true } : {}),
+          ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+          ...(sentIntent === undefined ? {} : { writeIntent: sentIntent }),
+        })
+        if (result === undefined || !targetStillActive()) return
+        if (result.status === 'saved') {
+          summaryBaselineRef.current = result.summary.writeIntent ?? summaryBaselineRef.current
+          summaryDraftsRef.current.discard(paperId)
+          summaryEditRef.current = undefined
+          setSummary(result.summary)
+          setSummaryEditing(false)
+          setSummaryDraftPaperId(undefined)
+          setSummaryStatus(override ? '已覆盖并保存你的修改' : '已保存你的修改')
+          return
+        }
+        const conflict = result.conflict
+        const fresh = conflict.writeIntent
+        const knownRoot = summaryBaselineRef.current?.vaultRoot
+        if (
+          fresh !== undefined &&
+          (fresh.paperId !== paperId ||
+            (expectedDocumentKey !== undefined && fresh.documentKey !== expectedDocumentKey) ||
+            (knownRoot !== undefined && fresh.vaultRoot !== knownRoot))
+        ) {
+          setSummaryStatus('摘要未写入：写入目标已变化，请重新打开该篇后再操作。')
+          return
+        }
+        const retainedIntent = editIntent
+        summaryDraftsRef.current.save({
+          paperId,
+          baseSignature: edit.baseSignature,
+          markdown,
+          ...(retainedIntent === undefined ? {} : { writeIntent: retainedIntent }),
+        })
+        setSummary(
+          fresh === undefined ? conflict.current : { ...conflict.current, writeIntent: fresh },
+        )
+        if (fresh !== undefined) summaryBaselineRef.current = fresh
         setSummaryStatus('摘要已被外部修改，你的编辑仍保留在输入框中。可比较后明确覆盖。')
         if (
-          window.confirm(
-            `摘要已被外部修改，本次没有写入。\n\n当前磁盘摘要：\n${result.conflict.current.markdown || '（空）'}\n\n你的编辑：\n${markdown}\n\n确认覆盖当前摘要吗？`,
+          fresh === undefined ||
+          conflict.baseSignature !== fresh.baseSignature ||
+          !targetStillActive()
+        ) {
+          if (fresh === undefined) {
+            setSummaryStatus('摘要未写入：服务器没有返回可确认的写入基线，已拒绝覆盖。')
+          }
+          return
+        }
+        if (
+          !window.confirm(
+            `摘要已被外部修改，本次没有写入。\n\n当前磁盘摘要：\n${conflict.current.markdown || '（空）'}\n\n你的编辑：\n${markdown}\n\n确认覆盖当前摘要吗？`,
           )
         ) {
-          const forced = await rpc<{ status: 'saved'; summary: StoredSummary }>(
-            'summary.saveEdit',
-            {
-              id: paperId,
-              markdown,
-              baseSignature: result.conflict.current.signature ?? '',
-              override: true,
-              ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
-            },
-          )
-          if (forced?.status === 'saved' && targetStillActive()) {
-            summaryDraftsRef.current.discard(paperId)
-            summaryEditRef.current = undefined
-            setSummary(forced.summary)
-            setSummaryEditing(false)
-            setSummaryDraftPaperId(undefined)
-            setSummaryStatus('已覆盖并保存你的修改')
-          }
+          return
         }
+        confirmedIntent = { ...fresh }
+      } catch (error) {
+        if (isDocumentChangedError(error)) {
+          if (targetStillActive()) leaveAfterDocumentChange(error)
+          return
+        }
+        if (!targetStillActive()) return
+        setSummaryStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
         return
       }
-      if (result.status === 'saved') {
-        summaryDraftsRef.current.discard(paperId)
-        summaryEditRef.current = undefined
-        setSummary(result.summary)
-        setSummaryEditing(false)
-        setSummaryDraftPaperId(undefined)
-        setSummaryStatus('已保存你的修改')
-      }
-    } catch (error) {
-      if (isDocumentChangedError(error)) {
-        if (targetStillActive()) leaveAfterDocumentChange(error)
-        return
-      }
-      if (!targetStillActive()) return
-      setSummaryStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [expectedDocumentKeyFor, isOpenActive, leaveAfterDocumentChange, rpc])
+  }, [expectedDocumentKeyFor, isPinnedSessionActive, leaveAfterDocumentChange, rpc])
 
   /** Preheat the whole-paper context so the first question is instant. */
   const prepareChatContext = React.useCallback(
@@ -2826,36 +3186,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         currentPageDataRef.current = data
         pageLayoutRef.current = { regions: pageMarginRegions(data, readerScaleRef.current) }
       }
-      if (lastPageTimerRef.current !== undefined) clearTimeout(lastPageTimerRef.current)
-      lastPageTimerRef.current = setTimeout(() => {
-        const paperId = opened.record.id
-        if (!isOpenActive(paperId, openEpoch)) return
-        const expectedDocumentKey = expectedDocumentKeyFor(paperId, openEpoch)
-        void rpc<number>('paper.lastPage.set', {
-          id: paperId,
-          page,
-          ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
-        })
-          .then((savedPage) => {
-            if (typeof savedPage !== 'number' || !isOpenActive(paperId, openEpoch)) return
-            setNoteLastPage(savedPage)
-            if (savedPage > 1) {
-              setNoteMeta((current) =>
-                current === undefined ||
-                current.id !== paperId ||
-                current.status !== '待读' ||
-                metaStatusDraftRef.current !== undefined
-                  ? current
-                  : { ...current, status: '在读' },
-              )
-            }
-          })
-          .catch((error) => {
-            if (isOpenActive(paperId, openEpoch) && isDocumentChangedError(error)) {
-              leaveAfterDocumentChange(error)
-            }
-          })
-      }, 600)
+      scheduleProgressSave(600)
     }
     const visiblePages = visiblePageNumbers(boxes, top, bottom, 0)
     const pagesWithNeighbors = visiblePageNumbers(boxes, top, bottom, 1)
@@ -2907,13 +3238,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     readingAnchorRef.current = captureReadingAnchor()
   }, [
     captureReadingAnchor,
-    expectedDocumentKeyFor,
     focusReading,
-    isOpenActive,
-    leaveAfterDocumentChange,
     opened,
     renderPageNow,
-    rpc,
+    scheduleProgressSave,
     unloadFarPages,
   ])
 
@@ -4900,6 +5228,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                       const page = currentPageRef.current
                       const epoch = openEpochRef.current
                       const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
+                      const baselineStatus = noteMetaRef.current?.status
+                      const baselineLastPage = noteLastPageRef.current ?? null
                       if (lastPageTimerRef.current !== undefined) {
                         clearTimeout(lastPageTimerRef.current)
                         lastPageTimerRef.current = undefined
@@ -4910,6 +5240,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                             id: paperId,
                             page,
                             ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+                            ...(baselineStatus === undefined
+                              ? {}
+                              : {
+                                  expectedStatus: baselineStatus,
+                                  expectedLastPage: baselineLastPage,
+                                }),
                           })
                         } catch (error) {
                           if (!isOpenActive(paperId, epoch)) return
@@ -5643,6 +5979,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                     type: 'button',
                                     onClick: () => {
                                       setSummaryDraftId(undefined)
+                                      summaryDraftIntentRef.current = undefined
                                       setSummaryStatus('已丢弃草稿，笔记未变化。')
                                       void refreshSummary(opened?.record.id ?? '')
                                     },
@@ -5670,6 +6007,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                     const paperId = opened?.record.id
                                     if (paperId === undefined || paperId !== activePaperRef.current)
                                       return
+                                    const epoch = openEpochRef.current
+                                    const expectedDocumentKey = expectedDocumentKeyFor(
+                                      paperId,
+                                      epoch,
+                                    )
+                                    if (
+                                      !isPinnedSessionActive(paperId, epoch, expectedDocumentKey)
+                                    ) {
+                                      return
+                                    }
                                     // For an empty summary the note body holds a helper placeholder, not user text.
                                     const text =
                                       summary.hasContent === false ||
@@ -5680,6 +6027,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                       paperId,
                                       baseSignature: summary.signature ?? '',
                                       markdown: text,
+                                      ...(summary.writeIntent === undefined
+                                        ? {}
+                                        : { writeIntent: summary.writeIntent }),
                                     }
                                     summaryEditRef.current = draft
                                     summaryDraftsRef.current.save(draft)

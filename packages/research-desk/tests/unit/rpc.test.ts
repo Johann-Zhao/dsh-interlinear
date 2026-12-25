@@ -87,7 +87,11 @@ const gateway: LibraryGateway = {
     status: patch.status ?? '待读',
   }),
   getLastPage: async () => null,
-  setLastPage: async (_id, page) => page,
+  setLastPage: async (_id, page) => ({
+    status: 'saved',
+    page,
+    detail: { status: '待读', lastPage: page } as never,
+  }),
   searchPaper: async () => [
     { page: 2, count: 1, snippet: 'x', occurrences: [{ ordinal: 0, snippet: 'x' }] },
   ],

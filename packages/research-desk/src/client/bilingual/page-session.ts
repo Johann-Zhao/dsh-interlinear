@@ -106,14 +106,39 @@ export function mergeAcceptedResponse(
   state: PageTranslationState,
   requested: readonly InlineSourceUnit[],
   result: InlineTranslationResult,
+  options: { current?: readonly InlineSourceUnit[] } = {},
 ): PageTranslationState {
-  const requestedIds = new Set(requested.map((unit) => unit.id))
+  const requestedById = new Map(requested.map((unit) => [unit.id, unit]))
+  // T01 M5: an in-flight reply belongs to the source text that was sent. A
+  // newer revision may reuse the same id with different text; never let an
+  // older reply satisfy or fail that new revision.
+  const currentById = new Map((options.current ?? requested).map((unit) => [unit.id, unit]))
+  const matchingRequestedIds = requested
+    .filter((unit) => {
+      const current = currentById.get(unit.id)
+      return current !== undefined && current.text === unit.text
+    })
+    .map((unit) => unit.id)
+  const matchesCurrentSource = (unit: InlineSourceUnit): boolean => {
+    const requestedUnit = requestedById.get(unit.id)
+    if (requestedUnit === undefined || requestedUnit.text !== unit.text) return false
+    const current = currentById.get(unit.id)
+    return current !== undefined && current.text === unit.text
+  }
+  const isCurrentRequestedId = (id: string): boolean => {
+    const requestedUnit = requestedById.get(id)
+    if (requestedUnit === undefined) return false
+    const current = currentById.get(id)
+    return current !== undefined && current.text === requestedUnit.text
+  }
   // T07 deferred pending ids were not attempted in this reply. They are not
   // "missing output" failures: keep them out of the failure merge so a later
   // request can still pick them up.
   const pendingIds = new Set(
     Array.isArray(result.pendingIds)
-      ? result.pendingIds.filter((id): id is string => typeof id === 'string')
+      ? result.pendingIds.filter(
+          (id): id is string => typeof id === 'string' && isCurrentRequestedId(id),
+        )
       : [],
   )
   // First-pass validation rejections are awaiting the single repair (or a
@@ -130,12 +155,19 @@ export function mergeAcceptedResponse(
   )
   const safe: InlineTranslationResult = {
     ...result,
-    units: result.units.filter((unit) => requestedIds.has(unit.id)),
+    units: result.units.filter(matchesCurrentSource),
     missingIds: result.missingIds.filter(
-      (id) => requestedIds.has(id) && !pendingIds.has(id) && !awaitingRepairIds.has(id),
+      (id) => isCurrentRequestedId(id) && !pendingIds.has(id) && !awaitingRepairIds.has(id),
     ),
+    ...(Array.isArray(result.pendingIds)
+      ? {
+          pendingIds: result.pendingIds.filter(
+            (id) => typeof id === 'string' && pendingIds.has(id),
+          ),
+        }
+      : {}),
   }
-  return applyTranslationResult(state, [...requestedIds], safe)
+  return applyTranslationResult(state, matchingRequestedIds, safe)
 }
 
 export class PageTranslationSession {
@@ -159,8 +191,8 @@ export class PageTranslationSession {
   private runController: AbortController | undefined
   private request: PageTranslationRequest | undefined
   private repair: PageTranslationRepair | undefined
-  /** Rejected blocks paused by a passive page leave; repaired when the page returns. */
-  private pendingRepair: { token: string; ids: ReadonlySet<string> } | undefined
+  /** Rejected blocks paused by a passive page leave; repaired only if their source text is unchanged. */
+  private pendingRepair: { token: string; texts: ReadonlyMap<string, string> } | undefined
   private repairing = false
   private readonly listeners = new Set<() => void>()
   private snapshot: PageTranslationSnapshot
@@ -223,6 +255,11 @@ export class PageTranslationSession {
       if (unit === undefined || unit.text !== entry.text) delete this.failed[id]
     }
     this.units = next
+    // A failure recorded for a block that is now removed or rewritten must
+    // not keep the old run halted (or surface as a ghost error) when every
+    // remaining current block already has a valid translation. Legitimate
+    // failures for still-current blocks remain in `this.failed` and survive.
+    this.settleResolvedFailure()
     this.emit()
     this.pump()
   }
@@ -278,7 +315,7 @@ export class PageTranslationSession {
       this.refreshing = true
     }
     for (const unit of this.units) {
-      if (this.zh[unit.id] === undefined) delete this.failed[unit.id]
+      if (this.acceptedFor(unit) === undefined) delete this.failed[unit.id]
     }
     this.emit()
     this.pump()
@@ -392,9 +429,9 @@ export class PageTranslationSession {
     if (resumeRepair !== undefined && repair !== undefined) {
       const candidates = this.units.filter(
         (unit) =>
-          resumeRepair.ids.has(unit.id) &&
-          (this.zh[unit.id]?.zh ?? '').trim().length === 0 &&
-          this.failed[unit.id] === undefined,
+          resumeRepair.texts.get(unit.id) === unit.text &&
+          this.acceptedFor(unit) === undefined &&
+          this.failedFor(unit) === undefined,
       )
       if (candidates.length > 0) {
         const ids = candidates.map((unit) => unit.id)
@@ -427,7 +464,9 @@ export class PageTranslationSession {
         }
         if (repaired !== undefined) {
           if (runId !== this.runSequence || this.disposed || signal.aborted) return
-          const repairedState = mergeAcceptedResponse(this.currentState(), candidates, repaired)
+          const repairedState = mergeAcceptedResponse(this.currentState(), candidates, repaired, {
+            current: this.units,
+          })
           this.ingestState(repairedState)
           this.briefStatus = recordBriefStatus(repaired.briefStatus) ?? this.briefStatus
           this.running = 0
@@ -436,12 +475,11 @@ export class PageTranslationSession {
           if (!this.active) {
             // Left again during the repair: keep accepted blocks, leave any
             // remaining ids pending for an ordinary retry on the next return.
+            this.settleResolvedFailure()
             this.emit()
             return
           }
-          const remaining = candidates.filter(
-            (unit) => (repairedState.zh[unit.id] ?? '').trim().length === 0,
-          )
+          const remaining = candidates.filter((unit) => this.isCurrentMissing(unit))
           if (remaining.length > 0) {
             const rejection = repaired.rejected.find((item) =>
               remaining.some((unit) => unit.id === item.id),
@@ -467,6 +505,7 @@ export class PageTranslationSession {
             this.emit()
             return
           }
+          this.settleResolvedFailure()
           this.emit()
         }
       }
@@ -492,9 +531,23 @@ export class PageTranslationSession {
         result = await request(batch, { force, requestId: attemptId, signal })
       } catch (error) {
         if (runId !== this.runSequence || this.disposed || signal.aborted) return
+        this.running = 0
+        this.runningIds = []
+        // A failure belongs to this run only while at least one requested
+        // block still exists with the exact source text that was sent. Removed
+        // or rewritten blocks must neither poison new text nor halt its work.
+        const failedNow = batch.filter((unit) => this.isCurrentSource(unit))
+        if (failedNow.length === 0) {
+          this.settleResolvedFailure()
+          this.emit()
+          return
+        }
         const message = errorMessageOf(error)
-        const state = this.currentState()
-        const next = applyTranslationFailure(state, this.runningIds, message)
+        const next = applyTranslationFailure(
+          this.currentState(),
+          failedNow.map((unit) => unit.id),
+          message,
+        )
         this.ingestState(next)
         const code = errorCodeOf(error)
         this.error = message
@@ -504,17 +557,20 @@ export class PageTranslationSession {
           this.refreshErrorCode = code
         }
         this.halted = true
-        this.running = 0
-        this.runningIds = []
         if (this.refreshing) this.refreshing = false
         this.emit()
         return
       }
       if (runId !== this.runSequence || this.disposed) return
-      const safe = mergeAcceptedResponse(this.currentState(), batch, result)
+      const safe = mergeAcceptedResponse(this.currentState(), batch, result, {
+        current: this.units,
+      })
       this.ingestState(safe)
       this.briefStatus = recordBriefStatus(result.briefStatus) ?? this.briefStatus
-      let missing = batch.filter((unit) => (safe.zh[unit.id] ?? '').trim().length === 0)
+      // Late media can refine units or rewrite text while a request is in
+      // flight (T01): only current units with the same source text and no
+      // valid translation may fail, enter repair or be requested again.
+      let missing = batch.filter((unit) => this.isCurrentMissing(unit))
       // Publish passing blocks before the Host spends another model call on
       // the rejected subset. A cancelled/timed-out repair keeps this snapshot.
       this.emit()
@@ -560,7 +616,14 @@ export class PageTranslationSession {
                   .map((item) => item.id),
           )
           if (repairableIds.size > 0) {
-            this.pendingRepair = { token: repairToken, ids: repairableIds }
+            this.pendingRepair = {
+              token: repairToken,
+              texts: new Map(
+                missing
+                  .filter((unit) => repairableIds.has(unit.id))
+                  .map((unit) => [unit.id, unit.text]),
+              ),
+            }
           }
         }
         this.running = 0
@@ -568,6 +631,11 @@ export class PageTranslationSession {
         this.repairing = false
         this.emit()
         return
+      }
+      if (missing.length > 0) {
+        // Re-check right before repair starts: a listener/update may already
+        // have removed or rewritten a candidate while the first pass replied.
+        missing = missing.filter((unit) => this.isCurrentMissing(unit))
       }
       if (missing.length > 0 && repairToken !== undefined && repair !== undefined) {
         this.repairing = true
@@ -582,16 +650,22 @@ export class PageTranslationSession {
             { requestId: attemptId, signal },
           )
           if (runId !== this.runSequence || this.disposed || signal.aborted) return
-          const repairedState = mergeAcceptedResponse(this.currentState(), missing, repaired)
+          const repairedState = mergeAcceptedResponse(this.currentState(), missing, repaired, {
+            current: this.units,
+          })
           this.ingestState(repairedState)
           this.briefStatus = recordBriefStatus(repaired.briefStatus) ?? this.briefStatus
-          missing = missing.filter((unit) => (repairedState.zh[unit.id] ?? '').trim().length === 0)
+          // Re-filter after the await: covered/removed/rewritten units may not
+          // decide repair errors, halt state or a retry. Only still-current
+          // same-text units without an accepted translation remain missing.
+          missing = missing.filter((unit) => this.isCurrentMissing(unit))
+          this.repairing = false
           if (!this.active && missing.length > 0) {
             // Passive leave during repair: keep newly accepted blocks, leave
             // the rest pending instead of recording a failure off-page.
-            this.repairing = false
             this.running = 0
             this.runningIds = []
+            this.settleResolvedFailure()
             this.emit()
             return
           }
@@ -611,6 +685,8 @@ export class PageTranslationSession {
             } else {
               repairError = '模型没有返回全部译文'
             }
+          } else {
+            this.settleResolvedFailure()
           }
         } catch (error) {
           if (runId !== this.runSequence || this.disposed || signal.aborted) return
@@ -620,11 +696,18 @@ export class PageTranslationSession {
             this.repairing = false
             this.running = 0
             this.runningIds = []
+            this.settleResolvedFailure()
             this.emit()
             return
           }
-          repairError = errorMessageOf(error)
-          repairErrorCode = errorCodeOf(error)
+          // Only a still-current, still-untranslated candidate may turn a
+          // thrown repair into a visible error/halt. A removed or rewritten
+          // unit that was the cause leaves the visible text complete.
+          missing = missing.filter((unit) => this.isCurrentMissing(unit))
+          if (missing.length > 0) {
+            repairError = errorMessageOf(error)
+            repairErrorCode = errorCodeOf(error)
+          }
         }
         this.repairing = false
       } else if (missing.length > 0) {
@@ -658,6 +741,8 @@ export class PageTranslationSession {
           this.refreshing = false
         }
         this.halted = true
+      } else {
+        this.settleResolvedFailure()
       }
       this.emit()
       if (missing.length > 0) return
@@ -686,8 +771,8 @@ export class PageTranslationSession {
   ): InlineSourceUnit[] {
     const candidates = this.units.filter((unit) => {
       if (attempted.has(unit.id)) return false
-      if (!includeAccepted && this.zh[unit.id] !== undefined) return false
-      return this.failed[unit.id] === undefined
+      if (!includeAccepted && this.acceptedFor(unit) !== undefined) return false
+      return this.failedFor(unit) === undefined
     })
     if (candidates.length === 0) return []
     const maxChars = Math.max(120, this.options.maxChars ?? 1600)
@@ -706,21 +791,58 @@ export class PageTranslationSession {
 
   private hasPending(): boolean {
     return this.units.some(
-      (unit) => this.zh[unit.id] === undefined && this.failed[unit.id] === undefined,
+      (unit) => this.acceptedFor(unit) === undefined && this.failedFor(unit) === undefined,
     )
+  }
+
+  /** Translation available for this exact unit id + source text, and non-empty. */
+  private acceptedFor(unit: InlineSourceUnit): string | undefined {
+    const entry = this.zh[unit.id]
+    if (entry === undefined || entry.text !== unit.text) return undefined
+    const value = entry.zh.trim()
+    return value.length > 0 ? value : undefined
+  }
+
+  /** Failed marker only applies to the exact source text that failed. */
+  private failedFor(unit: InlineSourceUnit): string | undefined {
+    if (this.acceptedFor(unit) !== undefined) return undefined
+    const entry = this.failed[unit.id]
+    return entry !== undefined && entry.text === unit.text ? entry.message : undefined
+  }
+
+  private isCurrentSource(unit: InlineSourceUnit): boolean {
+    return this.units.some((live) => live.id === unit.id && live.text === unit.text)
+  }
+
+  private isCurrentMissing(unit: InlineSourceUnit): boolean {
+    return this.isCurrentSource(unit) && this.acceptedFor(unit) === undefined
+  }
+
+  /**
+   * Clear a failure boundary only when every remaining current block is in a
+   * valid state (already translated or no longer failed). A prior forced
+   * refresh failure is intentionally preserved: T09b keeps "old draft kept,
+   * refresh failed" visible until a real retry/refresh settles it.
+   */
+  private settleResolvedFailure(): void {
+    if (this.cancelled || this.refreshError !== undefined) return
+    if (this.units.some((unit) => this.failedFor(unit) !== undefined)) return
+    this.halted = false
+    this.error = undefined
+    this.errorCode = undefined
   }
 
   private currentState(): PageTranslationState {
     const zh: Record<string, string> = {}
     const failed: Record<string, string> = {}
     for (const unit of this.units) {
-      const accepted = this.zh[unit.id]
+      const accepted = this.acceptedFor(unit)
       if (accepted !== undefined) {
-        zh[unit.id] = accepted.zh
+        zh[unit.id] = accepted
         continue
       }
-      const failedEntry = this.failed[unit.id]
-      if (failedEntry !== undefined) failed[unit.id] = failedEntry.message
+      const failure = this.failedFor(unit)
+      if (failure !== undefined) failed[unit.id] = failure
     }
     return { zh, failed }
   }
@@ -734,7 +856,7 @@ export class PageTranslationSession {
     }
     for (const [id, message] of Object.entries(state.failed)) {
       const unit = byId.get(id)
-      if (unit === undefined || this.zh[id] !== undefined) continue
+      if (unit === undefined || this.acceptedFor(unit) !== undefined) continue
       this.failed[id] = { text: unit.text, message }
     }
   }
@@ -746,15 +868,15 @@ export class PageTranslationSession {
     let failedCount = 0
     let pending = 0
     for (const unit of this.units) {
-      const accepted = this.zh[unit.id]
+      const accepted = this.acceptedFor(unit)
       if (accepted !== undefined) {
-        zh[unit.id] = accepted.zh
+        zh[unit.id] = accepted
         translated += 1
         continue
       }
-      const failure = this.failed[unit.id]
+      const failure = this.failedFor(unit)
       if (failure !== undefined) {
-        failed[unit.id] = failure.message
+        failed[unit.id] = failure
         failedCount += 1
       } else {
         pending += 1

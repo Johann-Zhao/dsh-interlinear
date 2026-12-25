@@ -223,14 +223,23 @@ export function buildPropertyPatch(input: BuildPropertyPatchInput): PropertyPatc
 
 // --- Quick status changes and the 待读 reset prompt -------------------------
 
+export interface StatusBaseline {
+  status: ReadingStatus
+  lastPage: number | null
+}
+
 export function quickStatusDelta(
   status: ReadingStatus,
-  options: { resetLastPage?: boolean } = {},
+  options: { resetLastPage?: boolean; baseline: StatusBaseline },
 ): PropertyDelta[] {
-  if (status === '待读' && options.resetLastPage === true) {
-    return [{ op: 'set-status', status, resetLastPage: true }]
+  const baseline = {
+    expectedStatus: options.baseline.status,
+    expectedLastPage: options.baseline.lastPage,
   }
-  return [{ op: 'set-status', status }]
+  if (status === '待读' && options.resetLastPage === true) {
+    return [{ op: 'set-status', status, resetLastPage: true, ...baseline }]
+  }
+  return [{ op: 'set-status', status, ...baseline }]
 }
 
 export function needsResetPagePrompt(
@@ -261,15 +270,18 @@ export function planStatusChange(
   lastPage?: number | null,
 ): StatusChangePlan {
   if (target === current) return { kind: 'unchanged' }
+  const baseline: StatusBaseline = { status: current, lastPage: lastPage ?? null }
   if (needsResetPagePrompt(target, lastPage)) {
-    return { kind: 'confirm-reset', delta: quickStatusDelta(target) }
+    return { kind: 'confirm-reset', delta: quickStatusDelta(target, { baseline }) }
   }
-  return { kind: 'apply', delta: quickStatusDelta(target) }
+  return { kind: 'apply', delta: quickStatusDelta(target, { baseline }) }
 }
 
 export interface PropertyResetContinuation {
   /** Delta to send with `resetLastPage: true` after the user confirms. */
   statusDelta: PropertyDelta[]
+  /** Baseline observed when the reset prompt opened. */
+  statusBaseline: StatusBaseline
   /** Other changed fields, submitted as a second patch after the delta succeeds. */
   patch?: PropertyPatch
   base?: Record<string, unknown>
@@ -304,18 +316,27 @@ export function planPropertySave(
   if (!normalized.ok) return { kind: 'invalid', errors: normalized.errors }
   const statusChanged = !samePropertyValue(normalized.values.status, base.status)
   if (statusChanged && needsResetPagePrompt(normalized.values.status, detail.lastPage)) {
+    const statusBaseline: StatusBaseline = {
+      status: base.status as ReadingStatus,
+      lastPage: detail.lastPage ?? null,
+    }
     const rest = buildPropertyPatch({ detail, base, form, skip: ['status'] })
     if (!rest.ok) return { kind: 'invalid', errors: rest.errors }
     if (rest.changed) {
       return {
         kind: 'ask-reset',
-        statusDelta: quickStatusDelta('待读'),
+        statusDelta: quickStatusDelta('待读', { baseline: statusBaseline }),
+        statusBaseline,
         patch: rest.patch,
         base: rest.base,
         fields: rest.fields,
       }
     }
-    return { kind: 'ask-reset', statusDelta: quickStatusDelta('待读') }
+    return {
+      kind: 'ask-reset',
+      statusDelta: quickStatusDelta('待读', { baseline: statusBaseline }),
+      statusBaseline,
+    }
   }
   const built = buildPropertyPatch({ detail, base, form })
   if (!built.ok) return { kind: 'invalid', errors: built.errors }
@@ -362,7 +383,10 @@ export type BatchOperation =
   | { kind: 'mark-read' }
 
 /** Deltas for one paper in a batch; `undefined` when the input is empty. */
-export function batchDeltasFor(operation: BatchOperation): PropertyDelta[] | undefined {
+export function batchDeltasFor(
+  operation: BatchOperation,
+  baseline?: StatusBaseline,
+): PropertyDelta[] | undefined {
   switch (operation.kind) {
     case 'add-project': {
       const delta = addProjectDelta(operation.project)
@@ -373,7 +397,7 @@ export function batchDeltasFor(operation: BatchOperation): PropertyDelta[] | und
       return delta.length > 0 ? delta : undefined
     }
     case 'mark-read':
-      return [{ op: 'set-status', status: '已读' }]
+      return baseline === undefined ? undefined : quickStatusDelta('已读', { baseline })
   }
 }
 

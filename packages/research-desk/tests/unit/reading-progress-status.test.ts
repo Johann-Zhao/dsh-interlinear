@@ -79,17 +79,29 @@ describe('automatic reading progress → 在读', () => {
     const unstarted = seedNote('unstarted-paper', '待读', 1)
     const finished = seedNote('finished-paper', '已读', 1)
 
-    await gateway.setLastPage('unstarted-paper', 3)
+    await gateway.setLastPage('unstarted-paper', 3, undefined, {
+      expectedStatus: '待读',
+      expectedLastPage: 1,
+      hasExpectedLastPage: true,
+    })
     const promoted = readFileSync(unstarted, 'utf8')
     expect(promoted).toMatch(/^status: 在读$/m)
     expect(promoted).toMatch(/^last_page: 3$/m)
     expect((await gateway.getNoteMeta('unstarted-paper')).status).toBe('在读')
 
     // Going back toward page 1 does not silently demote an in-progress paper.
-    await gateway.setLastPage('unstarted-paper', 1)
+    await gateway.setLastPage('unstarted-paper', 1, undefined, {
+      expectedStatus: '在读',
+      expectedLastPage: 3,
+      hasExpectedLastPage: true,
+    })
     expect((await gateway.getNoteMeta('unstarted-paper')).status).toBe('在读')
 
-    await gateway.setLastPage('finished-paper', 5)
+    await gateway.setLastPage('finished-paper', 5, undefined, {
+      expectedStatus: '已读',
+      expectedLastPage: 1,
+      hasExpectedLastPage: true,
+    })
     const stillRead = readFileSync(finished, 'utf8')
     expect(stillRead).toMatch(/^status: 已读$/m)
     expect(stillRead).toMatch(/^last_page: 5$/m)

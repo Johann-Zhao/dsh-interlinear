@@ -1152,6 +1152,8 @@ export interface WorkspaceOptions {
 export function createWorkspace(options: WorkspaceOptions) {
   const snapshots = new Map<string, Snapshot>()
   const now = options.now ?? (() => new Date())
+  const writeConflict = (message: string, hint?: string) =>
+    appError('ERR_WRITE_CONFLICT', message, hint)
 
   const list = (root: string, query: WorkspaceQuery) => {
     let snapshot: Snapshot
@@ -1281,9 +1283,10 @@ export function createWorkspace(options: WorkspaceOptions) {
   const unique = (
     root: string,
     id: string,
+    force = false,
   ): { loaded: LoadedPaper; all: readonly LoadedPaper[] } => {
     if (!isSafePaperId(id)) throw appError('ERR_VALIDATION', '论文 id 不合法')
-    const scanned = readWorkspaceSnapshot(root)
+    const scanned = readWorkspaceSnapshot(root, force)
     const loaded = scanned.papers.find((paper) => paper.paper.id === id)
     if (loaded === undefined) {
       const duplicate = scanned.issues.some(
@@ -1318,7 +1321,9 @@ export function createWorkspace(options: WorkspaceOptions) {
       throw appError('ERR_VALIDATION', '没有要修改的属性')
     }
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const { loaded, all } = unique(root, request.id)
+      // Every write attempt compares against the latest bytes on disk, never a
+      // short-lived list snapshot that predates an external Obsidian edit.
+      const { loaded, all } = unique(root, request.id, true)
       if (request.patch !== undefined) {
         const keys = Object.keys(request.patch) as EditableProperty[]
         for (const key of keys) {
@@ -1370,6 +1375,37 @@ export function createWorkspace(options: WorkspaceOptions) {
 
       const changes: Record<string, unknown> = {}
       const rawFm = { ...loaded.frontmatter }
+      const conflicts: PropertyConflict[] = []
+      const currentStatus = loaded.paper.status
+      const currentLastPage = loaded.paper.lastPage ?? null
+      for (const delta of request.delta ?? []) {
+        if (delta.op !== 'set-status') continue
+        const hasExplicitLastPage = Object.prototype.hasOwnProperty.call(delta, 'expectedLastPage')
+        if (delta.expectedStatus === undefined || !hasExplicitLastPage) {
+          throw appError(
+            'ERR_VALIDATION',
+            '状态修改缺少当前状态或页码基线，本次没有写入。',
+            '请重新读取该论文当前状态后再提交。',
+          )
+        }
+        const baselineStatus = delta.expectedStatus
+        const baselineLastPage = delta.expectedLastPage ?? null
+        const draftLastPage =
+          delta.status === '待读' && delta.resetLastPage === true ? null : currentLastPage
+        if (baselineStatus !== currentStatus || baselineLastPage !== currentLastPage) {
+          conflicts.push({
+            field: 'status',
+            current: currentStatus,
+            draft: delta.status,
+            reason: 'baseline-mismatch',
+            currentLastPage,
+            draftLastPage,
+          })
+        }
+      }
+      if (conflicts.length > 0) {
+        return { status: 'conflict', conflicts, detail: detailFromLoaded(loaded, all) }
+      }
       for (const delta of request.delta ?? []) {
         applyDelta(delta, rawFm, loaded, root)
       }
@@ -1581,11 +1617,45 @@ export function createWorkspace(options: WorkspaceOptions) {
     return entries
   }
 
-  const recordReadingPosition = (root: string, id: string, page: number): number => {
+  const recordReadingPosition = (
+    root: string,
+    id: string,
+    page: number,
+    baseline: {
+      expectedStatus?: ReadingStatus
+      expectedLastPage?: number | null
+      hasExpectedLastPage?: boolean
+    },
+  ): number => {
     if (!Number.isInteger(page) || page < 1) throw appError('ERR_VALIDATION', '页码必须是正整数')
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const { loaded } = unique(root, id)
-      if (loaded.paper.lastPage === page) return page
+      const { loaded } = unique(root, id, true)
+      const currentStatus = loaded.paper.status
+      const currentLastPage = loaded.paper.lastPage ?? null
+      const baselineStatus = baseline.expectedStatus
+      const baselineLastPage =
+        baseline.hasExpectedLastPage === true ? (baseline.expectedLastPage ?? null) : undefined
+      if (baselineStatus === undefined || baselineLastPage === undefined) {
+        throw writeConflict(
+          '阅读进度未保存：缺少当前状态或页码的确认基线。',
+          '请刷新阅读页确认当前状态后再继续。',
+        )
+      }
+      if (baselineStatus !== currentStatus) {
+        throw writeConflict(
+          '阅读进度未保存：笔记状态已被其他程序修改，已保留外部修改。',
+          '请刷新阅读页确认当前状态后再继续。',
+        )
+      }
+      if (baselineLastPage !== currentLastPage) {
+        throw writeConflict(
+          '阅读进度未保存：上次页码已被其他程序修改，已保留外部修改。',
+          '请刷新阅读页确认当前页码后再继续。',
+        )
+      }
+      if (loaded.paper.lastPage === page) {
+        return page
+      }
       const status = parseNote(loaded.content).frontmatter.status
       const promote = page > 1 && status !== '已读' && status !== '在读'
       const next = patchFrontmatterContent(loaded.content, {
@@ -1608,8 +1678,15 @@ export function createWorkspace(options: WorkspaceOptions) {
     query: (query: WorkspaceQuery) => list(options.vaultRoot(), query),
     detail: (id: string) => detail(options.vaultRoot(), id),
     all: () => readWorkspaceSnapshot(options.vaultRoot()).papers.map((paper) => paper.paper),
-    recordReadingPosition: (id: string, page: number) =>
-      recordReadingPosition(options.vaultRoot(), id, page),
+    recordReadingPosition: (
+      id: string,
+      page: number,
+      baseline: {
+        expectedStatus?: ReadingStatus
+        expectedLastPage?: number | null
+        hasExpectedLastPage?: boolean
+      },
+    ) => recordReadingPosition(options.vaultRoot(), id, page, baseline),
     highlights: (id: string) => highlights(options.vaultRoot(), id),
     addHighlight: (id: string, input: AddHighlightInput) =>
       addHighlight(options.vaultRoot(), id, input),

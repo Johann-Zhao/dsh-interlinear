@@ -27,7 +27,7 @@ interface PaperSeed {
   title: string
   authors: string[]
   tags: string[]
-  status: '待读'
+  status: '待读' | '在读' | '已读'
   summaryState: 'none'
   added: string
   lastPage: number
@@ -172,6 +172,57 @@ function handleUpdate(payload: Record<string, unknown>): unknown {
   const id = String(payload.id ?? '')
   const paper = byId.get(id)
   if (paper === undefined) return { ok: false, error: { message: `missing paper ${id}` } }
+  if (Array.isArray(payload.delta)) {
+    const deltas = payload.delta as Array<Record<string, unknown>>
+    for (const delta of deltas) {
+      if (delta.op !== 'set-status') continue
+      const hasExpectedLastPage = Object.prototype.hasOwnProperty.call(delta, 'expectedLastPage')
+      if (delta.expectedStatus === undefined || !hasExpectedLastPage) {
+        return {
+          ok: false,
+          error: {
+            code: 'ERR_VALIDATION',
+            message: '状态修改缺少当前状态或页码基线，本次没有写入。',
+          },
+        }
+      }
+      if (
+        delta.expectedStatus !== paper.status ||
+        (delta.expectedLastPage ?? null) !== paper.lastPage
+      ) {
+        return {
+          status: 'conflict',
+          conflicts: [
+            {
+              field: 'status',
+              current: paper.status,
+              draft: delta.status,
+              reason: 'baseline-mismatch',
+              currentLastPage: paper.lastPage,
+            },
+          ],
+          detail: toDetail(paper),
+        }
+      }
+    }
+    for (const delta of deltas) {
+      if (delta.op === 'set-status') {
+        paper.status = delta.status as PaperSeed['status']
+        if (delta.resetLastPage === true) paper.lastPage = 1
+        continue
+      }
+      if (delta.op === 'add-tag') {
+        const tag = String(delta.value ?? '').trim()
+        if (tag.length > 0 && !paper.tags.includes(tag)) paper.tags.push(tag)
+        continue
+      }
+      if (delta.op === 'remove-tag') {
+        const tag = String(delta.value ?? '').trim()
+        paper.tags = paper.tags.filter((entry) => entry !== tag)
+      }
+    }
+    return { status: 'saved', detail: toDetail(paper) }
+  }
   if (payload.patch !== null && typeof payload.patch === 'object') {
     const patch = payload.patch as PropertyPatch
     if (typeof patch.title === 'string') paper.title = patch.title
@@ -456,6 +507,7 @@ interface LibraryTestApi {
   mount(): void
   unmount(): void
   rename(id: string, title: string): void
+  setReadingState(id: string, status: PaperSeed['status'], lastPage: number): void
   failNextQuery(count?: number): void
   snapshot(): {
     queryCalls: RpcLogEntry[]
@@ -480,6 +532,13 @@ const api: LibraryTestApi = {
   rename(id, title) {
     const paper = byId.get(id)
     if (paper !== undefined) paper.title = title
+  },
+  setReadingState(id, status, lastPage) {
+    const paper = byId.get(id)
+    if (paper !== undefined && Number.isFinite(lastPage)) {
+      paper.status = status
+      paper.lastPage = lastPage
+    }
   },
   failNextQuery(count = 1) {
     state.failQueries = Math.max(0, Math.trunc(count))

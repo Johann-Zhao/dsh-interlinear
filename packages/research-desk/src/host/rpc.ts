@@ -35,11 +35,13 @@ import type {
   SearchHit,
   StoredSummary,
   SummaryDraft,
+  SummaryWriteIntent,
   SummaryWriteResult,
   VaultInfo,
   VaultPaperSummary,
 } from '../shared/vault.js'
 import type {
+  LastPageUpdateResult,
   PropertyDelta,
   PropertyPatch,
   PropertyUpdateRequest,
@@ -130,7 +132,7 @@ export interface LibraryGateway {
   startChat(id: string, question: ChatQuestion, expectedDocumentKey?: string): Promise<ChatJob>
   pollChat(jobId: string): Promise<ChatJobStatus>
   cancelChat?(jobId: string): Promise<{ cancelled: boolean }>
-  getSummary(id: string): Promise<StoredSummary>
+  getSummary(id: string, expectedDocumentKey?: string): Promise<StoredSummary>
   generateSummary(id: string, expectedDocumentKey?: string): Promise<StoredSummary>
   saveSummary(id: string, markdown: string, expectedDocumentKey?: string): Promise<StoredSummary>
   generateSummaryDraft?(id: string, expectedDocumentKey?: string): Promise<SummaryDraft>
@@ -139,6 +141,7 @@ export interface LibraryGateway {
     draftId: string,
     override?: boolean,
     expectedDocumentKey?: string,
+    writeIntent?: SummaryWriteIntent,
   ): Promise<SummaryWriteResult>
   saveSummaryEdit?(
     id: string,
@@ -146,6 +149,7 @@ export interface LibraryGateway {
     baseSignature: string,
     override?: boolean,
     expectedDocumentKey?: string,
+    writeIntent?: SummaryWriteIntent,
   ): Promise<SummaryWriteResult>
   saveAiExcerpt?(
     id: string,
@@ -165,7 +169,16 @@ export interface LibraryGateway {
   ): Promise<NoteMeta>
   previewNote(id: string): Promise<string>
   getLastPage(id: string): Promise<number | null>
-  setLastPage(id: string, page: number, expectedDocumentKey?: string): Promise<number>
+  setLastPage(
+    id: string,
+    page: number,
+    expectedDocumentKey?: string,
+    progress?: {
+      expectedStatus?: NoteMeta['status']
+      expectedLastPage?: number | null
+      hasExpectedLastPage?: boolean
+    },
+  ): Promise<LastPageUpdateResult>
   searchPaper(
     id: string,
     query: string,
@@ -302,6 +315,40 @@ function parsePropertyUpdate(params: Record<string, unknown>): PropertyUpdateReq
   }
   if (params.delta !== undefined) {
     if (!Array.isArray(params.delta)) throw appError('ERR_VALIDATION', 'delta 参数不合法')
+    for (const raw of params.delta) {
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+        throw appError('ERR_VALIDATION', 'delta 中存在无效项')
+      }
+      const delta = raw as Record<string, unknown>
+      if (delta.op === 'set-status') {
+        if (
+          delta.expectedStatus === undefined ||
+          !Object.prototype.hasOwnProperty.call(delta, 'expectedLastPage')
+        ) {
+          throw appError(
+            'ERR_VALIDATION',
+            '状态修改缺少当前状态或页码基线，本次没有写入。',
+            '请重新读取该论文当前状态后再提交。',
+          )
+        }
+        if (
+          delta.expectedStatus !== '待读' &&
+          delta.expectedStatus !== '在读' &&
+          delta.expectedStatus !== '已读'
+        ) {
+          throw appError('ERR_VALIDATION', 'expectedStatus 参数不合法')
+        }
+        if (
+          Object.prototype.hasOwnProperty.call(delta, 'expectedLastPage') &&
+          delta.expectedLastPage !== null &&
+          (typeof delta.expectedLastPage !== 'number' ||
+            !Number.isInteger(delta.expectedLastPage) ||
+            delta.expectedLastPage < 1)
+        ) {
+          throw appError('ERR_VALIDATION', 'expectedLastPage 参数不合法')
+        }
+      }
+    }
     request.delta = params.delta as PropertyDelta[]
   }
   return request
@@ -351,6 +398,76 @@ function readExpectedDocumentKey(params: Record<string, unknown>): string | unde
     throw appError('ERR_VALIDATION', 'expectedDocumentKey 参数不合法')
   }
   return value
+}
+
+function readSummaryWriteIntent(
+  params: Record<string, unknown>,
+  id: string,
+): SummaryWriteIntent | undefined {
+  const raw = params.writeIntent
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw appError('ERR_VALIDATION', 'writeIntent 参数不合法')
+  }
+  const intent = raw as Record<string, unknown>
+  const fields = [
+    'vaultRoot',
+    'paperId',
+    'documentKey',
+    'sourceFingerprint',
+    'baseSignature',
+  ] as const
+  for (const field of fields) {
+    const value = intent[field]
+    if (typeof value !== 'string' || value.length > 4096) {
+      throw appError('ERR_VALIDATION', `writeIntent.${field} 参数不合法`)
+    }
+  }
+  const vaultRoot = intent.vaultRoot as string
+  const paperId = intent.paperId as string
+  const documentKey = intent.documentKey as string
+  const sourceFingerprint = intent.sourceFingerprint as string
+  const baseSignature = intent.baseSignature as string
+  if (paperId !== id || vaultRoot.length === 0 || documentKey.length === 0) {
+    throw appError('ERR_VALIDATION', 'writeIntent 与目标论文不匹配')
+  }
+  return { vaultRoot, paperId, documentKey, sourceFingerprint, baseSignature }
+}
+
+function readProgressBaseline(params: Record<string, unknown>):
+  | {
+      expectedStatus?: NoteMeta['status']
+      expectedLastPage?: number | null
+      hasExpectedLastPage?: boolean
+    }
+  | undefined {
+  const expectedStatus = params.expectedStatus
+  if (
+    expectedStatus !== undefined &&
+    expectedStatus !== '待读' &&
+    expectedStatus !== '在读' &&
+    expectedStatus !== '已读'
+  ) {
+    throw appError('ERR_VALIDATION', 'expectedStatus 参数不合法')
+  }
+  const hasExpectedLastPage = Object.prototype.hasOwnProperty.call(params, 'expectedLastPage')
+  const expectedLastPage = params.expectedLastPage
+  if (
+    hasExpectedLastPage &&
+    expectedLastPage !== null &&
+    (typeof expectedLastPage !== 'number' ||
+      !Number.isInteger(expectedLastPage) ||
+      expectedLastPage < 1)
+  ) {
+    throw appError('ERR_VALIDATION', 'expectedLastPage 参数不合法')
+  }
+  if (expectedStatus === undefined && !hasExpectedLastPage) return undefined
+  return {
+    ...(expectedStatus === undefined ? {} : { expectedStatus }),
+    ...(hasExpectedLastPage
+      ? { expectedLastPage: expectedLastPage as number | null, hasExpectedLastPage: true }
+      : {}),
+  }
 }
 
 /**
@@ -947,6 +1064,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
               id,
               page,
               readExpectedDocumentKey(params),
+              readProgressBaseline(params),
             ),
           }
         }
@@ -988,21 +1106,11 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             value: await requireLibrary(deps).getNoteMeta(requireString(params, 'id')),
           }
         case 'note.meta.set': {
-          const id = requireString(params, 'id')
-          const tags = Array.isArray(params.tags)
-            ? (params.tags as unknown[]).filter((tag): tag is string => typeof tag === 'string')
-            : undefined
-          const status = params.status
-          if (status !== undefined && status !== '待读' && status !== '在读' && status !== '已读') {
-            throw appError('ERR_VALIDATION', 'status 只能是 待读/在读/已读')
-          }
-          return {
-            ok: true,
-            value: await requireLibrary(deps).setNoteMeta(id, {
-              ...(tags === undefined ? {} : { tags }),
-              ...(status === undefined ? {} : { status }),
-            }),
-          }
+          throw appError(
+            'ERR_LEGACY_RPC_DISABLED',
+            'note.meta.set 全量覆盖入口已停用，本次没有写入。',
+            '请改用 paper.properties.update：状态/标签按字段增量提交，并携带当前基线。',
+          )
         }
         case 'paper.search': {
           const id = requireString(params, 'id')
@@ -1022,27 +1130,23 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
         case 'summary.get':
           return {
             ok: true,
-            value: await requireLibrary(deps).getSummary(requireString(params, 'id')),
-          }
-        case 'summary.generate':
-          return {
-            ok: true,
-            value: await requireLibrary(deps).generateSummary(
+            value: await requireLibrary(deps).getSummary(
               requireString(params, 'id'),
               readExpectedDocumentKey(params),
             ),
           }
+        case 'summary.generate':
+          throw appError(
+            'ERR_LEGACY_RPC_DISABLED',
+            'summary.generate 旧全量写入入口已停用，本次没有写入。',
+            '请改用 summary.draft 生成草稿，确认后通过 summary.commitDraft 提交。',
+          )
         case 'summary.save': {
-          const id = requireString(params, 'id')
-          const markdown = requireString(params, 'markdown')
-          return {
-            ok: true,
-            value: await requireLibrary(deps).saveSummary(
-              id,
-              markdown,
-              readExpectedDocumentKey(params),
-            ),
-          }
+          throw appError(
+            'ERR_LEGACY_RPC_DISABLED',
+            'summary.save 旧全量覆盖入口已停用，本次没有写入。',
+            '请改用 summary.saveEdit 携带写入基线保存，或使用 summary.draft 与 summary.commitDraft。',
+          )
         }
         case 'summary.draft': {
           const gateway = requireLibrary(deps)
@@ -1062,13 +1166,24 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           if (gateway.commitSummaryDraft === undefined) {
             throw appError('ERR_NOT_FOUND', '摘要草稿功能尚未就绪')
           }
+          const id = requireString(params, 'id')
+          const writeIntent = readSummaryWriteIntent(params, id)
+          if (
+            params.baseSignature !== undefined &&
+            (typeof params.baseSignature !== 'string' ||
+              writeIntent === undefined ||
+              params.baseSignature !== writeIntent.baseSignature)
+          ) {
+            throw appError('ERR_VALIDATION', 'baseSignature 与 writeIntent 不一致')
+          }
           return {
             ok: true,
             value: await gateway.commitSummaryDraft(
-              requireString(params, 'id'),
+              id,
               requireString(params, 'draftId'),
               params.override === true,
               readExpectedDocumentKey(params),
+              writeIntent,
             ),
           }
         }
@@ -1077,14 +1192,25 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           if (gateway.saveSummaryEdit === undefined) {
             throw appError('ERR_NOT_FOUND', '摘要保存功能尚未就绪')
           }
+          const id = requireString(params, 'id')
+          const baseSignature = requireString(params, 'baseSignature')
+          const writeIntent = readSummaryWriteIntent(params, id)
+          if (
+            writeIntent !== undefined &&
+            writeIntent.baseSignature !== baseSignature &&
+            params.override === true
+          ) {
+            throw appError('ERR_VALIDATION', 'baseSignature 与 writeIntent 不一致')
+          }
           return {
             ok: true,
             value: await gateway.saveSummaryEdit(
-              requireString(params, 'id'),
+              id,
               requireString(params, 'markdown'),
-              requireString(params, 'baseSignature'),
+              baseSignature,
               params.override === true,
               readExpectedDocumentKey(params),
+              writeIntent,
             ),
           }
         }

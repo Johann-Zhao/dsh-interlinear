@@ -4668,6 +4668,1460 @@ test('D04: chat.start for the old PDF is rejected before creating a job or showi
   })
 })
 
+// ---------------------------------------------------------------------------
+// D01/D03 replay: summary intent guards and field-level metadata baselines.
+// ---------------------------------------------------------------------------
+async function gotoD01Library(page) {
+  await page.goto(`${origin}/workbench.html?a04=1&d01=1`, { waitUntil: 'domcontentloaded' })
+  await poll(
+    page,
+    () => {
+      const snapshot = window.__RD_TEST__?.snapshot()
+      return snapshot?.ready &&
+        document.getElementById('lib-row-paper-a') &&
+        document.getElementById('lib-row-paper-b')
+        ? true
+        : null
+    },
+    undefined,
+    { message: 'D01 two-paper library loaded', timeout: 15000 },
+  )
+}
+
+async function openNotesOverlay(page) {
+  const alreadyOpen = await page.evaluate(
+    () => document.querySelector('[data-rd-tools-panel="1"]') !== null,
+  )
+  if (alreadyOpen) return
+  await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+  await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+  await poll(
+    page,
+    () => (document.querySelector('[data-rd-tools-panel-body]') !== null ? true : null),
+    undefined,
+    { message: 'notes/summary overlay opens', timeout: 5000 },
+  )
+}
+
+async function closeNotesOverlay(page) {
+  if ((await page.locator('[data-rd-tools-close="1"]').count()) === 0) return
+  await page.locator('[data-rd-tools-close="1"]').click()
+  await poll(
+    page,
+    () => (document.querySelector('[data-rd-tools-panel="1"]') === null ? true : null),
+    undefined,
+    { message: 'notes/summary overlay closes', timeout: 5000 },
+  )
+}
+
+async function waitSummaryPanel(page, present, absent = []) {
+  return await poll(
+    page,
+    ({ present: expected, absent: forbidden }) => {
+      const panel = document.querySelector('[data-rd-tools-panel-body]')
+      if (!(panel instanceof HTMLElement)) return null
+      const text = panel.innerText
+      if (!expected.every((item) => text.includes(item))) return null
+      if (forbidden.some((item) => text.includes(item))) return null
+      return text
+    },
+    { present, absent },
+    { message: `summary panel shows ${present.join(', ')}`, timeout: 12000 },
+  )
+}
+
+test('D01: A manual draft survives A→B→A without showing or saving on B', async () => {
+  await withPage('d01-a-b-a-draft', async (page) => {
+    await gotoD01Library(page)
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['A_INITIAL_SUMMARY_alpha'])
+    const panel = page.locator('[data-rd-tools-panel-body]')
+    await panel.getByRole('button', { name: '编辑', exact: true }).click()
+    await panel.locator('textarea').fill('A_MANUAL_DRAFT_DO_NOT_CROSS')
+    await closeNotesOverlay(page)
+    await backA04ToLibrary(page)
+
+    await openA04Paper(page, A04_B_ID, A04_B_TITLE)
+    await waitA04Reader(page, A04_B_TITLE)
+    await openNotesOverlay(page)
+    const bText = await waitSummaryPanel(
+      page,
+      ['B_INITIAL_SUMMARY_beta'],
+      ['A_MANUAL_DRAFT_DO_NOT_CROSS'],
+    )
+    assert.ok(!bText.includes('这篇论文有一份未保存的摘要草稿'), 'B has no A draft banner')
+    assert.equal(
+      await page.evaluate(
+        () =>
+          window.__RD_TEST__.snapshot().logs.filter((log) => log.method === 'summary.saveEdit')
+            .length,
+      ),
+      0,
+      'switching to B sends no summary save request',
+    )
+    await closeNotesOverlay(page)
+    await backA04ToLibrary(page)
+
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['A_INITIAL_SUMMARY_alpha'])
+    const restore = page
+      .locator('[data-rd-tools-panel-body]')
+      .getByRole('button', { name: '恢复草稿', exact: true })
+    await restore.waitFor({ state: 'visible', timeout: 8000 })
+    await restore.click()
+    await poll(
+      page,
+      (draft) => {
+        const textarea = document.querySelector('[data-rd-tools-panel-body] textarea')
+        return textarea instanceof HTMLTextAreaElement && textarea.value === draft ? true : null
+      },
+      'A_MANUAL_DRAFT_DO_NOT_CROSS',
+      { message: 'A draft restored after A→B→A', timeout: 5000 },
+    )
+    assert.equal(
+      await page.evaluate(
+        () =>
+          window.__RD_TEST__
+            .snapshot()
+            .logs.filter((log) => log.method === 'summary.saveEdit' && log.payload.id === A04_B_ID)
+            .length,
+      ),
+      0,
+      'B never receives an A summary save',
+    )
+  })
+})
+
+test('D01: a late A1 summary reply is ignored on B and A2 shows the current summary', async () => {
+  await withPage('d01-late-summary', async (page) => {
+    await gotoD01Library(page)
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.setSummaryState('paper-a', 'A1_LATE_SUMMARY_OLD')
+      const oldSnapshot = api.summarySnapshot('paper-a')
+      api.setSummaryState('paper-a', 'A2_CURRENT_SUMMARY_NEW')
+      api.queue('summary.get', 'paper-a', [{ delay: 1200, value: oldSnapshot }])
+    })
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        return snap?.logs.some(
+          (log) =>
+            log.method === 'summary.get' &&
+            log.payload.id === 'paper-a' &&
+            log.finishedAt === undefined,
+        )
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'late A1 summary read is in flight', timeout: 5000 },
+    )
+    await backA04ToLibrary(page)
+
+    await openA04Paper(page, A04_B_ID, A04_B_TITLE)
+    await waitA04Reader(page, A04_B_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['B_INITIAL_SUMMARY_beta'], ['A1_LATE_SUMMARY_OLD'])
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const firstA = snap?.logs.find(
+          (log) => log.method === 'summary.get' && log.payload.id === 'paper-a',
+        )
+        return firstA !== undefined && firstA.finishedAt !== undefined ? true : null
+      },
+      undefined,
+      { message: 'late A1 summary reply finally lands while B is open', timeout: 6000 },
+    )
+    await page.waitForTimeout(150)
+    const onB = await waitSummaryPanel(page, ['B_INITIAL_SUMMARY_beta'], ['A1_LATE_SUMMARY_OLD'])
+    assert.ok(!onB.includes('A2_CURRENT_SUMMARY_NEW'), 'A summary never replaces B summary')
+    await closeNotesOverlay(page)
+    await backA04ToLibrary(page)
+
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['A2_CURRENT_SUMMARY_NEW'], ['A1_LATE_SUMMARY_OLD'])
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+test('D01: a late A1 summary draft and late conflict reply do not appear or prompt on B', async () => {
+  await withPage('d01-late-draft-conflict', async (page) => {
+    const dialogs = []
+    page.on('dialog', async (dialog) => {
+      dialogs.push(dialog.message())
+      await dialog.dismiss()
+    })
+    await gotoD01Library(page)
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['A_INITIAL_SUMMARY_alpha'])
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      const snapshot = api.summarySnapshot('paper-a')
+      api.queue('summary.draft', 'paper-a', [
+        {
+          delay: 1000,
+          value: {
+            draftId: 'LATE_A1_DRAFT',
+            markdown: 'A1_LATE_DRAFT_MARKDOWN',
+            writeIntent: snapshot.writeIntent,
+          },
+        },
+      ])
+    })
+    const panel = page.locator('[data-rd-tools-panel-body]')
+    await panel.getByRole('button', { name: '重新生成', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        return snap?.logs.some(
+          (log) =>
+            log.method === 'summary.draft' &&
+            log.payload.id === 'paper-a' &&
+            log.finishedAt === undefined,
+        )
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'late A1 summary draft is in flight', timeout: 5000 },
+    )
+    await closeNotesOverlay(page)
+    await backA04ToLibrary(page)
+    await openA04Paper(page, A04_B_ID, A04_B_TITLE)
+    await waitA04Reader(page, A04_B_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['B_INITIAL_SUMMARY_beta'], ['A1_LATE_DRAFT_MARKDOWN'])
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const draft = snap?.logs.find(
+          (log) => log.method === 'summary.draft' && log.payload.id === 'paper-a',
+        )
+        return draft !== undefined && draft.finishedAt !== undefined ? true : null
+      },
+      undefined,
+      { message: 'late A1 draft reply lands while B is open', timeout: 6000 },
+    )
+    await page.waitForTimeout(150)
+    const bText = await waitSummaryPanel(
+      page,
+      ['B_INITIAL_SUMMARY_beta'],
+      ['A1_LATE_DRAFT_MARKDOWN'],
+    )
+    assert.ok(!bText.includes('采用草稿'), 'late A1 draft cannot arm an adopt button on B')
+    assert.equal(dialogs.length, 0)
+
+    // Now B edits and saves; A's delayed conflict reply must not prompt or
+    // replace B's summary. B's own save succeeds below on a normal response.
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      const snapshot = api.summarySnapshot('paper-b')
+      api.queue('summary.saveEdit', 'paper-b', [
+        {
+          delay: 1000,
+          value: {
+            status: 'conflict',
+            conflict: {
+              summaryChanged: true,
+              sourceChanged: false,
+              current: {
+                markdown: 'B_STALE_EXTERNAL_CONFLICT',
+                state: 'edited',
+                signature: 'summary-paper-b-stale',
+                hasContent: true,
+              },
+              draftMarkdown: 'B_MY_EDIT',
+              baseSignature: 'summary-paper-b-stale',
+              writeIntent: {
+                ...snapshot.writeIntent,
+                baseSignature: 'summary-paper-b-stale',
+              },
+            },
+          },
+        },
+      ])
+    })
+    await panel.getByRole('button', { name: '编辑', exact: true }).click()
+    await panel.locator('textarea').fill('B_MY_EDIT')
+    await panel.getByRole('button', { name: '保存到笔记', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        return snap?.logs.some(
+          (log) =>
+            log.method === 'summary.saveEdit' &&
+            log.payload.id === 'paper-b' &&
+            log.finishedAt === undefined,
+        )
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'B summary conflict reply is in flight', timeout: 5000 },
+    )
+    await closeNotesOverlay(page)
+    await backA04ToLibrary(page)
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(
+      page,
+      ['A_INITIAL_SUMMARY_alpha'],
+      ['B_STALE_EXTERNAL_CONFLICT', 'B_MY_EDIT'],
+    )
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const save = snap?.logs.find(
+          (log) => log.method === 'summary.saveEdit' && log.payload.id === 'paper-b',
+        )
+        return save !== undefined && save.finishedAt !== undefined ? true : null
+      },
+      undefined,
+      { message: 'late B conflict reply lands while A is open', timeout: 6000 },
+    )
+    await page.waitForTimeout(150)
+    assert.equal(dialogs.length, 0, 'a late conflict reply never opens a confirm dialog')
+    const onA = await waitSummaryPanel(
+      page,
+      ['A_INITIAL_SUMMARY_alpha'],
+      ['B_STALE_EXTERNAL_CONFLICT', 'B_MY_EDIT'],
+    )
+    assert.ok(!onA.includes('A_MY_EDIT'), 'A summary stays intact')
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+test('D01: manual override uses the confirmed token and re-conflicts after another external rewrite', async () => {
+  await withPage('d01-override-lifecycle', async (page) => {
+    await gotoD01Library(page)
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['A_INITIAL_SUMMARY_alpha'])
+    const panel = page.locator('[data-rd-tools-panel-body]')
+    await panel.getByRole('button', { name: '编辑', exact: true }).click()
+    await panel.locator('textarea').fill('A_MY_OVERRIDE_EDIT')
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.setSummaryState('paper-a', 'A_EXTERNAL_ONE')
+      const messages = []
+      Object.defineProperty(window, '__D01_CONFIRM_MESSAGES__', {
+        value: messages,
+        configurable: true,
+      })
+      window.confirm = (message) => {
+        messages.push(String(message))
+        if (messages.length === 1) api.setSummaryState('paper-a', 'A_EXTERNAL_TWO')
+        return true
+      }
+    })
+    await panel.getByRole('button', { name: '保存到笔记', exact: true }).click()
+    const final = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const state = api.summarySnapshot('paper-a')
+        if (state.markdown !== 'A_MY_OVERRIDE_EDIT') return null
+        const calls = api
+          .snapshot()
+          .logs.filter((log) => log.method === 'summary.saveEdit' && log.finishedAt !== undefined)
+        return calls.length >= 3 ? { state, calls } : null
+      },
+      undefined,
+      { message: 'override retry saves only after the fresh confirmation', timeout: 10000 },
+    )
+    const saveCalls = final.calls.filter((log) => log.method === 'summary.saveEdit')
+    assert.equal(saveCalls.length, 3)
+    assert.equal(saveCalls[0].payload.override, undefined)
+    assert.equal(saveCalls[0].payload.baseSignature, 'summary-paper-a-v1')
+    assert.equal(saveCalls[1].payload.override, true)
+    assert.equal(saveCalls[1].payload.baseSignature, 'summary-paper-a-v2')
+    assert.equal(saveCalls[2].payload.override, true)
+    assert.equal(saveCalls[2].payload.baseSignature, 'summary-paper-a-v3')
+    for (const call of saveCalls) {
+      assert.equal(call.payload.writeIntent.vaultRoot, 'fixture-vault')
+      assert.equal(call.payload.writeIntent.paperId, 'paper-a')
+      assert.equal(call.payload.writeIntent.documentKey, 'fixture-parser:paper-a-v1')
+      assert.equal(call.payload.writeIntent.baseSignature, call.payload.baseSignature)
+    }
+    const messages = await page.evaluate(() => window.__D01_CONFIRM_MESSAGES__)
+    assert.equal(messages.length, 2)
+    assert.ok(
+      messages[0].includes('A_EXTERNAL_ONE'),
+      'first prompt shows the first external version',
+    )
+    assert.ok(
+      messages[1].includes('A_EXTERNAL_TWO'),
+      'second prompt shows the newly rewritten version',
+    )
+    await waitSummaryPanel(
+      page,
+      ['A_MY_OVERRIDE_EDIT', '已覆盖并保存你的修改'],
+      ['A_EXTERNAL_ONE', 'A_EXTERNAL_TWO'],
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+test('D01: a rebind rejects the old document summary save and never sends the restored draft to the new document', async () => {
+  await withPage('d01-rebind-summary', async (page) => {
+    await gotoD01Library(page)
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['A_INITIAL_SUMMARY_alpha'])
+    const panel = page.locator('[data-rd-tools-panel-body]')
+    // M6: let the background page-2 render finish before rotating the PDF.
+    // Otherwise its in-flight paper.page(2) is legitimately rejected with the
+    // old document key and the product leaves the reader mid-click.
+    await poll(
+      page,
+      () => {
+        const calls = (window.__RD_TEST__?.snapshot().logs ?? []).filter(
+          (log) => log.method === 'paper.page' && log.payload.id === 'paper-a',
+        )
+        const pending = calls.some((log) => log.finishedAt === undefined)
+        const page2Ready = calls.some(
+          (log) => log.payload.page === 2 && log.ok === true && log.finishedAt !== undefined,
+        )
+        return page2Ready && !pending ? true : null
+      },
+      undefined,
+      { message: 'D01 rebind: background page-2 prefetch settled before rotation', timeout: 15000 },
+    )
+    await panel.getByRole('button', { name: '编辑', exact: true }).click()
+    await panel.locator('textarea').fill('A_OLD_DOC_EDIT_MUST_NOT_SAVE')
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.rotateDocument('paper-a', 'v2')
+    })
+    // This click intentionally triggers ERR_DOCUMENT_CHANGED, whose designed
+    // handling unmounts the whole reader panel. Use a direct DOM click instead
+    // of Playwright's stability-retrying mouse click so detachment is expected
+    // rather than treated as a failed actionability check.
+    await panel.getByRole('button', { name: '保存到笔记', exact: true }).dispatchEvent('click')
+    const rejected = await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        if (!snap) return null
+        const save = snap.logs.find(
+          (log) =>
+            log.method === 'summary.saveEdit' &&
+            log.payload.id === 'paper-a' &&
+            log.ok === false &&
+            log.errorCode === 'ERR_DOCUMENT_CHANGED',
+        )
+        const body = document.body.innerText
+        if (
+          save === undefined ||
+          document.querySelector('[data-rd-reader-back]') !== null ||
+          !body.includes('原文已变化')
+        ) {
+          return null
+        }
+        return { snap, markdown: window.__RD_TEST__.summarySnapshot('paper-a').markdown }
+      },
+      undefined,
+      { message: 'old-document summary save is rejected and returns to library', timeout: 8000 },
+    )
+    assert.equal(rejected.markdown, 'A_INITIAL_SUMMARY_alpha', 'the note summary was not written')
+
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await openNotesOverlay(page)
+    await waitSummaryPanel(page, ['A_INITIAL_SUMMARY_alpha'], ['A_OLD_DOC_EDIT_MUST_NOT_SAVE'])
+    const restore = panel.getByRole('button', { name: '恢复草稿', exact: true })
+    await restore.waitFor({ state: 'visible', timeout: 8000 })
+    await restore.click()
+    await poll(
+      page,
+      () => {
+        const textarea = document.querySelector('[data-rd-tools-panel-body] textarea')
+        return textarea instanceof HTMLTextAreaElement &&
+          textarea.value === 'A_OLD_DOC_EDIT_MUST_NOT_SAVE'
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'old-document manual draft is restored for comparison', timeout: 5000 },
+    )
+    await panel.getByRole('button', { name: '保存到笔记', exact: true }).click()
+    const blocked = await poll(
+      page,
+      () => {
+        const text = document.querySelector('[data-rd-tools-panel-body]')?.innerText ?? ''
+        return text.includes('这份摘要草稿属于旧原文版本') ? text : null
+      },
+      undefined,
+      { message: 'old-document draft is rejected locally after reopening', timeout: 5000 },
+    )
+    assert.ok(blocked.includes('本次没有发送保存请求'))
+    const saves = await page.evaluate(
+      () =>
+        window.__RD_TEST__.snapshot().logs.filter((log) => log.method === 'summary.saveEdit')
+          .length,
+    )
+    assert.equal(saves, 1, 'the old-document draft sends no second save request')
+    assert.equal(
+      await page.evaluate(() => window.__RD_TEST__.summarySnapshot('paper-a').markdown),
+      'A_INITIAL_SUMMARY_alpha',
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+test('D03: external tag/status during the 600ms debounce is preserved with visible conflicts', async () => {
+  await withPage('d03-status-progress-baseline', async (page) => {
+    await page.goto(`${origin}/workbench.html?d03=1`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => (window.__RD_TEST__?.snapshot().ready === true ? true : null),
+      undefined,
+      { message: 'D03 workbench ready', timeout: 15000 },
+    )
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.setNoteMetaState('fixture-paper', {
+        tags: ['orig'],
+        status: '在读',
+        lastPage: 1,
+      })
+    })
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => {
+        const log = window.__RD_TEST__
+          ?.snapshot()
+          .logs.find((entry) => entry.method === 'note.meta.get' && entry.finishedAt !== undefined)
+        return document.querySelector('[data-rd-reader-back]') !== null &&
+          document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null &&
+          log !== undefined
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D03 reader loaded metadata and painted page 1', timeout: 30000 },
+    )
+    await scrollR01To(page, 2, 0)
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.externalNoteChange('fixture-paper', {
+        tags: ['orig', 'external'],
+        status: '已读',
+        lastPage: 1,
+      })
+    })
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    const panel = page.locator('[data-rd-tools-panel-body]')
+    await panel.waitFor({ state: 'visible', timeout: 5000 })
+    const progressConflict = await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const failed = snap?.logs.find(
+          (log) =>
+            log.method === 'paper.lastPage.set' &&
+            log.finishedAt !== undefined &&
+            log.ok === false &&
+            log.errorCode === 'ERR_WRITE_CONFLICT',
+        )
+        if (failed === undefined) return null
+        const text = document.querySelector('[data-rd-tools-panel-body]')?.innerText ?? ''
+        if (!text.includes('阅读进度未保存')) return null
+        const meta = window.__RD_TEST__.noteMetaSnapshot('fixture-paper')
+        return { failed, meta, text }
+      },
+      undefined,
+      { message: 'debounced progress save conflicts visibly', timeout: 5000 },
+    )
+    assert.deepEqual(progressConflict.meta.tags, ['orig', 'external'])
+    assert.equal(progressConflict.meta.status, '已读')
+    assert.equal(progressConflict.meta.lastPage, 1)
+    assert.equal(progressConflict.failed.payload.expectedStatus, '在读')
+    assert.equal(progressConflict.failed.payload.expectedLastPage, 1)
+    assert.equal(
+      progressConflict.failed.payload.expectedDocumentKey,
+      'fixture-parser:fixture-paper-v1',
+    )
+
+    // The conflict refreshed the client baseline to 已读 / 1 and merged external
+    // tags into the input. A second external edit now makes a new status change stale.
+    await page.evaluate(() => {
+      window.__RD_TEST__.externalNoteChange('fixture-paper', {
+        tags: ['orig', 'external', 'external2'],
+        status: '待读',
+        lastPage: 2,
+      })
+    })
+    const tagsInput = panel.locator('input[placeholder="逗号分隔，最多 5 个"]')
+    await panel.locator('select').selectOption('在读')
+    await tagsInput.fill('orig, external, external2, reader-new')
+    await panel.getByRole('button', { name: '保存标签和状态', exact: true }).click()
+    const statusConflict = await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const update = snap?.logs.filter((log) => log.method === 'paper.properties.update').at(-1)
+        if (update === undefined || update.finishedAt === undefined) return null
+        const text = document.querySelector('[data-rd-tools-panel-body]')?.innerText ?? ''
+        if (!text.includes('保存冲突')) return null
+        return { update, text, meta: window.__RD_TEST__.noteMetaSnapshot('fixture-paper') }
+      },
+      undefined,
+      { message: 'mark-read conflict is visible and not written', timeout: 6000 },
+    )
+    assert.deepEqual(statusConflict.meta.tags, ['orig', 'external', 'external2'])
+    assert.equal(statusConflict.meta.status, '待读')
+    assert.equal(statusConflict.meta.lastPage, 2)
+    const firstDelta = statusConflict.update.payload.delta
+    assert.ok(
+      firstDelta.some(
+        (delta) =>
+          delta.op === 'set-status' &&
+          delta.status === '在读' &&
+          delta.expectedStatus === '已读' &&
+          delta.expectedLastPage === 1,
+      ),
+      'status delta carries the reader baseline',
+    )
+    assert.ok(
+      firstDelta.some((delta) => delta.op === 'add-tag' && delta.value === 'external2') &&
+        firstDelta.some((delta) => delta.op === 'add-tag' && delta.value === 'reader-new'),
+      'tag delta is carried separately',
+    )
+
+    // Clearing the local status draft leaves only tag additions.
+    await panel.locator('select').selectOption('已读')
+    await panel.getByRole('button', { name: '保存标签和状态', exact: true }).click()
+    const merged = await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const updates = snap?.logs.filter((log) => log.method === 'paper.properties.update') ?? []
+        if (updates.length < 2 || updates[1].finishedAt === undefined) return null
+        const meta = window.__RD_TEST__.noteMetaSnapshot('fixture-paper')
+        if (!meta.tags.includes('reader-new')) return null
+        const text = document.querySelector('[data-rd-tools-panel-body]')?.innerText ?? ''
+        return { meta, second: updates[1], text }
+      },
+      undefined,
+      { message: 'tag-only retry merges with external tag/status', timeout: 6000 },
+    )
+    assert.deepEqual([...merged.meta.tags].sort(), ['external', 'external2', 'orig', 'reader-new'])
+    assert.equal(merged.meta.status, '待读')
+    assert.equal(merged.meta.lastPage, 2)
+    assert.ok(
+      merged.second.payload.delta.every((delta) => delta.op === 'add-tag'),
+      'retry after clearing the draft status sends tags only',
+    )
+    assert.ok(merged.text.includes('已保存标签和状态'))
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+test('D03: overlapping progress saves are single-flight and send only the latest page with the refreshed baseline', async () => {
+  await withPage('d03-progress-single-flight', async (page) => {
+    await page.goto(`${origin}/workbench.html?d03=1&thumbs=3`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => (window.__RD_TEST__?.snapshot().ready === true ? true : null),
+      undefined,
+      { message: 'D03 single-flight workbench ready', timeout: 15000 },
+    )
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.setNoteMetaState('fixture-paper', {
+        tags: ['orig'],
+        status: '在读',
+        lastPage: 1,
+      })
+      api.setDelay('paper.lastPage.set', 'fixture-paper', 1300)
+    })
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => {
+        const log = window.__RD_TEST__
+          ?.snapshot()
+          .logs.find((entry) => entry.method === 'note.meta.get' && entry.finishedAt !== undefined)
+        return document.querySelector('[data-rd-reader-back]') !== null &&
+          document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null &&
+          log !== undefined
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D03 single-flight reader loaded', timeout: 30000 },
+    )
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-scroll-root="page"]') !== null &&
+        document.querySelector('[data-rd-page="2"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'D03 single-flight reader geometry for pages 1 and 2', timeout: 10000 },
+    )
+    await scrollR01To(page, 2, 0)
+    const firstInFlight = await poll(
+      page,
+      () => {
+        const calls = (window.__RD_TEST__?.snapshot().logs ?? []).filter(
+          (entry) => entry.method === 'paper.lastPage.set',
+        )
+        if (calls.length !== 1 || calls[0].finishedAt !== undefined) return null
+        return calls[0].payload
+      },
+      undefined,
+      { message: 'page-2 progress RPC is in flight', timeout: 5000 },
+    )
+    assert.equal(firstInFlight.page, 2)
+    assert.equal(firstInFlight.expectedStatus, '在读')
+    assert.equal(firstInFlight.expectedLastPage, 1)
+
+    // Page 3 arrives while page 2 is still in flight. Its debounce timer must
+    // coalesce into one pending slot, not start a second request with stale refs.
+    await scrollR01To(page, 3, 0)
+    await page.waitForTimeout(900)
+    const duringFlight = await page.evaluate(
+      () =>
+        window.__RD_TEST__.snapshot().logs.filter((entry) => entry.method === 'paper.lastPage.set')
+          .length,
+    )
+    assert.equal(duringFlight, 1, 'no second progress RPC overlaps the first')
+
+    const settled = await poll(
+      page,
+      () => {
+        const calls = (window.__RD_TEST__?.snapshot().logs ?? []).filter(
+          (entry) => entry.method === 'paper.lastPage.set',
+        )
+        const meta = window.__RD_TEST__?.noteMetaSnapshot('fixture-paper')
+        if (calls.length < 2 || calls[1].finishedAt === undefined) return null
+        if (meta?.lastPage !== 3) return null
+        return { calls, meta }
+      },
+      undefined,
+      { message: 'latest page 3 saved after page-2 request settled', timeout: 12000 },
+    )
+    assert.equal(settled.calls.length, 2, 'only page 2 then the latest page 3 are sent')
+    assert.equal(settled.calls[0].payload.page, 2)
+    assert.equal(settled.calls[0].payload.expectedLastPage, 1)
+    assert.equal(settled.calls[1].payload.page, 3)
+    assert.equal(settled.calls[1].payload.expectedStatus, '在读')
+    assert.equal(settled.calls[1].payload.expectedLastPage, 2)
+    assert.equal(settled.calls[1].ok, true)
+    assert.equal(settled.meta.lastPage, 3)
+    assert.equal(settled.meta.status, '在读')
+    assert.deepEqual(settled.meta.tags, ['orig'])
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+test('D03: a progress conflict refreshes status/page baselines, stops automatic retry, and the next explicit page uses the external baseline', async () => {
+  await withPage('d03-progress-conflict-refresh', async (page) => {
+    await page.goto(`${origin}/workbench.html?d03=1&thumbs=3`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => (window.__RD_TEST__?.snapshot().ready === true ? true : null),
+      undefined,
+      { message: 'D03 conflict refresh workbench ready', timeout: 15000 },
+    )
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.setNoteMetaState('fixture-paper', {
+        tags: ['orig'],
+        status: '在读',
+        lastPage: 1,
+      })
+      api.setDelay('paper.lastPage.set', 'fixture-paper', 1200)
+    })
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => {
+        const log = window.__RD_TEST__
+          ?.snapshot()
+          .logs.find((entry) => entry.method === 'note.meta.get' && entry.finishedAt !== undefined)
+        return document.querySelector('[data-rd-reader-back]') !== null &&
+          document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null &&
+          log !== undefined
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'D03 conflict refresh reader loaded', timeout: 30000 },
+    )
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-scroll-root="page"]') !== null &&
+        document.querySelector('[data-rd-page="2"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'D03 conflict refresh reader geometry for pages 1 and 2', timeout: 10000 },
+    )
+    await scrollR01To(page, 2, 0)
+    await poll(
+      page,
+      () => {
+        const calls = (window.__RD_TEST__?.snapshot().logs ?? []).filter(
+          (entry) => entry.method === 'paper.lastPage.set',
+        )
+        return calls.length === 1 && calls[0].finishedAt === undefined ? true : null
+      },
+      undefined,
+      { message: 'page-2 progress RPC is in flight before external edit', timeout: 5000 },
+    )
+    await page.evaluate(() => {
+      window.__RD_TEST__.externalNoteChange('fixture-paper', {
+        tags: ['orig', 'external'],
+        status: '已读',
+        lastPage: 1,
+      })
+    })
+    const conflict = await poll(
+      page,
+      () => {
+        const calls = (window.__RD_TEST__?.snapshot().logs ?? []).filter(
+          (entry) => entry.method === 'paper.lastPage.set',
+        )
+        if (calls.length !== 1 || calls[0].finishedAt === undefined) return null
+        if (calls[0].ok !== false || calls[0].errorCode !== 'ERR_WRITE_CONFLICT') return null
+        return calls[0]
+      },
+      undefined,
+      { message: 'stale page-2 progress conflicts', timeout: 6000 },
+    )
+    assert.equal(conflict.payload.expectedStatus, '在读')
+    assert.equal(conflict.payload.expectedLastPage, 1)
+    // Conflict refresh completes (note.meta.get + paper.lastPage.get) before
+    // the user does anything else; no automatic retry is issued.
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__.snapshot()
+        const refreshReads = snap.logs.filter((entry) => entry.method === 'paper.lastPage.get')
+        return (
+          refreshReads.length >= 1 && refreshReads.every((entry) => entry.finishedAt !== undefined)
+        )
+      },
+      undefined,
+      { message: 'conflict refreshed metadata and last-page baseline', timeout: 5000 },
+    )
+    await page.waitForTimeout(900)
+    const noRetry = await page.evaluate(
+      () =>
+        window.__RD_TEST__.snapshot().logs.filter((entry) => entry.method === 'paper.lastPage.set')
+          .length,
+    )
+    assert.equal(noRetry, 1, 'conflict stops automatic retries')
+
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    const conflictText = await page.locator('[data-rd-tools-panel-body]').innerText()
+    assert.ok(conflictText.includes('阅读进度未保存'), 'conflict remains visible to the user')
+
+    // Next explicit page change uses the refreshed 已读 / page-1 baseline.
+    await page.evaluate(() => window.__RD_TEST__.setDelay('paper.lastPage.set', 'fixture-paper', 0))
+    await scrollR01To(page, 3, 0)
+    const retried = await poll(
+      page,
+      () => {
+        const calls = (window.__RD_TEST__?.snapshot().logs ?? []).filter(
+          (entry) => entry.method === 'paper.lastPage.set',
+        )
+        const meta = window.__RD_TEST__?.noteMetaSnapshot('fixture-paper')
+        if (calls.length < 2 || calls[1].finishedAt === undefined) return null
+        if (meta?.lastPage !== 3) return null
+        return { call: calls[1], meta }
+      },
+      undefined,
+      { message: 'new page uses the refreshed baseline', timeout: 6000 },
+    )
+    assert.equal(retried.call.payload.page, 3)
+    assert.equal(retried.call.payload.expectedStatus, '已读')
+    assert.equal(retried.call.payload.expectedLastPage, 1)
+    assert.equal(retried.call.ok, true)
+    assert.equal(retried.meta.status, '已读')
+    assert.equal(retried.meta.lastPage, 3)
+    assert.deepEqual(retried.meta.tags, ['orig', 'external'])
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+test('D03: library quick status, reset and batch send each paper explicit observed baselines', async () => {
+  await withPage('d03-library-explicit-baselines', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_LIB_TEST__?.snapshot()
+        return snap && snap.rows === 50 && snap.papersCount === 120 ? true : null
+      },
+      undefined,
+      { message: 'D03 library fixture loaded', timeout: 10000 },
+    )
+    await page.evaluate(() => {
+      const api = window.__RD_LIB_TEST__
+      if (!api) throw new Error('missing library test api')
+      api.setReadingState('p120', '在读', 2)
+      api.setReadingState('p119', '在读', 3)
+      api.setReadingState('p118', '待读', 1)
+      api.setReadingState('p117', '在读', 4)
+      api.setReadingState('p116', '已读', 7)
+    })
+    const beforeQueries = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await poll(
+      page,
+      ({ before }) => {
+        const snap = window.__RD_LIB_TEST__?.snapshot()
+        if (!snap || snap.queryCalls.length <= before) return null
+        return snap.queryCalls.every((entry) => entry.finished) ? true : null
+      },
+      { before: beforeQueries },
+      { message: 'D03 library refreshed seeded reading states', timeout: 10000 },
+    )
+    const updateLogs = async (expectedCount) =>
+      await poll(
+        page,
+        ({ count }) => {
+          const updates = (window.__RD_LIB_TEST__?.snapshot().logs ?? []).filter(
+            (entry) => entry.method === 'paper.properties.update',
+          )
+          if (updates.length < count || updates.some((entry) => !entry.finished)) return null
+          return updates.map((entry) => ({ payload: entry.payload }))
+        },
+        { count: expectedCount },
+        { message: `D03 library emitted ${expectedCount} property updates`, timeout: 8000 },
+      )
+
+    // Quick status: p120 was observed as 在读 / article page 2.
+    await page.locator('#lib-row-p120').click()
+    await poll(
+      page,
+      () => document.querySelector('#lib-row-p120')?.getAttribute('data-focused') === 'true',
+      undefined,
+      { message: 'D03 library focused p120', timeout: 5000 },
+    )
+    await page
+      .getByRole('group', { name: '阅读状态' })
+      .getByRole('button', { name: '已读', exact: true })
+      .click()
+    const quickLogs = await updateLogs(1)
+    assert.equal(quickLogs[0].payload.id, 'p120')
+    assert.deepEqual(quickLogs[0].payload.delta, [
+      { op: 'set-status', status: '已读', expectedStatus: '在读', expectedLastPage: 2 },
+    ])
+
+    // Reset confirmation: p119 was observed as 在读 / page 3; the confirmation
+    // must keep that same explicit baseline when it sends resetLastPage.
+    await page.locator('#lib-row-p119').click()
+    await poll(
+      page,
+      () => document.querySelector('#lib-row-p119')?.getAttribute('data-focused') === 'true',
+      undefined,
+      { message: 'D03 library focused p119', timeout: 5000 },
+    )
+    await page
+      .getByRole('group', { name: '阅读状态' })
+      .getByRole('button', { name: '待读', exact: true })
+      .click()
+    await page.getByRole('button', { name: '重置页码并标为待读', exact: true }).click()
+    const resetLogs = await updateLogs(2)
+    assert.equal(resetLogs[1].payload.id, 'p119')
+    assert.deepEqual(resetLogs[1].payload.delta, [
+      {
+        op: 'set-status',
+        status: '待读',
+        resetLastPage: true,
+        expectedStatus: '在读',
+        expectedLastPage: 3,
+      },
+    ])
+
+    // Batch mark-read: each selected paper carries its own observed baseline.
+    await page.locator('#lib-row-p118').click()
+    await page.locator('#lib-row-p117').click({ modifiers: ['Control'] })
+    await page.locator('#lib-row-p116').click({ modifiers: ['Control'] })
+    const batchButton = page.getByRole('button', {
+      name: '将所选全部标为已读',
+      exact: true,
+    })
+    await batchButton.waitFor({ state: 'visible', timeout: 5000 })
+    await batchButton.click()
+    const allLogs = await updateLogs(5)
+    const byPaper = new Map(allLogs.map((entry) => [entry.payload.id, entry.payload.delta]))
+    assert.deepEqual(byPaper.get('p118'), [
+      { op: 'set-status', status: '已读', expectedStatus: '待读', expectedLastPage: 1 },
+    ])
+    assert.deepEqual(byPaper.get('p117'), [
+      { op: 'set-status', status: '已读', expectedStatus: '在读', expectedLastPage: 4 },
+    ])
+    assert.deepEqual(byPaper.get('p116'), [
+      { op: 'set-status', status: '已读', expectedStatus: '已读', expectedLastPage: 7 },
+    ])
+    assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
+  })
+})
+
+// T01/T05 browser replay additions for tests/browser/run.mjs.
+// Paste immediately before `async function main() {` in run.mjs (the runner
+// already defines test/withPage/poll/origin). entry-bilingual.tsx supports:
+//   ?fixture=two-tables  -> page 8, two aligned tables, 11 final translatable units, graphics: []
+//   ?fixture=late-media  -> page 10, graphics initially undefined; __RD_TEST__.setGraphics(rules) supplies rules later
+//   ?fixture=continuation -> pages 8 + 9 sharing one memoCache; page 9 repeats bare "Table 2"
+// __RD_TEST__ additionally exposes setGraphics(graphics|undefined), unmount(), toolbar().
+// Existing snapshot fields/URL parameters are unchanged.
+
+const t01LateGraphics = [
+  { x: 98 / 612, y: 120 / 792, width: 210 / 612, height: 1.2 / 792 },
+  { x: 98 / 612, y: 174 / 792, width: 210 / 612, height: 1.2 / 792 },
+]
+
+test('T01: real MirrorPage sends only two table captions and nine prose blocks for two tables in four batches', async () => {
+  await withPage('t01-two-tables', async (page) => {
+    await page.goto(`${origin}/bilingual.html?fixture=two-tables`, {
+      waitUntil: 'domcontentloaded',
+    })
+    const done = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        if (snapshot.errors.length > 0) return null
+        const article = document.querySelector('[data-rd-mirror-page="8"]')
+        if (!article) return null
+        const latest = snapshot.statuses.filter((status) => status.page === 8).at(-1)
+        if (
+          !latest ||
+          latest.state !== 'complete' ||
+          latest.translated !== 11 ||
+          latest.total !== 11
+        ) {
+          return null
+        }
+        const calls = snapshot.rpcLogs.filter(
+          (log) => log.endpoint === 'translate.inline' && log.payload.page === 8,
+        )
+        if (calls.length === 0 || calls.some((log) => log.finishedAt === undefined)) return null
+        return {
+          batches: calls.map((log) =>
+            log.payload.units.map((unit) => ({
+              id: unit.id,
+              kind: unit.kind,
+              text: unit.text,
+            })),
+          ),
+          status: { ...latest },
+          toolbar: api.toolbar(),
+          tables: article.querySelectorAll('[data-rd-kind="table"]').length,
+          captions: article.querySelectorAll('[data-rd-kind="caption"]').length,
+          flowItems: article.querySelectorAll('[data-rd-flow-item]').length,
+          zh: [...article.querySelectorAll('[data-rd-zh="1"]')].map(
+            (element) => element.textContent ?? '',
+          ),
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'two-table T01 replay completes', timeout: 15000 },
+    )
+    const units = done.batches.flat()
+    assert.equal(done.batches.length, 4, '11 final units pack into four batches')
+    for (const batch of done.batches) {
+      assert.ok(batch.length >= 1 && batch.length <= 6, 'each batch respects maxUnits=6')
+    }
+    assert.equal(units.length, 11)
+    assert.equal(new Set(units.map((unit) => unit.id)).size, 11, 'no unit id is sent twice')
+    assert.equal(units.filter((unit) => unit.kind === 'caption').length, 2)
+    assert.equal(units.filter((unit) => unit.kind === 'body').length, 9)
+    assert.ok(units.some((unit) => unit.text.startsWith('Table 1.')))
+    assert.ok(units.some((unit) => unit.text.startsWith('Table 2.')))
+    for (const numeric of [
+      '84.10',
+      '12.30',
+      '70.25',
+      '18.40',
+      '61.40',
+      '21.80',
+      '91.20',
+      '+2.10',
+      '88.40',
+      '+0.80',
+      '86.10',
+      '-1.10',
+    ]) {
+      assert.ok(
+        units.every((unit) => !unit.text.includes(numeric)),
+        `table cell value ${numeric} must never be sent for translation`,
+      )
+    }
+    assert.equal(done.tables, 2, 'both original tables stay as cropped art blocks')
+    assert.equal(done.captions, 2, 'both captions stay translated prose')
+    assert.equal(done.flowItems, 11, 'only the 11 final visible prose/caption blocks render')
+    assert.equal(done.zh.length, 11)
+    assert.equal(done.status.translated, 11)
+    assert.equal(done.status.pending, 0)
+    assert.equal(done.status.failed, 0)
+    assert.ok(!done.status.mediaFallback, 'ready media never enters the fallback notice state')
+    assert.equal(done.toolbar.label, '右页已译 11/11 段 · 可读中文版式')
+    assert.deepEqual(done.errors, [])
+  })
+})
+
+test('T01: fallback translates text first, flags the missing media, then late graphics hide the covered row without another request', async () => {
+  await withPage('t01-late-media', async (page) => {
+    await page.goto(`${origin}/bilingual.html?fixture=late-media`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        return api && document.querySelector('[data-rd-mirror-page="10"]') ? true : null
+      },
+      undefined,
+      { message: 'late-media mirror page mounts', timeout: 15000 },
+    )
+    await page.waitForTimeout(250)
+    const beforeGrace = await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      const snapshot = api.snapshot()
+      return {
+        calls: snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline').length,
+        errors: snapshot.errors,
+      }
+    })
+    assert.equal(beforeGrace.calls, 0, 'no prose is sent while the media grace is still open')
+    assert.deepEqual(beforeGrace.errors, [])
+
+    const fallback = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        const latest = snapshot.statuses.filter((status) => status.page === 10).at(-1)
+        if (
+          !latest ||
+          latest.state !== 'complete' ||
+          latest.mediaFallback !== true ||
+          latest.translated !== 3 ||
+          latest.total !== 3
+        ) {
+          return null
+        }
+        const calls = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        if (calls.length !== 1 || calls[0].finishedAt === undefined) return null
+        return {
+          units: calls[0].payload.units.map((unit) => ({ id: unit.id, text: unit.text })),
+          status: { ...latest },
+          toolbar: api.toolbar(),
+          zh: [...document.querySelectorAll('[data-rd-zh="1"]')].map(
+            (element) => element.textContent ?? '',
+          ),
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      {
+        message: 'bounded media grace falls back to text and completes with notice',
+        timeout: 5000,
+      },
+    )
+    assert.equal(fallback.units.length, 3)
+    assert.ok(fallback.units.some((unit) => unit.text === '84.10 12.30 70.25'))
+    assert.equal(fallback.status.mediaFallback, true)
+    assert.ok(fallback.toolbar.label.includes('图像未就绪，先译正文'))
+    assert.ok(
+      !fallback.toolbar.label.includes('可读中文版式'),
+      'fallback is not silent normal completion',
+    )
+    assert.equal(fallback.zh.length, 3)
+
+    await page.evaluate((rules) => window.__RD_TEST__.setGraphics(rules), t01LateGraphics)
+    const refined = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        const article = document.querySelector('[data-rd-mirror-page="10"]')
+        const latest = snapshot.statuses.filter((status) => status.page === 10).at(-1)
+        if (!article || !latest) return null
+        if (
+          latest.state !== 'complete' ||
+          latest.mediaFallback === true ||
+          latest.translated !== 2 ||
+          latest.total !== 2 ||
+          latest.pending !== 0 ||
+          latest.failed !== 0
+        ) {
+          return null
+        }
+        const calls = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        if (calls.length !== 1) return null
+        return {
+          calls: calls.length,
+          firstBatchUnits: calls[0].payload.units.map((unit) => unit.id),
+          status: { ...latest },
+          toolbar: api.toolbar(),
+          tables: article.querySelectorAll('[data-rd-kind="table"]').length,
+          captions: article.querySelectorAll('[data-rd-kind="caption"]').length,
+          flowItems: article.querySelectorAll('[data-rd-flow-item]').length,
+          blockIds: [...article.querySelectorAll('[data-rd-block]')].map(
+            (element) => element.getAttribute('data-rd-block') ?? '',
+          ),
+          zh: [...article.querySelectorAll('[data-rd-zh="1"]')].map(
+            (element) => element.textContent ?? '',
+          ),
+          text: article.innerText,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'late graphics refine the fallback result in place', timeout: 5000 },
+    )
+    assert.equal(refined.calls, 1, 'late graphics never resend already accepted prose')
+    assert.equal(refined.firstBatchUnits.length, 3, 'fallback sent the determinable text blocks')
+    assert.equal(refined.status.translated, 2)
+    assert.equal(refined.status.total, 2)
+    assert.equal(refined.status.pending, 0)
+    assert.equal(refined.status.failed, 0)
+    assert.ok(!refined.status.mediaFallback)
+    assert.equal(refined.toolbar.label, '右页已译 2/2 段 · 可读中文版式')
+    assert.equal(refined.tables, 1)
+    assert.equal(refined.captions, 1)
+    assert.equal(refined.flowItems, 2)
+    assert.equal(new Set(refined.blockIds).size, refined.blockIds.length, 'no duplicate block ids')
+    assert.equal(refined.zh.length, 2)
+    assert.ok(refined.zh.some((text) => text.includes('Table 9')))
+    assert.ok(refined.zh.some((text) => text.includes('original table pixels')))
+    assert.ok(!refined.zh.join('\n').includes('84.10'), 'covered numeric row stays hidden')
+    assert.ok(!refined.text.includes('84.10 12.30 70.25'))
+    assert.deepEqual(refined.errors, [])
+  })
+})
+
+test('T01: media grace timers are cleared on deactivation and unmount', async () => {
+  await withPage('t01-grace-cleanup', async (page) => {
+    await page.goto(`${origin}/bilingual.html?fixture=late-media`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        return api && document.querySelector('[data-rd-mirror-page="10"]') ? true : null
+      },
+      undefined,
+      { message: 'late-media mirror mounts for cleanup check', timeout: 15000 },
+    )
+    await page.evaluate(() => window.__RD_TEST__.setActive(false))
+    await page.waitForTimeout(1000)
+    const inactive = await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      const snapshot = api.snapshot()
+      return {
+        calls: snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline').length,
+        errors: snapshot.errors,
+      }
+    })
+    assert.equal(inactive.calls, 0, 'inactive page must not fire a stale grace timer')
+    assert.deepEqual(inactive.errors, [])
+
+    await page.evaluate(() => window.__RD_TEST__.setActive(true))
+    const resumed = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        const snapshot = api.snapshot()
+        const latest = snapshot.statuses.filter((status) => status.page === 10).at(-1)
+        const calls = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        if (!latest || latest.state !== 'complete' || latest.mediaFallback !== true) return null
+        if (calls.length !== 1 || calls[0].finishedAt === undefined) return null
+        return {
+          calls: calls.length,
+          units: calls[0].payload.units.length,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'reactivation starts a fresh bounded grace and then falls back', timeout: 5000 },
+    )
+    assert.equal(resumed.calls, 1)
+    assert.equal(resumed.units, 3)
+    assert.deepEqual(resumed.errors, [])
+
+    await page.goto(`${origin}/bilingual.html?fixture=late-media`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        return api && document.querySelector('[data-rd-mirror-page="10"]') ? true : null
+      },
+      undefined,
+      { message: 'late-media mirror remounts for unmount cleanup check', timeout: 15000 },
+    )
+    await page.evaluate(() => window.__RD_TEST__.unmount())
+    await page.waitForTimeout(1000)
+    const unmounted = await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      const snapshot = api.snapshot()
+      return {
+        calls: snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline').length,
+        errors: snapshot.errors,
+      }
+    })
+    assert.equal(unmounted.calls, 0, 'unmount/page switch clears the pending media grace timer')
+    assert.deepEqual(unmounted.errors, [])
+  })
+})
+
+test('T05: real MirrorPage links the cached page-8 table to the page-9 continuation and shows one badge only on the continued table', async () => {
+  await withPage('t05-continuation', async (page) => {
+    await page.goto(`${origin}/bilingual.html?fixture=continuation`, {
+      waitUntil: 'domcontentloaded',
+    })
+    const result = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        if (snapshot.errors.length > 0) return null
+        const page8 = document.querySelector('[data-rd-mirror-page="8"]')
+        const page9 = document.querySelector('[data-rd-mirror-page="9"]')
+        if (!page8 || !page9) return null
+        const status8 = snapshot.statuses.filter((status) => status.page === 8).at(-1)
+        const status9 = snapshot.statuses.filter((status) => status.page === 9).at(-1)
+        if (!status8 || !status9) return null
+        if (status8.state !== 'complete' || status9.state !== 'complete') return null
+        const firstTable = document.querySelector('[data-rd-block="p8-table-1"]')
+        const secondTable = document.querySelector('[data-rd-block="p9-table-1"]')
+        if (!firstTable || !secondTable) return null
+        if (secondTable.getAttribute('data-rd-table-continued') !== '1') return null
+        const badges = [...document.querySelectorAll('[data-rd-continuation-badge]')].map(
+          (badge) => ({
+            text: badge.textContent ?? '',
+            owner: badge.closest('[data-rd-block]')?.getAttribute('data-rd-block') ?? null,
+          }),
+        )
+        return {
+          status8: { ...status8 },
+          status9: { ...status9 },
+          firstTable: {
+            continued: firstTable.getAttribute('data-rd-table-continued'),
+            continuationOf: firstTable.getAttribute('data-rd-table-continuation-of'),
+            continuedTo: firstTable.getAttribute('data-rd-table-continued-to'),
+          },
+          secondTable: {
+            continued: secondTable.getAttribute('data-rd-table-continued'),
+            continuationOf: secondTable.getAttribute('data-rd-table-continuation-of'),
+            continuedTo: secondTable.getAttribute('data-rd-table-continued-to'),
+          },
+          badges,
+          tables: document.querySelectorAll('[data-rd-kind="table"]').length,
+          captions: [...document.querySelectorAll('[data-rd-kind="caption"]')].map((caption) => ({
+            id: caption.getAttribute('data-rd-block'),
+            kind: caption.getAttribute('data-rd-kind'),
+            text: caption.textContent ?? '',
+          })),
+          calls: snapshot.rpcLogs
+            .filter((log) => log.endpoint === 'translate.inline')
+            .map((log) => ({
+              page: log.payload.page,
+              finished: log.finishedAt !== undefined,
+              units: log.payload.units.map((unit) => ({
+                id: unit.id,
+                kind: unit.kind,
+                text: unit.text,
+              })),
+            })),
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'cross-page continuation badge appears on page 9', timeout: 15000 },
+    )
+    assert.equal(result.status8.translated, 1)
+    assert.equal(result.status9.translated, 1)
+    assert.equal(result.tables, 2)
+    assert.equal(result.badges.length, 1)
+    assert.deepEqual(result.badges[0], { text: '续表', owner: 'p9-table-1' })
+    assert.equal(result.firstTable.continued, '0')
+    assert.equal(result.firstTable.continuationOf, null)
+    assert.equal(result.firstTable.continuedTo, 'p9-table-1')
+    assert.equal(result.secondTable.continued, '1')
+    assert.equal(result.secondTable.continuationOf, 'p8-table-1')
+    assert.equal(result.secondTable.continuedTo, null)
+    assert.equal(result.captions.length, 2)
+    assert.deepEqual(result.captions.map((caption) => caption.id).sort(), ['p8-b0', 'p9-b0'])
+    for (const caption of result.captions) {
+      assert.equal(caption.kind, 'caption')
+      assert.ok(caption.text.includes('Table 2'))
+      assert.ok(!caption.text.includes('续表'), 'the caption itself is not rewritten or upgraded')
+    }
+    assert.equal(result.calls.length, 2, 'one single-unit batch per page')
+    assert.deepEqual(
+      result.calls.map((call) => call.page).sort((first, second) => first - second),
+      [8, 9],
+    )
+    for (const call of result.calls) {
+      assert.ok(call.finished)
+      assert.equal(call.units.length, 1)
+      assert.equal(call.units[0].kind, 'caption')
+      assert.equal(call.units[0].text, 'Table 2')
+    }
+    assert.deepEqual(result.errors, [])
+  })
+})
+
 async function main() {
   // Deterministic fixture preflight: a pure function of our own source.
   const secondBuild = buildMiniPdf()

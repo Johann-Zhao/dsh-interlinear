@@ -1512,6 +1512,54 @@ export function attachMedia(
   }
 }
 
+/** Bounded wait for painted media/graphics before translating determinable text. */
+export const MEDIA_FALLBACK_GRACE_MS = 800
+
+export type BilingualMediaMode = 'extracting' | 'waiting' | 'ready' | 'fallback'
+
+export interface BilingualMediaPlan {
+  mode: BilingualMediaMode
+  displayModel?: BilingualPageModel
+  /** True only when translation proceeds before all media is available. */
+  degraded: boolean
+}
+
+/**
+ * T01: keep the existing "wait for media, then send only final visible blocks"
+ * path when graphics and the painted canvas are ready. When they are missing,
+ * waiting stays side-effect free; after the bounded grace the same base model
+ * is attachable from text evidence alone so prose/captions can translate first
+ * and graphics arriving later only refine the visible block set (stable IDs).
+ */
+export function planBilingualMedia(input: {
+  model?: BilingualPageModel
+  graphics?: readonly BilingualGraphicBox[]
+  hasSourceCanvas: boolean
+  fallbackElapsed: boolean
+}): BilingualMediaPlan {
+  if (input.model === undefined) return { mode: 'extracting', degraded: false }
+  const mediaReady = input.graphics !== undefined && input.hasSourceCanvas
+  if (mediaReady) {
+    return {
+      mode: 'ready',
+      displayModel: attachMedia(input.model, input.graphics),
+      degraded: false,
+    }
+  }
+  if (input.fallbackElapsed) {
+    return {
+      mode: 'fallback',
+      displayModel: attachMedia(input.model, input.graphics ?? []),
+      degraded: true,
+    }
+  }
+  return {
+    mode: 'waiting',
+    displayModel: attachMedia(input.model, input.graphics),
+    degraded: false,
+  }
+}
+
 export interface BilingualSourceUnit {
   id: string
   kind: 'title' | 'heading' | 'body' | 'caption'

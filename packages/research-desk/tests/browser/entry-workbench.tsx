@@ -63,6 +63,39 @@ interface WorkbenchTestApi {
   rotateDocument(paperId: string, suffix: string): { contentKey: string; contentSha256: string }
   /** D04 replay: rotate after N successful pdfChunk replies for that paper. */
   rotateAfterChunks(paperId: string, count: number, suffix: string): void
+  /** D01 replay: current mock summary plus its write intent. */
+  summarySnapshot(paperId?: string): {
+    markdown: string
+    state: 'ai' | 'edited'
+    signature: string
+    hasContent: boolean
+    writeIntent: {
+      vaultRoot: string
+      paperId: string
+      documentKey: string
+      sourceFingerprint: string
+      baseSignature: string
+    }
+  }
+  /** D01 replay: simulate an external Obsidian summary edit. */
+  setSummaryState(paperId: string, markdown: string, state?: 'ai' | 'edited'): void
+  /** D03 replay: current mock note metadata. */
+  noteMetaSnapshot(paperId?: string): {
+    id: string
+    tags: string[]
+    status: '待读' | '在读' | '已读'
+    lastPage: number | null
+  }
+  /** D03 replay: seed a test's starting metadata before opening. */
+  setNoteMetaState(
+    paperId: string,
+    meta: { tags: string[]; status: '待读' | '在读' | '已读'; lastPage: number | null },
+  ): void
+  /** D03 replay: simulate an external Obsidian metadata edit. */
+  externalNoteChange(
+    paperId: string,
+    patch: Partial<{ tags: string[]; status: '待读' | '在读' | '已读'; lastPage: number | null }>,
+  ): void
 }
 
 interface TestWindow {
@@ -75,6 +108,9 @@ const fixtureMeta = testWindow.__RD_FIXTURE_META__
 const params = new URL(location.href).searchParams
 const a04Mode = params.get('a04') === '1'
 const d04Mode = params.get('d04') === '1'
+const d01Mode = params.get('d01') === '1'
+const d03Mode = params.get('d03') === '1'
+const protectionMode = d01Mode || d03Mode
 const chunkLimitParam = Number(params.get('chunkLimit') ?? '0')
 const chunkTestLimit =
   Number.isInteger(chunkLimitParam) && chunkLimitParam > 0 ? chunkLimitParam : undefined
@@ -155,6 +191,16 @@ const state = {
   jobSeq: 0,
   documents: new Map<string, { suffix: string; contentKey: string; contentSha256: string }>(),
   chunkRotations: [] as Array<{ paperId: string; remaining: number; suffix: string }>,
+  summaries: new Map<
+    string,
+    { markdown: string; state: 'ai' | 'edited'; signature: string; version: number }
+  >(),
+  summaryDrafts: new Map<string, { paperId: string; markdown: string; baseSignature: string }>(),
+  summarySeq: 0,
+  noteMeta: new Map<
+    string,
+    { tags: string[]; status: '待读' | '在读' | '已读'; lastPage: number | null }
+  >(),
 }
 
 function documentFor(paperId: string) {
@@ -178,6 +224,75 @@ function rotateDocument(paperId: string, suffix: string) {
   }
   state.documents.set(paperId, document)
   return document
+}
+
+const MOCK_VAULT_ROOT = 'fixture-vault'
+
+function summaryFor(paperId: string) {
+  let summary = state.summaries.get(paperId)
+  if (summary === undefined) {
+    const initial =
+      paperId === A04_A_ID
+        ? 'A_INITIAL_SUMMARY_alpha'
+        : paperId === A04_B_ID
+          ? 'B_INITIAL_SUMMARY_beta'
+          : 'FIXTURE_INITIAL_SUMMARY'
+    summary = { markdown: initial, state: 'edited', signature: `summary-${paperId}-v1`, version: 1 }
+    state.summaries.set(paperId, summary)
+  }
+  return summary
+}
+
+function summarySnapshot(paperId: string) {
+  const summary = summaryFor(paperId)
+  const document = documentFor(paperId)
+  return {
+    markdown: summary.markdown,
+    state: summary.state,
+    signature: summary.signature,
+    hasContent: true,
+    writeIntent: {
+      vaultRoot: MOCK_VAULT_ROOT,
+      paperId,
+      documentKey: document.contentKey,
+      sourceFingerprint: document.contentSha256,
+      baseSignature: summary.signature,
+    },
+  }
+}
+
+function setSummaryState(paperId: string, markdown: string, nextState: 'ai' | 'edited' = 'edited') {
+  const previous = summaryFor(paperId)
+  const next = {
+    markdown,
+    state: nextState,
+    signature: `summary-${paperId}-v${previous.version + 1}`,
+    version: previous.version + 1,
+  }
+  state.summaries.set(paperId, next)
+  return summarySnapshot(paperId)
+}
+
+function noteMetaFor(paperId: string) {
+  let meta = state.noteMeta.get(paperId)
+  if (meta === undefined) {
+    meta = { tags: ['fixture'], status: '待读', lastPage: null }
+    state.noteMeta.set(paperId, meta)
+  }
+  return meta
+}
+
+function noteMetaDetail(paperId: string) {
+  const meta = noteMetaFor(paperId)
+  return {
+    id: paperId,
+    title: paperId === PAPER_ID ? TITLE : (a04PaperById(paperId)?.title ?? paperId),
+    authors: AUTHORS,
+    year: YEAR,
+    tags: [...meta.tags],
+    status: meta.status,
+    ...(meta.lastPage === null ? {} : { lastPage: meta.lastPage }),
+  }
 }
 
 window.addEventListener('error', (event) => {
@@ -417,6 +532,62 @@ type RpcResponse =
 
 const ok = (value: unknown): RpcResponse => ({ ok: true, value })
 
+type MockWriteIntent = {
+  vaultRoot: string
+  paperId: string
+  documentKey: string
+  sourceFingerprint: string
+  baseSignature: string
+}
+
+function isMockWriteIntent(value: unknown): value is MockWriteIntent {
+  if (typeof value !== 'object' || value === null) return false
+  const intent = value as Record<string, unknown>
+  return (
+    typeof intent.vaultRoot === 'string' &&
+    typeof intent.paperId === 'string' &&
+    typeof intent.documentKey === 'string' &&
+    typeof intent.sourceFingerprint === 'string' &&
+    typeof intent.baseSignature === 'string'
+  )
+}
+
+function summaryWriteConflict(
+  paperId: string,
+  draftMarkdown: string,
+  summaryChanged: boolean,
+  sourceChanged = false,
+) {
+  const snapshot = summarySnapshot(paperId)
+  const current = {
+    markdown: snapshot.markdown,
+    state: snapshot.state,
+    signature: snapshot.signature,
+    hasContent: snapshot.hasContent,
+  }
+  return ok({
+    status: 'conflict',
+    conflict: {
+      summaryChanged,
+      sourceChanged,
+      current,
+      draftMarkdown,
+      baseSignature: snapshot.writeIntent.baseSignature,
+      writeIntent: snapshot.writeIntent,
+    },
+  })
+}
+
+function mockIntentMatches(paperId: string, intent: MockWriteIntent): boolean {
+  const snapshot = summarySnapshot(paperId)
+  return (
+    intent.paperId === paperId &&
+    intent.vaultRoot === MOCK_VAULT_ROOT &&
+    intent.documentKey === snapshot.writeIntent.documentKey &&
+    intent.sourceFingerprint === snapshot.writeIntent.sourceFingerprint
+  )
+}
+
 function handleRpc(method: string, payload: Record<string, unknown>): RpcResponse {
   const expectedDocumentKey = payload.expectedDocumentKey
   if (typeof expectedDocumentKey === 'string') {
@@ -489,11 +660,43 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       })
     }
     case 'paper.lastPage.get':
+      if (d03Mode) return ok(noteMetaFor(String(payload.id ?? PAPER_ID)).lastPage)
       // R05 replay can resume at a chosen page (e.g. `?thumbs=100&lastPage=80`).
       return ok(resumePage)
-    case 'paper.lastPage.set':
+    case 'paper.lastPage.set': {
+      if (!d03Mode) return ok(Number(payload.page ?? 1))
+      const paperId = String(payload.id ?? PAPER_ID)
+      const meta = noteMetaFor(paperId)
+      const page = Number(payload.page ?? 1)
+      const hasExpectedStatus = payload.expectedStatus !== undefined
+      const hasExpectedLastPage = Object.prototype.hasOwnProperty.call(payload, 'expectedLastPage')
+      if (
+        (hasExpectedStatus && payload.expectedStatus !== meta.status) ||
+        (hasExpectedLastPage && (payload.expectedLastPage ?? null) !== meta.lastPage)
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'ERR_WRITE_CONFLICT',
+            message: '阅读进度未保存：其他程序已修改状态或页码，已保留外部修改。',
+          },
+        }
+      }
+      meta.lastPage = page
+      if (page > 1 && meta.status === '待读') meta.status = '在读'
+      return ok({ status: 'saved', page, detail: noteMetaDetail(paperId) })
+    }
     case 'note.meta.set':
-      return ok(method === 'paper.lastPage.set' ? Number(payload.page ?? 1) : undefined)
+      if (protectionMode) {
+        return {
+          ok: false,
+          error: {
+            code: 'ERR_LEGACY_RPC_DISABLED',
+            message: 'note.meta.set 全量覆盖入口已停用，本次没有写入。',
+          },
+        }
+      }
+      return ok(undefined)
     case 'paper.page': {
       const requested = Number(payload.page ?? 1)
       const rawId = String(payload.id ?? PAPER_ID)
@@ -614,8 +817,130 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
         },
       })
     case 'summary.get':
-      return ok(undefined)
+      if (!d01Mode) return ok(undefined)
+      return ok(summarySnapshot(String(payload.id ?? PAPER_ID)))
+    case 'summary.draft': {
+      if (!d01Mode) return ok(undefined)
+      const paperId = String(payload.id ?? PAPER_ID)
+      const snapshot = summarySnapshot(paperId)
+      const draftId = `fixture-draft-${++state.summarySeq}`
+      const markdown = `AI_DRAFT_PREVIEW_${paperId}`
+      state.summaryDrafts.set(draftId, {
+        paperId,
+        markdown,
+        baseSignature: snapshot.signature,
+      })
+      return ok({ draftId, markdown, writeIntent: snapshot.writeIntent })
+    }
+    case 'summary.commitDraft': {
+      if (!d01Mode) return ok(undefined)
+      const paperId = String(payload.id ?? '')
+      const draftId = String(payload.draftId ?? '')
+      const draft = state.summaryDrafts.get(draftId)
+      if (draft === undefined || draft.paperId !== paperId) {
+        return {
+          ok: false,
+          error: { code: 'ERR_NOT_FOUND', message: '摘要草稿已不存在，请重新生成' },
+        }
+      }
+      const current = summarySnapshot(paperId)
+      const override = payload.override === true
+      const intent = isMockWriteIntent(payload.writeIntent) ? payload.writeIntent : undefined
+      if (override) {
+        if (intent === undefined || !mockIntentMatches(paperId, intent)) {
+          return {
+            ok: false,
+            error: { code: 'ERR_VALIDATION', message: '覆盖确认缺少有效写入基线，本次没有写入。' },
+          }
+        }
+        if (payload.baseSignature !== undefined && payload.baseSignature !== intent.baseSignature) {
+          return {
+            ok: false,
+            error: { code: 'ERR_VALIDATION', message: 'baseSignature 与 writeIntent 不一致' },
+          }
+        }
+        if (current.signature !== intent.baseSignature) {
+          return summaryWriteConflict(paperId, draft.markdown, true)
+        }
+      } else {
+        if (intent !== undefined) {
+          if (!mockIntentMatches(paperId, intent)) {
+            return {
+              ok: false,
+              error: { code: 'ERR_DOCUMENT_CHANGED', message: '写入目标已变化，本次没有写入。' },
+            }
+          }
+          if (intent.baseSignature !== draft.baseSignature) {
+            return {
+              ok: false,
+              error: { code: 'ERR_VALIDATION', message: 'baseSignature 与 writeIntent 不一致' },
+            }
+          }
+        }
+        if (current.signature !== draft.baseSignature) {
+          return summaryWriteConflict(paperId, draft.markdown, true)
+        }
+      }
+      const saved = setSummaryState(paperId, draft.markdown, 'ai')
+      state.summaryDrafts.delete(draftId)
+      return ok({ status: 'saved', summary: saved })
+    }
+    case 'summary.saveEdit': {
+      if (!d01Mode) return ok(undefined)
+      const paperId = String(payload.id ?? '')
+      const markdown = String(payload.markdown ?? '')
+      const baseSignature = String(payload.baseSignature ?? '')
+      const override = payload.override === true
+      const current = summarySnapshot(paperId)
+      const intent = isMockWriteIntent(payload.writeIntent) ? payload.writeIntent : undefined
+      if (override) {
+        if (
+          intent === undefined ||
+          !mockIntentMatches(paperId, intent) ||
+          intent.baseSignature !== baseSignature
+        ) {
+          return {
+            ok: false,
+            error: { code: 'ERR_VALIDATION', message: '覆盖确认缺少有效写入基线，本次没有写入。' },
+          }
+        }
+        if (current.signature !== intent.baseSignature) {
+          return summaryWriteConflict(paperId, markdown, true)
+        }
+      } else {
+        if (intent !== undefined) {
+          if (!mockIntentMatches(paperId, intent)) {
+            return {
+              ok: false,
+              error: { code: 'ERR_DOCUMENT_CHANGED', message: '写入目标已变化，本次没有写入。' },
+            }
+          }
+          if (intent.baseSignature !== baseSignature) {
+            return {
+              ok: false,
+              error: { code: 'ERR_VALIDATION', message: 'baseSignature 与 writeIntent 不一致' },
+            }
+          }
+        }
+        if (current.signature !== baseSignature) {
+          return summaryWriteConflict(paperId, markdown, true)
+        }
+      }
+      return ok({ status: 'saved', summary: setSummaryState(paperId, markdown, 'edited') })
+    }
     case 'note.meta.get': {
+      if (d03Mode) {
+        const paperId = String(payload.id ?? PAPER_ID)
+        const meta = noteMetaFor(paperId)
+        return ok({
+          id: paperId,
+          tags: [...meta.tags],
+          status: meta.status,
+          title: paperId === PAPER_ID ? TITLE : (a04PaperById(paperId)?.title ?? paperId),
+          authors: AUTHORS,
+          year: YEAR,
+        })
+      }
       if (a04Mode) {
         const paper = a04PaperById(String(payload.id ?? ''))
         if (paper !== undefined) {
@@ -636,6 +961,74 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
         title: TITLE,
         authors: AUTHORS,
         year: YEAR,
+      })
+    }
+    case 'paper.properties.update': {
+      if (!d03Mode) return ok(undefined)
+      const paperId = String(payload.id ?? PAPER_ID)
+      const meta = noteMetaFor(paperId)
+      const deltas = Array.isArray(payload.delta)
+        ? (payload.delta as Array<Record<string, unknown>>)
+        : []
+      for (const delta of deltas) {
+        if (delta.op !== 'set-status') continue
+        const hasExpectedLastPage = Object.prototype.hasOwnProperty.call(delta, 'expectedLastPage')
+        if (delta.expectedStatus === undefined || !hasExpectedLastPage) {
+          return {
+            ok: false,
+            error: {
+              code: 'ERR_VALIDATION',
+              message: '状态修改缺少当前状态或页码基线，本次没有写入。',
+            },
+          }
+        }
+        if (
+          delta.expectedStatus !== meta.status ||
+          (delta.expectedLastPage ?? null) !== meta.lastPage
+        ) {
+          return ok({
+            status: 'conflict',
+            conflicts: [
+              {
+                field: 'status',
+                current: meta.status,
+                draft: delta.status,
+                reason: 'baseline-mismatch',
+                currentLastPage: meta.lastPage,
+              },
+            ],
+            detail: noteMetaDetail(paperId),
+          })
+        }
+      }
+      let changed = false
+      for (const delta of deltas) {
+        if (delta.op === 'add-tag') {
+          const tag = String(delta.value ?? '').trim()
+          if (tag && !meta.tags.includes(tag)) {
+            meta.tags.push(tag)
+            changed = true
+          }
+        } else if (delta.op === 'remove-tag') {
+          const index = meta.tags.indexOf(String(delta.value ?? '').trim())
+          if (index >= 0) {
+            meta.tags.splice(index, 1)
+            changed = true
+          }
+        } else if (delta.op === 'set-status') {
+          if (meta.status !== delta.status) {
+            meta.status = delta.status as '待读' | '在读' | '已读'
+            changed = true
+          }
+          if (delta.status === '待读' && delta.resetLastPage === true) {
+            meta.lastPage = null
+            changed = true
+          }
+        }
+      }
+      return ok({
+        status: changed ? 'saved' : 'unchanged',
+        detail: noteMetaDetail(paperId),
       })
     }
     case 'paper.search': {
@@ -877,6 +1270,24 @@ const api: WorkbenchTestApi = {
   rotateAfterChunks: (paperId, count, suffix) => {
     if (!Number.isInteger(count) || count < 1) return
     state.chunkRotations.push({ paperId, remaining: count, suffix })
+  },
+  summarySnapshot: (paperId = PAPER_ID) => summarySnapshot(paperId),
+  setSummaryState: (paperId, markdown, nextState) => {
+    setSummaryState(paperId, markdown, nextState)
+  },
+  noteMetaSnapshot: (paperId = PAPER_ID) => ({ id: paperId, ...noteMetaFor(paperId) }),
+  setNoteMetaState: (paperId, meta) => {
+    state.noteMeta.set(paperId, {
+      tags: [...meta.tags],
+      status: meta.status,
+      lastPage: meta.lastPage,
+    })
+  },
+  externalNoteChange: (paperId, patch) => {
+    const meta = noteMetaFor(paperId)
+    if (patch.tags !== undefined) meta.tags = [...patch.tags]
+    if (patch.status !== undefined) meta.status = patch.status
+    if (patch.lastPage !== undefined) meta.lastPage = patch.lastPage
   },
 }
 testWindow.__RD_TEST__ = api

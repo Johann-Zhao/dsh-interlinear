@@ -170,12 +170,24 @@ export type PropertyPatch = Partial<{
 export type PropertyDelta =
   | { op: 'add-tag' | 'remove-tag'; value: string }
   | { op: 'add-project' | 'remove-project'; project: string }
-  | { op: 'set-status'; status: ReadingStatus; resetLastPage?: boolean }
+  | {
+      op: 'set-status'
+      status: ReadingStatus
+      resetLastPage?: boolean
+      /** D03: status the client last observed. Required; there is no shared fallback. */
+      expectedStatus: ReadingStatus
+      /** D03: page value the client last observed (null = no saved page). */
+      expectedLastPage: number | null
+    }
 
 export interface PropertyConflict {
   field: EditableProperty
   current: unknown
   draft: unknown
+  /** D03: why a status/progress delta did not match its baseline. */
+  reason?: 'baseline-mismatch'
+  currentLastPage?: number | null
+  draftLastPage?: number | null
 }
 
 export interface PropertyUpdateRequest {
@@ -190,6 +202,13 @@ export interface PropertyUpdateResult {
   status: 'saved' | 'unchanged' | 'conflict'
   detail?: WorkspaceDetail
   conflicts?: PropertyConflict[]
+}
+
+/** D03 result of `paper.lastPage.set`, including the freshly saved note detail. */
+export interface LastPageUpdateResult {
+  status: 'saved'
+  page: number
+  detail: WorkspaceDetail
 }
 
 export interface ProjectCreateResult {

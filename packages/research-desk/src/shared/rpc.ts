@@ -22,6 +22,7 @@ import type {
   VaultPaperSummary,
 } from './vault.js'
 import type {
+  LastPageUpdateResult,
   ObsidianBaseStatus,
   ProjectCreateResult,
   PropertyUpdateRequest,
@@ -167,7 +168,7 @@ export interface RpcResults {
   'obsidian.base.status': ObsidianBaseStatus
   'obsidian.base.install': ObsidianBaseStatus
   'paper.lastPage.get': number | null
-  'paper.lastPage.set': number
+  'paper.lastPage.set': LastPageUpdateResult
   'diagnostics.record': { accepted: number }
   'translate.inline': InlineTranslationResult
   'translate.attempt': InlineTranslationAttemptResult

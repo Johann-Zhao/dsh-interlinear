@@ -27,7 +27,7 @@ describe('legacy library exit', () => {
     await expect(
       gateway.updateMeta('anything', { title: 'should not write' }),
     ).rejects.toMatchObject({
-      code: 'ERR_NOT_FOUND',
+      code: 'ERR_LEGACY_RPC_DISABLED',
     })
     expect(existsSync(path.join(dataRoot, 'Papers'))).toBe(false)
     expect((await gateway.workspace.query({})).totalAll).toBe(0)

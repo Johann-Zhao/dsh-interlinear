@@ -60,6 +60,19 @@ function newVault(count: number): {
   return { root, vault, service }
 }
 
+type ProgressStatus = '待读' | '在读' | '已读'
+
+function baseline(
+  status: ProgressStatus,
+  lastPage: number | null,
+): {
+  expectedStatus: ProgressStatus
+  expectedLastPage: number | null
+  hasExpectedLastPage: true
+} {
+  return { expectedStatus: status, expectedLastPage: lastPage, hasExpectedLastPage: true }
+}
+
 afterEach(() => {
   vi.restoreAllMocks()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
@@ -74,7 +87,7 @@ describe('E03 incremental snapshot after note-only saves', () => {
 
     const parseSpy = vi.spyOn(noteModule, 'parseNote')
     parseSpy.mockClear()
-    expect(service.recordReadingPosition('p250', 7)).toBe(7)
+    expect(service.recordReadingPosition('p250', 7, baseline('待读', null))).toBe(7)
     const after = service.query({ limit: 50, fresh: true })
     expect(after.totalAll).toBe(500)
     const paper = service.detail('p250')
@@ -113,9 +126,9 @@ describe('E03 incremental snapshot after note-only saves', () => {
       }).status,
     ).toBe('saved')
     service.addHighlight('p010', { quote: '跨页结论还要回看', page: 2 })
-    expect(service.recordReadingPosition('p010', 3)).toBe(3)
+    expect(service.recordReadingPosition('p010', 3, baseline('待读', null))).toBe(3)
     for (let page = 4; page <= 6; page += 1) {
-      expect(service.recordReadingPosition('p010', page)).toBe(page)
+      expect(service.recordReadingPosition('p010', page, baseline('在读', page - 1))).toBe(page)
     }
 
     const saved = service.query({ fresh: true })
@@ -167,7 +180,7 @@ describe('E03 incremental snapshot after note-only saves', () => {
     expect(service.detail('p003').highlightCount).toBe(1)
     const entryId = entries[0]?.id ?? ''
     service.removeHighlight('p003', entryId)
-    const changed = service.recordReadingPosition('p003', 4)
+    const changed = service.recordReadingPosition('p003', 4, baseline('待读', null))
     expect(changed).toBe(4)
     expect(service.detail('p003')).toMatchObject({ highlightCount: 0, lastPage: 4, status: '在读' })
     expect(parseSpy.mock.calls.length).toBeLessThan(20)
@@ -188,7 +201,13 @@ describe('E03 incremental snapshot after note-only saves', () => {
 
   it('can save before any query warmed a snapshot and still serves the new position', () => {
     const { service } = newVault(3)
-    expect(service.recordReadingPosition('p001', 2)).toBe(2)
+    expect(
+      service.recordReadingPosition('p001', 2, {
+        expectedStatus: '待读',
+        expectedLastPage: null,
+        hasExpectedLastPage: true,
+      }),
+    ).toBe(2)
     const page = service.query({})
     expect(page.items.find((item) => item.id === 'p001')).toMatchObject({
       lastPage: 2,
@@ -207,7 +226,7 @@ describe('E03 external edits around internal note-only saves', () => {
 
     // Internal save on a different note must not pair the old p002 snapshot
     // with a freshly computed fingerprint that already contains p002's new stat.
-    expect(service.recordReadingPosition('p000', 4)).toBe(4)
+    expect(service.recordReadingPosition('p000', 4, baseline('待读', null))).toBe(4)
     expect(readFileSync(externalFile, 'utf8')).toContain(externalTitle)
 
     const fresh = service.query({ limit: 50, fresh: true })
@@ -241,7 +260,7 @@ describe('E03 external edits around internal note-only saves', () => {
     const externalFile = path.join(vault, 'Research', 'Papers', 'p002', 'p002.md')
     writeFileSync(externalFile, retitledNote('p002', externalTitle), 'utf8')
 
-    expect(service.recordReadingPosition('p000', 4)).toBe(4)
+    expect(service.recordReadingPosition('p000', 4, baseline('待读', null))).toBe(4)
     // Deliberately no `fresh: true`: fallback must have dropped the warm
     // snapshot so even the short-TTL ordinary read sees the external title.
     const ordinary = service.query({})
@@ -256,19 +275,19 @@ describe('E03 external edits around internal note-only saves', () => {
     mkdirSync(addedDir, { recursive: true })
     writeFileSync(path.join(addedDir, 'p003.md'), note('p003'), 'utf8')
 
-    expect(service.recordReadingPosition('p000', 2)).toBe(2)
+    expect(service.recordReadingPosition('p000', 2, baseline('待读', null))).toBe(2)
     const afterAdd = service.query({ fresh: true })
     expect(afterAdd.totalAll).toBe(4)
     expect(afterAdd.items.find((item) => item.id === 'p003')?.title).toBe('Paper p003')
 
     rmSync(addedDir, { recursive: true, force: true })
-    expect(service.recordReadingPosition('p001', 3)).toBe(3)
+    expect(service.recordReadingPosition('p001', 3, baseline('待读', null))).toBe(3)
     const afterRemove = service.query({ fresh: true })
     expect(afterRemove.totalAll).toBe(3)
     expect(afterRemove.items.some((item) => item.id === 'p003')).toBe(false)
   }, 30_000)
 
-  it('keeps an external same-note edit when a progress save conflicts with it', () => {
+  it('keeps an external same-note edit when a progress save re-reads the latest note', () => {
     const { vault, service } = newVault(3)
     expect(service.query({}).totalAll).toBe(3)
     const frozenNow = Date.now()
@@ -277,10 +296,11 @@ describe('E03 external edits around internal note-only saves', () => {
     const externalFile = path.join(vault, 'Research', 'Papers', 'p002', 'p002.md')
     writeFileSync(externalFile, retitledNote('p002', externalTitle), 'utf8')
 
-    // The warm snapshot is still inside its TTL and holds the old note body,
-    // so writeNoteAtomic's expectedContent guard must reject every retry.
-    expect(() => service.recordReadingPosition('p002', 5)).toThrow(/本次没有写入/)
+    // D03: progress writes rebuild from the latest bytes before comparing
+    // baselines, so the external title is preserved and only the page changes.
+    expect(service.recordReadingPosition('p002', 5, baseline('待读', null))).toBe(5)
     expect(readFileSync(externalFile, 'utf8')).toContain(externalTitle)
+    expect(readFileSync(externalFile, 'utf8')).toMatch(/^last_page: 5$/m)
 
     // Once the stale warm snapshot expires, the external edit is discovered
     // and remains intact in the rebuilt snapshot.

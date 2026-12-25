@@ -6,6 +6,8 @@ export const ERROR_CODES = [
   'ERR_DUPLICATE',
   'ERR_FILE_MISSING',
   'ERR_DOCUMENT_CHANGED',
+  'ERR_WRITE_CONFLICT',
+  'ERR_LEGACY_RPC_DISABLED',
   'ERR_VAULT_PUBLISH',
   'ERR_NOTE_CORRUPT',
   'ERR_MODEL_TIMEOUT',
@@ -34,6 +36,8 @@ export const ERROR_HINTS: Record<ErrorCode, string> = {
   ERR_DUPLICATE: '这篇论文已经在库里了，直接打开已有条目即可。',
   ERR_FILE_MISSING: 'PDF 文件不在此路径，请重新定位文件。',
   ERR_DOCUMENT_CHANGED: '原始 PDF 已变化或与当前阅读版本不一致，请从论文库重新打开该篇后再继续。',
+  ERR_WRITE_CONFLICT: '要保存的进度或状态已被其他程序修改，本次没有写入；请先查看最新内容再决定。',
+  ERR_LEGACY_RPC_DISABLED: '旧的全量覆盖入口已停用；请改用按字段增量更新，保留其他程序的修改。',
   ERR_VAULT_PUBLISH: '笔记发布到 Obsidian 失败；重试导入同一文件会补发布，不会丢失已入库的 PDF。',
   ERR_NOTE_CORRUPT:
     '笔记的 YAML frontmatter 损坏，已拒绝自动写入以免覆盖你的内容；请先修复或恢复备份。',

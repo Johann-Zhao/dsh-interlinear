@@ -3,10 +3,14 @@
  * was created from, so it can never be saved against whatever paper happens
  * to be open when the user clicks save.
  */
+import type { SummaryWriteIntent } from '../shared/vault.js'
+
 export interface SummaryEditDraft {
   readonly paperId: string
   readonly baseSignature: string
   readonly markdown: string
+  /** D01: vault/document/summary baseline captured when editing began. */
+  readonly writeIntent?: SummaryWriteIntent
 }
 
 export class SummaryEditDraftStore {

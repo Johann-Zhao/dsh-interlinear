@@ -84,6 +84,7 @@ import {
   propertyValueForClipboard,
   quickStatusDelta,
   removeProjectDelta,
+  type StatusBaseline,
   sameFormValues,
   summarizeUpdateResult,
 } from './library/properties.js'
@@ -264,6 +265,7 @@ interface BatchReportItem {
 interface PendingReset {
   paperId: string
   mode: 'quick' | 'form'
+  baseline: StatusBaseline
   patch?: PropertyPatch
   base?: Record<string, unknown>
 }
@@ -827,7 +829,13 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const plan = planStatusChange(targetStatus, paper.status, paper.lastPage)
     if (plan.kind === 'unchanged') return
     if (plan.kind === 'confirm-reset') {
-      updateUi({ pendingReset: { paperId: paper.id, mode: 'quick' } })
+      updateUi({
+        pendingReset: {
+          paperId: paper.id,
+          mode: 'quick',
+          baseline: { status: paper.status, lastPage: paper.lastPage ?? null },
+        },
+      })
       return
     }
     await applyDeltaToPaper(
@@ -963,6 +971,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         pendingReset: {
           paperId: detail.id,
           mode: 'form',
+          baseline: plan.statusBaseline,
           ...(plan.patch === undefined ? {} : { patch: plan.patch }),
           ...(plan.base === undefined ? {} : { base: plan.base }),
         },
@@ -1047,7 +1056,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       void applyDeltaToPaper(
         target,
         pending.paperId,
-        quickStatusDelta('待读', { resetLastPage: true }),
+        quickStatusDelta('待读', { resetLastPage: true, baseline: pending.baseline }),
         '已退回待读，并重置上次页码',
       )
       return
@@ -1064,7 +1073,10 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       const first = await callLibraryRpc<PropertyUpdateResult>(
         propsRef.current.connection,
         'paper.properties.update',
-        buildDeltaRequest(id, quickStatusDelta('待读', { resetLastPage: true })),
+        buildDeltaRequest(
+          id,
+          quickStatusDelta('待读', { resetLastPage: true, baseline: pending.baseline }),
+        ),
       )
       if (!isCurrentSession(target)) return
       if (first.status === 'conflict') {
@@ -1397,8 +1409,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const target = sessionRef.current
     const ids = batchSelectionIds(target.selection)
     if (ids.length === 0) return
-    const baseDeltas = batchDeltasFor(operation)
-    if (baseDeltas === undefined) {
+    const sharedDeltas = operation.kind === 'mark-read' ? undefined : batchDeltasFor(operation)
+    if (operation.kind !== 'mark-read' && sharedDeltas === undefined) {
       updateUi({
         batchError: operation.kind === 'add-tag' ? '请输入要追加的标签' : '请选择要追加的课题',
       })
@@ -1413,14 +1425,35 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     updateUi({ batchBusy: true, batchError: null, batchReport: null })
     const report: BatchReportItem[] = []
     for (const id of ids) {
-      const title =
-        target.items.find((paper) => paper.id === id)?.title ??
-        (target.detail?.id === id ? target.detail.title : id)
+      const loadedPaper =
+        target.items.find((paper) => paper.id === id) ??
+        (target.detail?.id === id ? target.detail : undefined)
+      const title = loadedPaper?.title ?? id
+      const baseline: StatusBaseline | undefined =
+        loadedPaper === undefined
+          ? undefined
+          : { status: loadedPaper.status, lastPage: loadedPaper.lastPage ?? null }
+      const deltas =
+        operation.kind === 'mark-read'
+          ? baseline === undefined
+            ? undefined
+            : batchDeltasFor(operation, baseline)
+          : sharedDeltas
+      if (deltas === undefined) {
+        report.push({
+          id,
+          title,
+          outcome: 'failed',
+          message: '缺少当前状态与页码基线，未写入',
+        })
+        updateUi({ batchReport: [...report] })
+        continue
+      }
       try {
         const result = await callLibraryRpc<PropertyUpdateResult>(
           propsRef.current.connection,
           'paper.properties.update',
-          buildDeltaRequest(id, baseDeltas),
+          buildDeltaRequest(id, deltas),
         )
         if (!isCurrentSession(target)) return
         const summary = summarizeUpdateResult(result, texts)

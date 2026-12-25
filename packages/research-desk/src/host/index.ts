@@ -25,8 +25,10 @@ import type {
   NoteMeta,
   ReadingStatus,
   SearchHit,
+  StoredSummary,
   SummaryDraft,
   SummaryWriteConflict,
+  SummaryWriteIntent,
   SummaryWriteResult,
 } from '../shared/vault.js'
 import { PLUGIN_VERSION } from '../shared/version.js'
@@ -770,6 +772,94 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     }
   >()
 
+  const assertSummaryRoot = (root: string): void => {
+    if (vaultState.vaultRoot !== root) {
+      throw documentChangedError('知识库已切换，本次摘要操作已取消，没有写入任何笔记。')
+    }
+  }
+  const makeSummaryIntent = (
+    root: string,
+    id: string,
+    document: DocumentRef,
+    baseSignature: string,
+  ): SummaryWriteIntent => ({
+    vaultRoot: root,
+    paperId: id,
+    documentKey: document.contentKey,
+    sourceFingerprint: document.contentSha256,
+    baseSignature,
+  })
+  const withSummaryIntent = (
+    root: string,
+    id: string,
+    document: DocumentRef,
+    stored: StoredSummary,
+  ): StoredSummary => ({
+    ...stored,
+    writeIntent: makeSummaryIntent(root, id, document, stored.signature ?? ''),
+  })
+  const summaryConflict = (
+    root: string,
+    id: string,
+    document: DocumentRef,
+    current: StoredSummary,
+    draftMarkdown: string,
+    changed: { summaryChanged: boolean; sourceChanged: boolean },
+  ): SummaryWriteResult => {
+    const writeIntent = makeSummaryIntent(root, id, document, current.signature ?? '')
+    return {
+      status: 'conflict',
+      conflict: {
+        ...changed,
+        current,
+        draftMarkdown,
+        baseSignature: writeIntent.baseSignature,
+        writeIntent,
+      },
+    }
+  }
+  const isSummaryWriteIntent = (value: unknown): value is SummaryWriteIntent => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+    const raw = value as Record<string, unknown>
+    return (
+      typeof raw.vaultRoot === 'string' &&
+      raw.vaultRoot.length > 0 &&
+      typeof raw.paperId === 'string' &&
+      raw.paperId.length > 0 &&
+      typeof raw.documentKey === 'string' &&
+      raw.documentKey.length > 0 &&
+      typeof raw.sourceFingerprint === 'string' &&
+      raw.sourceFingerprint.length > 0 &&
+      typeof raw.baseSignature === 'string'
+    )
+  }
+  const invalidSummaryIntentError = () =>
+    appError(
+      'ERR_VALIDATION',
+      '本次写入缺少或携带无效的写入基线（论文、原文或摘要版本），没有写入。',
+      '请重新读取当前摘要后再保存或确认覆盖；旧的无基线写入请求已停用。',
+    )
+  const requireSummaryDocument = async (
+    root: string,
+    id: string,
+    expectedDocumentKey?: string,
+  ): Promise<DocumentRef> => {
+    let document: DocumentRef
+    try {
+      document = await readCurrentDocument(root, id, PARSER_VERSION)
+    } catch (error) {
+      if (expectedDocumentKey !== undefined || isAppError(error)) {
+        throw documentChangedError('无法确认当前原始 PDF 的统一身份，本次没有写入摘要。')
+      }
+      throw error
+    }
+    assertSummaryRoot(root)
+    if (expectedDocumentKey !== undefined && document.contentKey !== expectedDocumentKey) {
+      throw documentChangedError()
+    }
+    return document
+  }
+
   const storedAt = (file: string): ReturnType<typeof readStoredSummary> => {
     const content = readFileSync(file, 'utf8')
     const summary = storedSummaryFromContent(content)
@@ -928,7 +1018,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     uploadAbort: async (uploadId: string) => ({ aborted: uploads.abort(uploadId) }),
     updateMeta: async (_id: string, _patch: Record<string, unknown>) => {
       throw appError(
-        'ERR_NOT_FOUND',
+        'ERR_LEGACY_RPC_DISABLED',
         '旧论文库元数据写入入口已停用',
         '请在论文库“属性”页修改；它只写当前 Obsidian 笔记。',
       )
@@ -1137,7 +1227,13 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const detail = workspace.detail(id)
       const delta: Array<
         | { op: 'add-tag' | 'remove-tag'; value: string }
-        | { op: 'set-status'; status: ReadingStatus; resetLastPage?: boolean }
+        | {
+            op: 'set-status'
+            status: ReadingStatus
+            resetLastPage?: boolean
+            expectedStatus: ReadingStatus
+            expectedLastPage: number | null
+          }
       > = []
       if (patch.tags !== undefined) {
         for (const tag of detail.tags) {
@@ -1151,6 +1247,8 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         delta.push({
           op: 'set-status',
           status: patch.status,
+          expectedStatus: detail.status,
+          expectedLastPage: detail.lastPage ?? null,
           ...(patch.status === '待读' && (detail.lastPage ?? 0) > 1 ? { resetLastPage: true } : {}),
         })
       }
@@ -1169,7 +1267,19 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     previewNote: async (id: string) => {
       return readFileSync(workspace.detail(id).notePath, 'utf8')
     },
-    getSummary: async (id: string) => readStoredSummary(vaultState.vaultRoot, id),
+    getSummary: async (id: string, expectedDocumentKey?: string) => {
+      const root = vaultState.vaultRoot
+      const selected = workspace.detail(id)
+      const stored = storedAt(selected.notePath)
+      try {
+        const document = await requireSummaryDocument(root, id, expectedDocumentKey)
+        return withSummaryIntent(root, id, document, stored)
+      } catch (error) {
+        if (expectedDocumentKey !== undefined) throw error
+        if (isAppError(error) && error.code === 'ERR_DOCUMENT_CHANGED') return stored
+        throw error
+      }
+    },
     generateSummary: async (id: string, expectedDocumentKey?: string) => {
       await assertExpectedDocument(id, expectedDocumentKey)
       const activeLlm = getLlm()
@@ -1204,18 +1314,27 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           )
         }
       }
+      assertSummaryRoot(root)
       const stored = writeStoredSummary(root, id, generated.markdown, 'ai')
+      const saved = storedAt(workspace.detail(id).notePath)
+      const withIntent =
+        prepared.document === undefined
+          ? saved
+          : withSummaryIntent(root, id, prepared.document, saved)
       const notice = (generated as { notice?: string }).notice
       diag('summary-generated', {
         id,
         chars: generated.markdown.length,
         ...(notice === undefined ? {} : { notice }),
       })
-      return notice === undefined ? stored : { ...stored, notice }
+      return notice === undefined ? withIntent : { ...withIntent, notice }
     },
     saveSummary: async (id: string, markdown: string, expectedDocumentKey?: string) => {
-      await assertExpectedDocument(id, expectedDocumentKey)
-      return writeStoredSummary(vaultState.vaultRoot, id, markdown, 'edited')
+      const root = vaultState.vaultRoot
+      const document = await requireSummaryDocument(root, id, expectedDocumentKey)
+      assertSummaryRoot(root)
+      writeStoredSummary(root, id, markdown, 'edited')
+      return withSummaryIntent(root, id, document, storedAt(workspace.detail(id).notePath))
     },
     saveAiExcerpt: async (
       id: string,
@@ -1280,10 +1399,11 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       id: string,
       expectedDocumentKey?: string,
     ): Promise<SummaryDraft> => {
-      await assertExpectedDocument(id, expectedDocumentKey)
+      const root = vaultState.vaultRoot
+      const initialDocument = await requireSummaryDocument(root, id, expectedDocumentKey)
+      assertSummaryRoot(root)
       // Bind the vault before any await. A draft is only memory: generating it
       // must not change the note, title, summary marker, or backups.
-      const root = vaultState.vaultRoot
       const selected = workspace.detail(id)
       if (!selected.pdfAvailable || selected.pdfPath === undefined) {
         throw appError(
@@ -1301,42 +1421,28 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const reader = createVaultReader(root)
       const prepared = await prepareContext(root, id, reader)
       if (prepared.document === undefined) {
-        if (expectedDocumentKey !== undefined) throw documentChangedError()
-        throw appError('ERR_FILE_MISSING', '无法确认原始 PDF 的内容身份，摘要未生成')
+        throw documentChangedError('无法确认当前原始 PDF 的内容身份，摘要未生成。')
       }
-      assertDocumentKey(prepared.document, expectedDocumentKey)
+      if (
+        prepared.document.contentKey !== initialDocument.contentKey ||
+        prepared.document.contentSha256 !== initialDocument.contentSha256
+      ) {
+        throw documentChangedError('原始 PDF 在准备摘要期间已变化，本次草稿未生成。')
+      }
       const sourceFingerprint = prepared.document.contentSha256
       const documentKey = prepared.document.contentKey
       const generated = await generateSummary(prepared.context, activeLlm)
-      if (vaultState.vaultRoot !== root) {
-        throw appError(
-          'ERR_VALIDATION',
-          '生成摘要期间切换了知识库，草稿未保存到任何库',
-          '请回到原知识库后重试。',
-        )
-      }
-      if (expectedDocumentKey !== undefined) {
-        const currentAfterModel = await assertExpectedDocument(id, expectedDocumentKey)
-        if (currentAfterModel === undefined || currentAfterModel.contentKey !== documentKey) {
-          throw documentChangedError('原文在生成摘要期间已变化，本次草稿未生成。')
-        }
-      } else {
-        let currentAfterModel: DocumentRef | undefined
-        try {
-          currentAfterModel = await identifyWith(reader, id)
-        } catch {
-          currentAfterModel = undefined
-        }
-        if (currentAfterModel === undefined || currentAfterModel.contentKey !== documentKey) {
-          throw appError(
-            'ERR_VALIDATION',
-            '原始 PDF 在生成摘要期间已变化，本次草稿未生成，请重试。',
-            '请重新打开论文确认当前原文后再生成摘要。',
-          )
-        }
+      assertSummaryRoot(root)
+      const currentAfterModel = await requireSummaryDocument(root, id, expectedDocumentKey)
+      if (
+        currentAfterModel.contentKey !== documentKey ||
+        currentAfterModel.contentSha256 !== sourceFingerprint
+      ) {
+        throw documentChangedError('原文在生成摘要期间已变化，本次草稿未生成。')
       }
       const draftId = randomUUID()
       const notice = (generated as { notice?: string }).notice
+      const writeIntent = makeSummaryIntent(root, id, currentAfterModel, baseSignature)
       summaryDrafts.set(draftId, {
         root,
         id,
@@ -1347,60 +1453,86 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         documentKey,
       })
       diag('summary-drafted', { id, chars: generated.markdown.length })
-      return { draftId, markdown: generated.markdown, ...(notice === undefined ? {} : { notice }) }
+      return {
+        draftId,
+        markdown: generated.markdown,
+        ...(notice === undefined ? {} : { notice }),
+        writeIntent,
+      }
     },
     commitSummaryDraft: async (
       id: string,
       draftId: string,
       override = false,
       expectedDocumentKey?: string,
+      writeIntent?: SummaryWriteIntent,
     ): Promise<SummaryWriteResult> => {
       const draft = summaryDrafts.get(draftId)
       if (draft === undefined || draft.id !== id) {
         throw appError('ERR_NOT_FOUND', '摘要草稿已不存在，请重新生成')
       }
       if (vaultState.vaultRoot !== draft.root) {
-        throw appError('ERR_VALIDATION', '草稿属于另一个知识库，不能写入当前库')
+        throw documentChangedError('草稿属于原来的知识库，当前知识库已切换，草稿未写入。')
       }
+      const root = draft.root
+      if (writeIntent === undefined || !isSummaryWriteIntent(writeIntent)) {
+        throw invalidSummaryIntentError()
+      }
+      const currentDocument = await requireSummaryDocument(root, id, expectedDocumentKey)
+      if (
+        currentDocument.contentKey !== draft.documentKey ||
+        currentDocument.contentSha256 !== draft.sourceFingerprint
+      ) {
+        throw documentChangedError('原文已变化，这份 AI 摘要草稿基于旧版本，不能写入。')
+      }
+      if (writeIntent.paperId !== id) throw invalidSummaryIntentError()
+      if (
+        writeIntent.vaultRoot !== root ||
+        writeIntent.documentKey !== currentDocument.contentKey ||
+        writeIntent.sourceFingerprint !== currentDocument.contentSha256
+      ) {
+        throw documentChangedError('写入目标已变化，这份 AI 摘要草稿没有写入。')
+      }
+      if (!override && writeIntent.baseSignature !== draft.baseSignature) {
+        throw invalidSummaryIntentError()
+      }
+      assertSummaryRoot(root)
       const selected = workspace.detail(id)
-      if (selected.pdfPath === undefined || !selected.pdfAvailable) {
-        if (expectedDocumentKey !== undefined) {
-          throw documentChangedError('原始 PDF 已变化或不可用，这份摘要草稿没有写入。')
-        }
-        throw appError('ERR_FILE_MISSING', '原始 PDF 已不可用，草稿未写入')
-      }
-      let currentDocument: DocumentRef
-      if (expectedDocumentKey === undefined) {
-        currentDocument = await identifyVaultDocument(id)
-      } else {
-        const current = await assertExpectedDocument(id, expectedDocumentKey)
-        if (current === undefined) throw documentChangedError()
-        if (
-          current.contentKey !== draft.documentKey ||
-          current.contentSha256 !== draft.sourceFingerprint
-        ) {
-          throw documentChangedError('原文已变化，这份 AI 摘要草稿基于旧版本，不能写入。')
-        }
-        currentDocument = current
-      }
       const current = storedAt(selected.notePath)
       const currentSignature = current.signature ?? ''
       const summaryChanged = currentSignature !== draft.baseSignature
-      const sourceChanged =
-        currentDocument.contentKey !== draft.documentKey ||
-        currentDocument.contentSha256 !== draft.sourceFingerprint
-      if ((summaryChanged || sourceChanged) && !override) {
-        const conflict: SummaryWriteConflict = {
-          summaryChanged,
-          sourceChanged,
-          current,
-          draftMarkdown: draft.markdown,
-        }
-        return { status: 'conflict', conflict }
+      if (!override && summaryChanged) {
+        return summaryConflict(root, id, currentDocument, current, draft.markdown, {
+          summaryChanged: true,
+          sourceChanged: false,
+        })
       }
-      const expected = currentSignature
+      if (override) {
+        if (currentSignature !== writeIntent.baseSignature) {
+          const freshDocument = await requireSummaryDocument(root, id, expectedDocumentKey)
+          if (
+            freshDocument.contentKey !== draft.documentKey ||
+            freshDocument.contentSha256 !== draft.sourceFingerprint
+          ) {
+            throw documentChangedError('原文已变化，这份 AI 摘要草稿基于旧版本，不能写入。')
+          }
+          return summaryConflict(
+            root,
+            id,
+            freshDocument,
+            storedAt(selected.notePath),
+            draft.markdown,
+            { summaryChanged: true, sourceChanged: false },
+          )
+        }
+      }
+      const expected = override ? writeIntent.baseSignature : draft.baseSignature
+      assertSummaryRoot(root)
       try {
         updateNoteRawFile(selected.notePath, (content) => {
+          if (vaultState.vaultRoot !== root) {
+            throw documentChangedError('知识库已切换，这份 AI 摘要草稿没有写入。')
+          }
           if (summarySignature(content) !== expected) {
             throw appError(
               'ERR_INTERNAL',
@@ -1412,20 +1544,31 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         })
       } catch (error) {
         if (isAppError(error) && error.message.includes('刚刚又被')) {
-          return {
-            status: 'conflict',
-            conflict: {
-              summaryChanged: true,
-              sourceChanged: false,
-              current: storedAt(selected.notePath),
-              draftMarkdown: draft.markdown,
-            },
+          const freshDocument = await requireSummaryDocument(root, id, expectedDocumentKey)
+          if (
+            freshDocument.contentKey !== draft.documentKey ||
+            freshDocument.contentSha256 !== draft.sourceFingerprint
+          ) {
+            throw documentChangedError('原文已变化，这份 AI 摘要草稿基于旧版本，不能写入。')
           }
+          return summaryConflict(
+            root,
+            id,
+            freshDocument,
+            storedAt(selected.notePath),
+            draft.markdown,
+            { summaryChanged: true, sourceChanged: false },
+          )
         }
         throw error
       }
+      assertSummaryRoot(root)
       summaryDrafts.delete(draftId)
-      return { status: 'saved', summary: storedAt(selected.notePath) }
+      const saved = storedAt(selected.notePath)
+      return {
+        status: 'saved',
+        summary: withSummaryIntent(root, id, currentDocument, saved),
+      }
     },
     saveSummaryEdit: async (
       id: string,
@@ -1433,24 +1576,40 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       baseSignature: string,
       override = false,
       expectedDocumentKey?: string,
+      writeIntent?: SummaryWriteIntent,
     ): Promise<SummaryWriteResult> => {
-      await assertExpectedDocument(id, expectedDocumentKey)
+      const root = vaultState.vaultRoot
+      if (writeIntent === undefined || !isSummaryWriteIntent(writeIntent)) {
+        throw invalidSummaryIntentError()
+      }
+      const currentDocument = await requireSummaryDocument(root, id, expectedDocumentKey)
+      if (writeIntent.paperId !== id) throw invalidSummaryIntentError()
+      if (
+        writeIntent.vaultRoot !== root ||
+        writeIntent.documentKey !== currentDocument.contentKey ||
+        writeIntent.sourceFingerprint !== currentDocument.contentSha256
+      ) {
+        throw documentChangedError('写入目标已变化，本次摘要没有写入。')
+      }
+      assertSummaryRoot(root)
       const selected = workspace.detail(id)
       const current = storedAt(selected.notePath)
-      if ((current.signature ?? '') !== baseSignature && !override) {
-        return {
-          status: 'conflict',
-          conflict: {
-            summaryChanged: true,
-            sourceChanged: false,
-            current,
-            draftMarkdown: markdown,
-          },
-        }
+      const currentSignature = current.signature ?? ''
+      if (writeIntent.baseSignature !== baseSignature) throw invalidSummaryIntentError()
+      if (currentSignature !== writeIntent.baseSignature) {
+        const freshDocument = await requireSummaryDocument(root, id, expectedDocumentKey)
+        return summaryConflict(root, id, freshDocument, storedAt(selected.notePath), markdown, {
+          summaryChanged: true,
+          sourceChanged: false,
+        })
       }
-      const expected = current.signature ?? ''
+      const expected = writeIntent.baseSignature
+      assertSummaryRoot(root)
       try {
         updateNoteRawFile(selected.notePath, (content) => {
+          if (vaultState.vaultRoot !== root) {
+            throw documentChangedError('知识库已切换，本次摘要没有写入。')
+          }
           if (summarySignature(content) !== expected) {
             throw appError(
               'ERR_INTERNAL',
@@ -1462,19 +1621,17 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         })
       } catch (error) {
         if (isAppError(error) && error.message.includes('刚刚又被')) {
-          return {
-            status: 'conflict',
-            conflict: {
-              summaryChanged: true,
-              sourceChanged: false,
-              current: storedAt(selected.notePath),
-              draftMarkdown: markdown,
-            },
-          }
+          const freshDocument = await requireSummaryDocument(root, id, expectedDocumentKey)
+          return summaryConflict(root, id, freshDocument, storedAt(selected.notePath), markdown, {
+            summaryChanged: true,
+            sourceChanged: false,
+          })
         }
         throw error
       }
-      return { status: 'saved', summary: storedAt(selected.notePath) }
+      assertSummaryRoot(root)
+      const saved = storedAt(selected.notePath)
+      return { status: 'saved', summary: withSummaryIntent(root, id, currentDocument, saved) }
     },
     getLastPage: async (id: string) => {
       try {
@@ -1483,11 +1640,25 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         return null
       }
     },
-    setLastPage: async (id: string, page: number, expectedDocumentKey?: string) => {
+    setLastPage: async (
+      id: string,
+      page: number,
+      expectedDocumentKey?: string,
+      progress?: {
+        expectedStatus?: ReadingStatus
+        expectedLastPage?: number | null
+        hasExpectedLastPage?: boolean
+      },
+    ) => {
+      const root = vaultState.vaultRoot
       await assertExpectedDocument(id, expectedDocumentKey)
+      if (vaultState.vaultRoot !== root) {
+        throw documentChangedError('知识库已切换，本次阅读进度没有保存。')
+      }
       // Store only the page. Effective "在读" is derived on read, so older
       // 待读 notes promote visually without overwriting a concurrent 已读 mark.
-      return workspace.recordReadingPosition(id, page)
+      const savedPage = workspace.recordReadingPosition(id, page, progress ?? {})
+      return { status: 'saved' as const, page: savedPage, detail: workspace.detail(id) }
     },
     searchPaper: async (
       id: string,

@@ -287,11 +287,29 @@ describe('lossless properties and projects', () => {
     }
     expect(service.detail('alpha').tags.length).toBe(10)
     expect(() =>
-      service.updateProperties({ id: 'alpha', delta: [{ op: 'set-status', status: '待读' }] }),
+      service.updateProperties({
+        id: 'alpha',
+        delta: [
+          {
+            op: 'set-status',
+            status: '待读',
+            expectedStatus: '在读',
+            expectedLastPage: 3,
+          },
+        ],
+      }),
     ).toThrow(/重置/)
     const reset = service.updateProperties({
       id: 'alpha',
-      delta: [{ op: 'set-status', status: '待读', resetLastPage: true }],
+      delta: [
+        {
+          op: 'set-status',
+          status: '待读',
+          resetLastPage: true,
+          expectedStatus: '在读',
+          expectedLastPage: 3,
+        },
+      ],
     })
     expect(reset.detail?.status).toBe('待读')
     expect(reset.detail?.lastPage).toBeUndefined()
