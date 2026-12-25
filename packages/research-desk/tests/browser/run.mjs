@@ -494,7 +494,7 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
     const bodyText = await page.locator('body').innerText()
     assert.ok(bodyText.includes(TITLE), 'library list/detail shows the fixture title')
     assert.ok(bodyText.includes('Ada Lovelace'), 'library detail shows fixture authors')
-    assert.match(bodyText, /论文库/, 'library pane label is visible')
+    assert.match(bodyText, /工作清单/, 'library worklist pane label is visible')
     const buttons = await page.locator('button').allTextContents()
     assert.ok(
       buttons.some((text) => text.includes('继续阅读')),
