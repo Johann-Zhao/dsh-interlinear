@@ -449,6 +449,7 @@ function parseInlineTranslationRequest(params: Record<string, unknown>): InlineT
     ...(requestId === undefined ? {} : { requestId }),
     ...(params.includeReferences === true ? { includeReferences: true } : {}),
     ...(params.force === true ? { force: true } : {}),
+    ...(params.acceptDeferredPartial === true ? { acceptDeferredPartial: true } : {}),
     ...(context === undefined ? {} : { context }),
   }
 }

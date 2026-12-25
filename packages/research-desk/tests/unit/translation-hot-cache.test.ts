@@ -299,10 +299,10 @@ describe('T07 hot page translation before brief preparation', () => {
       text: 'A second block appears.',
       kind: 'body',
     }
-    const second = await gateway.translateInlineAttempt(
-      PAPER_ID,
-      requestFor(PAPER_ID, [UNIT_A, secondUnit]),
-    )
+    const second = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...requestFor(PAPER_ID, [UNIT_A, secondUnit]),
+      acceptDeferredPartial: true,
+    })
     // The cached block is shown first; brief cooldown is resolved when the
     // pending block is actually requested in the follow-up.
     expect(second).toMatchObject({
@@ -314,10 +314,10 @@ describe('T07 hot page translation before brief preparation', () => {
     expect(second.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
     expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
 
-    const resumed = await gateway.translateInlineAttempt(
-      PAPER_ID,
-      requestFor(PAPER_ID, [secondUnit]),
-    )
+    const resumed = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...requestFor(PAPER_ID, [secondUnit]),
+      acceptDeferredPartial: true,
+    })
     expect(resumed.briefStatus).toBe('failed')
     expect(resumed.pendingIds).toBeUndefined()
     expect(resumed.units).toEqual([{ ...secondUnit, zh: '第二段已译。' }])
@@ -570,10 +570,10 @@ describe('T07 deferred partial cache hits', () => {
     // Both the brief model and the missing-block model would hang forever.
     const hung = fakeModel(() => 'hang')
     const deferred = await within(
-      gatewayWith(hung.service).translateInlineAttempt(
-        PAPER_ID,
-        requestFor(PAPER_ID, [UNIT_A, UNIT_B]),
-      ),
+      gatewayWith(hung.service).translateInlineAttempt(PAPER_ID, {
+        ...requestFor(PAPER_ID, [UNIT_A, UNIT_B]),
+        acceptDeferredPartial: true,
+      }),
     )
     expect(deferred).toMatchObject({
       cached: true,
@@ -600,7 +600,10 @@ describe('T07 deferred partial cache hits', () => {
     const hung = fakeModel(() => 'hang')
     const hungGateway = gatewayWith(hung.service)
     const deferred = await within(
-      hungGateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A, UNIT_B])),
+      hungGateway.translateInlineAttempt(PAPER_ID, {
+        ...requestFor(PAPER_ID, [UNIT_A, UNIT_B]),
+        acceptDeferredPartial: true,
+      }),
     )
     expect(deferred).toMatchObject({
       cached: true,
@@ -616,10 +619,10 @@ describe('T07 deferred partial cache hits', () => {
       call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '第二段已译。'),
     )
     const laterGateway = gatewayWith(later.service)
-    const second = await laterGateway.translateInlineAttempt(
-      PAPER_ID,
-      requestFor(PAPER_ID, [UNIT_B]),
-    )
+    const second = await laterGateway.translateInlineAttempt(PAPER_ID, {
+      ...requestFor(PAPER_ID, [UNIT_B]),
+      acceptDeferredPartial: true,
+    })
     expect(second).toMatchObject({ briefStatus: 'ready', cached: false, missingIds: [] })
     expect(second.pendingIds).toBeUndefined()
     expect(second.units).toEqual([{ ...UNIT_B, zh: '第二段已译。' }])
@@ -629,7 +632,10 @@ describe('T07 deferred partial cache hits', () => {
 
     // With both blocks accepted, the complete request is a zero-model hit.
     const complete = await within(
-      hungGateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A, UNIT_B])),
+      hungGateway.translateInlineAttempt(PAPER_ID, {
+        ...requestFor(PAPER_ID, [UNIT_A, UNIT_B]),
+        acceptDeferredPartial: true,
+      }),
     )
     expect(complete).toMatchObject({ cached: true, missingIds: [], briefStatus: 'ready' })
     expect(complete.pendingIds).toBeUndefined()
@@ -639,5 +645,41 @@ describe('T07 deferred partial cache hits', () => {
     ])
     expect(hung.calls).toHaveLength(0)
     expect(later.calls).toHaveLength(1)
+  })
+
+  it('keeps a legacy partial request settled: cached plus generated blocks, never pendingIds', async () => {
+    seed(PAPER_ID, 'The method works. A second paragraph appears.')
+    await warmBrief()
+    const warm = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const first = await gatewayWith(warm.service).translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [UNIT_A]),
+    )
+    expect(first).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+    expect(first.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+
+    // Old cached client: no acceptDeferredPartial flag. A partial cache hit
+    // must be completed in this reply, exactly as before T07 opt-in.
+    const legacyModel = fakeModel((call) => inlineReply(call.user, () => '第二段已译。'))
+    const settled = await gatewayWith(legacyModel.service).translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [UNIT_A, UNIT_B]),
+    )
+    expect(settled).toMatchObject({
+      briefStatus: 'ready',
+      cached: false,
+      missingIds: [],
+      rejected: [],
+    })
+    expect(settled.pendingIds).toBeUndefined()
+    expect(settled.units).toEqual([
+      { ...UNIT_A, zh: '该方法有效。' },
+      { ...UNIT_B, zh: '第二段已译。' },
+    ])
+    expect(legacyModel.calls.map((call) => call.kind)).toEqual(['inline'])
+    expect(legacyModel.calls[0]?.user).toContain(UNIT_B.text)
+    expect(legacyModel.calls[0]?.user).not.toContain(UNIT_A.text)
   })
 })

@@ -67,6 +67,13 @@ export interface InlineTranslationRequest {
   requestId?: string
   includeReferences?: boolean
   force?: boolean
+  /**
+   * T07b opt-in for deferred partial replies. Only newer clients that know
+   * `pendingIds` may set this to true. Omitted/false keeps the legacy settled
+   * reply: cached hits plus the remaining blocks generated in the same call,
+   * never `pendingIds` (and never deferring a partial hit across requests).
+   */
+  acceptDeferredPartial?: boolean
   context?: InlineTranslationContext
   units: InlineSourceUnit[]
 }

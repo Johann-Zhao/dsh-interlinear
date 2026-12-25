@@ -1469,9 +1469,9 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           })
         }
         // T07: serve a complete cached page (with its cached brief if present)
-        // before `preparePaperBrief` can reach the model. A deferred partial
-        // (some cached, some pending) is also returned right now so the client
-        // can show cached blocks; only the pending ids are requested next.
+        // before `preparePaperBrief` can reach the model. For newer clients
+        // that opt in with acceptDeferredPartial, a partial cache hit is also
+        // returned now (pendingIds); older clients keep the settled full reply.
         if (request.force !== true) {
           try {
             const hot = await translateInlineAttempt(
@@ -1485,6 +1485,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
                 document: paper.document,
                 briefStatus: hotStatus,
                 ...(request.context === undefined ? {} : { context: request.context }),
+                deferPartial: request.acceptDeferredPartial === true,
                 ...extra,
                 ...(options.signal === undefined ? {} : { signal: options.signal }),
               },
@@ -1518,6 +1519,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
             ...(request.context === undefined ? {} : { context: request.context }),
             model: translationModel,
             ...(request.force === true ? { force: true } : {}),
+            deferPartial: request.acceptDeferredPartial === true,
             ...extra,
             ...(options.signal === undefined ? {} : { signal: options.signal }),
           },

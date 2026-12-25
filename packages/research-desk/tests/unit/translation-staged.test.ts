@@ -531,7 +531,11 @@ describe('staged translation RPC contract', () => {
   })
 
   it('forwards attempt params, repair token and the handler AbortSignal', async () => {
-    const seenAttempt: unknown[] = []
+    const seenAttempt: Array<{
+      id: string
+      request: Record<string, unknown>
+      options?: { signal?: AbortSignal }
+    }> = []
     const seenRepair: unknown[] = []
     const attemptResult: InlineTranslationAttemptResult = {
       page: 2,
@@ -559,7 +563,11 @@ describe('staged translation RPC contract', () => {
         request: unknown,
         options?: { signal?: AbortSignal },
       ) => {
-        seenAttempt.push({ id, request, options })
+        seenAttempt.push({
+          id,
+          request: request as Record<string, unknown>,
+          ...(options === undefined ? {} : { options }),
+        })
         return attemptResult
       },
       translateInlineRepair: async (request: unknown, options?: { signal?: AbortSignal }) => {
@@ -599,6 +607,29 @@ describe('staged translation RPC contract', () => {
       context: { section: '3 Method', before: ['Previous.'] },
     })
     expect(call.options.signal).toBe(signal)
+    expect(call.request).not.toHaveProperty('acceptDeferredPartial')
+
+    // Only an explicit true opt-in is retained; missing/other values keep the
+    // legacy request shape while the connection signal still passes through.
+    const optedIn = await rpc(
+      'translate.attempt',
+      { ...request, acceptDeferredPartial: true },
+      signal,
+    )
+    expect(optedIn).toEqual({ ok: true, value: attemptResult })
+    expect(seenAttempt[1]).toMatchObject({
+      id: 'paper-one',
+      request: { acceptDeferredPartial: true },
+      options: { signal },
+    })
+    const nonBoolean = await rpc(
+      'translate.attempt',
+      { ...request, acceptDeferredPartial: 'yes' },
+      signal,
+    )
+    expect(nonBoolean).toEqual({ ok: true, value: attemptResult })
+    expect(seenAttempt[2]?.request).not.toHaveProperty('acceptDeferredPartial')
+    expect(seenAttempt[2]?.options?.signal).toBe(signal)
 
     const repair = await rpc(
       'translate.repair',
@@ -755,6 +786,7 @@ describe('T07 deferred partial inside one page cache', () => {
     const deferred = await translateInlineAttempt(root, context, 21, [cachedUnit, missingUnit], {
       llm: forbidden,
       model: 'quality-model',
+      deferPartial: true,
     })
     expect(deferred).toMatchObject({
       cached: true,
@@ -794,6 +826,29 @@ describe('T07 deferred partial inside one page cache', () => {
       { ...missingUnit, zh: '第二段已译。' },
     ])
     expect(full.requests).toHaveLength(0)
+  })
+
+  it('keeps the default internal attempt settled when a legacy partial hit has no opt-in', async () => {
+    const root = tempRoot()
+    const seeded = await translateInlineAttempt(root, context, 24, [cachedUnit], {
+      llm: fakeLlm(() => JSON.stringify({ b1: '该方法有效。' })),
+      model: 'quality-model',
+    })
+    expect(seeded.units).toHaveLength(1)
+
+    const llm = fakeLlm(() => JSON.stringify({ b1: '第二段已译。' }))
+    const settled = await translateInlineAttempt(root, context, 24, [cachedUnit, missingUnit], {
+      llm,
+      model: 'quality-model',
+    })
+    expect(settled).toMatchObject({ cached: false, missingIds: [], rejected: [] })
+    expect(settled.pendingIds).toBeUndefined()
+    expect(settled.units).toEqual([
+      { ...cachedUnit, zh: '该方法有效。' },
+      { ...missingUnit, zh: '第二段已译。' },
+    ])
+    expect(llm.requests).toHaveLength(1)
+    expect(idsIn(at(llm.requests, 0))).toEqual(['b1'])
   })
 
   it('keeps legacy translateInlineUnits settled when the cache has a partial hit', async () => {

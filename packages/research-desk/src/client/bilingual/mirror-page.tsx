@@ -489,6 +489,9 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
           ...(diagnosticsRef.current?.isEnabled === true ? { requestId: options.requestId } : {}),
           includeReferences,
           force: options.force,
+          // T07b: this client understands pendingIds and follows up only the
+          // deferred ids; older cached clients omit the opt-in and stay settled.
+          acceptDeferredPartial: true,
           ...(context === undefined ? {} : { context }),
           units: [...batch],
         }

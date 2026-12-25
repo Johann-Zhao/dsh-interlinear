@@ -374,7 +374,7 @@ describe('E01 opt-in page timing diagnostics', () => {
     const requestId = newDiagnosticRequestId()
     const first = await rpc(
       'translate.attempt',
-      attemptPayload([UNIT_A, UNIT_B], requestId),
+      attemptPayload([UNIT_A, UNIT_B], requestId, { acceptDeferredPartial: true }),
       signal,
     )
     expect(first.ok).toBe(true)
@@ -405,7 +405,11 @@ describe('E01 opt-in page timing diagnostics', () => {
     })
 
     // The follow-up requests only B; A stays a zero-model cached block.
-    const second = await rpc('translate.attempt', attemptPayload([UNIT_B], requestId), signal)
+    const second = await rpc(
+      'translate.attempt',
+      attemptPayload([UNIT_B], requestId, { acceptDeferredPartial: true }),
+      signal,
+    )
     expect(second.ok).toBe(true)
     if (second.ok) {
       const value = second.value as InlineTranslationAttemptResult

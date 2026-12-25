@@ -93,10 +93,11 @@ export interface InlineTranslateDeps {
   /** Lifetime of the in-memory one-shot repair token (default 120s). */
   repairTtlMs?: number
   /**
-   * T07: when a non-forced request has both accepted cache hits and missing
-   * blocks, return the cached blocks immediately with `pendingIds` instead of
-   * waiting for brief/model work on the missing blocks. Callers then request
-   * only the pending ids. Legacy one-shot composition disables this.
+   * T07b: opt-in only when true. When a non-forced request has both accepted
+   * cache hits and missing blocks, return cached blocks immediately with
+   * `pendingIds` instead of waiting for brief/model work on the missing blocks;
+   * callers then request only pending ids. Omitted/false (the internal and
+   * legacy default) returns the settled result without `pendingIds`.
    */
   deferPartial?: boolean
   /** Test clock; defaults to Date.now. */
@@ -714,7 +715,7 @@ export async function translateInlineAttempt(
     // displays it, then asks again for only the pending ids. This branch only
     // fires when at least one block was genuinely accepted from cache, so the
     // follow-up request cannot defer the same blocks forever.
-    if (options.deferPartial !== false && !options.force && result.size > 0 && missing.length > 0) {
+    if (options.deferPartial === true && !options.force && result.size > 0 && missing.length > 0) {
       const pendingIds = missing.map((unit) => unit.id)
       diagnostics?.emit({
         stage: 'defer',
