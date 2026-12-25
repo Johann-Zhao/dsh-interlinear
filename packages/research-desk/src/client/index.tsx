@@ -5,12 +5,14 @@ import { newDiagnosticRequestId } from '../shared/diagnostics.js'
 import type { ParsedPage } from '../shared/documents.js'
 import {
   type ClientConnection,
+  ClientRpcError,
   type ClientRpcResult,
   type LibraryImportResult,
   type PingResult,
   RPC_CHANNEL,
 } from '../shared/rpc.js'
 import { isWordLikeSelection, type MarginRegion, pageMarginRegions } from '../shared/selection.js'
+import { SELECTION_TRANSLATE_TIMEOUT_MS } from '../shared/translate.js'
 import type {
   ChatAnswer,
   ChatJobStatus,
@@ -432,6 +434,8 @@ interface SelectionPopover {
   text: string
   /** Translation (or dictionary sense) shown in the panel. */
   body: string
+  /** Failed states can be retried for the same selection without re-selecting. */
+  retry?: { text: string; rect: DOMRect | undefined }
   /** Page-margin placement (CSS space relative to the page container). */
   place?:
     | { kind: 'page'; x: number; y: number; width: number; maxHeight: number }
@@ -501,6 +505,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [readerStatus, setReaderStatus] = React.useState<string>('')
   const [popover, setPopover] = React.useState<SelectionPopover | undefined>(undefined)
   const popoverRequestSeqRef = React.useRef(0)
+  const selectionAbortRef = React.useRef<AbortController | undefined>(undefined)
+  const cancelSelectionTranslation = React.useCallback((): void => {
+    selectionAbortRef.current?.abort()
+    selectionAbortRef.current = undefined
+    popoverRequestSeqRef.current += 1
+  }, [])
+  const closeSelectionPopover = React.useCallback((): void => {
+    cancelSelectionTranslation()
+    setPopover(undefined)
+  }, [cancelSelectionTranslation])
   const [selectionMenu, setSelectionMenu] = React.useState<SelectionMenuState | undefined>(
     undefined,
   )
@@ -1046,18 +1060,18 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const toggleInlineMode = React.useCallback(() => {
     captureLayoutTransition()
     setInlineMode((current) => !current)
-    setPopover(undefined)
+    closeSelectionPopover()
     setSelectionMenu(undefined)
-  }, [captureLayoutTransition])
+  }, [captureLayoutTransition, closeSelectionPopover])
 
   const chooseInlineReadingSide = React.useCallback(
     (side: 'source' | 'zh') => {
       captureLayoutTransition()
       setInlineReadingSide(side)
-      setPopover(undefined)
+      closeSelectionPopover()
       setSelectionMenu(undefined)
     },
-    [captureLayoutTransition],
+    [captureLayoutTransition, closeSelectionPopover],
   )
 
   const updateFocusReading = React.useCallback(
@@ -1136,15 +1150,25 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   ])
   const [pdfPath, setPdfPath] = React.useState('')
   const rpc = React.useCallback(
-    async <T,>(endpoint: string, payload: Record<string, unknown> = {}): Promise<T | undefined> => {
+    async <T,>(
+      endpoint: string,
+      payload: Record<string, unknown> = {},
+      options: { signal?: AbortSignal } = {},
+    ): Promise<T | undefined> => {
       const connection = props.connection
       if (connection === undefined || typeof connection.rpc?.call !== 'function') return undefined
+      if (options.signal?.aborted === true) {
+        throw options.signal.reason instanceof Error
+          ? options.signal.reason
+          : new DOMException('Aborted', 'AbortError')
+      }
       const response = (await connection.rpc.call(
         RPC_CHANNEL,
         endpoint,
         payload,
+        options.signal,
       )) as ClientRpcResult<T>
-      if (!response.ok) throw new Error(response.error.message)
+      if (!response.ok) throw new ClientRpcError(response.error.message, response.error.code)
       return response.value
     },
     [props.connection],
@@ -1183,8 +1207,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     setContextSummary(undefined)
     if (jobId !== undefined) cancelHostChatJob(jobId)
 
-    popoverRequestSeqRef.current += 1
-    setPopover(undefined)
+    closeSelectionPopover()
     setSelectionMenu(undefined)
     setNotePreview(undefined)
     searchTicketRef.current += 1
@@ -1215,7 +1238,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     highlightsRef.current = []
     setHighlights([])
     setHighlightStatus('')
-  }, [cancelHostChatJob])
+  }, [cancelHostChatJob, closeSelectionPopover])
 
   const rpcRef = React.useRef(rpc)
   rpcRef.current = rpc
@@ -1227,6 +1250,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       chatGenerationRef.current += 1
       chatAbortRef.current?.abort()
       chatAbortRef.current = undefined
+      cancelSelectionTranslation()
       chatSubmittingRef.current = false
       const jobId = chatJobIdRef.current
       chatJobIdRef.current = undefined
@@ -1235,7 +1259,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         void rpcRef.current('chat.cancel', { jobId }).catch(() => undefined)
       }
     },
-    [],
+    [cancelSelectionTranslation],
   )
 
   const refreshVault = React.useCallback(async () => {
@@ -3308,6 +3332,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       const trimmed = text.trim()
       if (trimmed.length < 2) return
       const place = placeForSelection(rect)
+      // A new selection request invalidates the previous one both locally and
+      // at the transport layer. Its late reply is rejected by requestSeq.
+      selectionAbortRef.current?.abort()
+      const controller = new AbortController()
+      selectionAbortRef.current = controller
+      const signal = controller.signal
       const requestSeq = ++popoverRequestSeqRef.current
       const current = (): boolean => requestSeq === popoverRequestSeqRef.current
       const diagOn = diagnostics.isEnabled
@@ -3322,104 +3352,142 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         })
       }
       if (diagOn) report({ stage: 'click', chars: trimmed.length })
+      let timedOut = false
+      const timeoutId = setTimeout(() => {
+        timedOut = true
+        controller.abort(new DOMException('翻译超时', 'TimeoutError'))
+      }, SELECTION_TRANSLATE_TIMEOUT_MS)
+      const fail = (message: string): void => {
+        setPopover((current) =>
+          current === undefined
+            ? current
+            : { ...current, body: `翻译失败：${message}`, retry: { text: trimmed, rect } },
+        )
+        report({ stage: 'selection-end', status: 'failed' })
+      }
+      try {
+        // Single words are answered by the bundled offline dictionary: no model call.
+        if (isWordLikeSelection(trimmed)) {
+          setPopover({ text: trimmed, body: '查词中…', place })
+          try {
+            const hit = await rpc<{
+              layer: string
+              entry: { zh: string; oneLine: string }
+            } | null>(
+              'lookup.term',
+              {
+                term: trimmed,
+                localOnly: true,
+                ...(requestId === undefined ? {} : { requestId }),
+              },
+              { signal },
+            )
+            if (!current()) {
+              report({ stage: 'selection-end', status: 'cancelled' })
+              return
+            }
+            if (timedOut) {
+              fail('翻译超时')
+              return
+            }
+            if (hit !== null && hit !== undefined && hit.layer !== 'model') {
+              setPopover((current) =>
+                current === undefined ? current : { ...current, body: hit.entry.zh },
+              )
+              setReaderStatus(`词典命中（${hit.layer}）· 未调用模型`)
+              report({
+                stage: 'first-paint',
+                status: 'offline-dictionary',
+                chars: hit.entry.zh.length,
+              })
+              report({ stage: 'selection-end', status: 'ok', cacheHit: true })
+              return
+            }
+          } catch {
+            if (timedOut || signal.aborted) {
+              if (current()) fail('翻译超时')
+              return
+            }
+            // Transient dictionary failure: fall through to the model.
+          }
+        }
 
-      // Single words are answered by the bundled offline dictionary: no model call.
-      if (isWordLikeSelection(trimmed)) {
-        setPopover({ text: trimmed, body: '查词中…', place })
+        if (!current()) {
+          report({ stage: 'selection-end', status: 'cancelled' })
+          return
+        }
+        if (timedOut) {
+          fail('翻译超时')
+          return
+        }
+        setPopover({ text: trimmed, body: '翻译中…', place })
         try {
-          const hit = await rpc<{
-            layer: string
-            entry: { zh: string; oneLine: string }
-          } | null>('lookup.term', {
-            term: trimmed,
-            localOnly: true,
-            ...(requestId === undefined ? {} : { requestId }),
-          })
+          const result = await rpc<{
+            translation: string
+            termsUsed: string[]
+            glossaryViolations: string[]
+            qualityIssues?: Array<{ message: string }>
+            cached: boolean
+          }>(
+            'translate.selection',
+            {
+              text: trimmed,
+              ...(activePaperRef.current === undefined ? {} : { paperId: activePaperRef.current }),
+              ...(requestId === undefined ? {} : { requestId }),
+            },
+            { signal },
+          )
           if (!current()) {
             report({ stage: 'selection-end', status: 'cancelled' })
             return
           }
-          if (hit !== null && hit !== undefined && hit.layer !== 'model') {
-            setPopover((current) =>
-              current === undefined ? current : { ...current, body: hit.entry.zh },
-            )
-            setReaderStatus(`词典命中（${hit.layer}）· 未调用模型`)
-            report({
-              stage: 'first-paint',
-              status: 'offline-dictionary',
-              chars: hit.entry.zh.length,
-            })
-            report({ stage: 'selection-end', status: 'ok', cacheHit: true })
+          if (timedOut) {
+            fail('翻译超时')
             return
           }
-        } catch {
-          // fall through to the model
-        }
-      }
-
-      if (!current()) {
-        report({ stage: 'selection-end', status: 'cancelled' })
-        return
-      }
-      setPopover({ text: trimmed, body: '翻译中…', place })
-      try {
-        const result = await rpc<{
-          translation: string
-          termsUsed: string[]
-          glossaryViolations: string[]
-          qualityIssues?: Array<{ message: string }>
-          cached: boolean
-        }>('translate.selection', {
-          text: trimmed,
-          ...(activePaperRef.current === undefined ? {} : { paperId: activePaperRef.current }),
-          ...(requestId === undefined ? {} : { requestId }),
-        })
-        if (!current()) {
-          report({ stage: 'selection-end', status: 'cancelled' })
-          return
-        }
-        if (result === undefined) {
+          if (result === undefined) {
+            fail('RPC 无响应')
+            return
+          }
           setPopover((current) =>
-            current === undefined ? current : { ...current, body: '翻译失败：RPC 无响应' },
+            current === undefined ? current : { ...current, body: result.translation },
           )
-          report({ stage: 'selection-end', status: 'failed' })
-          return
+          setReaderStatus(
+            `已翻译${result.cached ? '（缓存命中）' : ''} · 术语 ${result.termsUsed.length} 个${
+              result.glossaryViolations.length > 0
+                ? ` · 未按规定译法：${result.glossaryViolations.join('、')}`
+                : ''
+            }${
+              result.qualityIssues !== undefined && result.qualityIssues.length > 0
+                ? ` · 有 ${result.qualityIssues.length} 项待核对`
+                : ''
+            }`,
+          )
+          report({ stage: 'first-paint', status: 'ok', chars: result.translation.length })
+          report({
+            stage: 'selection-end',
+            status: 'ok',
+            cacheHit: result.cached,
+            chars: result.translation.length,
+          })
+        } catch (error) {
+          if (!current()) {
+            report({ stage: 'selection-end', status: 'cancelled' })
+            return
+          }
+          fail(
+            timedOut
+              ? '翻译超时'
+              : error instanceof ClientRpcError && error.code === 'ERR_MODEL_UNAVAILABLE'
+                ? '翻译模型暂不可用，请稍后重试'
+                : error instanceof Error
+                  ? error.message
+                  : String(error),
+          )
         }
-        setPopover((current) =>
-          current === undefined ? current : { ...current, body: result.translation },
-        )
-        setReaderStatus(
-          `已翻译${result.cached ? '（缓存命中）' : ''} · 术语 ${result.termsUsed.length} 个${
-            result.glossaryViolations.length > 0
-              ? ` · 未按规定译法：${result.glossaryViolations.join('、')}`
-              : ''
-          }${
-            result.qualityIssues !== undefined && result.qualityIssues.length > 0
-              ? ` · 有 ${result.qualityIssues.length} 项待核对`
-              : ''
-          }`,
-        )
-        report({ stage: 'first-paint', status: 'ok', chars: result.translation.length })
-        report({
-          stage: 'selection-end',
-          status: 'ok',
-          cacheHit: result.cached,
-          chars: result.translation.length,
-        })
-      } catch (error) {
-        if (!current()) {
-          report({ stage: 'selection-end', status: 'cancelled' })
-          return
-        }
-        setPopover((current) =>
-          current === undefined
-            ? current
-            : {
-                ...current,
-                body: `翻译失败：${error instanceof Error ? error.message : String(error)}`,
-              },
-        )
-        report({ stage: 'selection-end', status: 'failed' })
+      } finally {
+        clearTimeout(timeoutId)
+        if (selectionAbortRef.current === controller) selectionAbortRef.current = undefined
       }
     },
     [diagnostics, placeForSelection, rpc],
@@ -3431,13 +3499,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target
       if (target instanceof HTMLElement && target.closest('[data-rd-popover="1"]') !== null) return
-      setPopover(undefined)
+      closeSelectionPopover()
     }
     document.addEventListener('pointerdown', onPointerDown, true)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true)
     }
-  }, [popover])
+  }, [closeSelectionPopover, popover])
 
   React.useEffect(() => {
     if (!readerToolsOpen) return
@@ -3466,6 +3534,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       zhEnd?: number
       source: 'pdf' | 'translation'
     }) => {
+      // A fresh selection supersedes any in-flight lookup/translation and its
+      // pending result; the old popover must not repaint over the new menu.
+      closeSelectionPopover()
       // Chat open: selection becomes a quote chip instead of a toolbar (v2.1 spec).
       if (chatOpen) {
         setQuoteChip({
@@ -3503,7 +3574,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         ...(existing === undefined ? {} : { toggleId: existing.id }),
       })
     },
-    [chatOpen, selectionBounds],
+    [chatOpen, closeSelectionPopover, selectionBounds],
   )
 
   // The PDF face is CSS-scaled as a whole during a zoom preview. Native
@@ -3888,7 +3959,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         return
       }
       if (popover !== undefined) {
-        setPopover(undefined)
+        closeSelectionPopover()
         return
       }
       if (notePreview !== undefined) {
@@ -3909,7 +3980,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [chatOpen, notePreview, popover, readerToolsOpen, selectionMenu, thumbsOpen, updateChatDock])
+  }, [
+    chatOpen,
+    closeSelectionPopover,
+    notePreview,
+    popover,
+    readerToolsOpen,
+    selectionMenu,
+    thumbsOpen,
+    updateChatDock,
+  ])
 
   // Selection → small toolbar (高亮 / 翻译). Also covers double-click and keyboard
   // selections: mouseup alone fires before the browser finalises a dblclick range.
@@ -4330,7 +4410,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         thumbsRef.current = {}
                         setReaderStatus('')
                         setSelectionMenu(undefined)
-                        setPopover(undefined)
+                        closeSelectionPopover()
                         setFocusReading(false)
                         pdfBytesRef.current = undefined
                         void chunkRef.current?.releaseDocument?.()
@@ -5601,7 +5681,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                     'button',
                     {
                       type: 'button',
-                      onClick: () => setPopover(undefined),
+                      onClick: closeSelectionPopover,
                       style: {
                         position: 'absolute',
                         right: 4,
@@ -5618,6 +5698,30 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                     '×',
                   ),
                   h('div', { style: { whiteSpace: 'pre-wrap', paddingRight: 12 } }, popover.body),
+                  popover.retry === undefined
+                    ? null
+                    : h(
+                        'button',
+                        {
+                          type: 'button',
+                          'data-rd-popover-retry': '1',
+                          onClick: () => {
+                            const retry = popover.retry
+                            if (retry !== undefined) void autoTranslate(retry.text, retry.rect)
+                          },
+                          style: {
+                            marginTop: 8,
+                            padding: '3px 10px',
+                            borderRadius: 6,
+                            border: `1px solid ${colors.border}`,
+                            background: 'transparent',
+                            color: colors.fg,
+                            cursor: 'pointer',
+                            fontSize: 12,
+                          },
+                        },
+                        '重试',
+                      ),
                 )
               : null,
           ),
@@ -6812,7 +6916,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             'button',
             {
               type: 'button',
-              onClick: () => setPopover(undefined),
+              onClick: closeSelectionPopover,
               style: {
                 position: 'absolute',
                 right: 4,
@@ -6829,6 +6933,30 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             '×',
           ),
           h('div', { style: { whiteSpace: 'pre-wrap', paddingRight: 12 } }, popover.body),
+          popover.retry === undefined
+            ? null
+            : h(
+                'button',
+                {
+                  type: 'button',
+                  'data-rd-popover-retry': '1',
+                  onClick: () => {
+                    const retry = popover.retry
+                    if (retry !== undefined) void autoTranslate(retry.text, retry.rect)
+                  },
+                  style: {
+                    marginTop: 8,
+                    padding: '3px 10px',
+                    borderRadius: 6,
+                    border: `1px solid ${colors.border}`,
+                    background: 'transparent',
+                    color: colors.fg,
+                    cursor: 'pointer',
+                    fontSize: 12,
+                  },
+                },
+                '重试',
+              ),
         )
       : null,
   )

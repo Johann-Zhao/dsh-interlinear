@@ -1274,6 +1274,183 @@ test('workbench: inline translation toolbar shows real progress and stops safely
 })
 
 // ---------------------------------------------------------------------------
+// T09: stopping and immediately refilling must not overlap two physical
+// translation requests or publish the old generation's late reply.
+// ---------------------------------------------------------------------------
+test('workbench: immediate refill after stop waits for the aborted run and rejects its late reply', async () => {
+  await withPage('workbench-t09-cancel-retry', async (page) => {
+    await page.goto(
+      `${origin}/workbench.html?delay=translate.attempt:1200,paper.open:60,paper.pdfChunk:60`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await poll(
+      page,
+      (title) => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true && document.body.innerText.includes(title)
+      },
+      TITLE,
+      { message: 'library loaded', timeout: 15000 },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => Boolean(document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')),
+      undefined,
+      { message: 'first page painted', timeout: 30000 },
+    )
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+
+    const firstCall = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length !== 1 || calls[0].finishedAt !== undefined) return null
+        if (!/正在翻译 1 段 · 已完成 0\/\d+ 段/.test(status.textContent ?? '')) return null
+        return calls[0]
+      },
+      undefined,
+      { message: 'first translation request is in flight', timeout: 10000 },
+    )
+    assert.equal(
+      firstCall.signalProvided,
+      true,
+      'Workbench passed the AbortSignal to the connection',
+    )
+
+    // Queue a distinct response for the successor generation only. The first
+    // call is already in flight; its mock reply still resolves normally even
+    // though its signal is aborted (to prove the client rejects it by epoch).
+    const fresh = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__.snapshot()
+      const call = snapshot.logs.find(
+        (log) => log.method === 'translate.attempt' && log.finishedAt === undefined,
+      )
+      const payload = call.payload
+      const units = payload.units.map((unit) => ({ ...unit, zh: `T09 新译文 ${unit.id}` }))
+      window.__RD_TEST__.queue('translate.attempt', null, [
+        {
+          delay: 220,
+          value: {
+            page: payload.page ?? 1,
+            units,
+            missingIds: [],
+            rejected: [],
+            cached: false,
+            briefStatus: 'ready',
+          },
+        },
+      ])
+      return { count: units.length }
+    })
+
+    await page.locator('[data-rd-inline-stop="1"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-inline-retry="1"]') === null ? null : true),
+      undefined,
+      { message: 'stopped status offers immediate refill', timeout: 1000 },
+    )
+    await page.locator('[data-rd-inline-retry="1"]').click()
+
+    // The retry is queued behind the aborted physical request: still exactly
+    // one RPC, the old one, and the toolbar must not claim completion.
+    const waiting = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!/正在准备翻译|正在翻译/.test(label)) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length !== 1 || calls[0].finishedAt !== undefined) return null
+        return { label }
+      },
+      undefined,
+      { message: 'immediate retry waits for the aborted runner', timeout: 500 },
+    )
+    assert.match(waiting.label, /正在准备翻译|正在翻译/)
+    assert.doesNotMatch(waiting.label, /已译|可读中文版式|已停止/)
+
+    const serial = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length !== 2) return null
+        if (calls[0].finishedAt === undefined || calls[1].finishedAt !== undefined) return null
+        return {
+          first: calls[0],
+          second: calls[1],
+          zhTexts: Array.from(document.querySelectorAll('[data-rd-zh="1"]')).map(
+            (node) => node.textContent ?? '',
+          ),
+        }
+      },
+      undefined,
+      { message: 'successor starts only after the old runner settles', timeout: 5000 },
+    )
+    assert.ok(
+      serial.second.startedAt >= serial.first.finishedAt,
+      'the successor request never overlaps the aborted physical request',
+    )
+    assert.equal(serial.first.ok, true, 'the old mock reply did resolve late')
+    assert.equal(serial.first.signalProvided, true)
+    assert.equal(
+      serial.first.signalAbortedAtFinish,
+      true,
+      'the old request had been aborted when its late reply arrived',
+    )
+    assert.equal(serial.second.signalProvided, true)
+    assert.notEqual(serial.second.signalAbortedAtFinish, true)
+    assert.equal(
+      serial.zhTexts.length,
+      0,
+      'the old generation late reply was not published while the successor is still pending',
+    )
+
+    const finished = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!/^右页已译 (\d+)\/\1 段 · 可读中文版式$/.test(label)) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.some((call) => call.finishedAt === undefined)) return null
+        return {
+          label,
+          calls,
+          errors: snapshot.errors,
+          zhTexts: Array.from(document.querySelectorAll('[data-rd-zh="1"]')).map(
+            (node) => node.textContent ?? '',
+          ),
+        }
+      },
+      undefined,
+      { message: 'new generation completes the page', timeout: 20000 },
+    )
+    assert.match(finished.label, /^右页已译 10\/10 段/)
+    assert.equal(finished.zhTexts.length, 10)
+    const freshTexts = finished.zhTexts.filter((text) => text.includes('T09 新译文'))
+    const oldPlaceholders = finished.zhTexts.filter((text) => text.includes('〔测试占位译文〕'))
+    assert.equal(freshTexts.length, fresh.count, 'the queued fresh generation was published')
+    assert.equal(
+      oldPlaceholders.length,
+      10 - fresh.count,
+      'no placeholder from the cancelled first generation leaked into the page',
+    )
+    assert.deepEqual(finished.errors, [])
+  })
+})
+
+// ---------------------------------------------------------------------------
 // Test 7: R02 — one sticky command bar keeps back, page/zoom, 对照, AI and
 // live translation progress reachable while the document is scrolled far.
 // ---------------------------------------------------------------------------

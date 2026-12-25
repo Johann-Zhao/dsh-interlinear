@@ -151,4 +151,63 @@ describe('legacy paper service resolves the model lazily', () => {
     expect(seenModel).toBe('deepseek-v4-pro')
     expect(seenProvider).toBe('deepseek-account')
   })
+
+  it('aborts pending selection and lookup fallback streams when the caller signal cancels', async () => {
+    type Seen = { kind: 'selection' | 'lookup'; signal: AbortSignal | undefined }
+    const seen: Seen[] = []
+    const hangingStream = (kind: Seen['kind']) => (options: Record<string, unknown>) => {
+      const signal = options.signal instanceof AbortSignal ? options.signal : undefined
+      seen.push({ kind, signal })
+      return (async function* () {
+        await new Promise<void>((_resolve, reject) => {
+          if (signal?.aborted === true) {
+            reject(new DOMException('aborted', 'AbortError'))
+            return
+          }
+          signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('aborted', 'AbortError')),
+            { once: true },
+          )
+        })
+        yield { type: 'text-delta', text: '不应完成。' }
+      })()
+    }
+    let service: DshLlmService | undefined
+    const ctx = {
+      get(name: string): unknown {
+        if (name !== 'llm') return undefined
+        return service
+      },
+      inject() {},
+    }
+    const gateway = createGateway(ctx, {
+      dataRoot: path.join(root, 'data-cancel'),
+      vaultPath: path.join(root, 'vault'),
+      model: 'late-model',
+    })
+    service = { stream: hangingStream('selection') }
+    const selectionAbort = new AbortController()
+    const selection = gateway.translate(
+      { text: 'A newly selected passage should be cancelled before any result.' },
+      { signal: selectionAbort.signal },
+    )
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.signal?.aborted).toBe(false)
+    selectionAbort.abort()
+    await expect(selection).rejects.toMatchObject({
+      code: 'ERR_MODEL_TIMEOUT',
+      message: '翻译请求已取消',
+    })
+    expect(seen[0]?.signal?.aborted).toBe(true)
+
+    service = { stream: hangingStream('lookup') }
+    const lookupAbort = new AbortController()
+    const lookup = gateway.lookup({ term: 'zzzznotaterm' }, { signal: lookupAbort.signal })
+    expect(seen).toHaveLength(2)
+    expect(seen[1]?.signal?.aborted).toBe(false)
+    lookupAbort.abort()
+    await expect(lookup).resolves.toBeUndefined()
+    expect(seen[1]?.signal?.aborted).toBe(true)
+  })
 })

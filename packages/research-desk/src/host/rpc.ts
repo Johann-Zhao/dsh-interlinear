@@ -67,12 +67,15 @@ export interface LibraryGateway {
   open(id: string): Promise<unknown>
   openPage(id: string, page: number): Promise<unknown>
   pdfChunk(id: string, offset: number, length: number): Promise<unknown>
-  translate(input: {
-    text: string
-    context?: string
-    paperId?: string
-    requestId?: string
-  }): Promise<unknown>
+  translate(
+    input: {
+      text: string
+      context?: string
+      paperId?: string
+      requestId?: string
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>
   translateInline(
     id: string,
     request: InlineTranslationRequest,
@@ -87,12 +90,15 @@ export interface LibraryGateway {
     request: InlineTranslationRepairRequest,
     options?: { signal?: AbortSignal },
   ): Promise<InlineTranslationRepairResult>
-  lookup(input: {
-    term: string
-    context?: string
-    localOnly?: boolean
-    requestId?: string
-  }): Promise<unknown>
+  lookup(
+    input: {
+      term: string
+      context?: string
+      localOnly?: boolean
+      requestId?: string
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>
   highlights(id: string): Promise<HighlightEntry[]>
   addHighlight(
     id: string,
@@ -636,12 +642,15 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           }
           return {
             ok: true,
-            value: await requireLibrary(deps).translate({
-              text,
-              ...(context === undefined ? {} : { context }),
-              ...(paperId === undefined ? {} : { paperId }),
-              ...(requestId === undefined ? {} : { requestId }),
-            }),
+            value: await requireLibrary(deps).translate(
+              {
+                text,
+                ...(context === undefined ? {} : { context }),
+                ...(paperId === undefined ? {} : { paperId }),
+                ...(requestId === undefined ? {} : { requestId }),
+              },
+              { signal },
+            ),
           }
         }
         case 'translate.inline': {
@@ -723,6 +732,7 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
                     ...(localOnly ? { localOnly: true } : {}),
                     ...(requestId === undefined ? {} : { requestId }),
                   },
+              { signal },
             ),
           }
         }

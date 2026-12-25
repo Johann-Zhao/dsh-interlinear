@@ -111,14 +111,27 @@ window.addEventListener('unhandledrejection', (event) => {
   state.errors.push(String(event.reason))
 })
 
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => {
-    window.setTimeout(resolve, ms)
+const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const onAbort = (): void => {
+      window.clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 
 const rpc = async <T,>(
   endpoint: string,
   payload: Record<string, unknown> = {},
+  options: { signal?: AbortSignal } = {},
 ): Promise<T | undefined> => {
   const seq = ++state.rpcSeq
   // Keep the existing delay/failure fixture vocabulary while the product
@@ -132,8 +145,9 @@ const rpc = async <T,>(
   }
   state.rpcLogs.push(log)
   try {
+    if (options.signal?.aborted === true) throw new DOMException('Aborted', 'AbortError')
     const delay = delays[logicalEndpoint] ?? 0
-    if (delay > 0) await sleep(delay)
+    if (delay > 0) await sleep(delay, options.signal)
     if (logicalEndpoint !== 'translate.inline') {
       log.finishedAt = performance.now()
       log.durationMs = log.finishedAt - log.startedAt

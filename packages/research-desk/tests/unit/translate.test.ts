@@ -107,6 +107,69 @@ describe('translateSelection', () => {
     })
   })
 
+  it('times out a hanging selection call with a structured error', async () => {
+    let seen: AbortSignal | undefined
+    const llm: LlmTextPort = {
+      complete: (_request, signal) => {
+        seen = signal
+        return new Promise<string>(() => {})
+      },
+    }
+    await expect(
+      translateSelection({ llm, timeoutMs: 25 }, { text: 'A hanging selection sentence.' }),
+    ).rejects.toMatchObject({
+      code: 'ERR_MODEL_TIMEOUT',
+      message: '翻译选中文字超过 1 秒没有完成，请重试',
+    })
+    expect(seen?.aborted).toBe(true)
+  })
+
+  it('aborts the model call when the connection signal cancels the selection', async () => {
+    const controller = new AbortController()
+    let seen: AbortSignal | undefined
+    let calls = 0
+    const llm: LlmTextPort = {
+      complete: (_request, signal) => {
+        calls += 1
+        seen = signal
+        return new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('aborted', 'AbortError')),
+            { once: true },
+          )
+        })
+      },
+    }
+    const pending = translateSelection(
+      { llm, signal: controller.signal, timeoutMs: 5_000 },
+      { text: 'This selection is cancelled.' },
+    )
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({
+      code: 'ERR_MODEL_TIMEOUT',
+      message: '翻译请求已取消',
+    })
+    expect(calls).toBe(1)
+    expect(seen?.aborted).toBe(true)
+  })
+
+  it('does not call the model when the selection starts already cancelled', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    let calls = 0
+    const llm: LlmTextPort = {
+      complete: async () => {
+        calls += 1
+        return '不应调用。'
+      },
+    }
+    await expect(
+      translateSelection({ llm, signal: controller.signal }, { text: 'Never translated.' }),
+    ).rejects.toMatchObject({ code: 'ERR_MODEL_TIMEOUT', message: '翻译请求已取消' })
+    expect(calls).toBe(0)
+  })
+
   it('builds a stable cache key insensitive to line endings', () => {
     const a = translationCacheKey('line one\r\nline two', 'ctx', DEFAULT_PHM_GLOSSARY)
     const b = translationCacheKey('line one\nline two', 'ctx', DEFAULT_PHM_GLOSSARY)

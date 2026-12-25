@@ -12,6 +12,7 @@ import type {
   TranslationBriefStatus,
   TranslationTerm,
 } from '../../shared/translate.js'
+import { SELECTION_TRANSLATE_TIMEOUT_MS } from '../../shared/translate.js'
 import { glossaryEntriesFor, glossaryVersion } from '../content/phm-glossary.js'
 import { diag, diagnosticsEnabled } from '../diagnostics.js'
 import type { LlmTextPort, LlmTextRequest } from '../llm/port.js'
@@ -47,6 +48,10 @@ export interface TranslateDeps {
   chunkChars?: number
   /** Random id correlating opt-in timing diagnostics (never part of any key). */
   requestId?: string
+  /** Connection cancellation (client aborted the request or left/closes). */
+  signal?: AbortSignal
+  /** Overall deadline for all model calls of this selection (default 60s). */
+  timeoutMs?: number
 }
 
 export interface TranslateInput {
@@ -66,6 +71,52 @@ export interface TranslateResult {
   promptVersion: string
   /** T07: set by the Host gateway; cached selections keep their original recipe. */
   briefStatus?: TranslationBriefStatus
+}
+
+export interface ModelDeadlineOptions<T> {
+  parent?: AbortSignal
+  timeoutMs: number
+  timeoutMessage: string
+  cancelMessage: string
+  run: (signal: AbortSignal) => Promise<T>
+}
+
+/**
+ * One overall deadline plus parent cancellation for a bounded model call
+ * sequence. The signal is forwarded to the adapter, and racing the abort
+ * promise also settles promptly when an adapter ignores the signal.
+ */
+export async function runWithModelDeadline<T>(options: ModelDeadlineOptions<T>): Promise<T> {
+  const parent = options.parent
+  const parentAborted = (): boolean => parent?.aborted === true
+  if (parentAborted()) throw appError('ERR_MODEL_TIMEOUT', options.cancelMessage)
+  const controller = new AbortController()
+  let expired = false
+  let rejectAborted: ((reason: unknown) => void) | undefined
+  const aborted = new Promise<never>((_resolve, reject) => {
+    rejectAborted = reject
+  })
+  const interrupt = (message: string): void => {
+    rejectAborted?.(appError('ERR_MODEL_TIMEOUT', message))
+    if (!controller.signal.aborted) controller.abort()
+  }
+  const onParentAbort = (): void => interrupt(options.cancelMessage)
+  parent?.addEventListener('abort', onParentAbort, { once: true })
+  const timeoutMs = Math.max(20, options.timeoutMs)
+  const timer = setTimeout(() => {
+    expired = true
+    interrupt(options.timeoutMessage)
+  }, timeoutMs)
+  try {
+    return await Promise.race([options.run(controller.signal), aborted])
+  } catch (error) {
+    if (expired) throw appError('ERR_MODEL_TIMEOUT', options.timeoutMessage)
+    if (parentAborted()) throw appError('ERR_MODEL_TIMEOUT', options.cancelMessage)
+    throw error
+  } finally {
+    clearTimeout(timer)
+    parent?.removeEventListener('abort', onParentAbort)
+  }
 }
 
 function legacyTerms(
@@ -164,6 +215,7 @@ async function translateChunk(
   context: string | undefined,
   diagnostics: SelectionDiagnostic | undefined,
   chunkIndex: number,
+  signal: AbortSignal,
 ): Promise<{ zh: string; report: BlockQualityReport; attempts: number }> {
   const legacy = (terms ?? [])
     .filter((term) => term.policy === 'strict')
@@ -180,7 +232,12 @@ async function translateChunk(
     ...(deps.model === undefined ? {} : { model: deps.model }),
   }
   const callModel = async (input: LlmTextRequest, attempt: 1 | 2): Promise<string> => {
-    if (diagnostics === undefined) return deps.llm.complete(input)
+    if (signal.aborted) throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消')
+    if (diagnostics === undefined) {
+      const text = await deps.llm.complete(input, signal)
+      if (signal.aborted) throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消')
+      return text
+    }
     const meta = { attempt, batch: chunkIndex, blocks: 1, chars: chunk.length }
     diagnostics.emit({ stage: 'model-start', ...meta })
     const modelStartedAt = Date.now()
@@ -196,7 +253,8 @@ async function translateChunk(
       })
     }
     try {
-      const text = await deps.llm.complete({ ...input, onFirstDelta })
+      const text = await deps.llm.complete({ ...input, onFirstDelta }, signal)
+      if (signal.aborted) throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消')
       diagnostics.emit({
         stage: 'model-complete',
         ...meta,
@@ -330,13 +388,30 @@ export async function translateSelection(
   const issues: QualityIssue[] = []
   const warnings: string[] = []
   let chunkIndex = 0
-  for (const chunk of chunks) {
-    chunkIndex += 1
-    const result = await translateChunk(deps, chunk, terms, input.context, diagnostics, chunkIndex)
-    translated.push(result.zh)
-    issues.push(...result.report.issues)
-    warnings.push(...result.report.warnings)
-  }
+  const timeoutMs = Math.max(20, deps.timeoutMs ?? SELECTION_TRANSLATE_TIMEOUT_MS)
+  await runWithModelDeadline({
+    ...(deps.signal === undefined ? {} : { parent: deps.signal }),
+    timeoutMs,
+    timeoutMessage: `翻译选中文字超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没有完成，请重试`,
+    cancelMessage: '翻译请求已取消',
+    run: async (signal) => {
+      for (const chunk of chunks) {
+        chunkIndex += 1
+        const result = await translateChunk(
+          deps,
+          chunk,
+          terms,
+          input.context,
+          diagnostics,
+          chunkIndex,
+          signal,
+        )
+        translated.push(result.zh)
+        issues.push(...result.report.issues)
+        warnings.push(...result.report.warnings)
+      }
+    },
+  })
   const accepted = issues.length === 0
   const translation = translated.join('')
   if (accepted) deps.cache?.set(key, translation)

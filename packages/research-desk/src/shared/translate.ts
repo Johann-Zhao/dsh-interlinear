@@ -8,6 +8,11 @@
  * deliberately absent from requests and caches. A unit id identifies one
  * extracted block; it must never be reused for different source text.
  */
+/** Overall deadline for translating one selected passage (client + Host). */
+export const SELECTION_TRANSLATE_TIMEOUT_MS = 60_000
+/** Deadline for the Host's optional model fallback when looking up one term. */
+export const LOOKUP_MODEL_TIMEOUT_MS = 30_000
+
 export type InlineUnitKind = 'title' | 'heading' | 'body' | 'caption'
 
 /** Policy for a terminology item extracted for one paper. */

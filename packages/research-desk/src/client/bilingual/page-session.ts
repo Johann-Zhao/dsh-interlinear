@@ -63,12 +63,12 @@ export interface PageTranslationSessionOptions {
 
 export type PageTranslationRequest = (
   units: readonly InlineSourceUnit[],
-  options: { force: boolean; requestId: string },
+  options: { force: boolean; requestId: string; signal: AbortSignal },
 ) => Promise<InlineTranslationAttemptResult | InlineTranslationResult>
 
 export type PageTranslationRepair = (
   request: InlineTranslationRepairRequest,
-  options: { requestId: string },
+  options: { requestId: string; signal: AbortSignal },
 ) => Promise<InlineTranslationRepairResult>
 
 const EMPTY_UNITS: readonly InlineSourceUnit[] = []
@@ -96,10 +96,24 @@ export function mergeAcceptedResponse(
       ? result.pendingIds.filter((id): id is string => typeof id === 'string')
       : [],
   )
+  // First-pass validation rejections are awaiting the single repair (or a
+  // pause); they are not terminal failures yet. Marking them failed here used
+  // to leak a failure when the user left before repair started.
+  const rejectedItems =
+    'rejected' in result && Array.isArray((result as { rejected?: unknown }).rejected)
+      ? (result as InlineTranslationAttemptResult).rejected
+      : []
+  const awaitingRepairIds = new Set(
+    rejectedItems
+      .map((item) => (typeof item?.id === 'string' ? item.id : undefined))
+      .filter((id): id is string => id !== undefined),
+  )
   const safe: InlineTranslationResult = {
     ...result,
     units: result.units.filter((unit) => requestedIds.has(unit.id)),
-    missingIds: result.missingIds.filter((id) => requestedIds.has(id) && !pendingIds.has(id)),
+    missingIds: result.missingIds.filter(
+      (id) => requestedIds.has(id) && !pendingIds.has(id) && !awaitingRepairIds.has(id),
+    ),
   }
   return applyTranslationResult(state, [...requestedIds], safe)
 }
@@ -120,9 +134,11 @@ export class PageTranslationSession {
   private running = 0
   private runSequence = 0
   private runner: Promise<void> | undefined
-  private runnerRunId: number | undefined
+  private runController: AbortController | undefined
   private request: PageTranslationRequest | undefined
   private repair: PageTranslationRepair | undefined
+  /** Rejected blocks paused by a passive page leave; repaired when the page returns. */
+  private pendingRepair: { token: string; ids: ReadonlySet<string> } | undefined
   private repairing = false
   private readonly listeners = new Set<() => void>()
   private snapshot: PageTranslationSnapshot
@@ -203,8 +219,10 @@ export class PageTranslationSession {
   /** One-shot redo: old accepted text stays visible until replacements pass checks. */
   refresh(requestId?: string): void {
     if (this.disposed) return
+    this.abortActiveRun()
     this.attemptId = requestId ?? this.createRequestId()
     this.runSequence += 1
+    this.pendingRepair = undefined
     this.failed = {}
     this.halted = false
     this.cancelled = false
@@ -221,8 +239,10 @@ export class PageTranslationSession {
   /** Explicitly retry only blocks that do not have an accepted translation. */
   retry(requestId?: string): void {
     if (this.disposed) return
+    this.abortActiveRun()
     this.attemptId = requestId ?? this.createRequestId()
     this.runSequence += 1
+    this.pendingRepair = undefined
     this.halted = false
     this.cancelled = false
     this.error = undefined
@@ -241,7 +261,9 @@ export class PageTranslationSession {
   /** User stop, paper switch or disposal: no future batch may start. */
   cancel(): void {
     if (this.disposed) return
+    this.abortActiveRun()
     this.runSequence += 1
+    this.pendingRepair = undefined
     this.halted = true
     this.cancelled = true
     this.runningIds = []
@@ -259,17 +281,30 @@ export class PageTranslationSession {
 
   /** Test hook: wait until the current run loop has settled. */
   async idle(): Promise<void> {
-    await this.runner?.catch(() => undefined)
+    // retry()/refresh() may be queued behind an aborted runner; wait for that
+    // successor as well so callers observe the real settled state.
+    while (this.runner !== undefined) {
+      const runner = this.runner
+      await runner.catch(() => undefined)
+      if (this.runner === runner) break
+    }
   }
 
   private disposeInternal(): void {
+    this.abortActiveRun()
     this.runSequence += 1
+    this.pendingRepair = undefined
     this.halted = true
     this.cancelled = true
     this.runningIds = []
     this.running = 0
     this.repairing = false
     this.disposed = true
+  }
+
+  private abortActiveRun(): void {
+    const controller = this.runController
+    if (controller !== undefined && !controller.signal.aborted) controller.abort()
   }
 
   private pump(): void {
@@ -279,7 +314,7 @@ export class PageTranslationSession {
       this.halted ||
       this.cancelled ||
       this.request === undefined ||
-      (this.runner !== undefined && this.runnerRunId === this.runSequence)
+      this.runner !== undefined
     ) {
       return
     }
@@ -294,16 +329,21 @@ export class PageTranslationSession {
     const request = this.request
     const repair = this.repair
     const attemptId = this.attemptId
-    this.runnerRunId = runId
-    const runner = this.runLoop(runId, request, repair, attemptId).finally(() => {
-      if (this.runner === runner) {
-        this.runner = undefined
-        this.runnerRunId = undefined
-      }
-      if (runId === this.runSequence && this.active && !this.halted && !this.cancelled) {
-        if (this.hasPending() || this.refreshing) this.pump()
-      }
-    })
+    const controller = new AbortController()
+    this.runController = controller
+    const runner = this.runLoop(runId, request, repair, attemptId, controller.signal).finally(
+      () => {
+        if (this.runController === controller) this.runController = undefined
+        if (this.runner === runner) {
+          this.runner = undefined
+        }
+        // Explicit cancel/retry/refresh advance runSequence. A successor requested
+        // while the old runner was still aborting starts here, only after it settled.
+        if (this.active && !this.halted && !this.cancelled && this.request !== undefined) {
+          if (this.hasPending() || this.refreshing) this.pump()
+        }
+      },
+    )
     this.runner = runner
   }
 
@@ -312,10 +352,90 @@ export class PageTranslationSession {
     request: PageTranslationRequest,
     repair: PageTranslationRepair | undefined,
     attemptId: string,
+    signal: AbortSignal,
   ): Promise<void> {
     const attempted = new Set<string>()
     /** Ids already deferred once in this run; a second defer without progress is a stall. */
     const deferred = new Set<string>()
+    const resumeRepair = this.pendingRepair
+    this.pendingRepair = undefined
+    if (resumeRepair !== undefined && repair !== undefined) {
+      const candidates = this.units.filter(
+        (unit) =>
+          resumeRepair.ids.has(unit.id) &&
+          (this.zh[unit.id]?.zh ?? '').trim().length === 0 &&
+          this.failed[unit.id] === undefined,
+      )
+      if (candidates.length > 0) {
+        const ids = candidates.map((unit) => unit.id)
+        this.runningIds = ids
+        for (const id of ids) attempted.add(id)
+        this.running = 1
+        this.repairing = true
+        this.error = undefined
+        this.emit()
+        let repaired: InlineTranslationRepairResult | undefined
+        try {
+          repaired = await repair(
+            { repairToken: resumeRepair.token, id: this.paperId, page: this.page },
+            { requestId: attemptId, signal },
+          )
+        } catch {
+          if (runId !== this.runSequence || this.disposed || signal.aborted) return
+          // The single-use token may have expired while the page was away.
+          // Re-run these ids as ordinary first-pass work instead of failing.
+          for (const id of ids) attempted.delete(id)
+          this.running = 0
+          this.runningIds = []
+          this.repairing = false
+          if (!this.active) {
+            this.emit()
+            return
+          }
+          this.emit()
+        }
+        if (repaired !== undefined) {
+          if (runId !== this.runSequence || this.disposed || signal.aborted) return
+          const repairedState = mergeAcceptedResponse(this.currentState(), candidates, repaired)
+          this.ingestState(repairedState)
+          this.briefStatus = recordBriefStatus(repaired.briefStatus) ?? this.briefStatus
+          this.running = 0
+          this.runningIds = []
+          this.repairing = false
+          if (!this.active) {
+            // Left again during the repair: keep accepted blocks, leave any
+            // remaining ids pending for an ordinary retry on the next return.
+            this.emit()
+            return
+          }
+          const remaining = candidates.filter(
+            (unit) => (repairedState.zh[unit.id] ?? '').trim().length === 0,
+          )
+          if (remaining.length > 0) {
+            const rejection = repaired.rejected.find((item) =>
+              remaining.some((unit) => unit.id === item.id),
+            )
+            const message =
+              repaired.error?.message ?? rejection?.issues[0]?.message ?? '模型没有返回全部译文'
+            const failedState = applyTranslationFailure(
+              this.currentState(),
+              remaining.map((unit) => unit.id),
+              message,
+            )
+            this.ingestState(failedState)
+            this.error = message
+            if (this.refreshing) {
+              this.refreshError = message
+              this.refreshing = false
+            }
+            this.halted = true
+            this.emit()
+            return
+          }
+          this.emit()
+        }
+      }
+    }
     while (
       !this.disposed &&
       this.active &&
@@ -333,9 +453,9 @@ export class PageTranslationSession {
       this.emit()
       let result: InlineTranslationResult
       try {
-        result = await request(batch, { force, requestId: attemptId })
+        result = await request(batch, { force, requestId: attemptId, signal })
       } catch (error) {
-        if (runId !== this.runSequence || this.disposed) return
+        if (runId !== this.runSequence || this.disposed || signal.aborted) return
         const message = errorMessageOf(error)
         const state = this.currentState()
         const next = applyTranslationFailure(state, this.runningIds, message)
@@ -385,6 +505,32 @@ export class PageTranslationSession {
         attemptResult.error.message.trim().length > 0
           ? attemptResult.error.message.trim()
           : undefined
+      if (!this.active && missing.length > 0) {
+        // Passive deactivation (page flip/unmount) is not a failure. Keep
+        // accepted blocks, do not call repair in the background, and retain a
+        // rejected subset for one targeted repair when the page returns.
+        if (repairToken !== undefined && repair !== undefined) {
+          const rejected =
+            'rejected' in result && Array.isArray(result.rejected)
+              ? (result.rejected as InlineTranslationAttemptResult['rejected'])
+              : undefined
+          const repairableIds = new Set(
+            rejected === undefined
+              ? missing.map((unit) => unit.id)
+              : rejected
+                  .filter((item) => missing.some((unit) => unit.id === item.id))
+                  .map((item) => item.id),
+          )
+          if (repairableIds.size > 0) {
+            this.pendingRepair = { token: repairToken, ids: repairableIds }
+          }
+        }
+        this.running = 0
+        this.runningIds = []
+        this.repairing = false
+        this.emit()
+        return
+      }
       if (missing.length > 0 && repairToken !== undefined && repair !== undefined) {
         this.repairing = true
         this.emit()
@@ -395,13 +541,22 @@ export class PageTranslationSession {
               id: this.paperId,
               page: this.page,
             },
-            { requestId: attemptId },
+            { requestId: attemptId, signal },
           )
-          if (runId !== this.runSequence || this.disposed) return
+          if (runId !== this.runSequence || this.disposed || signal.aborted) return
           const repairedState = mergeAcceptedResponse(this.currentState(), missing, repaired)
           this.ingestState(repairedState)
           this.briefStatus = recordBriefStatus(repaired.briefStatus) ?? this.briefStatus
           missing = missing.filter((unit) => (repairedState.zh[unit.id] ?? '').trim().length === 0)
+          if (!this.active && missing.length > 0) {
+            // Passive leave during repair: keep newly accepted blocks, leave
+            // the rest pending instead of recording a failure off-page.
+            this.repairing = false
+            this.running = 0
+            this.runningIds = []
+            this.emit()
+            return
+          }
           if (missing.length > 0) {
             const rejection = repaired.rejected.find((item) =>
               missing.some((unit) => unit.id === item.id),
@@ -413,7 +568,16 @@ export class PageTranslationSession {
               '模型没有返回全部译文'
           }
         } catch (error) {
-          if (runId !== this.runSequence || this.disposed) return
+          if (runId !== this.runSequence || this.disposed || signal.aborted) return
+          if (!this.active) {
+            // Do not turn an off-page repair failure into failed blocks; a
+            // later return retries the remaining ids as ordinary work.
+            this.repairing = false
+            this.running = 0
+            this.runningIds = []
+            this.emit()
+            return
+          }
           repairError = errorMessageOf(error)
         }
         this.repairing = false

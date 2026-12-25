@@ -183,6 +183,17 @@ export interface ConnectionRpc {
   call(channel: string, endpoint: string, payload?: unknown, signal?: AbortSignal): Promise<unknown>
 }
 
+/** Client-side RPC failure that keeps the Host's structured error code. */
+export class ClientRpcError extends Error {
+  readonly code?: string
+
+  constructor(message: string, code?: string) {
+    super(message)
+    this.name = 'ClientRpcError'
+    if (code !== undefined) this.code = code
+  }
+}
+
 export interface ClientConnection {
   rpc: ConnectionRpc
   isLoopback?: boolean

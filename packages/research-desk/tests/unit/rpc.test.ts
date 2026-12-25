@@ -247,6 +247,36 @@ describe('translation context RPC contract', () => {
     if (!invalid.ok) expect(invalid.error.code).toBe('ERR_VALIDATION')
   })
 
+  it('forwards connection cancellation into selection translation and lookup', async () => {
+    const controller = new AbortController()
+    let translateSignal: AbortSignal | undefined
+    let lookupSignal: AbortSignal | undefined
+    const scoped = handler({
+      library: {
+        ...gateway,
+        translate: async (_input, options) => {
+          translateSignal = options?.signal
+          throw new Error('翻译请求已取消')
+        },
+        lookup: async (_input, options) => {
+          lookupSignal = options?.signal
+          return undefined
+        },
+      },
+    })
+    const translated = await scoped(
+      'translate.selection',
+      { text: 'The method works.' },
+      controller.signal,
+    )
+    expect(translated.ok).toBe(false)
+    expect(translateSignal).toBe(controller.signal)
+
+    const looked = await scoped('lookup.term', { term: 'envelope spectrum' }, controller.signal)
+    expect(looked.ok).toBe(true)
+    expect(lookupSignal).toBe(controller.signal)
+  })
+
   it('validates and forwards bounded page context without forwarding geometry', async () => {
     let seenContext: unknown
     const scoped = handler({

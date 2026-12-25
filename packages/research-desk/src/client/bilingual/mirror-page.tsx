@@ -79,7 +79,11 @@ export interface BilingualMirrorPageProps {
   retryToken?: number
   /** Increment to stop the current run; accepted blocks stay visible (T03). */
   cancelToken?: number
-  rpc: <T>(endpoint: string, payload?: Record<string, unknown>) => Promise<T | undefined>
+  rpc: <T>(
+    endpoint: string,
+    payload?: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
+  ) => Promise<T | undefined>
   extract: (input: { bytes: Uint8Array; pageNumber: number }) => Promise<BilingualPageModel>
   onHeight: (page: number, height: number) => void
   onStatus: (status: BilingualPageStatus) => void
@@ -491,6 +495,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         const result = await rpc<InlineTranslationAttemptResult>(
           'translate.attempt',
           payload as unknown as Record<string, unknown>,
+          { signal: options.signal },
         )
         if (result === undefined) throw new Error('翻译服务没有返回结果')
         return result
@@ -504,6 +509,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         const result = await rpc<InlineTranslationRepairResult>(
           'translate.repair',
           payload as unknown as Record<string, unknown>,
+          { signal: options.signal },
         )
         if (result === undefined) throw new Error('返修服务没有返回结果')
         return result

@@ -25,6 +25,10 @@ interface RpcLogEntry {
   durationMs?: number
   ok?: boolean
   error?: string
+  /** T09: the Workbench wrapper forwarded an AbortSignal to the connection. */
+  signalProvided?: boolean
+  /** T09 fixture deliberately finishes the old reply; record whether the caller had aborted it. */
+  signalAbortedAtFinish?: boolean
 }
 
 /** R05 thumbnail replay: one call of the mocked `renderThumbnails`. */
@@ -630,9 +634,19 @@ function baseDelay(method: string, payload: Record<string, unknown>): number {
   return methodDelays.get(method) ?? delays[method] ?? 0
 }
 
-async function callRpc(method: string, payload: Record<string, unknown>): Promise<RpcResponse> {
+async function callRpc(
+  method: string,
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<RpcResponse> {
   const seq = ++state.rpcSeq
-  const log: RpcLogEntry = { seq, method, payload, startedAt: performance.now() }
+  const log: RpcLogEntry = {
+    seq,
+    method,
+    payload,
+    startedAt: performance.now(),
+    ...(signal === undefined ? {} : { signalProvided: true }),
+  }
   state.logs.push(log)
   // Reserve a queued reply at invocation time so two concurrent calls of the
   // same method return/delay independently (slow A1 vs fast A2).
@@ -644,12 +658,14 @@ async function callRpc(method: string, payload: Record<string, unknown>): Promis
     log.finishedAt = performance.now()
     log.durationMs = log.finishedAt - log.startedAt
     log.ok = response.ok
+    log.signalAbortedAtFinish = signal?.aborted === true
     if (!response.ok) log.error = response.error.message
     return response
   } catch (error) {
     log.finishedAt = performance.now()
     log.durationMs = log.finishedAt - log.startedAt
     log.ok = false
+    log.signalAbortedAtFinish = signal?.aborted === true
     log.error = error instanceof Error ? error.message : String(error)
     throw error
   }
@@ -659,8 +675,12 @@ type WorkbenchConnection = NonNullable<React.ComponentProps<typeof Workbench>['c
 
 const connection = {
   rpc: {
-    call: async (_channel: string, method: string, payload?: Record<string, unknown>) =>
-      await callRpc(method, payload ?? {}),
+    call: async (
+      _channel: string,
+      method: string,
+      payload?: Record<string, unknown>,
+      signal?: AbortSignal,
+    ) => await callRpc(method, payload ?? {}, signal),
   },
 } as unknown as WorkbenchConnection
 

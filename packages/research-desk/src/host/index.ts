@@ -5,15 +5,16 @@ import path from 'node:path'
 import { isDiagnosticRequestId, newDiagnosticRequestId } from '../shared/diagnostics.js'
 import { appError, isAppError } from '../shared/errors.js'
 import { type LibraryImportResult, RPC_CHANNEL } from '../shared/rpc.js'
-import type {
-  InlineSourceUnit,
-  InlineTranslationAttemptResult,
-  InlineTranslationRepairRequest,
-  InlineTranslationRepairResult,
-  InlineTranslationRequest,
-  InlineTranslationResult,
-  TranslationBrief,
-  TranslationBriefStatus,
+import {
+  type InlineSourceUnit,
+  type InlineTranslationAttemptResult,
+  type InlineTranslationRepairRequest,
+  type InlineTranslationRepairResult,
+  type InlineTranslationRequest,
+  type InlineTranslationResult,
+  LOOKUP_MODEL_TIMEOUT_MS,
+  type TranslationBrief,
+  type TranslationBriefStatus,
 } from '../shared/translate.js'
 import type {
   ChatAnswer,
@@ -44,7 +45,12 @@ import {
   translateInlineAttempt,
   translateInlineUnits,
 } from './translate/inline.js'
-import { createMemoryCache, translateSelection, translationCacheKey } from './translate/service.js'
+import {
+  createMemoryCache,
+  runWithModelDeadline,
+  translateSelection,
+  translationCacheKey,
+} from './translate/service.js'
 import {
   askPaper,
   buildChatPrompt,
@@ -300,12 +306,15 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   }
 
   const translationTools = {
-    translate: async (input: {
-      text: string
-      context?: string
-      paperId?: string
-      requestId?: string
-    }) => {
+    translate: async (
+      input: {
+        text: string
+        context?: string
+        paperId?: string
+        requestId?: string
+      },
+      options?: { signal?: AbortSignal },
+    ) => {
       const diagOn = diagnosticsEnabled()
       const requestId = diagOn
         ? isDiagnosticRequestId(input.requestId)
@@ -332,6 +341,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
               cache: selectionCache,
               model: translationModel,
               ...(requestId === undefined ? {} : { requestId }),
+              ...(options?.signal === undefined ? {} : { signal: options.signal }),
             },
             input,
           )
@@ -383,6 +393,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           ...(brief === undefined ? {} : { brief }),
           sourceIdentity,
           ...(requestId === undefined ? {} : { requestId }),
+          ...(options?.signal === undefined ? {} : { signal: options.signal }),
         })
         const normalized = input.text.replace(/\r\n/g, '\n').trim()
         if (normalized.length > 0) {
@@ -449,12 +460,15 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         throw error
       }
     },
-    lookup: async (input: {
-      term: string
-      context?: string
-      localOnly?: boolean
-      requestId?: string
-    }) => {
+    lookup: async (
+      input: {
+        term: string
+        context?: string
+        localOnly?: boolean
+        requestId?: string
+      },
+      options?: { signal?: AbortSignal },
+    ) => {
       const diagOn = diagnosticsEnabled()
       const requestId = diagOn
         ? isDiagnosticRequestId(input.requestId)
@@ -486,12 +500,22 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         const activeLlm = getLlm()
         if (activeLlm !== undefined) {
           ports.model = async (term, context) => {
-            const raw = await activeLlm.complete({
-              system: LOOKUP_SYSTEM,
-              user: buildLookupUserPrompt({
-                term,
-                ...(context === undefined ? {} : { context }),
-              }),
+            const raw = await runWithModelDeadline({
+              ...(options?.signal === undefined ? {} : { parent: options.signal }),
+              timeoutMs: LOOKUP_MODEL_TIMEOUT_MS,
+              timeoutMessage: `查词模型超过 ${Math.max(1, Math.round(LOOKUP_MODEL_TIMEOUT_MS / 1000))} 秒没有完成，请稍后重试`,
+              cancelMessage: '查词请求已取消',
+              run: (signal) =>
+                activeLlm.complete(
+                  {
+                    system: LOOKUP_SYSTEM,
+                    user: buildLookupUserPrompt({
+                      term,
+                      ...(context === undefined ? {} : { context }),
+                    }),
+                  },
+                  signal,
+                ),
             })
             try {
               const parsed = JSON.parse(raw) as { explanation?: string; oneLine?: string }
@@ -1316,8 +1340,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       return searchContext(prepared.context, query)
     },
-    translate: (input: { text: string; context?: string; paperId?: string; requestId?: string }) =>
-      translationTools.translate(input),
+    translate: (
+      input: { text: string; context?: string; paperId?: string; requestId?: string },
+      options?: { signal?: AbortSignal },
+    ) => translationTools.translate(input, options),
     translateInline: (
       id: string,
       request: InlineTranslationRequest,
@@ -1494,8 +1520,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         }),
       ),
-    lookup: (input: { term: string; context?: string; localOnly?: boolean; requestId?: string }) =>
-      translationTools.lookup(input),
+    lookup: (
+      input: { term: string; context?: string; localOnly?: boolean; requestId?: string },
+      options?: { signal?: AbortSignal },
+    ) => translationTools.lookup(input, options),
   }
 }
 

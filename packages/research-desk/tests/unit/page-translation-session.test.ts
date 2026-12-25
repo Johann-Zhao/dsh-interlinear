@@ -6,6 +6,7 @@ import {
 import { inlineToolbarModel } from '../../src/client/bilingual/toolbar-status'
 import type {
   InlineSourceUnit,
+  InlineTranslationAttemptResult,
   InlineTranslationRepairResult,
   InlineTranslationResult,
 } from '../../src/shared/translate'
@@ -150,19 +151,27 @@ describe('PageTranslationSession', () => {
     const oldRequest = deferred<InlineTranslationResult>()
     const newRequest = deferred<InlineTranslationResult>()
     let call = 0
-    session.configure(async (_batch) => {
+    const signals: AbortSignal[] = []
+    session.configure(async (_batch, options) => {
+      signals.push(options.signal)
       call += 1
       return call === 1 ? oldRequest.promise : newRequest.promise
     })
     session.setUnits([unit('a')])
     session.setActive(true)
+    expect(call).toBe(1)
     session.refresh()
-    expect(call).toBe(2)
-    newRequest.resolve(resultFor([unit('a')], '新稿'))
-    await turn()
-    expect(session.getSnapshot().zh).toEqual({ a: '新稿 a' })
+    expect(signals[0]?.aborted).toBe(true)
+    // The successor waits for the aborted old runner to settle: never two
+    // physical translation requests for the same page at once.
+    expect(call).toBe(1)
     oldRequest.resolve(resultFor([unit('a')], '旧稿'))
     await turn()
+    await turn()
+    expect(call).toBe(2)
+    expect(signals[1]?.aborted).toBe(false)
+    expect(session.getSnapshot().zh).toEqual({})
+    newRequest.resolve(resultFor([unit('a')], '新稿'))
     await session.idle()
     expect(session.getSnapshot().zh).toEqual({ a: '新稿 a' })
   })
@@ -533,4 +542,254 @@ describe('PageTranslationSession', () => {
       expect(session.getSnapshot().error).toBeUndefined()
     },
   )
+
+  it('aborts on cancel, waits for the old runner before retry, and rejects its late reply', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const first = deferred<InlineTranslationResult>()
+    const second = deferred<InlineTranslationResult>()
+    const requests: Array<{ ids: string[]; signal: AbortSignal }> = []
+    session.configure(async (batch, options) => {
+      requests.push({ ids: batch.map((item) => item.id), signal: options.signal })
+      return requests.length === 1 ? first.promise : second.promise
+    })
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.signal.aborted).toBe(false)
+
+    session.cancel()
+    expect(requests[0]?.signal.aborted).toBe(true)
+    expect(session.getSnapshot()).toMatchObject({ phase: 'cancelled' })
+    session.retry()
+    // Even an immediate retry must not overlap the aborted physical request.
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.signal.aborted).toBe(true)
+
+    // A transport that ignores abort still cannot publish the old generation.
+    first.resolve(resultFor([unit('a'), unit('b')], '旧稿'))
+    await turn()
+    await turn()
+    await turn()
+    expect(requests).toHaveLength(2)
+    expect(requests[1]?.ids).toEqual(['a', 'b'])
+    expect(requests[1]?.signal.aborted).toBe(false)
+    expect(session.getSnapshot().zh).toEqual({})
+
+    second.resolve(resultFor([unit('a'), unit('b')], '新稿'))
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      failedCount: 0,
+      zh: { a: '新稿 a', b: '新稿 b' },
+    })
+    expect(session.getSnapshot().error).toBeUndefined()
+  })
+
+  it('settles an aborted runner promptly and starts the refill without an extra wait', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const requests: Array<{ ids: string[]; signal: AbortSignal }> = []
+    session.configure(async (batch, options) => {
+      requests.push({ ids: batch.map((item) => item.id), signal: options.signal })
+      if (requests.length === 1) {
+        return await new Promise<InlineTranslationResult>((_resolve, reject) => {
+          options.signal.addEventListener(
+            'abort',
+            () => reject(new DOMException('aborted', 'AbortError')),
+            { once: true },
+          )
+        })
+      }
+      return resultFor(batch, '补译')
+    })
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    session.cancel()
+    expect(requests[0]?.signal.aborted).toBe(true)
+    session.retry()
+    await session.idle()
+    expect(requests).toHaveLength(2)
+    expect(requests[1]?.signal.aborted).toBe(false)
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      failedCount: 0,
+      zh: { a: '补译 a', b: '补译 b' },
+    })
+  })
+
+  it('does not repair in the background after leaving; returning resumes the repair', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const first = deferred<InlineTranslationAttemptResult>()
+    const requests: Array<{ ids: string[]; signal: AbortSignal }> = []
+    const repairs: Array<{ token: string; signal: AbortSignal }> = []
+    session.configure(
+      async (batch, options) => {
+        requests.push({ ids: batch.map((item) => item.id), signal: options.signal })
+        return first.promise
+      },
+      async (request, options) => {
+        repairs.push({ token: request.repairToken, signal: options.signal })
+        return {
+          page: 1,
+          units: [{ ...unit('b'), zh: '补译 b' }],
+          missingIds: [],
+          rejected: [],
+          cached: false,
+        }
+      },
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    session.setActive(false)
+    expect(requests[0]?.signal.aborted).toBe(false)
+    first.resolve({
+      page: 1,
+      units: [{ ...unit('a'), zh: '缓存 a' }],
+      missingIds: ['b'],
+      rejected: [{ id: 'b', issues: [{ code: 'missing_chinese', message: '缺少中文译文' }] }],
+      repairToken: 'repair-paused',
+      cached: false,
+    })
+    await session.idle()
+    expect(repairs).toHaveLength(0)
+    expect(requests).toHaveLength(1)
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'paused',
+      translated: 1,
+      pending: 1,
+      failedCount: 0,
+      zh: { a: '缓存 a' },
+    })
+    expect(session.getSnapshot().failed.b).toBeUndefined()
+    expect(session.getSnapshot().error).toBeUndefined()
+
+    session.setActive(true)
+    await session.idle()
+    expect(repairs).toHaveLength(1)
+    expect(repairs[0]?.token).toBe('repair-paused')
+    expect(repairs[0]?.signal.aborted).toBe(false)
+    expect(requests).toHaveLength(1)
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      failedCount: 0,
+      zh: { a: '缓存 a', b: '补译 b' },
+    })
+    expect(session.getSnapshot().error).toBeUndefined()
+  })
+
+  it('falls back to an ordinary request when a paused repair token is rejected', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const first = deferred<InlineTranslationAttemptResult>()
+    const requests: string[][] = []
+    let repairCalls = 0
+    session.configure(
+      async (batch) => {
+        requests.push(batch.map((item) => item.id))
+        if (requests.length === 1) {
+          session.setActive(false)
+          return first.promise
+        }
+        return resultFor(batch, '新译')
+      },
+      async () => {
+        repairCalls += 1
+        throw new Error('返修令牌已过期')
+      },
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    first.resolve({
+      page: 1,
+      units: [{ ...unit('a'), zh: '缓存 a' }],
+      missingIds: ['b'],
+      rejected: [{ id: 'b', issues: [{ code: 'missing_chinese', message: '缺少中文译文' }] }],
+      repairToken: 'expired-token',
+      cached: false,
+    })
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'paused',
+      translated: 1,
+      pending: 1,
+      failedCount: 0,
+    })
+
+    session.setActive(true)
+    await session.idle()
+    expect(repairCalls).toBe(1)
+    expect(requests).toEqual([['a', 'b'], ['b']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      failedCount: 0,
+      zh: { a: '缓存 a', b: '新译 b' },
+    })
+  })
+
+  it('does not mark remaining blocks failed when the page is left during a repair', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const repairGate = deferred<InlineTranslationRepairResult>()
+    const batches: string[][] = []
+    let requests = 0
+    let repairs = 0
+    session.configure(
+      async (batch) => {
+        requests += 1
+        batches.push(batch.map((item) => item.id))
+        if (requests === 1) {
+          return {
+            page: 1,
+            units: [{ ...unit('a'), zh: '缓存 a' }],
+            missingIds: ['b'],
+            rejected: [{ id: 'b', issues: [{ code: 'missing_chinese', message: '缺少中文译文' }] }],
+            repairToken: 'repair-live',
+            cached: false,
+          }
+        }
+        return resultFor(batch, '补译')
+      },
+      async () => {
+        repairs += 1
+        return await repairGate.promise
+      },
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await turn()
+    expect(session.getSnapshot()).toMatchObject({ phase: 'repairing', inFlight: 1, translated: 1 })
+    session.setActive(false)
+    repairGate.resolve({
+      page: 1,
+      units: [],
+      missingIds: ['b'],
+      rejected: [{ id: 'b', issues: [{ code: 'missing_chinese', message: '仍缺中文' }] }],
+      cached: false,
+    })
+    await session.idle()
+    expect(repairs).toBe(1)
+    expect(requests).toBe(1)
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'paused',
+      translated: 1,
+      pending: 1,
+      failedCount: 0,
+      zh: { a: '缓存 a' },
+    })
+    expect(session.getSnapshot().failed.b).toBeUndefined()
+    expect(session.getSnapshot().error).toBeUndefined()
+
+    session.setActive(true)
+    await session.idle()
+    expect(repairs).toBe(1)
+    expect(requests).toBe(2)
+    expect(batches).toEqual([['a', 'b'], ['b']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      failedCount: 0,
+      zh: { a: '缓存 a', b: '补译 b' },
+    })
+  })
 })
