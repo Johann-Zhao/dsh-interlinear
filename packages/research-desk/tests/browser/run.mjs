@@ -487,12 +487,10 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
     // L05: the library pane switches from its pre-measure wide fallback to the
     // measured container layout in a layout effect; wait for the worklist
     // region to be painted before sampling the whole page text.
-    await poll(
-      page,
-      () => document.body.innerText.includes('工作清单'),
-      undefined,
-      { message: 'library worklist pane label becomes visible', timeout: 3000 },
-    )
+    await poll(page, () => document.body.innerText.includes('工作清单'), undefined, {
+      message: 'library worklist pane label becomes visible',
+      timeout: 3000,
+    })
     const bodyText = await page.locator('body').innerText()
     assert.ok(bodyText.includes(TITLE), 'library list/detail shows the fixture title')
     assert.ok(bodyText.includes('Ada Lovelace'), 'library detail shows fixture authors')
