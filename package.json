@@ -16,6 +16,7 @@
     "lint": "npm run -w @local/research-desk lint",
     "typecheck": "npm run -w @local/research-desk typecheck",
     "licenses": "npm run -w @local/research-desk licenses",
+    "verify:clean": "node scripts/verify-clean-export.mjs",
     "backup:vault": "node scripts/backup-vault.mjs"
   }
 }
