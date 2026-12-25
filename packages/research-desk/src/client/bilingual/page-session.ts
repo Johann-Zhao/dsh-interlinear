@@ -380,6 +380,11 @@ export class PageTranslationSession {
       const attemptResult = result as Partial<InlineTranslationAttemptResult>
       const repairToken =
         typeof attemptResult.repairToken === 'string' ? attemptResult.repairToken : undefined
+      const attemptError =
+        typeof attemptResult.error?.message === 'string' &&
+        attemptResult.error.message.trim().length > 0
+          ? attemptResult.error.message.trim()
+          : undefined
       if (missing.length > 0 && repairToken !== undefined && repair !== undefined) {
         this.repairing = true
         this.emit()
@@ -402,7 +407,10 @@ export class PageTranslationSession {
               missing.some((unit) => unit.id === item.id),
             )
             repairError =
-              repaired.error?.message ?? rejection?.issues[0]?.message ?? '模型没有返回全部译文'
+              repaired.error?.message ??
+              rejection?.issues[0]?.message ??
+              attemptError ??
+              '模型没有返回全部译文'
           }
         } catch (error) {
           if (runId !== this.runSequence || this.disposed) return
@@ -417,7 +425,7 @@ export class PageTranslationSession {
         repairError =
           stalled.size > 0
             ? '翻译服务重复返回待处理段落，已停止等待；请重试'
-            : (rejection?.[0]?.issues[0]?.message ?? '模型没有返回全部译文')
+            : (attemptError ?? rejection?.[0]?.issues[0]?.message ?? '模型没有返回全部译文')
       }
       this.running = 0
       this.runningIds = []

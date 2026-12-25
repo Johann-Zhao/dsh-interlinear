@@ -3,6 +3,7 @@ import {
   mergeAcceptedResponse,
   PageTranslationSession,
 } from '../../src/client/bilingual/page-session'
+import { inlineToolbarModel } from '../../src/client/bilingual/toolbar-status'
 import type {
   InlineSourceUnit,
   InlineTranslationRepairResult,
@@ -441,4 +442,95 @@ describe('PageTranslationSession', () => {
     })
     expect(session.getSnapshot().error).toBeUndefined()
   })
+
+  it.each([
+    {
+      label: 'timeout',
+      hostError: {
+        code: 'ERR_MODEL_TIMEOUT',
+        message: '翻译模型超过 60 秒没有完成，已返回成功的段落',
+      },
+    },
+    {
+      label: 'unavailable model',
+      hostError: {
+        code: 'ERR_MODEL_UNAVAILABLE',
+        message: '翻译模型尚不可用，已保留通过的段落。',
+      },
+    },
+  ])(
+    'uses the Host attempt error summary for missing blocks after partial success ($label)',
+    async ({ hostError }) => {
+      const session = new PageTranslationSession('paper', 1)
+      const batches: string[][] = []
+      let healed = false
+      session.configure(async (batch) => {
+        batches.push(batch.map((item) => item.id))
+        if (batch.some((item) => item.id === 'a')) {
+          return {
+            page: 1,
+            units: [{ ...unit('a'), zh: '已保留的译文 a' }],
+            missingIds: ['b'],
+            rejected: [],
+            cached: false,
+            error: hostError,
+          }
+        }
+        healed = true
+        return resultFor(batch, '补译')
+      })
+      session.setUnits([unit('a'), unit('b')])
+      session.setActive(true)
+      await session.idle()
+
+      const snapshot = session.getSnapshot()
+      expect(snapshot).toMatchObject({
+        phase: 'waitingRetry',
+        translated: 1,
+        failedCount: 1,
+        pending: 0,
+        error: hostError.message,
+        zh: { a: '已保留的译文 a' },
+        failed: { b: hostError.message },
+      })
+      expect(snapshot.failed.b).not.toBe('模型没有返回全部译文')
+      expect(batches).toEqual([['a', 'b']])
+
+      // What the persistent toolbar receives from mirror-page: the concrete
+      // Host summary must stay visible as the status detail.
+      const toolbar = inlineToolbarModel({
+        page: 1,
+        phase: 'error',
+        state: snapshot.phase,
+        translated: snapshot.translated,
+        pending: snapshot.pending,
+        failed: snapshot.failedCount,
+        total: snapshot.total,
+        hasReferences: false,
+        refreshing: snapshot.refreshing,
+        inFlight: snapshot.inFlight,
+        error: snapshot.error,
+      })
+      expect(toolbar).toMatchObject({
+        label: '已保留 1 段 · 还有 1 段',
+        tone: 'error',
+        busy: false,
+        canRetry: true,
+        detail: hostError.message,
+      })
+      expect(toolbar.label).not.toContain('已译')
+
+      session.retry()
+      await session.idle()
+      expect(healed).toBe(true)
+      expect(batches).toEqual([['a', 'b'], ['b']])
+      expect(session.getSnapshot()).toMatchObject({
+        phase: 'complete',
+        translated: 2,
+        failedCount: 0,
+        zh: { a: '已保留的译文 a', b: '补译 b' },
+      })
+      expect(session.getSnapshot().error).toBeUndefined()
+    },
+  )
 })

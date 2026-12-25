@@ -90,7 +90,11 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
       canStop: true,
     }
   }
-  if (state === 'queued') {
+  // `idle`/`empty` with a non-zero local total means the page already knows
+  // its blocks, but the session snapshot has not synchronized its units yet
+  // (for example while the page is still waiting for media/layout bounds).
+  // Nothing has been attempted, so this is preparation — never "0/N translated".
+  if (state === 'queued' || state === 'idle' || state === 'empty') {
     return {
       ...base,
       label: `正在准备翻译 · 共 ${total} 段`,

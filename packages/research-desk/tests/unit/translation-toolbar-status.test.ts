@@ -87,6 +87,66 @@ describe('T03 inline toolbar model', () => {
     })
   })
 
+  it.each(['idle', 'empty'] as const)(
+    '%s state with a local non-zero total is preparing, never a completed 0/N page',
+    (state) => {
+      const model = inlineToolbarModel(
+        status({
+          state,
+          phase: 'ready',
+          translated: 0,
+          pending: 0,
+          failed: 0,
+          total: 6,
+          inFlight: 0,
+        }),
+      )
+      expect(model).toMatchObject({
+        label: '正在准备翻译 · 共 6 段',
+        tone: 'busy',
+        busy: false,
+        canStop: false,
+        canRetry: false,
+        canRedo: false,
+      })
+      expect(model.label).not.toContain('已译')
+      expect(model.label).not.toContain('可读中文版式')
+    },
+  )
+
+  it('keeps extraction animation and real in-flight animation for idle/empty states', () => {
+    const extracting = inlineToolbarModel(
+      status({ phase: 'extracting', state: 'empty', translated: 0, pending: 0, failed: 0 }),
+    )
+    expect(extracting).toMatchObject({
+      label: '正在整理右页版式…',
+      tone: 'busy',
+      busy: true,
+      canStop: false,
+      canRedo: false,
+    })
+
+    const inFlight = inlineToolbarModel(
+      status({
+        phase: 'ready',
+        state: 'empty',
+        translated: 1,
+        pending: 1,
+        failed: 0,
+        total: 6,
+        inFlight: 1,
+      }),
+    )
+    expect(inFlight).toMatchObject({
+      label: '正在翻译 1 段 · 已完成 1/6 段',
+      tone: 'busy',
+      busy: true,
+      canStop: true,
+      canRetry: false,
+      canRedo: false,
+    })
+  })
+
   it('keeps accepted blocks visible and offers refill after a partial failure', () => {
     const model = inlineToolbarModel(
       status({

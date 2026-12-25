@@ -27,6 +27,7 @@ import type {
   InlineTranslatedUnit,
   InlineTranslationAttemptResult,
   InlineTranslationContext,
+  InlineTranslationError,
   InlineTranslationRepairResult,
   InlineTranslationResult,
   TranslationBrief,
@@ -595,6 +596,45 @@ function repairErrorSummary(
 }
 
 /**
+ * Safe user-facing reason when a first pass accepted some blocks but a later
+ * batch could not run (timeout, cancellation, unavailable model, malformed
+ * response). Never forwards the raw error text: provider errors may contain
+ * prompt or answer fragments, so only the code and a fixed summary are kept.
+ */
+function attemptErrorSummary(
+  error: unknown,
+  timeoutMs: number,
+  timedOut: boolean,
+  aborted: boolean,
+): InlineTranslationError {
+  if (aborted) {
+    return { code: 'ERR_MODEL_TIMEOUT', message: '翻译请求已取消，已保留通过的段落。' }
+  }
+  if (timedOut) {
+    return {
+      code: 'ERR_MODEL_TIMEOUT',
+      message: `翻译模型超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没有完成，已返回成功的段落`,
+    }
+  }
+  if (isAppError(error)) {
+    if (error.code === 'ERR_MODEL_RESPONSE_INVALID') {
+      return {
+        code: error.code,
+        message: '翻译模型返回格式不合法，已保留通过的段落。',
+      }
+    }
+    if (error.code === 'ERR_MODEL_TIMEOUT') {
+      return { code: error.code, message: '翻译模型没有完成本次回答，已保留通过的段落。' }
+    }
+    if (error.code === 'ERR_MODEL_UNAVAILABLE') {
+      return { code: error.code, message: '翻译模型尚不可用，已保留通过的段落。' }
+    }
+    return { code: error.code, message: '翻译调用失败，已保留通过的段落。' }
+  }
+  return { code: 'ERR_INTERNAL', message: '翻译调用失败，已保留通过的段落。' }
+}
+
+/**
  * First pass only: reuse accepted cache entries, generate remaining units
  * once (no inline repair), check every returned block and persist passing
  * blocks immediately. Failed blocks are summarized without source/candidate
@@ -700,11 +740,15 @@ export async function translateInlineAttempt(
     const translatedNow = new Map<string, { zh: string; qualityKey: string }>()
     const failures = new Map<string, PendingFailure>()
     let lastError: unknown
+    let lastErrorTimedOut = false
     if (missing.length > 0) {
       if (options.llm === undefined) {
         if (result.size === 0) {
           throw appError('ERR_MODEL_UNAVAILABLE', '翻译模型尚不可用，请稍后重试')
         }
+        // Cached/accepted blocks exist but the model cannot run the rest.
+        // The partial result below carries a safe summary for the missing ids.
+        lastError = appError('ERR_MODEL_UNAVAILABLE', '翻译模型尚不可用，请稍后重试')
       } else {
         const maxChars = Math.max(400, options.maxBatchChars ?? MAX_BATCH_CHARS)
         const maxUnits = Math.max(1, options.maxBatchUnits ?? MAX_BATCH_UNITS)
@@ -742,6 +786,8 @@ export async function translateInlineAttempt(
             )
           } catch (error) {
             lastError = error
+            lastErrorTimedOut =
+              typeof error === 'object' && error !== null && timeoutErrors.has(error)
             break
           }
           const checkStartedAt = diagnostics === undefined ? 0 : Date.now()
@@ -815,6 +861,15 @@ export async function translateInlineAttempt(
     }
     const missingIds = units.filter((unit) => !result.has(unit.id)).map((unit) => unit.id)
     if (result.size === 0 && lastError !== undefined) throw lastError
+    const partialError =
+      result.size > 0 && lastError !== undefined
+        ? attemptErrorSummary(
+            lastError,
+            Math.max(20, options.timeoutMs ?? CALL_TIMEOUT_MS),
+            lastErrorTimedOut,
+            isAborted(options.signal),
+          )
+        : undefined
 
     let repairToken: string | undefined
     if (pendingFailures.length > 0 && options.llm !== undefined) {
@@ -864,6 +919,7 @@ export async function translateInlineAttempt(
       cached: cached && translatedNow.size === 0,
       rejected: pendingFailures.map((failure) => failure.summary),
       ...(repairToken === undefined ? {} : { repairToken }),
+      ...(partialError === undefined ? {} : { error: partialError }),
       ...(options.briefStatus === undefined ? {} : { briefStatus: options.briefStatus }),
     }
   })

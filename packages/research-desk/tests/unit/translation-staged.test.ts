@@ -11,6 +11,7 @@ import {
   translateInlineAttempt,
   translateInlineUnits,
 } from '../../src/host/translate/inline'
+import { appError } from '../../src/shared/errors'
 import { RPC_METHODS } from '../../src/shared/rpc'
 import type {
   InlineSourceUnit,
@@ -371,8 +372,54 @@ describe('first-pass error and rejection handling', () => {
     expect(attempt.missingIds).toEqual(['b', 'c'])
     expect(attempt.rejected).toEqual([])
     expect(attempt.repairToken).toBeUndefined()
+    expect(attempt.error).toMatchObject({ code: 'ERR_MODEL_TIMEOUT' })
+    expect(attempt.error?.message).toContain('没有完成')
+    expect(attempt.error?.message).toContain('已返回成功的段落')
     expect(llm.requests).toHaveLength(2)
     expect(Object.keys(cacheEntries(root, context.id, 10))).toEqual(['a'])
+  })
+
+  it('summarises a later batch failure without leaking raw provider text', async () => {
+    const root = tempRoot()
+    const secret = 'SECRET-RAW-PROVIDER-TEXT-with-prompt-and-answer'
+    const llm = fakeLlm((_request, index) => {
+      if (index === 1) return JSON.stringify({ b1: '第一段已译' })
+      throw new Error(secret)
+    })
+    const attempt = await translateInlineAttempt(root, context, 13, [good, bad], {
+      llm,
+      maxBatchUnits: 1,
+    })
+    expect(attempt.units.map((item) => item.id)).toEqual(['good'])
+    expect(attempt.missingIds).toEqual(['bad'])
+    expect(attempt.rejected).toEqual([])
+    expect(attempt.repairToken).toBeUndefined()
+    expect(attempt.pendingIds).toBeUndefined()
+    expect(attempt.error).toEqual({
+      code: 'ERR_INTERNAL',
+      message: '翻译调用失败，已保留通过的段落。',
+    })
+    expect(JSON.stringify(attempt)).not.toContain(secret)
+    expect(JSON.stringify(attempt.error)).not.toContain('SECRET')
+  })
+
+  it('summarises a later unavailable-model AppError safely', async () => {
+    const root = tempRoot()
+    const llm = fakeLlm((_request, index) => {
+      if (index === 1) return JSON.stringify({ b1: '第一段已译' })
+      throw appError('ERR_MODEL_UNAVAILABLE', '敏感内部提示：密钥、提示词和回答正文都不应外泄')
+    })
+    const attempt = await translateInlineAttempt(root, context, 14, [good, bad], {
+      llm,
+      maxBatchUnits: 1,
+    })
+    expect(attempt.units.map((item) => item.id)).toEqual(['good'])
+    expect(attempt.missingIds).toEqual(['bad'])
+    expect(attempt.error).toEqual({
+      code: 'ERR_MODEL_UNAVAILABLE',
+      message: '翻译模型尚不可用，已保留通过的段落。',
+    })
+    expect(JSON.stringify(attempt)).not.toContain('敏感内部提示')
   })
 
   it('throws the original first-pass error when no block passed', async () => {
@@ -411,6 +458,7 @@ describe('first-pass error and rejection handling', () => {
     expect(attempt.missingIds).toEqual(['bad'])
     expect(attempt.rejected).toHaveLength(1)
     expect(attempt.repairToken).toBeDefined()
+    expect(attempt.error).toBeUndefined()
     expect(Object.keys(cacheEntries(root, context.id, 12))).toEqual([])
     const repaired = await repairInlineTranslation(tokenOf(attempt), {
       vaultRoot: root,
@@ -769,5 +817,28 @@ describe('T07 deferred partial inside one page cache', () => {
     expect(result.pendingIds).toBeUndefined()
     expect(llm.requests).toHaveLength(1)
     expect(idsIn(at(llm.requests, 0))).toEqual(['b1'])
+  })
+
+  it('reports model unavailability for cached blocks that still have missing work', async () => {
+    const root = tempRoot()
+    const seeded = await translateInlineAttempt(root, context, 23, [cachedUnit], {
+      llm: fakeLlm(() => JSON.stringify({ b1: '该方法有效。' })),
+      model: 'quality-model',
+    })
+    expect(seeded.units).toHaveLength(1)
+
+    const partial = await translateInlineAttempt(root, context, 23, [cachedUnit, missingUnit], {
+      model: 'quality-model',
+      deferPartial: false,
+    })
+    expect(partial.units).toEqual([{ ...cachedUnit, zh: '该方法有效。' }])
+    expect(partial.missingIds).toEqual(['b'])
+    expect(partial.pendingIds).toBeUndefined()
+    expect(partial.repairToken).toBeUndefined()
+    expect(partial.error).toEqual({
+      code: 'ERR_MODEL_UNAVAILABLE',
+      message: '翻译模型尚不可用，已保留通过的段落。',
+    })
+    expect(Object.keys(cacheEntries(root, context.id, 23))).toEqual(['a'])
   })
 })

@@ -115,6 +115,16 @@ export interface InlineRejectedUnit {
 }
 
 /**
+ * Text-free summary of why otherwise usable blocks could not all be produced.
+ * Never carries source text, prompts, candidate translations or raw provider
+ * messages; callers may show the message as the concrete failure reason.
+ */
+export interface InlineTranslationError {
+  code: string
+  message: string
+}
+
+/**
  * Result of one staged first pass. Passing blocks are already durable in the
  * page cache; rejected blocks are only summarized and can be repaired once
  * with the opaque, short-lived single-use token.
@@ -122,6 +132,13 @@ export interface InlineRejectedUnit {
 export interface InlineTranslationAttemptResult extends InlineTranslationResult {
   rejected: InlineRejectedUnit[]
   repairToken?: string
+  /**
+   * Present when accepted/cached blocks are returned but a later batch ended
+   * with a timeout, cancellation, unavailable model or other failure. The
+   * remaining `missingIds` then have no repair token; use this safe summary as
+   * their failure reason instead of a generic "model returned nothing".
+   */
+  error?: InlineTranslationError
 }
 
 /**
@@ -133,7 +150,7 @@ export interface InlineTranslationRepairResult extends InlineTranslationResult {
   id?: string
   rejected: InlineRejectedUnit[]
   /** Present only when the repair call itself failed, timed out or was aborted. */
-  error?: { code: string; message: string }
+  error?: InlineTranslationError
 }
 
 /**
