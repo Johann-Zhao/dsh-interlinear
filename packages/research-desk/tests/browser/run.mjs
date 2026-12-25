@@ -1918,6 +1918,263 @@ test('library: returning keeps loaded pages, scroll, selection and property draf
 })
 
 // ---------------------------------------------------------------------------
+// L02: real LibraryWorkspace import feedback, failed-only retry and abort.
+// ---------------------------------------------------------------------------
+test('library: import reports all selected files and retries only failed uploads', async () => {
+  await withPage('library-import-retry', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows === 50 && snapshot.papersCount === 120 ? snapshot : null
+      },
+      undefined,
+      { message: 'library loaded before import', timeout: 10000 },
+    )
+
+    await page.locator('input[type="file"]').setInputFiles([
+      {
+        name: 'good.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4 good'),
+      },
+      {
+        name: 'duplicate.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4 duplicate'),
+      },
+      {
+        name: 'flaky.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4 flaky'),
+      },
+      {
+        name: 'notes.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('not a pdf'),
+      },
+    ])
+
+    const first = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        const summary = document.querySelector('[data-rd-import-summary]')?.textContent ?? ''
+        if (!snapshot || !summary.includes('失败 1 篇')) return null
+        if (document.querySelector('[data-rd-import-retry]') === null) return null
+        return snapshot
+      },
+      undefined,
+      { message: 'initial import result panel shown', timeout: 10000 },
+    )
+    assert.equal(first.papersCount, 121, 'one created paper; duplicate/failed/skipped add none')
+    assert.equal(
+      (await page.locator('[data-rd-import-summary]').innerText()).trim(),
+      '导入 1 篇，重复 1 篇，失败 1 篇，未处理 1 篇',
+      'counts cover all four selected files and sum to the selection',
+    )
+    assert.match(
+      first.bodyText,
+      /flaky\.pdf：模拟首次上传失败/,
+      'failed file name and reason are visible',
+    )
+    assert.match(
+      first.bodyText,
+      /notes\.txt：仅支持 PDF 文件，未上传/,
+      'non-PDF is reported as notProcessed instead of silently filtered',
+    )
+    assert.ok(!first.bodyText.includes('仅失败项可重试'), 'old misleading retry text is gone')
+    assert.ok(
+      !first.bodyText.includes('导入完成，论文库已刷新'),
+      'a batch with failures is not reported as fully successful',
+    )
+    assert.deepEqual(
+      first.uploadStarts.map((entry) => entry.name),
+      ['good.pdf', 'duplicate.pdf', 'flaky.pdf'],
+      'only PDFs start uploads; the non-PDF is never uploaded',
+    )
+    assert.equal(first.activeUploads, 0, 'failed finish upload was cleaned by abort')
+    assert.ok(first.uploadAborts.length >= 1, 'client called import.uploadAbort after failure')
+    // Opening a paper unmounts the library; returning must retain the failed
+    // batch and in-memory File objects so failed-only retry still works.
+    await page.evaluate(() => window.__RD_LIB_TEST__.unmount())
+    await poll(page, () => document.getElementById('lib-paper-list') === null, undefined, {
+      message: 'library unmounted after failed import',
+      timeout: 5000,
+    })
+    await page.evaluate(() => window.__RD_LIB_TEST__.mount())
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 50) return null
+        return document.querySelector('[data-rd-import-retry]') !== null ? snapshot : null
+      },
+      undefined,
+      { message: 'failed import batch retained across remount', timeout: 10000 },
+    )
+    const retryButton = page.locator('[data-rd-import-retry]')
+    assert.equal((await retryButton.innerText()).trim(), '仅重试失败项 1 个')
+    assert.ok(
+      (await retryButton.getAttribute('class'))?.includes('lib-btn-primary'),
+      'failed-only retry is the primary action',
+    )
+
+    await retryButton.click()
+    const retried = await poll(
+      page,
+      (beforeStarts) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.uploadStarts.length <= beforeStarts) return null
+        const summary = document.querySelector('[data-rd-import-summary]')?.textContent ?? ''
+        if (!summary.includes('导入 2 篇') || !summary.includes('重复 1 篇')) return null
+        if (document.querySelector('[data-rd-import-retry]') !== null) return null
+        return snapshot
+      },
+      first.uploadStarts.length,
+      { message: 'failed-only retry completed and merged', timeout: 10000 },
+    )
+    assert.deepEqual(
+      retried.uploadStarts.map((entry) => entry.name),
+      ['good.pdf', 'duplicate.pdf', 'flaky.pdf', 'flaky.pdf'],
+      'retry uploads only the failed file; good and duplicate are not re-sent',
+    )
+    assert.equal(retried.papersCount, 122, 'retry adds only the retried paper, no duplicate row')
+    assert.equal(
+      (await page.locator('[data-rd-import-summary]').innerText()).trim(),
+      '导入 2 篇，重复 1 篇，未处理 1 篇',
+      'merged counts keep the original selection total and drop the resolved failure',
+    )
+    assert.ok(
+      !retried.bodyText.includes('仅重试失败项'),
+      'retry action disappears when no failures remain',
+    )
+    assert.match(
+      retried.bodyText,
+      /已显示 50 \/ 共 122 篇/,
+      'list refresh shows both imported papers',
+    )
+    assert.equal(retried.activeUploads, 0, 'no mock upload session remains after retry')
+    assert.deepEqual(retried.errors, [], 'no runtime errors in import/retry/refresh')
+  })
+})
+
+test('library: import list refresh failure is separate and "重新刷新" does not reupload', async () => {
+  await withPage('library-import-refresh', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows === 50 && snapshot.papersCount === 120 ? snapshot : null
+      },
+      undefined,
+      { message: 'library loaded before refresh-failure import', timeout: 10000 },
+    )
+    await page.evaluate(() => window.__RD_LIB_TEST__.failNextQuery(1))
+    await page.locator('input[type="file"]').setInputFiles([
+      {
+        name: 'good2.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4 good2'),
+      },
+      {
+        name: 'corrupt.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4 corrupt'),
+      },
+    ])
+
+    const failedRefresh = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot) return null
+        const error = document.querySelector('[data-rd-import-refresh-error]')
+        const summary = document.querySelector('[data-rd-import-summary]')?.textContent ?? ''
+        const refresh = document.querySelector('[data-rd-import-refresh]')
+        const retry = document.querySelector('[data-rd-import-retry]')
+        if (error === null) return null
+        if (!summary.includes('导入 1 篇') || !summary.includes('失败 1 篇')) return null
+        if (!(refresh instanceof HTMLButtonElement) || refresh.disabled) return null
+        if (!(retry instanceof HTMLButtonElement) || retry.disabled) return null
+        return snapshot
+      },
+      undefined,
+      { message: 'list refresh failure shown with a separate refresh action', timeout: 10000 },
+    )
+    assert.equal(
+      failedRefresh.papersCount,
+      121,
+      'successful upload is stored although list refresh failed',
+    )
+    assert.match(
+      failedRefresh.bodyText,
+      /论文列表刷新失败：文件处理已结束，但列表未更新/,
+      'refresh failure is stated separately from per-file upload outcomes',
+    )
+    assert.match(
+      failedRefresh.bodyText,
+      /corrupt\.pdf：模拟损坏 PDF，未能入库/,
+      'failed upload detail remains visible',
+    )
+    assert.ok(
+      !failedRefresh.bodyText.includes('导入失败：'),
+      'refresh failure is not labeled as import failure',
+    )
+    assert.ok(
+      !failedRefresh.bodyText.includes('导入完成，论文库已刷新'),
+      'refresh failure never claims the list was refreshed',
+    )
+    const refreshButton = page.locator('[data-rd-import-refresh]')
+    const retryButton = page.locator('[data-rd-import-retry]')
+    assert.equal((await refreshButton.innerText()).trim(), '重新刷新')
+    assert.equal((await retryButton.innerText()).trim(), '仅重试失败项 1 个')
+    assert.ok(
+      (await retryButton.getAttribute('class'))?.includes('lib-btn-primary'),
+      'failed-only retry stays the unique primary action',
+    )
+    assert.ok(
+      !(await refreshButton.getAttribute('class'))?.includes('lib-btn-primary'),
+      're-refresh is a secondary action while retries exist',
+    )
+    assert.equal(failedRefresh.activeUploads, 0)
+
+    await refreshButton.click()
+    const refreshed = await poll(
+      page,
+      (beforeStarts) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.uploadStarts.length !== beforeStarts) return null
+        if (document.querySelector('[data-rd-import-refresh-error]') !== null) return null
+        if (document.querySelector('[data-rd-import-refresh]') !== null) return null
+        if (!snapshot.bodyText.includes('已显示 50 / 共 121 篇')) return null
+        return snapshot
+      },
+      failedRefresh.uploadStarts.length,
+      { message: 'separate re-refresh loaded the updated list', timeout: 10000 },
+    )
+    assert.equal(
+      refreshed.uploadStarts.length,
+      failedRefresh.uploadStarts.length,
+      're-refresh does not upload files',
+    )
+    assert.equal(refreshed.uploadAborts.length, failedRefresh.uploadAborts.length)
+    assert.equal(
+      (await page.locator('[data-rd-import-summary]').innerText()).trim(),
+      '导入 1 篇，失败 1 篇',
+      'refresh does not change per-file outcomes or counts',
+    )
+    assert.equal(
+      (await page.locator('[data-rd-import-retry]').innerText()).trim(),
+      '仅重试失败项 1 个',
+    )
+    assert.deepEqual(refreshed.errors, [], 'no runtime errors during refresh failure/recovery')
+  })
+})
+
+// ---------------------------------------------------------------------------
 // A04 regressions: real Workbench open-session epoch and cross-paper isolation.
 // ---------------------------------------------------------------------------
 test('A04: a slow paper.open(A) reply cannot replace the fast paper B that was opened last', async () => {

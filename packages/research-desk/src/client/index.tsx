@@ -1377,65 +1377,81 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   /** Upload one PDF in 4MB chunks (renderer cannot read local paths on Electron 44). */
   const uploadPdfFile = React.useCallback(
-    async (file: File): Promise<LibraryImportResult | undefined> => {
+    async (file: File): Promise<LibraryImportResult> => {
       setImportProgress(`正在上传 ${file.name}…`)
       const started = await rpc<{ uploadId: string; chunkSize: number }>('import.uploadStart', {
         name: file.name,
         size: file.size,
       })
       if (started === undefined) throw new Error('上传通道不可用')
-      for (let offset = 0; offset < file.size; offset += started.chunkSize) {
-        const chunk = await file
-          .slice(offset, Math.min(file.size, offset + started.chunkSize))
-          .arrayBuffer()
-        const bytes = new Uint8Array(chunk)
-        let binary = ''
-        const windowSize = 0x8000
-        for (let index = 0; index < bytes.length; index += windowSize) {
-          binary += String.fromCharCode(...bytes.subarray(index, index + windowSize))
+      let finished = false
+      try {
+        for (let offset = 0; offset < file.size; offset += started.chunkSize) {
+          const chunk = await file
+            .slice(offset, Math.min(file.size, offset + started.chunkSize))
+            .arrayBuffer()
+          const bytes = new Uint8Array(chunk)
+          let binary = ''
+          const windowSize = 0x8000
+          for (let index = 0; index < bytes.length; index += windowSize) {
+            binary += String.fromCharCode(...bytes.subarray(index, index + windowSize))
+          }
+          await rpc('import.uploadChunk', {
+            uploadId: started.uploadId,
+            offset,
+            base64: btoa(binary),
+          })
+          setImportProgress(
+            `上传 ${file.name}：${Math.round(((offset + bytes.length) / Math.max(1, file.size)) * 100)}%`,
+          )
         }
-        await rpc('import.uploadChunk', {
+        if (file.size === 0) throw new Error('PDF 文件为空')
+        const result = await rpc<LibraryImportResult>('import.uploadFinish', {
           uploadId: started.uploadId,
-          offset,
-          base64: btoa(binary),
         })
+        if (result === undefined) throw new Error('导入通道不可用')
+        finished = true
         setImportProgress(
-          `上传 ${file.name}：${Math.round(((offset + bytes.length) / Math.max(1, file.size)) * 100)}%`,
-        )
-      }
-      if (file.size === 0) throw new Error('PDF 文件为空')
-      const result = await rpc<LibraryImportResult>('import.uploadFinish', {
-        uploadId: started.uploadId,
-      })
-      setImportProgress(
-        result === undefined
-          ? `导入失败：${file.name} 无响应`
-          : result.status === 'duplicate'
+          result.status === 'duplicate'
             ? `已在库中：${result.record.title}`
             : `已导入：${result.record.title}（${result.pageCount ?? '?'} 页）`,
-      )
-      return result
+        )
+        return result
+      } catch (error) {
+        if (!finished) {
+          // File read/upload/finish failures abandon this upload attempt.
+          // Abort is best effort and must never hide the original error.
+          try {
+            await rpc('import.uploadAbort', { uploadId: started.uploadId })
+          } catch {
+            // Host also sweeps stale temp files if cleanup cannot be reached.
+          }
+        }
+        throw error
+      }
     },
     [rpc],
   )
 
   const importFiles = React.useCallback(
     async (files: FileList | File[]): Promise<ImportBatchOutcome> => {
-      const pdfs = Array.from(files).filter((file) => file.name.toLowerCase().endsWith('.pdf'))
-      if (pdfs.length === 0) {
-        setImportProgress('没有找到 PDF 文件')
+      const selected = Array.from(files)
+      if (selected.length === 0) {
+        setImportProgress('没有选择文件')
         return { total: 0, files: [] }
       }
       const outcomes: ImportFileOutcome[] = []
-      const stopped = false
-      for (const file of pdfs) {
-        if (stopped) {
-          outcomes.push({ name: file.name, state: 'notProcessed', message: '前一步已中断' })
+      for (const file of selected) {
+        if (!file.name.toLowerCase().endsWith('.pdf')) {
+          outcomes.push({
+            name: file.name,
+            state: 'notProcessed',
+            message: '仅支持 PDF 文件，未上传',
+          })
           continue
         }
         try {
           const result = await uploadPdfFile(file)
-          if (result === undefined) throw new Error('导入通道不可用')
           outcomes.push({
             name: file.name,
             state: result.status === 'duplicate' ? 'duplicate' : 'imported',
@@ -1445,9 +1461,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           outcomes.push({ name: file.name, state: 'failed', message })
         }
       }
-      const summary = summarizeImportBatch({ total: pdfs.length, files: outcomes })
+      const batch: ImportBatchOutcome = { total: selected.length, files: outcomes }
+      const summary = summarizeImportBatch(batch)
       setImportProgress(summary.message)
-      return { total: pdfs.length, files: outcomes }
+      return batch
     },
     [uploadPdfFile],
   )

@@ -2,15 +2,22 @@
  * Browser test entry for LibraryWorkspace: real React component with an
  * in-page mock RPC. It seeds 120 papers so pagination, scroll restoration and
  * unsaved property drafts can be exercised across unmount/remount (the
- * library is unmounted while the reader is open).
+ * library is unmounted while the reader is open), and simulates upload RPCs
+ * so the import result / failed-only retry flow can be driven by real buttons.
  */
 import * as React from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import {
+  type ImportBatchOutcome,
+  type ImportFileOutcome,
+  summarizeImportBatch,
+} from '../../src/client/import-feedback'
 import { LibraryWorkspace } from '../../src/client/library-workspace'
 import type { ClientConnection } from '../../src/shared/rpc'
 import type {
   PropertyPatch,
   WorkspaceDetail,
+  WorkspaceFacets,
   WorkspacePageResult,
   WorkspacePaper,
 } from '../../src/shared/workspace'
@@ -44,6 +51,7 @@ const papers: PaperSeed[] = Array.from({ length: 120 }, (_, index) => {
 })
 
 const byId = new Map(papers.map((paper) => [paper.id, paper]))
+let importedSeq = 0
 
 function toPaper(paper: PaperSeed): WorkspacePaper {
   return {
@@ -87,11 +95,13 @@ function toDetail(paper: PaperSeed): WorkspaceDetail {
   }
 }
 
-const facets = {
-  status: { 待读: 120, 在读: 0, 已读: 0 },
-  flags: { 'with-summary': 0, 'with-highlights': 0, 'needs-info': 0 },
-  tags: [{ tag: 'fixture', count: 120 }],
-  projects: [],
+function currentFacets(): WorkspaceFacets {
+  return {
+    status: { 待读: papers.length, 在读: 0, 已读: 0 },
+    flags: { 'with-summary': 0, 'with-highlights': 0, 'needs-info': 0 },
+    tags: [{ tag: 'fixture', count: papers.length }],
+    projects: [],
+  }
 }
 
 const vault = {
@@ -148,7 +158,7 @@ function handleQuery(payload: Record<string, unknown>, sequence: number): Worksp
     items,
     totalMatched: matched.length,
     totalAll: papers.length,
-    facets,
+    facets: currentFacets(),
     nextCursor,
     snapshotId: `fixture-snapshot-${sequence}`,
     issues: [],
@@ -171,6 +181,103 @@ function handleUpdate(payload: Record<string, unknown>): unknown {
   return { status: 'saved', detail: toDetail(paper) }
 }
 
+interface MockUpload {
+  uploadId: string
+  name: string
+  size: number
+  received: number
+}
+
+const uploads = new Map<string, MockUpload>()
+const uploadStarts: Array<{ uploadId: string; name: string; size: number }> = []
+const uploadAborts: Array<{ uploadId: string; aborted: boolean }> = []
+const uploadFinishAttempts = new Map<string, number>()
+const uploadChunkAttempts = new Map<string, number>()
+let uploadSeq = 0
+
+function handleUploadRpc(method: string, payload: Record<string, unknown>, seq: number): unknown {
+  if (method === 'import.uploadStart') {
+    const name = String(payload.name ?? 'upload.pdf')
+    const size = Number(payload.size ?? 0)
+    const uploadId = `up-${++uploadSeq}`
+    uploads.set(uploadId, { uploadId, name, size, received: 0 })
+    uploadStarts.push({ uploadId, name, size })
+    return { ok: true, value: { uploadId, chunkSize: 4 * 1024 * 1024 } }
+  }
+  if (method === 'import.uploadChunk') {
+    const upload = uploads.get(String(payload.uploadId ?? ''))
+    if (upload === undefined) {
+      return { ok: false, error: { code: 'ERR_NOT_FOUND', message: '上传会话不存在或已结束' } }
+    }
+    const chunkAttempt = uploadChunkAttempts.get(upload.name) ?? 0
+    uploadChunkAttempts.set(upload.name, chunkAttempt + 1)
+    if (upload.name.includes('chunkfail') && chunkAttempt === 0) {
+      // Keep the session so the test proves the client aborts it on failure.
+      return { ok: false, error: { code: 'ERR_INTERNAL', message: '模拟分块上传失败' } }
+    }
+    const base64 = String(payload.base64 ?? '')
+    upload.received += atob(base64).length
+    return { ok: true, value: { received: upload.received, size: upload.size } }
+  }
+  if (method === 'import.uploadFinish') {
+    const upload = uploads.get(String(payload.uploadId ?? ''))
+    if (upload === undefined) {
+      return { ok: false, error: { code: 'ERR_NOT_FOUND', message: '上传会话不存在或已结束' } }
+    }
+    const attempts = uploadFinishAttempts.get(upload.name) ?? 0
+    uploadFinishAttempts.set(upload.name, attempts + 1)
+    if (upload.name.includes('corrupt')) {
+      return { ok: false, error: { code: 'ERR_VAULT_PUBLISH', message: '模拟损坏 PDF，未能入库' } }
+    }
+    if (upload.name.includes('flaky') && attempts === 0) {
+      return { ok: false, error: { code: 'ERR_INTERNAL', message: '模拟首次上传失败，请重试' } }
+    }
+    uploads.delete(upload.uploadId)
+    if (upload.name.includes('duplicate')) {
+      return {
+        ok: true,
+        value: {
+          status: 'duplicate',
+          record: { id: 'p001', title: 'Fixture Paper 001' },
+        },
+      }
+    }
+    importedSeq += 1
+    const id = `imp-${String(importedSeq).padStart(3, '0')}`
+    const title = `Imported ${upload.name}`
+    const created: PaperSeed = {
+      id,
+      title,
+      authors: ['Ada Lovelace'],
+      tags: ['fixture'],
+      status: '待读',
+      summaryState: 'none',
+      added: `2026-${String(900 + importedSeq).padStart(3, '0')}`,
+      lastPage: 1,
+      pageCount: 2,
+    }
+    papers.push(created)
+    byId.set(id, created)
+    return {
+      ok: true,
+      value: {
+        status: 'created',
+        record: { id, title },
+        pageCount: 2,
+        quality: 'high',
+      },
+    }
+  }
+  if (method === 'import.uploadAbort') {
+    const uploadId = String(payload.uploadId ?? '')
+    const existed = uploads.delete(uploadId)
+    uploadAborts.push({ uploadId, aborted: existed })
+    return { ok: true, value: { aborted: existed } }
+  }
+  void seq
+  return undefined
+}
+
 interface RpcLogEntry {
   seq: number
   method: string
@@ -183,9 +290,10 @@ const state: {
   query: number
   detail: number
   update: number
+  failQueries: number
   logs: RpcLogEntry[]
   errors: string[]
-} = { seq: 0, query: 0, detail: 0, update: 0, logs: [], errors: [] }
+} = { seq: 0, query: 0, detail: 0, update: 0, failQueries: 0, logs: [], errors: [] }
 
 window.addEventListener('error', (event) => {
   state.errors.push(String(event.message))
@@ -197,6 +305,10 @@ window.addEventListener('unhandledrejection', (event) => {
 function handleRpc(method: string, payload: Record<string, unknown>, seq: number): unknown {
   if (method === 'library.query') {
     state.query += 1
+    if (state.failQueries > 0) {
+      state.failQueries -= 1
+      return { ok: false, error: { code: 'ERR_INTERNAL', message: '模拟论文库读取失败' } }
+    }
     return { ok: true, value: handleQuery(payload, seq) }
   }
   if (method === 'library.detail') {
@@ -214,6 +326,10 @@ function handleRpc(method: string, payload: Record<string, unknown>, seq: number
       return { ok: true, value: result }
     }
     return result
+  }
+  if (method.startsWith('import.')) {
+    const result = handleUploadRpc(method, payload, seq)
+    if (result !== undefined) return result
   }
   return { ok: true, value: undefined }
 }
@@ -237,6 +353,89 @@ const connection = {
   },
 } as unknown as ClientConnection
 
+async function callRpc<T>(method: string, payload: Record<string, unknown>): Promise<T> {
+  const response = (await connection.rpc.call('/research-desk', method, payload)) as
+    | { ok: true; value: T }
+    | { ok: false; error?: { message?: string } }
+  if (!response.ok) throw new Error(response.error?.message ?? '模拟服务不可用')
+  return response.value
+}
+
+async function mockImportFiles(
+  files: File[],
+  setProgress: (text: string) => void,
+): Promise<ImportBatchOutcome> {
+  const outcomes: ImportFileOutcome[] = []
+  for (const file of files) {
+    if (!file.name.toLowerCase().endsWith('.pdf')) {
+      outcomes.push({ name: file.name, state: 'notProcessed', message: '仅支持 PDF 文件，未上传' })
+      continue
+    }
+    let uploadId: string | undefined
+    try {
+      setProgress(`正在上传 ${file.name}…`)
+      const started = await callRpc<{ uploadId: string; chunkSize: number }>('import.uploadStart', {
+        name: file.name,
+        size: file.size,
+      })
+      uploadId = started.uploadId
+      for (let offset = 0; offset < file.size; offset += started.chunkSize) {
+        const chunk = await file
+          .slice(offset, Math.min(file.size, offset + started.chunkSize))
+          .arrayBuffer()
+        const bytes = new Uint8Array(chunk)
+        let binary = ''
+        for (let index = 0; index < bytes.length; index += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
+        }
+        await callRpc('import.uploadChunk', {
+          uploadId,
+          offset,
+          base64: btoa(binary),
+        })
+      }
+      const result = await callRpc<{ status: 'created' | 'duplicate'; record: { title: string } }>(
+        'import.uploadFinish',
+        { uploadId },
+      )
+      outcomes.push({
+        name: file.name,
+        state: result.status === 'duplicate' ? 'duplicate' : 'imported',
+      })
+    } catch (error) {
+      if (uploadId !== undefined) {
+        try {
+          await callRpc('import.uploadAbort', { uploadId })
+        } catch {
+          // Best effort cleanup; original error stays below.
+        }
+      }
+      outcomes.push({
+        name: file.name,
+        state: 'failed',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+  const batch: ImportBatchOutcome = { total: files.length, files: outcomes }
+  setProgress(summarizeImportBatch(batch).message)
+  return batch
+}
+
+function FixtureApp(): React.ReactElement {
+  const [importProgress, setImportProgress] = React.useState('')
+  return React.createElement(LibraryWorkspace, {
+    connection,
+    importProgress,
+    onOpen: () => {},
+    onOpenObsidian: () => {},
+    onImportFiles: (files: FileList | File[]) =>
+      mockImportFiles(Array.from(files), setImportProgress),
+    onImportPath: () => {},
+    onImportFolder: () => {},
+  })
+}
+
 let root: Root | null = null
 
 function mount(): void {
@@ -244,16 +443,7 @@ function mount(): void {
   if (element === null) throw new Error('missing #root')
   if (root !== null) return
   root = createRoot(element)
-  root.render(
-    React.createElement(LibraryWorkspace, {
-      connection,
-      onOpen: () => {},
-      onOpenObsidian: () => {},
-      onImportFiles: () => {},
-      onImportPath: () => {},
-      onImportFolder: () => {},
-    }),
-  )
+  root.render(React.createElement(FixtureApp))
 }
 
 function unmount(): void {
@@ -266,6 +456,7 @@ interface LibraryTestApi {
   mount(): void
   unmount(): void
   rename(id: string, title: string): void
+  failNextQuery(count?: number): void
   snapshot(): {
     queryCalls: RpcLogEntry[]
     detailCalls: number
@@ -273,8 +464,13 @@ interface LibraryTestApi {
     errors: string[]
     bodyText: string
     rows: number
+    papersCount: number
     scrollTop: number
     titleValue: string | null
+    uploadStarts: Array<{ uploadId: string; name: string; size: number }>
+    uploadAborts: Array<{ uploadId: string; aborted: boolean }>
+    activeUploads: number
+    logs: RpcLogEntry[]
   }
 }
 
@@ -284,6 +480,9 @@ const api: LibraryTestApi = {
   rename(id, title) {
     const paper = byId.get(id)
     if (paper !== undefined) paper.title = title
+  },
+  failNextQuery(count = 1) {
+    state.failQueries = Math.max(0, Math.trunc(count))
   },
   snapshot: () => {
     const list = document.getElementById('lib-paper-list')
@@ -297,8 +496,13 @@ const api: LibraryTestApi = {
       errors: [...state.errors],
       bodyText: document.body.innerText,
       rows: document.querySelectorAll('[id^="lib-row-"]').length,
+      papersCount: papers.length,
       scrollTop: list?.scrollTop ?? 0,
       titleValue: input?.value ?? null,
+      uploadStarts: uploadStarts.map((entry) => ({ ...entry })),
+      uploadAborts: uploadAborts.map((entry) => ({ ...entry })),
+      activeUploads: uploads.size,
+      logs: state.logs.map((entry) => ({ ...entry })),
     }
   },
 }

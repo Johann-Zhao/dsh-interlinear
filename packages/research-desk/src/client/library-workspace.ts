@@ -22,7 +22,11 @@ import type {
   WorkspacePaper,
 } from '../shared/workspace.js'
 import { shouldSubmitOnEnter } from './ime.js'
-import { type ImportBatchOutcome, summarizeImportBatch } from './import-feedback.js'
+import {
+  type ImportBatchOutcome,
+  mergeImportRetry,
+  summarizeImportBatch,
+} from './import-feedback.js'
 import { copyTextToClipboard } from './library/clipboard.js'
 import {
   classifyListView,
@@ -300,6 +304,8 @@ interface UiState {
   importBusy: boolean
   importError: string | null
   importNotice: string | null
+  importBatch: ImportBatchOutcome | null
+  importRefreshError: string | null
   importFolderPath: string
   importFilePath: string
 }
@@ -346,6 +352,8 @@ function createInitialUi(loading: boolean): UiState {
     importBusy: false,
     importError: null,
     importNotice: null,
+    importBatch: null,
+    importRefreshError: null,
     importFolderPath: '',
     importFilePath: '',
   }
@@ -363,6 +371,14 @@ function rowDomId(id: string): string {
   return `lib-row-${id}`
 }
 
+interface ImportBatchMemory {
+  readonly batch: ImportBatchOutcome
+  readonly files: readonly File[]
+}
+
+/** Latest import result survives LibraryWorkspace unmount while the reader is open. */
+const importBatchMemories = new WeakMap<LibrarySession, ImportBatchMemory>()
+
 export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactElement {
   const propsRef = React.useRef(props)
   propsRef.current = props
@@ -374,7 +390,11 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   if (queryTrackerRef.current === null) queryTrackerRef.current = createRequestTracker()
   const detailTrackerRef = React.useRef<RequestTracker | null>(null)
   if (detailTrackerRef.current === null) detailTrackerRef.current = createRequestTracker()
-  const uiRef = React.useRef<UiState>(createInitialUi(props.connection !== undefined))
+  const savedImport = importBatchMemories.get(session)
+  const uiRef = React.useRef<UiState>({
+    ...createInitialUi(props.connection !== undefined),
+    importBatch: savedImport?.batch ?? null,
+  })
   const [, setTick] = React.useState(0)
   const bump = (): void => setTick((value) => value + 1)
   const updateUi = (patch: Partial<UiState> | ((previous: UiState) => Partial<UiState>)): void => {
@@ -395,6 +415,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   const scrollRef = React.useRef<HTMLDivElement | null>(null)
   const rowMenuRef = React.useRef<HTMLDivElement | null>(null)
   const fileInputRef = React.useRef<HTMLInputElement | null>(null)
+  /** Selected files parallel to `ui.importBatch.files`, retained for failed-only retry. */
+  const importBatchFilesRef = React.useRef<readonly File[]>(savedImport?.files ?? [])
   const noticeTimerRef = React.useRef<number | null>(null)
   const dragDepthRef = React.useRef(0)
   const [draggingFiles, setDraggingFiles] = React.useState(false)
@@ -545,7 +567,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
 
   async function loadFirstPage(
     target: LibrarySession,
-    options: { refreshDetail?: boolean; notifyActivity?: boolean; fresh?: boolean } = {},
+    options: {
+      refreshDetail?: boolean
+      notifyActivity?: boolean
+      fresh?: boolean
+      reportError?: boolean
+    } = {},
   ): Promise<boolean> {
     const tracker = queryTrackerRef.current as RequestTracker
     const ticket = tracker.begin()
@@ -629,7 +656,11 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       return true
     } catch (error) {
       if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return false
-      updateUi({ queryLoading: false, queryError: errorMessage(error), loadingMore: false })
+      updateUi({
+        queryLoading: false,
+        ...(options.reportError === false ? {} : { queryError: errorMessage(error) }),
+        loadingMore: false,
+      })
       return false
     }
   }
@@ -1483,55 +1514,156 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     }
   }
 
-  async function runImport(action: () => void | Promise<ImportBatchOutcome | void>): Promise<void> {
+  async function runImport(
+    action: () => void | Promise<ImportBatchOutcome | void>,
+    options: { retryIndices?: readonly number[]; selectedFiles?: readonly File[] } = {},
+  ): Promise<void> {
     const target = sessionRef.current
     if (uiRef.current.importBusy) return
-    updateUi({ importBusy: true, importError: null, importNotice: null })
-    let submittedAsync = false
+    const isRetry = options.retryIndices !== undefined
+    if (!isRetry) {
+      importBatchMemories.delete(target)
+      importBatchFilesRef.current = []
+      updateUi({ importBatch: null, importRefreshError: null })
+    }
+    updateUi({ importBusy: true, importError: null, importNotice: null, importRefreshError: null })
     try {
       const outcome = action()
-      submittedAsync =
+      const submittedAsync =
         outcome !== undefined && typeof (outcome as PromiseLike<unknown>).then === 'function'
       const resolved = await outcome
       if (!isCurrentSession(target)) return
-      const batch =
-        resolved !== null && typeof resolved === 'object' && 'files' in resolved
+      const incoming =
+        resolved !== null &&
+        typeof resolved === 'object' &&
+        'files' in resolved &&
+        'total' in resolved
           ? (resolved as ImportBatchOutcome)
           : undefined
-      const summary = batch === undefined ? undefined : summarizeImportBatch(batch)
+      let completedBatch: ImportBatchOutcome | undefined
+      if (isRetry) {
+        const retryIndices = options.retryIndices ?? []
+        const current = uiRef.current.importBatch
+        if (incoming === undefined || current === null) {
+          updateUi({
+            importBusy: false,
+            importNotice: null,
+            importError: '重试未返回逐文件结果，失败项保持不变',
+          })
+          return
+        }
+        const merged = mergeImportRetry(current, retryIndices, incoming)
+        if (!merged.consistent) {
+          updateUi({
+            importBusy: false,
+            importNotice: null,
+            importError: '重试结果与失败文件不一致，失败项保持不变',
+          })
+          return
+        }
+        completedBatch = merged.batch
+        importBatchMemories.set(target, {
+          batch: merged.batch,
+          files: importBatchFilesRef.current,
+        })
+        updateUi({ importBatch: merged.batch })
+      } else if (incoming !== undefined) {
+        const selectedFiles = options.selectedFiles
+        const summary = summarizeImportBatch(incoming)
+        if (
+          !summary.consistent ||
+          (selectedFiles !== undefined && incoming.files.length !== selectedFiles.length)
+        ) {
+          updateUi({
+            importBusy: false,
+            importNotice: null,
+            importError: '导入结果与所选文件数量不一致，请重新选择文件再试',
+          })
+          return
+        }
+        importBatchFilesRef.current = selectedFiles ?? []
+        completedBatch = incoming
+        importBatchMemories.set(target, { batch: incoming, files: importBatchFilesRef.current })
+        updateUi({ importBatch: incoming })
+      }
       updateUi({
         importBusy: true,
         importNotice: '文件处理结束，正在刷新论文库…',
         importError: null,
       })
-      const refreshed = await loadFirstPage(target, { notifyActivity: false })
+      const refreshed = await loadFirstPage(target, {
+        notifyActivity: false,
+        reportError: false,
+      })
       if (!isCurrentSession(target)) return
       if (!refreshed) {
         updateUi({
           importBusy: false,
-          importNotice: summary?.message ?? null,
-          importError: '文件处理已结束，但论文列表刷新失败，请点击“刷新”重试；不要把它当作未导入。',
+          importNotice: null,
+          importRefreshError:
+            '文件处理已结束，但列表未更新；点击“重新刷新”只重新读取列表，不会重传文件。',
         })
         return
       }
-      updateUi({ importBusy: false, importNotice: summary?.message ?? null })
+      updateUi({ importBusy: false, importNotice: null, importRefreshError: null })
       try {
         propsRef.current.onActivity?.()
       } catch {
         // Notification only.
       }
-      if (summary !== undefined && !summary.ok) {
-        pushNotice('error', `${summary.message}；仅失败项可重试`)
-      } else {
-        pushNotice(
-          'success',
-          summary?.message ??
-            (submittedAsync ? '导入完成，论文库已刷新' : '已提交导入并刷新论文库'),
-        )
+      if (completedBatch !== undefined) {
+        // The result panel shows counts, every failed file and the failed-only
+        // retry action. Never emit the old misleading "retry failures" text.
+        return
       }
+      pushNotice('success', submittedAsync ? '导入完成，论文库已刷新' : '已提交导入并刷新论文库')
     } catch (error) {
       if (!isCurrentSession(target)) return
       updateUi({ importBusy: false, importNotice: null, importError: errorMessage(error) })
+    }
+  }
+
+  async function retryFailedImports(): Promise<void> {
+    if (uiRef.current.importBusy) return
+    const batch = uiRef.current.importBatch
+    if (batch === null) return
+    const retryIndices = batch.files.flatMap((file, index) =>
+      file.state === 'failed' ? [index] : [],
+    )
+    if (retryIndices.length === 0) return
+    const files = importBatchFilesRef.current
+    const retryFiles: File[] = []
+    for (const index of retryIndices) {
+      const file = files[index]
+      if (file === undefined) {
+        updateUi({ importError: '内存中找不到失败文件，请重新选择文件导入' })
+        return
+      }
+      retryFiles.push(file)
+    }
+    await runImport(() => propsRef.current.onImportFiles(retryFiles), { retryIndices })
+  }
+
+  async function retryImportRefresh(): Promise<void> {
+    const target = sessionRef.current
+    if (uiRef.current.importBusy || uiRef.current.queryLoading) return
+    updateUi({ importRefreshError: null, queryError: null })
+    const refreshed = await loadFirstPage(target, {
+      notifyActivity: false,
+      fresh: true,
+      reportError: false,
+    })
+    if (!isCurrentSession(target)) return
+    if (!refreshed) {
+      updateUi({
+        importRefreshError: '仍未读取到最新列表，请稍后点击“重新刷新”重试。',
+      })
+      return
+    }
+    try {
+      propsRef.current.onActivity?.()
+    } catch {
+      // Notification only.
     }
   }
 
@@ -1558,7 +1690,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const files = list === null ? [] : Array.from(list)
     event.target.value = ''
     if (files.length === 0) return
-    void runImport(() => propsRef.current.onImportFiles(files))
+    void runImport(() => propsRef.current.onImportFiles(files), { selectedFiles: files })
   }
 
   function submitImportFilePath(): void {
@@ -1617,7 +1749,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     setDraggingFiles(false)
     const files = event.dataTransfer.files
     if (files !== undefined && files !== null && files.length > 0) {
-      void runImport(() => propsRef.current.onImportFiles(files))
+      const selected = Array.from(files)
+      void runImport(() => propsRef.current.onImportFiles(selected), { selectedFiles: selected })
     }
   }
 
@@ -2136,7 +2269,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     aliveRef.current = true
     dragDepthRef.current = 0
     setDraggingFiles(false)
-    uiRef.current = createInitialUi(propsRef.current.connection !== undefined)
+    const savedImport = importBatchMemories.get(target)
+    uiRef.current = {
+      ...createInitialUi(propsRef.current.connection !== undefined),
+      importBatch: savedImport?.batch ?? null,
+    }
+    importBatchFilesRef.current = savedImport?.files ?? []
     ;(queryTrackerRef.current as RequestTracker).invalidate()
     ;(detailTrackerRef.current as RequestTracker).invalidate()
     if (propsRef.current.connection === undefined) {
@@ -2728,6 +2866,119 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     )
   }
 
+  function renderImportResult(): React.ReactNode {
+    const batch = ui.importBatch
+    const refreshError = ui.importRefreshError
+    if (batch === null && refreshError === null) return null
+    const summary = batch === null ? undefined : summarizeImportBatch(batch)
+    const failedCount = summary?.counts.failed ?? 0
+    return h(
+      'div',
+      {
+        key: 'import-result',
+        'data-rd-import-result': '1',
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+          padding: '8px 10px',
+          border: `1px solid ${COLORS.border}`,
+          borderRadius: 8,
+          background: COLORS.surface,
+          fontSize: 12,
+          lineHeight: 1.55,
+          minWidth: 0,
+        },
+      },
+      h(
+        'div',
+        {
+          style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', minWidth: 0 },
+        },
+        h(
+          'strong',
+          { style: { fontSize: 12, color: COLORS.fg } },
+          batch === null ? '论文库刷新' : '导入结果',
+        ),
+        summary === undefined
+          ? null
+          : h(
+              'span',
+              {
+                'data-rd-import-summary': '1',
+                role: 'status',
+                'aria-live': 'polite',
+                style: { color: COLORS.fg, overflowWrap: 'anywhere' },
+              },
+              summary.headline,
+            ),
+      ),
+      summary !== undefined && summary.problems.length > 0
+        ? h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 } },
+            ...summary.problems.map((problem, index) =>
+              h(
+                'div',
+                {
+                  key: `${problem.name}-${index}`,
+                  'data-rd-import-problem': problem.state,
+                  style: {
+                    color: problem.state === 'failed' ? COLORS.danger : COLORS.muted,
+                    overflowWrap: 'anywhere',
+                  },
+                },
+                `${problem.state === 'failed' ? '失败' : '未处理'}：${problem.name}：${problem.reason}`,
+              ),
+            ),
+          )
+        : null,
+      refreshError !== null
+        ? h(
+            'div',
+            {
+              'data-rd-import-refresh-error': '1',
+              role: 'alert',
+              style: { color: COLORS.danger, overflowWrap: 'anywhere' },
+            },
+            `论文列表刷新失败：${refreshError}`,
+          )
+        : null,
+      failedCount > 0 || refreshError !== null
+        ? h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+            failedCount > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    'data-rd-import-retry': '1',
+                    className: 'lib-btn lib-btn-primary',
+                    disabled: ui.importBusy || ui.queryLoading,
+                    onClick: () => void retryFailedImports(),
+                  },
+                  `仅重试失败项 ${failedCount} 个`,
+                )
+              : null,
+            refreshError !== null
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    'data-rd-import-refresh': '1',
+                    className: failedCount > 0 ? 'lib-btn' : 'lib-btn lib-btn-primary',
+                    disabled: ui.importBusy || ui.queryLoading,
+                    onClick: () => void retryImportRefresh(),
+                  },
+                  ui.queryLoading ? '正在刷新…' : '重新刷新',
+                )
+              : null,
+          )
+        : null,
+    )
+  }
+
   function renderBanners(): React.ReactNode {
     const items: React.ReactNode[] = []
     const progress = props.importProgress
@@ -2757,6 +3008,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         )
       }
     }
+    const importResult = renderImportResult()
+    if (importResult !== null) items.push(importResult)
     if (ui.importError !== null) {
       items.push(
         h(
