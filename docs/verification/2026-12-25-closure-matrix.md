@@ -49,6 +49,16 @@
 > - **R03/R04/R06 未实施但已有实测/设计**：[reader-measurements](2026-12-25-reader-measurements.md)。D02/L05b 已有只读设计 [d02-l05b-design](2026-12-25-d02-l05b-design.md)。
 > - **最终自动状态**：**13 项自动验收完成 / 21 项部分完成 / 1 项未开始（T10）**（13+21+1=35）。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
 
+## 第四批续作与复核（代码/测试提交至 f1e202e）
+
+> 第四批聚焦 D02 与 R03/R06；详细证据见 [整改实施记录](2026-12-25-implementation.md) §10–§11、[review-d02](2026-12-25-review-d02.md)、[review-wave4](2026-12-25-review-wave4.md) 与 [第三批旧败新成](2026-12-25-oldfail-newpass-third-batch.md)。
+>
+> - **D02（部分完成 → 自动验收完成）**：`f1e202e`。`library.query` 签发 `selectionScope {token, criteriaHash, totalMatched}`，绑定 vault root+规范化 membership+完整 matchedIds+scopeViewId；token TTL 30min/最多 32/cursor 复用/成员变化失效。新 `paper.properties.batch` 强制 selection token/hash/ids 校验与 `delta` 或逐项 `itemDeltas`；非法/过期/越界 `ERR_SELECTION_STALE`/`ERR_SELECTION_INVALID`/`ERR_VALIDATION` 零写；入口 fresh membership、外部移出/删除 skipped 不写；逐项 `saved|unchanged|conflict|failed|skipped`，部分失败继续；每项 setImmediate + AbortSignal/token 检查，aborted/scope-invalidated 剩余项跳过。客户端 session WeakMap、scopeViewId、fail-closed 无 scope、批量 AbortController/epoch、旧批晚到身份守卫、batchReport 清理、Map 原型安全、loadFirstPage 取消、原生 details 展开含未加载项。9 条真实临时 vault/RPC 单测 + 9 条浏览器回放；独立复核无阻塞，3 个 should-fix 均修。残余：旧单条 update 兼容豁免、批内仅入口一次 fresh 的逐项竞态、同 membership 排序/刷新旧 token TTL 内仍有效、capability 非鉴权、单批 500 无自动分批、Abort 依赖传输、跨页基线仅内存。
+> - **R03（部分完成 → 自动验收完成）**：`f1e202e`。dock 340 单源、pane 净宽/预留单源、baseWidth 反馈消除；AI/缩略图按可用宽度 in-flow 或避让顶栏的覆盖抽屉，顶栏控件可点、无横向溢出、窄宽转单栏；不能同时 in-flow 时互斥。9 组视口/侧栏 × 状态实测：blocked=0、dock 误差≤1px、可见正文≥420px；2 条真实浏览器回放 + 单测。残余：真实 DSH 右/上缘偏移与真实 125% 手势未测；动态 resize/focus+thumbs 双开未回放；840 AI 抽屉会盖约 39% 正文（可见≥420，可收起）。
+> - **R06（部分完成 → 自动验收完成）**：`f1e202e`。模态 `role=dialog`/`aria-modal`、焦点陷阱、背景 inert/aria-hidden、×/Esc/内部 Esc 关闭归还触发按钮并恢复滚动；菜单 fixed 夹取/翻转避顶栏（840 left=8/top=103）；选区/翻译浮层跟随并离开可见区关闭、不压顶栏；中文高亮有效 offsets 保持、歧义/失配/缺块/跨块提示入 fixed live region；模态 zIndex 78 高于 live 72，持续提示不挡模态且关闭后仍显示。4 条真实浏览器回放 + 单测。残余：点背景关闭未做；zhhl 为合成夹具未走真实重译漂移；重叠内部重复引文/真实缩放手势未测；翻译浮层回放 mock 不验译文内容。
+> - **E04（部分完成 → 仍部分完成）**：`4e27438` 新增 [T01/D01/D03 旧败新成](2026-12-25-oldfail-newpass-third-batch.md)：T01 浏览器 2 条旧败新成 +1 回归；D01 浏览器 rebind 旧败 + 真实临时 vault 2/2 旧败新成；D03 外部状态 delta 旧败新成、600ms 进度真实旧 Host 零写未形成旧败。P0 仍缺 D02、E01 的旧败新成，D03 进度只部分成立；不宣称 E04 关闭。
+> - **最终自动状态**：**16 项自动验收完成 / 18 项部分完成 / 1 项未开始（T10）**（16+18+1=35）。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |

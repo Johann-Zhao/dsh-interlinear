@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（46 项；2026-12-25 第三批续作后）
+## 已覆盖用例（61 项；2026-12-25 第四批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -101,6 +101,21 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 44 | `D03: overlapping progress saves are single-flight and send only the latest page with the refreshed baseline` | workbench | page2 进度 RPC 延迟 1300ms 在途时滚到 page3：仍只 1 个在途请求，前一个返回后用刷新基线只发 page3；共 2 次请求，最终磁盘 page3、状态/标签保留 |
 | 45 | `D03: a progress conflict refreshes status/page baselines, stops automatic retry, and the next explicit page uses the external baseline` | workbench | page2 在途外部改状态/页码：冲突可见、停止自动重试并重读刷新基线；随后显式到 page3 用外部基线成功，外部标签/状态保留 |
 | 46 | `D03: library quick status, reset and batch send each paper explicit observed baselines` | library | 真实 LibraryWorkspace 快捷状态/待读重置/多选批量逐篇发送打开时基线与各自论文状态匹配，不依赖共享 remembered 基线；批量跨多条各自携带自身基线 |
+| 47 | `R03: unified reading width plan keeps 840/1024/1366/1600 layouts, docks and topbar reachable` | workbench | 840/1024/1366/1600 多状态矩阵：无横向溢出、顶栏控件可点、dock 宽与规划一致、可见正文宽≥420、抽屉互斥/in-flow 正确；打印各状态实测 |
+| 48 | `R03: 125 percent zoom-equivalent viewports and DSH sidebars keep text readable and docks coherent` | workbench | 125% 等效 1093×614/1280×720/1536×864 与外层侧栏 1366−240/1024−200：正确单栏/双栏、无横向溢出、顶栏可达、AI/缩略图覆盖与预留一致 |
+| 49 | `R06: notes dialog starts inside, traps focus, makes the page inert and returns focus at 840 px` | workbench | 840×900 打开笔记/摘要浮层：role=dialog/aria-modal、焦点进入、Tab/Shift+Tab 不逃逸、背景 inert+aria-hidden、×/Esc/内部控件 Esc 归还触发按钮并恢复滚动、560 高可滚 |
+| 50 | `R06: Chinese highlight ambiguity stays visible and stale/untraceable highlights explain themselves in a live region` | workbench | `?zhhl=valid` 精准画 offset 4..22；`ambiguous` 画首处并提示重复；`stale` matched0/issues4 逐类解释；跨块选择提示在滚动深处仍可见于 role=status live region |
+| 51 | `R06: selection toolbar and translation popover follow a visible anchor, avoid the sticky bar and close when hidden` | workbench | PDF/中文选区工具栏随滚动重定位、不压顶栏；翻译浮层滚动跟随并在锚点滚出可见区后关闭；翻译 mock 返回 undefined 只验几何/关闭 |
+| 52 | `R06: persistent Chinese-highlight notice stays behind the notes modal and survives closing it` | workbench | 持续 stale 提示与 notes modal 同屏：modal zIndex 78 > live 72，重叠点命中模态内部/关闭按钮，提示文本保留；关闭后提示仍在视口内且 mirror 仍报告 matched0/issues4 |
+| 53 | `library: D02-1 Ctrl A/B then filter clears stale selection and batch writes only B/C` | library | Ctrl 选 p120/p119→改搜索筛选：多选清除仅留当前焦点，旧 token 批量零写，新范围只写 B/C 并被拒域外 id；详情保留所选顺序 |
+| 54 | `library: D02-2 externally moved-out selected paper is skipped while valid peers save` | library | 批量前外部改动使一项移出作用域：该项 skipped(scope-changed) 不写，其余有效选中项 saved，逐项报告 |
+| 55 | `library: D02-3 partial batch failure reports each item and continues` | library | 单篇 RPC 失败不影响其余项，逐项报告 saved/failed/saved，最终状态与计数一致 |
+| 56 | `library: D02-4 changing scope during an in-flight batch stops remaining writes` | library | 批量在途改筛选：仅已完成第一项写入，剩余项 skipped(scope-invalidated)/aborted，旧批回包不污染新范围 |
+| 57 | `library: D02-5 disclosure lists unloaded selected paper after refresh and cross-page batch uses cached baseline` | library | 刷新/跨页后原生 details 列出未加载所选（id/标题），明确选中仍可批量并携带加载时缓存的逐项基线 |
+| 58 | `library: D02-6 quick status and reset stay single-paper while batch carries each D03 per-item baseline` | library | 快捷状态/重置仍单篇 legacy update（2 次）；多选批量走一次 batch，itemDeltas 逐一携带各自基线、无共享 delta，已读 p116 unchanged 不写 |
+| 59 | `library: D02-7 old Host without selectionScope fails closed with zero batch requests` | library | 旧 Host 响应缺 selectionScope：客户端显示错误、不发送 batch、不降级逐篇 update、零写入 |
+| 60 | `library: D02-8 old batch report is cleared by scope change, refresh, clear selection and normal selection change` | library | scope 变更/刷新/取消选择/普通改选后旧逐项报告与 busy 清空，不残留到新选择 |
+| 61 | `library: D02-9 a late rejection from a cancelled batch cannot clear the newer batch busy state` | library | 已取消批次的晚到 reject 不清新批 busy/不写旧错；新批两篇正常写入，最终 itemWrites 仅新批 2 项 |
 
 ## 边界
 

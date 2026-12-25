@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -177,3 +177,52 @@
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **455.9 KB**、`lib/client.js` **1063.5 KB**、`lib/client.pdf.js` **2762.0 KB**。
 - `npm run verify:clean`：在 `e4858d1` 的干净克隆中 **exit 0**（`.tmp/audit/b3-clean-verify.log`）：克隆 **323 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser` 全部成功并清理临时检出。
 - **最终状态**：35 项 = **13 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01）、21 项部分完成、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收；DSH headless 官方 API 最小 smoke（§6）仅证明路由/模型/密钥可用。
+
+
+## 10. 第四批：D02 选择作用域、R03 阅读布局与 R06 焦点/高亮提示（代码/测试 `f1e202e`）
+
+本轮并行：audit-safety 实现 D02；audit-reader 实施 R03/R06；audit-library 独立复核 D02（[review-d02](2026-12-25-review-d02.md)）与第四批（[review-wave4](2026-12-25-review-wave4.md)）；audit-release 追加 T01/D01/D03 旧败新成（`4e27438`，[third-batch](2026-12-25-oldfail-newpass-third-batch.md)）。
+
+### 10.1 落盘改动
+
+- **D02**：
+  - 服务端 `workspace.ts`：`createWorkspace` 作用域注册表，`list` 对规范化 membership 计算 SHA-256 32 位 `criteriaHash`，记录完整 matchedIds/totalMatched，签发随机 token；TTL 30 分钟、最多 32（按签发时间淘汰）；cursor 页复用 snapshot token；`scopeViewId` 的同 view 首屏 membership 改变作废旧 token，同 membership 排序/刷新不主动删除旧 token。`updatePropertiesBatch`：入口校验 token/root/hash/ids（1..500、去重、全部属于签发集），随后 fresh `readWorkspaceSnapshot(root,true)`，外部移出/删除项 skipped；逐项 `await setImmediate` 后检查 AbortSignal/token，再调用单篇 `updateProperties`（仍带 D03 逐项基线），返回逐项结果与 aborted 原因。
+  - 协议：`WorkspaceSelectionScope/WorkspaceBatchSelection/WorkspaceBatchUpdateRequest/WorkspaceBatchItemResult/WorkspaceBatchUpdateResult`；`paper.properties.batch`；`ERR_SELECTION_STALE`/`ERR_SELECTION_INVALID`；`scopeViewId` 合法格式校验。
+  - 客户端 `library-workspace.ts`：WeakMap per-session state（scopeViewId/selectionScope/selectionLabels Map/selectionBaselines Map）；`callLibraryBatchRpc`；`runBatch` 无 scope 或旧 Host 缺失时 fail closed；标签/课题用共享 `delta`，标已读用 `itemDeltas` 逐篇基线；逐项反馈与通知；`ERR_SELECTION_*` 清 scope 并刷新；`cancelActiveBatch`（epoch+AbortController，清 busy/report/error 适切）在 commitQuery/refresh/clearSelection/applySelection/unmount/loadFirstPage 调用；晚到 reject 以 controller/runId 守卫；仅服务端返回 `aborted:'scope-changed'` 时 `preserveBatchReport`；`selection.ts` 的 `describeSelectedPapers` 支持未加载项；原生 `<details>` 列出所选（含“未加载论文（id）”）。
+  - 测试：`workspace-selection-scope.test.ts` 9 条真实临时 vault/RPC；`library-workspace-{selection,query,properties}` 增量单测；`entry-library.tsx` D02 mock；`run.mjs` 合并 9 条 D02 回放并完成 G1（初始 query 增加 scopeViewId 正则与剩余 payload 精确断言）/G2（旧 D03 library 用例改为 updateCalls=2 + 1 次 batch、逐项 itemDeltas、无共享 delta、p116 unchanged 不写）。
+  - 独立复核：新路径无阻塞安全零写入漏洞；should-fix 3 项（旧批晚到 reject、batchReport 清理/Map 原型键）与 loadFirstPage 取消均已修；复本 10/10 D02+D03 library 过滤通过，9 条 D02 回放真实断言 mock 与主机探针。
+  - 残余见 §10.3。
+- **R03**：
+  - `reader-layout-plan.ts`：dock 下限 340（CSS 单源，删除 320/45vw）、pane 净宽口径、`READER_PANE_HORIZONTAL_CHROME=98` 仅首帧回退、`readerSidePanelsFitTogether`。
+  - `index.tsx`：`reservedRight` + `readerBaseWidth = 实测 pane + reservedRight`，反馈稳定；AI dock 足够宽 in-flow 否则 overlay 抽屉且 top 避开整个吸顶栏（zIndex 低于顶栏）；缩略图轨 top 避让、in-flow 预留带按实际宽度；两抽屉仅可同时 in-flow 时并存，否则后开者关前者；窄宽对照有效宽度 <960 转单栏。
+  - 实测：840/1024/1366/1600、125% 等效 1093×614/1280×720/1536×864、外层侧栏 1366−240/1024−200 共 9 组 × 各状态：所有滚动容器横向溢出 0，顶栏/控件点测 blocked=0，dock 宽与规划 ≤1px，可见正文 ≥420px；1366 inline+AI 单栏 pane 848/page 838，1600 可双 in-flow。
+  - 测试：2 条真实浏览器 R03 回放（含尺寸矩阵日志）+4 条 reader-layout 单测。残余见 §10.3。
+- **R06**：
+  - 新 `reader-overlay.ts`：`placeReaderMenu`（视口夹取、右对齐、底部翻上、belowTop 避开顶栏）、`selectionAnchorVisible`、`clampToolbarWithinBounds`。
+  - `index.tsx`：模态 `role=dialog`/`aria-modal`、打开聚焦、Tab/Shift+Tab 首尾循环、背景子节点与 chat/thumbs `inert`+`aria-hidden`（live region 除外）、×/Esc/内部控件 Esc 关闭归还触发按钮并清除 inert/恢复滚动；模态容器 zIndex 78 高于 live region 72；菜单 fixed 定位测量后放置，Arrow/Home/End 移焦点、Esc 回触发；选区/翻译浮层按真实可见 pane/topbar/排除覆盖抽屉求 bounds，滚动/布局变化 rAF 重定位，锚点离开可见区关闭；高亮跳转仅在可见 reader 页定位，不把焦点扔进 inert。
+  - `zh-text.ts`/`mirror-page.tsx`：`resolveZhHighlight`/`ZhHighlightIssueReason`/`ZhHighlightPaintReport`，仅 `pending=0 && translated>0` 上报；有效 offsets 仍精准绘制；无 offsets 重复文本绘制第一处并报告歧义；stale/缺块/旧引文/偏移失效逐项报告；跨块/失配提示统一进常驻 fixed `role=status aria-live=polite` live region，滚深仍可见。
+  - 实测：840×900 菜单 rect left=8/right=196.7/top=103/bottom=181，顶栏底 99；模态 840/滚动 420 下焦点进入、13 次 Tab/12 次 Shift+Tab 不逃逸、首尾回绕，×/Esc/内部 Esc 归还“笔记与摘要”按钮，560 高可滚；valid offsets Range 4..22 无提示；ambiguous `Re` 画第一处 10..12 并提示；stale 4 条 matched0/issues4/逐项原因，滚深 700-900 仍可见；选区 tooltip 滚 70 后 422.7→352.7 跟随、滚出关闭；PDF 翻译浮层滚 80 258.8→178.8、滚 1300 关闭；持续 stale 提示 + notes modal 重叠时 hit-test 命中模态（z 78 > 72），关闭后提示保留原位仍可见。
+  - 测试：4 条 R06 浏览器回放（notes dialog 焦点陷阱/inert/归还、中文高亮歧义/stale live、选区与翻译浮层跟随关闭、持久提示与模态层级）+7 条 reader-overlay 单测与高亮解析单测；A04 两条旧断言仅增加先关 notes 模态再点返回（modal 背景已 inert 的必然步骤），原摘要/高亮时长断言保留。
+- **E04 第三批**：`4e27438` 新 [旧败新成 third-batch](2026-12-25-oldfail-newpass-third-batch.md)：旧 `43d39bd`→新 `e4858d1` 真实浏览器 `D01:|D03:|T01:` 旧 4/8 失败、新 12/12 通过；T01 2 条旧败新成 +1 回归，D01、D03 另有真实临时 vault 探针；D03 进度真实旧 Host 零写通过，不包装旧败；D02、E01 仍缺旧败对照，E04 仍部分。
+
+### 10.2 独立复核与修订
+
+- [review-d02](2026-12-25-review-d02.md)：无阻塞 must-fix；独立探针 cross-view 错成员、同 view 改筛选旧 token 零写；复本 84/84 相关单测、D02 7/7 浏览器。指出 G1/G2（已由主代理合并时处理）、should-fix（已由 safety 修复：controller/runId 守卫、batchReport 清理、Map 防原型键、loadFirstPage 取消在途批次）与边界（旧单条 update、批内逐项竞态、token 非鉴权）。D02 可按自动验收完成计。
+- [review-wave4](2026-12-25-review-wave4.md)：**无 must-fix**；复本 9 文件/99 条、R03|R06 5/5、D02|D03 10/10；发现 R06 should-fix：模态 zIndex 30 低于 live region 72 可能遮 modal 头部 → 已修（模态 zIndex 78 + 新回归 R06 persistent notice，61/61 通过）；点背景关闭、zhhl 合成夹具、重叠内部重复、真实缩放手势列为残余。R03/R06/D02 均可按自动验收完成计。
+- 主代理合并 D02 additions 后修 G1（`scopeViewId` 校验）与 G2（旧 D03 library 用例改 batch 断言）；清理临时 runner，保留真实 60→61 条浏览器用例。
+
+### 10.3 残余（第四批结束后）
+
+- **D02**：旧单条 `paper.properties.update` 兼容保留可逐篇写（闭环限新客户端+新 batch 路径）；批内 fresh membership 只入口一次，后续项外部移出可能仍落入快照（单条 updateProperties 的字段基线与磁盘 CAS 仍保护）；同 membership 排序/刷新后代 token 在 TTL 内服务端仍有效（客户端已切新 scope）；随机 token 是 capability 非多用户权限边界；TTL 30 分钟/最多 32/单批 500 无自动分批；Abort 依赖传输送达信号；跨页已读基线仅内存，reload 后选择丢失。
+- **R03**：未在真实 DSH 宿主验证右/上缘 fixed 参照与真实 DPR 1.25（采用等价 CSS 视口和左侧栏模拟）；动态 resize 过程、focus+thumbs 双开未单独回放；840 开 AI 为覆盖抽屉，可见约 446/732（≥420 阈值），不是双栏 in-flow；<840 只测 824 侧栏内联；>1600 未测。
+- **R06**：模态无点击背景关闭（×/Esc 可关）；`?zhhl=ambiguous|stale` 为 `highlight.list` mock 合成夹具，未实际点“重译本页”走完整重译漂移；`resolveZhHighlight` 对引文内部重叠重复（aaa 中 aa 第二处）未枚举；真实缩放/重排手势未单独驱动；翻译浮层回放 mock 返回 undefined 只验证几何/关闭，不验证真实译文内容。
+- **R04**：仍未实现性能隔离；测量与设计见 [reader-measurements](2026-12-25-reader-measurements.md)（ChatComposer 拆出、Markdown memo、页槽 memo 为优先项）。
+- **A03/T05/L05b/L01/L03/L04/E03/E06/T03/T07/T09/E01/E02/A01/E04/T10 等**见前批残余与矩阵；真实 DSH 桌面/Obsidian 并发/Research Desk 桌面真实模型仍未验收。
+
+## 11. 第四批最终自动验证（代码/测试 `f1e202e`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **109 测试文件通过 / 3 skipped（112）**，**1096 条通过 / 10 skipped（1106）**；TypeScript 通过；Biome **222 files，0 error、149 warnings、137 infos**（`.tmp/audit/b4-check-final.log`）。
+- `npm run -w @local/research-desk test:browser`：**61/61 通过**（原 46 + R03 2 + R06 4 + D02 9；`.tmp/audit/b4-browser-full-2.log`）；A04 两条适配为关闭模态后返回/重开，不削弱原断言。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **472.3 KB**、`lib/client.js` **1093.6 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `f1e202e` 的干净克隆中 **exit 0**（`.tmp/audit/b4-clean-verify.log`）：克隆 **331 个文件**、0 PDF、0 CRLF；`npm ci`、`check`（109 文件/1096 条通过）、`build`（Host 472.3 KB / Client 1093.6 KB / PDF 2762.0 KB）、`test:browser`（61/61）全部成功并清理临时检出。
+- **最终状态**：35 项 = **16 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06）、18 项部分完成、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收；DSH headless 官方 API 最小 smoke（§6）仅证明路由/模型/密钥可用。
