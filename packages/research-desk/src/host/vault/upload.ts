@@ -5,13 +5,31 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, closeSync, mkdirSync, openSync, rmSync, statSync } from 'node:fs'
+import {
+  appendFileSync,
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import path from 'node:path'
 import { appError } from '../../shared/errors.js'
 
 export const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024
 /** Refuse absurd uploads early (200MB is already far beyond a paper PDF). */
 export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+/** Abandoned upload temp files and idle sessions older than this are swept. */
+export const DEFAULT_UPLOAD_STALE_MS = 24 * 60 * 60 * 1000
+
+export interface UploadStoreOptions {
+  /** Injectable clock returning epoch milliseconds. Defaults to `Date.now`. */
+  now?: () => number
+  /** Maximum age of an inactive upload temp file. Defaults to 24 hours. */
+  staleAfterMs?: number
+}
 
 export interface UploadSession {
   id: string
@@ -19,6 +37,8 @@ export interface UploadSession {
   name: string
   size: number
   received: number
+  /** Last `start`/`append` activity; guards active uploads from stale sweeps. */
+  touchedAt: number
 }
 
 export interface UploadStartResult {
@@ -41,22 +61,97 @@ function safeName(name: string): string {
   return base.toLowerCase().endsWith('.pdf') ? base : `${base}.pdf`
 }
 
+/**
+ * Only files produced by `start` (`<uuid>-<safeName>.pdf`) are sweep
+ * candidates. The suffix excludes path separators and the UUID prefix keeps
+ * unrelated files (and directories/symlinks, which callers filter first) safe.
+ */
+const UPLOAD_TEMP_NAME =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-[\w.\u4e00-\u9fff-]*\.pdf$/i
+
+function uploadIdFromTempName(name: string): string | undefined {
+  const match = UPLOAD_TEMP_NAME.exec(name)
+  return match?.[1]?.toLowerCase()
+}
+
 export class UploadStore {
   private readonly sessions = new Map<string, UploadSession>()
+  private readonly now: () => number
+  private readonly staleAfterMs: number
 
-  constructor(private readonly dir: string) {
+  constructor(
+    private readonly dir: string,
+    options: UploadStoreOptions = {},
+  ) {
+    this.now = options.now ?? Date.now
+    this.staleAfterMs =
+      options.staleAfterMs !== undefined && Number.isFinite(options.staleAfterMs)
+        ? Math.max(0, options.staleAfterMs)
+        : DEFAULT_UPLOAD_STALE_MS
     mkdirSync(dir, { recursive: true })
+    this.cleanupStale()
+  }
+
+  /**
+   * Best-effort sweep of abandoned upload temp files. Only regular files
+   * matching the generated temp name are considered; symlinks/directories and
+   * all other names are untouched. A session whose last `start`/`append`
+   * activity is within the threshold is active and protects its file even if
+   * the temp file's mtime was backdated. Returns the number of removed files.
+   */
+  cleanupStale(nowMs: number = this.now()): number {
+    let names: string[]
+    try {
+      names = readdirSync(this.dir)
+    } catch {
+      return 0
+    }
+    let removed = 0
+    for (const name of names) {
+      const uploadId = uploadIdFromTempName(name)
+      if (uploadId === undefined) continue
+      const file = path.join(this.dir, name)
+      let stat: ReturnType<typeof lstatSync>
+      try {
+        stat = lstatSync(file)
+      } catch {
+        continue
+      }
+      if (!stat.isFile()) continue
+      if (nowMs - stat.mtimeMs <= this.staleAfterMs) continue
+      const session = this.sessions.get(uploadId)
+      const ownsFile = session !== undefined && session.file === file
+      if (ownsFile && nowMs - session.touchedAt <= this.staleAfterMs) continue
+      try {
+        rmSync(file, { force: true })
+      } catch {
+        // Cleanup is best effort and must never break startup or a new upload.
+        continue
+      }
+      removed += 1
+      if (ownsFile) this.sessions.delete(uploadId)
+    }
+    return removed
   }
 
   start(name: string, size: number): UploadStartResult {
     if (!Number.isInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
       throw appError('ERR_VALIDATION', '文件大小不合法（需 1B–200MB）')
     }
+    mkdirSync(this.dir, { recursive: true })
+    this.cleanupStale()
     const uploadId = randomUUID()
     const file = path.join(this.dir, `${uploadId}-${safeName(name)}`)
     // Create/truncate up front so a missing chunk cannot leave stale bytes.
     closeSync(openSync(file, 'w'))
-    this.sessions.set(uploadId, { id: uploadId, file, name: safeName(name), size, received: 0 })
+    this.sessions.set(uploadId, {
+      id: uploadId,
+      file,
+      name: safeName(name),
+      size,
+      received: 0,
+      touchedAt: this.now(),
+    })
     return { uploadId, chunkSize: UPLOAD_CHUNK_SIZE }
   }
 
@@ -73,6 +168,7 @@ export class UploadStore {
     }
     appendFileSync(session.file, buffer)
     session.received += buffer.length
+    session.touchedAt = this.now()
     return { received: session.received, size: session.size }
   }
 
