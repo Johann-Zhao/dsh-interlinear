@@ -832,16 +832,34 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     libraryPage: async (query: LibraryQuery) =>
       queryLibrary(collectLibraryItems(vaultState.vaultRoot), query),
     uploadStart: async (name: string, size: number) => uploads.start(name, size),
-    uploadChunk: async (uploadId: string, offset: number, base64: string) =>
-      uploads.append(uploadId, offset, base64),
+    uploadChunk: async (uploadId: string, offset: number, base64: string) => {
+      try {
+        return uploads.append(uploadId, offset, base64)
+      } catch (error) {
+        // A rejected chunk is terminal for this attempt; drop its temp file
+        // and session instead of leaving them for the 24h stale sweep.
+        uploads.abort(uploadId)
+        throw error
+      }
+    },
     uploadFinish: async (uploadId: string) => {
-      const finished = uploads.finish(uploadId)
+      let finished: ReturnType<typeof uploads.finish>
+      try {
+        finished = uploads.finish(uploadId)
+      } catch (error) {
+        // Incomplete/mismatched uploads still own their session and temp file.
+        uploads.abort(uploadId)
+        throw error
+      }
       try {
         return await ingestAndPublish(finished.path)
       } finally {
+        // `finish` has already removed the session before ingest; only the
+        // temp file remains and is owned by this call.
         await fs.rm(finished.path, { force: true }).catch(() => undefined)
       }
     },
+    uploadAbort: async (uploadId: string) => ({ aborted: uploads.abort(uploadId) }),
     updateMeta: async (_id: string, _patch: Record<string, unknown>) => {
       throw appError(
         'ERR_NOT_FOUND',

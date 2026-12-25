@@ -12,6 +12,7 @@ import {
   RPC_METHODS,
   type RpcMethod,
   type SettingsSnapshot,
+  type UploadAbortResult,
 } from '../shared/rpc.js'
 import type {
   InlineTranslationAttemptResult,
@@ -63,6 +64,7 @@ export interface LibraryGateway {
     base64: string,
   ): Promise<{ received: number; size: number }>
   uploadFinish(uploadId: string): Promise<LibraryImportResult>
+  uploadAbort(uploadId: string): Promise<UploadAbortResult>
   updateMeta(id: string, patch: Record<string, unknown>): Promise<PaperRecord>
   open(id: string): Promise<unknown>
   openPage(id: string, page: number): Promise<unknown>
@@ -288,6 +290,14 @@ function requireString(params: Record<string, unknown>, field: string): string {
   const value = params[field]
   if (typeof value !== 'string' || value.length === 0) {
     throw appError('ERR_VALIDATION', `${field} 参数缺失`)
+  }
+  return value
+}
+
+function requireUploadId(params: Record<string, unknown>): string {
+  const value = params.uploadId
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw appError('ERR_VALIDATION', 'uploadId 参数缺失')
   }
   return value
 }
@@ -585,22 +595,58 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return { ok: true, value: await requireLibrary(deps).uploadStart(name, size) }
         }
         case 'import.uploadChunk': {
-          const uploadId = requireString(params, 'uploadId')
-          const offset = params.offset
-          if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) {
-            throw appError('ERR_VALIDATION', 'offset 参数不合法')
-          }
-          const base64 = requireString(params, 'base64')
-          return {
-            ok: true,
-            value: await requireLibrary(deps).uploadChunk(uploadId, offset, base64),
+          const gateway = requireLibrary(deps)
+          const rawUploadId = params.uploadId
+          try {
+            const uploadId = requireUploadId(params)
+            const offset = params.offset
+            if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) {
+              throw appError('ERR_VALIDATION', 'offset 参数不合法')
+            }
+            const base64 = requireString(params, 'base64')
+            return {
+              ok: true,
+              value: await gateway.uploadChunk(uploadId, offset, base64),
+            }
+          } catch (error) {
+            // Parameter and storage failures are terminal for this upload
+            // attempt. Cleanup is idempotent and best effort; the original
+            // validation error is always preserved.
+            if (typeof rawUploadId === 'string' && rawUploadId.trim().length > 0) {
+              try {
+                await gateway.uploadAbort(rawUploadId)
+              } catch {
+                // Never mask the chunk failure with a cleanup failure.
+              }
+            }
+            throw error
           }
         }
-        case 'import.uploadFinish':
+        case 'import.uploadFinish': {
+          const rawUploadId = params.uploadId
+          try {
+            return {
+              ok: true,
+              value: await requireLibrary(deps).uploadFinish(requireUploadId(params)),
+            }
+          } catch (error) {
+            if (typeof rawUploadId === 'string' && rawUploadId.trim().length > 0) {
+              try {
+                await requireLibrary(deps).uploadAbort(rawUploadId)
+              } catch {
+                // Preserve the finish error; the gateway also cleans up.
+              }
+            }
+            throw error
+          }
+        }
+        case 'import.uploadAbort': {
+          const uploadId = requireUploadId(params)
           return {
             ok: true,
-            value: await requireLibrary(deps).uploadFinish(requireString(params, 'uploadId')),
+            value: await requireLibrary(deps).uploadAbort(uploadId),
           }
+        }
         case 'library.update': {
           const id = requireString(params, 'id')
           const patch = asRecord(params.patch)

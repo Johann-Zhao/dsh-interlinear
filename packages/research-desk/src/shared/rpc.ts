@@ -47,6 +47,7 @@ export const RPC_METHODS = [
   'import.uploadStart',
   'import.uploadChunk',
   'import.uploadFinish',
+  'import.uploadAbort',
   'paper.open',
   'paper.page',
   'paper.pdfChunk',
@@ -111,6 +112,10 @@ export interface LibraryImportResult {
   duplicateOf?: string
 }
 
+export interface UploadAbortResult {
+  aborted: boolean
+}
+
 export interface RpcResults {
   ping: PingResult
   'settings.get': SettingsSnapshot
@@ -123,6 +128,7 @@ export interface RpcResults {
   'import.uploadStart': { uploadId: string; chunkSize: number }
   'import.uploadChunk': { received: number; size: number }
   'import.uploadFinish': LibraryImportResult
+  'import.uploadAbort': UploadAbortResult
   'vault.get': VaultInfo
   'vault.set': VaultInfo
   'vault.scan': VaultPaperSummary[]

@@ -110,6 +110,7 @@ const gateway: LibraryGateway = {
     size: base64.length,
   }),
   uploadFinish: async () => ({ status: 'created', record }),
+  uploadAbort: async () => ({ aborted: false }),
 }
 
 function handler(overrides: Partial<Parameters<typeof createRpcHandler>[0]> = {}) {

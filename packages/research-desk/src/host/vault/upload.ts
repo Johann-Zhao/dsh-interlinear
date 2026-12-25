@@ -68,6 +68,7 @@ function safeName(name: string): string {
  */
 const UPLOAD_TEMP_NAME =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-[\w.\u4e00-\u9fff-]*\.pdf$/i
+const BASE64_CHUNK = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
 function uploadIdFromTempName(name: string): string | undefined {
   const match = UPLOAD_TEMP_NAME.exec(name)
@@ -161,6 +162,10 @@ export class UploadStore {
     if (!Number.isInteger(offset) || offset !== session.received) {
       throw appError('ERR_VALIDATION', `分块顺序错误：期望 offset=${session.received}`)
     }
+    if (base64.length === 0) throw appError('ERR_VALIDATION', '空分块')
+    if (base64.length % 4 !== 0 || !BASE64_CHUNK.test(base64)) {
+      throw appError('ERR_VALIDATION', 'base64 数据不合法')
+    }
     const buffer = Buffer.from(base64, 'base64')
     if (buffer.length === 0) throw appError('ERR_VALIDATION', '空分块')
     if (session.received + buffer.length > session.size) {
@@ -189,7 +194,8 @@ export class UploadStore {
     return { path: session.file, name: session.name }
   }
 
-  abort(uploadId: string): void {
+  /** Remove a session and its temp file; false when the id is already unknown/ended. */
+  abort(uploadId: string): boolean {
     const session = this.sessions.get(uploadId)
     this.sessions.delete(uploadId)
     if (session !== undefined) {
@@ -198,7 +204,9 @@ export class UploadStore {
       } catch {
         // best effort
       }
+      return true
     }
+    return false
   }
 
   get activeCount(): number {
