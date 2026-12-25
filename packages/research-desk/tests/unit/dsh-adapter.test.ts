@@ -54,12 +54,12 @@ describe('createDshLlmPort', () => {
         )
       },
     }
-    const port = createDshLlmPort({ llm, provider: 'deepseek-account', model: 'deepseek-flash' })
+    const port = createDshLlmPort({ llm, provider: 'deepseek-official', model: 'deepseek-flash' })
     const text = await port.complete({ system: 'sys', user: 'ping', temperature: 0.2 })
 
     expect(text).toBe('{"ok":true}')
     expect(seen[0]).toMatchObject({
-      provider: 'deepseek-account',
+      provider: 'deepseek-official',
       model: 'deepseek-flash',
       system: 'sys',
       temperature: 0.2,

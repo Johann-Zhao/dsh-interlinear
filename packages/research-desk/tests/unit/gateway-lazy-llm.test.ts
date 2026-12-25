@@ -100,7 +100,7 @@ describe('legacy paper service resolves the model lazily', () => {
       dataRoot,
       vaultPath: vault,
       model: 'deepseek-flash',
-      translationModel: 'deepseek-v4-pro',
+      translationModel: 'translation-test-model',
     })
     const rpc = createRpcHandler({
       version: 'test',
@@ -148,8 +148,8 @@ describe('legacy paper service resolves the model lazily', () => {
       throw new Error(after.error.message)
     }
     expect(calls).toBeGreaterThan(0)
-    expect(seenModel).toBe('deepseek-v4-pro')
-    expect(seenProvider).toBe('deepseek-account')
+    expect(seenModel).toBe('translation-test-model')
+    expect(seenProvider).toBe('deepseek-official')
   })
 
   it('aborts pending selection and lookup fallback streams when the caller signal cancels', async () => {

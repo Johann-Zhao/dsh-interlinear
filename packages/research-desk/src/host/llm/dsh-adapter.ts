@@ -11,7 +11,7 @@ export interface DshLlmService {
 
 export interface DshLlmAdapterOptions {
   llm: DshLlmService
-  /** DSH provider route, e.g. `deepseek-account`. */
+  /** DSH provider route, e.g. `deepseek-official` (DeepSeek official API). */
   provider: string
   /** Default model id, e.g. `deepseek-flash`. */
   model: string

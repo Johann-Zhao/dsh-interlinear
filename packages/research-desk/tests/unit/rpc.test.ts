@@ -323,16 +323,16 @@ describe('translation context RPC contract', () => {
 
 describe('host config', () => {
   it('uses the row config when provided', () => {
-    const resolved = resolveHostConfig({ dataRoot: ' D:/papers ', model: 'deepseek-v4-pro' })
+    const resolved = resolveHostConfig({ dataRoot: ' D:/papers ', model: 'custom-model' })
     expect(resolved.dataRoot).toBe('D:/papers')
-    expect(resolved.model).toBe('deepseek-v4-pro')
+    expect(resolved.model).toBe('custom-model')
   })
 
   it('falls back to defaults', () => {
     const resolved = resolveHostConfig(undefined)
     expect(resolved.dataRoot.endsWith('ResearchDesk')).toBe(true)
     expect(resolved.model).toBe('deepseek-flash')
-    expect(resolved.translationModel).toBe('deepseek-v4-pro')
+    expect(resolved.translationModel).toBe('deepseek-flash')
   })
 
   it('keeps translation model independent from the general default', () => {
