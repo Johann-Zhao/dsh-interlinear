@@ -102,6 +102,11 @@ const THUMB_DELAYS = (params.get('thumbsDelay') ?? '')
   .map((part) => Number(part))
   .filter((value) => Number.isFinite(value) && value >= 0)
 const thumbState: { calls: ThumbCall[] } = { calls: [] }
+// R01/R02 replay switches: `?tallMirror=1` makes the mocked Chinese translation
+// much taller than the source slot (so the right page grows asynchronously), and
+// `?hl=1` seeds one saved highlight so the notes/highlights overlay has content.
+const tallMirror = params.get('tallMirror') === '1'
+const withHighlights = params.get('hl') === '1'
 
 const DEFAULT_DELAYS: Record<string, number> = {
   'library.page': 180,
@@ -447,7 +452,9 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
         page: Number.isFinite(page) ? page : 1,
         units: units.map((unit) => ({
           ...unit,
-          zh: `〔测试占位译文〕${String(unit.text ?? '')}`,
+          zh: tallMirror
+            ? `〔测试占位译文〕${String(unit.text ?? '')} ${'右页异步增高锚点复核 '.repeat(160)}`
+            : `〔测试占位译文〕${String(unit.text ?? '')}`,
         })),
         missingIds: [],
         rejected: [],
@@ -466,6 +473,18 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       return ok({ base64: base64Of(part), bytesRead: part.length })
     }
     case 'highlight.list':
+      return ok(
+        withHighlights
+          ? [
+              {
+                id: 'hl-fixture-1',
+                quote:
+                  'Reading reproducible papers helps us check each claim against the original evidence.',
+                page: 1,
+              },
+            ]
+          : [],
+      )
     case 'highlight.remove':
       return ok([])
     case 'context.prepare':

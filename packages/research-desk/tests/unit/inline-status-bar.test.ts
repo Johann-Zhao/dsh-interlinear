@@ -24,6 +24,7 @@ const actionStyle = {
   cursor: 'pointer',
   fontSize: 12,
   whiteSpace: 'nowrap',
+  flexShrink: 0,
 }
 
 const completeModel: InlineToolbarModel = {
@@ -86,11 +87,23 @@ const readerRootStyle = {
   display: 'flex',
   alignItems: 'center',
   justifyContent: 'center',
-  gap: 12,
-  flexWrap: 'wrap',
+  gap: 10,
+  flexWrap: 'nowrap',
+  minHeight: 32,
+  boxSizing: 'border-box',
   padding: '4px 8px',
   fontSize: 12,
   color: colors.muted,
+}
+
+/** R02: the status text stays on one line (ellipsis → title) so progress never changes bar height. */
+const statusBaseStyle = {
+  fontWeight: 600,
+  minWidth: 0,
+  flex: '0 1 auto',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
 }
 
 describe('inline translation status bar', () => {
@@ -109,7 +122,15 @@ describe('inline translation status bar', () => {
       'aria-live': 'polite',
       'aria-busy': true,
     })
-    expect(status.props.style).toEqual({ color: '#1f4f99', fontWeight: 600 })
+    expect(status.props.style).toEqual({
+      color: '#1f4f99',
+      fontWeight: 600,
+      minWidth: 0,
+      flex: '0 1 auto',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap',
+    })
     expect(status.props.children).toBe('正在翻译 2 段 · 已完成 8/12 段')
 
     // Outside focus reading the narrow-reading switch stays hidden even when narrow mode allows it.
@@ -127,7 +148,11 @@ describe('inline translation status bar', () => {
 
     const references = elementAt(bar, 3)
     expect(references.type).toBe('label')
-    expect(references.props.style).toEqual({ cursor: 'pointer', whiteSpace: 'nowrap' })
+    expect(references.props.style).toEqual({
+      cursor: 'pointer',
+      whiteSpace: 'nowrap',
+      flexShrink: 0,
+    })
     const referenceChildren = childrenOf(references)
     expect(referenceChildren).toHaveLength(2)
     const checkbox = referenceChildren[0] as ReactElement
@@ -211,7 +236,7 @@ describe('inline translation status bar', () => {
         barProps({ model: { ...completeModel, tone: item.tone, busy: item.busy } }),
       )
       const status = elementAt(bar, 0)
-      expect(status.props.style).toEqual({ color: item.color, fontWeight: 600 })
+      expect(status.props.style).toEqual({ ...statusBaseStyle, color: item.color })
       expect(status.props['aria-busy']).toBe(item.ariaBusy)
     }
   })
@@ -236,7 +261,7 @@ describe('inline translation status bar', () => {
       title: '模拟翻译服务暂不可用',
       'aria-live': 'polite',
     })
-    expect(status.props.style).toEqual({ color: '#b42318', fontWeight: 600 })
+    expect(status.props.style).toEqual({ ...statusBaseStyle, color: '#b42318' })
     expect(status.props['aria-busy']).toBeUndefined()
     expect(status.props.children).toBe('重译失败 · 已保留旧稿 12/12 段')
 
@@ -251,7 +276,7 @@ describe('inline translation status bar', () => {
     expect(childAt(bar, 5)).toBeNull()
   })
 
-  it('pins the bar in focus mode and hosts the reading switch in inline placement', () => {
+  it('renders the focus bar as a non-sticky stable row for the sticky focus header', () => {
     const onChooseSide = vi.fn()
     const bar = inlineStatusBar(
       barProps({
@@ -264,10 +289,7 @@ describe('inline translation status bar', () => {
     expect(bar.props['data-rd-inline-toolbar']).toBe('focus')
     expect(bar.props.style).toEqual({
       ...readerRootStyle,
-      position: 'sticky',
-      top: 0,
-      zIndex: 12,
-      padding: '8px 12px',
+      padding: '4px 12px 8px',
       background: 'var(--dsw-alias-bg-base, #fff)',
       borderBottom: `1px solid ${colors.border}`,
     })

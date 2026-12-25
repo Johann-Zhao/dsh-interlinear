@@ -3171,6 +3171,947 @@ test('R05: a failed thumbnail batch only marks its own pages; the rest continue 
   })
 })
 
+// ---------------------------------------------------------------------------
+// R01/R02 replay helpers (real Workbench + real PDF.js, two-page fixture).
+// ---------------------------------------------------------------------------
+async function openR01Reader(page, query = '') {
+  await page.goto(`${origin}/workbench.html${query}`, { waitUntil: 'domcontentloaded' })
+  await poll(page, () => (window.__RD_TEST__?.snapshot().ready === true ? true : null), undefined, {
+    message: 'R01/R02 workbench ready',
+    timeout: 15000,
+  })
+  await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+  await poll(
+    page,
+    () =>
+      document.querySelector('[data-rd-reader-back]') !== null &&
+      document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null
+        ? true
+        : null,
+    undefined,
+    { message: 'fixture reader painted page 1', timeout: 30000 },
+  )
+}
+
+async function scrollR01To(page, pageNumber, fraction) {
+  await page.evaluate(
+    ({ pageNumber, fraction }) => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      const wrapper = document.querySelector(`[data-rd-page="${pageNumber}"]`)
+      if (!(scroller instanceof HTMLElement) || !(wrapper instanceof HTMLElement)) {
+        throw new Error('missing reader geometry')
+      }
+      const rect = wrapper.getBoundingClientRect()
+      const offset =
+        scroller.scrollTop +
+        rect.top -
+        scroller.getBoundingClientRect().top +
+        fraction * rect.height
+      scroller.scrollTop = Math.max(0, offset)
+    },
+    { pageNumber, fraction },
+  )
+}
+
+async function waitR01AtPage(page, pageNumber) {
+  await poll(
+    page,
+    (pageNumber) => {
+      const jump = document.querySelector('[data-rd-page-jump="1"]')
+      const text = (jump?.textContent ?? '').replace(/\s+/g, ' ').trim()
+      return new RegExp(`第 ${pageNumber} / \\d+ 页`).test(text) ? true : null
+    },
+    pageNumber,
+    { message: `reader reports page ${pageNumber}`, timeout: 8000 },
+  )
+}
+
+async function waitR01PagePainted(page, pageNumber) {
+  await poll(
+    page,
+    (pageNumber) =>
+      document.querySelector(`[data-rd-page="${pageNumber}"] canvas[data-painted="1"]`) !== null
+        ? true
+        : null,
+    pageNumber,
+    { message: `page ${pageNumber} painted`, timeout: 30000 },
+  )
+}
+
+async function measureR01Anchor(page, pageNumber) {
+  return await page.evaluate((pageNumber) => {
+    const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+    const wrapper = document.querySelector(`[data-rd-page="${pageNumber}"]`)
+    if (!(scroller instanceof HTMLElement) || !(wrapper instanceof HTMLElement)) {
+      throw new Error('missing anchor geometry')
+    }
+    const rect = wrapper.getBoundingClientRect()
+    const px = scroller.getBoundingClientRect().top + 8 - rect.top
+    const jump = document.querySelector('[data-rd-page-jump="1"]')?.textContent ?? ''
+    return {
+      offset: px / Math.max(1, rect.height),
+      px,
+      height: rect.height,
+      scrollTop: scroller.scrollTop,
+      currentPage: Number((jump.match(/第\s*(\d+)\s*\//) ?? [])[1] ?? 0),
+    }
+  }, pageNumber)
+}
+
+/** Sample the anchor once per painted frame (rAF + timer) for `durationMs`. */
+async function startR01Sampler(page, pageNumber, durationMs) {
+  await page.evaluate(
+    ({ pageNumber, durationMs }) => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      const wrapper = document.querySelector(`[data-rd-page="${pageNumber}"]`)
+      if (!(scroller instanceof HTMLElement) || !(wrapper instanceof HTMLElement)) {
+        throw new Error('missing sampler geometry')
+      }
+      const state = { samples: [], done: false }
+      window.__RD_R01_SAMPLER__ = state
+      const startedAt = performance.now()
+      const measure = () => {
+        const px = scroller.getBoundingClientRect().top + 8 - wrapper.getBoundingClientRect().top
+        const height = wrapper.getBoundingClientRect().height
+        state.samples.push({
+          t: performance.now() - startedAt,
+          offset: px / Math.max(1, height),
+          px,
+          height,
+          scrollTop: scroller.scrollTop,
+        })
+        if (performance.now() - startedAt >= durationMs) state.done = true
+      }
+      const tick = () => {
+        // Measure in a timer after this frame's paint so pre-paint restore rAF
+        // ordering is not counted as a visible drift.
+        window.setTimeout(() => {
+          measure()
+          if (!state.done) window.requestAnimationFrame(tick)
+        }, 0)
+      }
+      window.requestAnimationFrame(tick)
+    },
+    { pageNumber, durationMs },
+  )
+}
+
+async function collectR01Sampler(page) {
+  return await poll(
+    page,
+    () => {
+      const state = window.__RD_R01_SAMPLER__
+      return state?.done ? state.samples : null
+    },
+    undefined,
+    { message: 'R01 anchor sampler finished', timeout: 15000 },
+  )
+}
+
+/**
+ * Drift of the anchor from its baseline for samples at/after `fromMs`.
+ * mode 'fraction': px error of the same page fraction (correct across re-scaling).
+ * mode 'px': absolute px from the page top (correct when the anchor row itself grows).
+ */
+function r01Drifts(samples, baseline, fromMs, mode, tolerance) {
+  let max = 0
+  let bad = 0
+  let count = 0
+  let last = 0
+  for (const sample of samples) {
+    if (sample.t < fromMs) continue
+    const drift =
+      mode === 'px'
+        ? Math.abs(sample.px - baseline)
+        : Math.abs(sample.offset - baseline) * sample.height
+    max = Math.max(max, drift)
+    last = drift
+    count += 1
+    if (drift > tolerance) bad += 1
+  }
+  return { max, bad, count, last }
+}
+
+/** Condensed frame trace for assertion messages: t:px/height:fraction:scrollTop. */
+function r01Trace(samples) {
+  const step = Math.max(1, Math.floor(samples.length / 14))
+  return samples
+    .filter((_, index) => index % step === 0)
+    .map(
+      (sample) =>
+        `${sample.t.toFixed(0)}:${sample.px.toFixed(0)}/${sample.height.toFixed(0)}:${sample.offset.toFixed(3)}:${sample.scrollTop.toFixed(0)}`,
+    )
+    .join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// R01 Test: viewport resize AND outer panel width changes (DSH sidebar style)
+// keep the text at the pane top; no transition page is persisted.
+// ---------------------------------------------------------------------------
+test('R01: viewport and outer-container width changes keep the page-2 reading anchor', async () => {
+  await withPage('r01-width-change-anchor', async (page) => {
+    await openR01Reader(page)
+    // 20% of the last page: this stays inside the scrollable range at the
+    // narrowest width too (a deeper position on the last page would be
+    // clamped by the browser's maximum scrollTop after narrowing).
+    await scrollR01To(page, 2, 0.2)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(800) // pending last-page save (600 ms) flushes before counting
+    const baseline = await measureR01Anchor(page, 2)
+    assert.ok(
+      baseline.offset > 0.18 && baseline.offset < 0.24,
+      `starts in page 2 (${baseline.offset.toFixed(3)})`,
+    )
+    assert.equal(baseline.currentPage, 2)
+    const logAfterSettle = await page.evaluate(() => window.__RD_TEST__.snapshot().logs.length)
+
+    // (a) real viewport resize 1440 → 1100 CSS px: pages shrink, anchor keeps its fraction.
+    await startR01Sampler(page, 2, 1500)
+    await page.setViewportSize({ width: 1100, height: 1000 })
+    let samples = await collectR01Sampler(page)
+    let drift = r01Drifts(samples, baseline.offset, 120, 'fraction', 5)
+    let after = await measureR01Anchor(page, 2)
+    assert.equal(after.currentPage, 2, 'still on page 2 after narrowing the viewport')
+    assert.ok(
+      Math.abs(after.offset - baseline.offset) < 0.005,
+      `viewport resize keeps the anchor fraction (${baseline.offset.toFixed(4)} → ${after.offset.toFixed(4)})`,
+    )
+    assert.ok(
+      drift.bad <= 3 && drift.last <= 5,
+      `no sustained drift after viewport resize (bad=${drift.bad}/${drift.count}, max=${drift.max.toFixed(1)}px, last=${drift.last.toFixed(1)}px)`,
+    )
+    assert.ok(Math.abs(after.height - baseline.height) > 50, 'pages really re-scaled')
+
+    // (b) DSH-sidebar style change without a window resize: the workbench panel
+    // narrows from its full 1100 px to 960 px; the pane ResizeObserver must anchor.
+    const beforeNarrow = await measureR01Anchor(page, 2)
+    await startR01Sampler(page, 2, 1500)
+    await page.evaluate(() => {
+      const root = document.getElementById('wb-root')
+      if (!(root instanceof HTMLElement)) throw new Error('missing wb-root')
+      root.style.width = '960px'
+    })
+    samples = await collectR01Sampler(page)
+    drift = r01Drifts(samples, beforeNarrow.offset, 120, 'fraction', 5)
+    after = await measureR01Anchor(page, 2)
+    assert.ok(
+      Math.abs(after.height - beforeNarrow.height) > 30,
+      'outer-container resize really reflowed the pages',
+    )
+    assert.equal(after.currentPage, 2, 'still on page 2 after narrowing the outer panel')
+    assert.ok(
+      Math.abs(after.offset - beforeNarrow.offset) < 0.005,
+      `outer-container resize keeps the anchor fraction (${beforeNarrow.offset.toFixed(4)} → ${after.offset.toFixed(4)}; trace ${r01Trace(samples)})`,
+    )
+    assert.ok(
+      drift.bad <= 3 && drift.last <= 5,
+      `no sustained drift after outer-container resize (bad=${drift.bad}/${drift.count}, max=${drift.max.toFixed(1)}px, last=${drift.last.toFixed(1)}px; trace ${r01Trace(samples)})`,
+    )
+
+    // (c) widening the outer panel back keeps the anchor as well.
+    const beforeWiden = await measureR01Anchor(page, 2)
+    await startR01Sampler(page, 2, 1500)
+    await page.evaluate(() => {
+      const root = document.getElementById('wb-root')
+      if (root instanceof HTMLElement) root.style.width = '100%'
+    })
+    samples = await collectR01Sampler(page)
+    drift = r01Drifts(samples, beforeWiden.offset, 120, 'fraction', 5)
+    after = await measureR01Anchor(page, 2)
+    assert.equal(after.currentPage, 2)
+    assert.ok(
+      Math.abs(after.offset - beforeWiden.offset) < 0.005,
+      `widening back keeps the anchor fraction (${beforeWiden.offset.toFixed(4)} → ${after.offset.toFixed(4)}; trace ${r01Trace(samples)})`,
+    )
+    assert.ok(
+      drift.bad <= 3 && drift.last <= 5,
+      `no sustained drift after widening back (bad=${drift.bad}/${drift.count}, max=${drift.max.toFixed(1)}px, last=${drift.last.toFixed(1)}px; trace ${r01Trace(samples)})`,
+    )
+
+    // No transition page was persisted during any of the three resizes.
+    const saved = await page.evaluate(
+      (from) =>
+        window.__RD_TEST__
+          .snapshot()
+          .logs.slice(from)
+          .filter((log) => log.method === 'paper.lastPage.set')
+          .map((log) => log.payload.page),
+      logAfterSettle,
+    )
+    assert.ok(
+      saved.every((pageNumber) => pageNumber === 2),
+      `only the reading page (2) may be saved across reflows: ${JSON.stringify(saved)}`,
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R01 Test: Escape closes the in-flow thumbnail rail and restores/keeps the
+// anchored paragraph (the Esc path used to bypass captureLayoutTransition).
+// ---------------------------------------------------------------------------
+test('R01: Escape closes the in-flow thumbnail rail without losing the reading anchor', async () => {
+  await withPage('r01-escape-thumbnail-rail', async (page) => {
+    await openR01Reader(page)
+    await scrollR01To(page, 2, 0.35)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(400)
+    const baseline = await measureR01Anchor(page, 2)
+
+    await page.locator('[data-rd-page-jump="1"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-thumbs="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'thumbnail rail opens',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(1000) // 700 ms anchor timeline + settle
+    const opened = await measureR01Anchor(page, 2)
+    assert.ok(
+      opened.height < baseline.height - 50,
+      'the rail reserves in-flow width, so the pages really reflowed narrower',
+    )
+    assert.ok(
+      Math.abs(opened.offset - baseline.offset) < 0.005,
+      `opening the rail keeps the anchor fraction (${baseline.offset.toFixed(4)} → ${opened.offset.toFixed(4)})`,
+    )
+
+    await startR01Sampler(page, 2, 1500)
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-thumbs="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'Escape closes the thumbnail rail',
+        timeout: 5000,
+      },
+    )
+    const samples = await collectR01Sampler(page)
+    const after = await measureR01Anchor(page, 2)
+    const drift = r01Drifts(samples, opened.offset, 120, 'fraction', 5)
+    assert.equal(after.currentPage, 2, 'still reading page 2 after closing the rail')
+    assert.ok(
+      Math.abs(after.offset - opened.offset) < 0.005,
+      `Escape close keeps the anchor fraction (${opened.offset.toFixed(4)} → ${after.offset.toFixed(4)})`,
+    )
+    assert.ok(
+      drift.bad <= 3 && drift.last <= 5,
+      `no sustained drift after the Escape close (bad=${drift.bad}/${drift.count}, max=${drift.max.toFixed(1)}px, last=${drift.last.toFixed(1)}px)`,
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R01 Test: intentional reader input (wheel) during a layout transition takes
+// ownership immediately; the pending anchored write-backs must not pull back.
+// ---------------------------------------------------------------------------
+test('R01: a wheel gesture during a layout transition takes over and cancels pending restores', async () => {
+  await withPage('r01-wheel-takeover', async (page) => {
+    await openR01Reader(page)
+    await scrollR01To(page, 2, 0.3)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(400)
+    const baseline = await measureR01Anchor(page, 2)
+
+    // Opening the rail starts an anchored restore (timers at 120/320/700 ms).
+    await page.locator('[data-rd-page-jump="1"]').click()
+    // Wait until the reflow itself settled, but stay inside the restore timeline
+    // (the 320/700 ms write-backs are still pending).
+    await page.waitForTimeout(220)
+    const anchoredBeforeWheel = await measureR01Anchor(page, 2)
+    assert.ok(
+      Math.abs(anchoredBeforeWheel.offset - baseline.offset) < 0.008,
+      `opening the rail already restored the anchor (${baseline.offset.toFixed(4)} → ${anchoredBeforeWheel.offset.toFixed(4)})`,
+    )
+    const wheel = await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (!(scroller instanceof HTMLElement)) throw new Error('missing scroll root')
+      // A deliberate wheel gesture is reader input; it precedes the browser scroll.
+      const before = scroller.scrollTop
+      window.dispatchEvent(new WheelEvent('wheel', { deltaY: -480, bubbles: true }))
+      scroller.scrollTop -= 480
+      return { before, set: scroller.scrollTop }
+    })
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      const state = { samples: [], done: false }
+      window.__RD_R01_WHEEL__ = state
+      const startedAt = performance.now()
+      const tick = () => {
+        state.samples.push({
+          t: Math.round(performance.now() - startedAt),
+          top: Math.round(scroller.scrollTop),
+        })
+        if (performance.now() - startedAt > 1150) state.done = true
+        else requestAnimationFrame(tick)
+      }
+      requestAnimationFrame(tick)
+    })
+    await page.waitForTimeout(1200)
+    const series = await page.evaluate(() => window.__RD_R01_WHEEL__.samples ?? [])
+    const changes = series
+      .filter((sample, index) => index === 0 || sample.top !== series[index - 1].top)
+      .map((sample) => `${sample.t}:${sample.top}`)
+      .join(' ')
+    const after = await measureR01Anchor(page, 2)
+    assert.ok(
+      Math.abs(after.scrollTop - wheel.set) <= 2,
+      `user scroll is never pulled back to the pre-gesture anchor (set ${wheel.set.toFixed(1)}, now ${after.scrollTop.toFixed(1)}; timeline ${changes})`,
+    )
+    assert.ok(
+      wheel.before - wheel.set >= 479,
+      `the deliberate wheel gesture moved the viewport itself (${wheel.before.toFixed(1)} → ${wheel.set.toFixed(1)})`,
+    )
+    assert.equal(after.currentPage, 2, 'the reader still reports page 2 after the takeover scroll')
+  })
+})
+
+// Content-position drift: the same text stays under the pane top if EITHER its
+// pixel distance from the page top is unchanged (anchor row grew) OR its page
+// fraction is unchanged (a row above grew / the page re-scaled).
+function r01ContentDrifts(samples, baseline, fromMs, tolerance) {
+  let max = 0
+  let bad = 0
+  let count = 0
+  let last = 0
+  for (const sample of samples) {
+    if (sample.t < fromMs) continue
+    const drift = Math.min(
+      Math.abs(sample.px - baseline.px),
+      Math.abs(sample.offset - baseline.offset) * sample.height,
+    )
+    max = Math.max(max, drift)
+    last = drift
+    count += 1
+    if (drift > tolerance) bad += 1
+  }
+  return { max, bad, count, last }
+}
+
+// ---------------------------------------------------------------------------
+// R01 Test: the translated right-hand page grows asynchronously (much taller
+// than the source slot) while the 对照 restore transaction is still running.
+// The content at the pane top must not jump when the anchor row grows.
+// ---------------------------------------------------------------------------
+test('R01: async translated-page growth does not jump the anchor row during the restore', async () => {
+  await withPage('r01-inline-growth-anchor-row', async (page) => {
+    await openR01Reader(page, '?tallMirror=1&delay=translate.attempt:450')
+    await scrollR01To(page, 2, 0.42)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(300)
+    const beforeInline = await measureR01Anchor(page, 2)
+    assert.ok(
+      beforeInline.offset > 0.4 && beforeInline.offset < 0.46,
+      `starts in single-column page 2 (${beforeInline.offset.toFixed(3)})`,
+    )
+
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '中英对照', exact: true })
+      .click()
+    // Trace every frame for 1.9 s: wait until the two-column scale is applied
+    // and the anchored restore has put the same page-2 fraction back at the
+    // pane top (the 对照 transaction is still running), then measure the px
+    // position of that anchor while the translated right page grows far taller.
+    const trace = await page.evaluate(
+      (fraction) =>
+        new Promise((resolve) => {
+          const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+          const startedAt = performance.now()
+          const samples = []
+          const tick = () => {
+            const wrapper = document.querySelector('[data-rd-page="2"]')
+            const paneMode = document
+              .querySelector('.rd-reader-pane')
+              ?.getAttribute('data-rd-inline-view-mode')
+            if (scroller instanceof HTMLElement && wrapper instanceof HTMLElement) {
+              const rect = wrapper.getBoundingClientRect()
+              const px = scroller.getBoundingClientRect().top + 8 - rect.top
+              samples.push({
+                t: Math.round(performance.now() - startedAt),
+                px,
+                height: rect.height,
+                offset: px / Math.max(1, rect.height),
+                mode: paneMode ?? '',
+              })
+            }
+            if (performance.now() - startedAt >= 1900) {
+              resolve({ fraction, samples })
+              return
+            }
+            window.requestAnimationFrame(tick)
+          }
+          window.requestAnimationFrame(tick)
+        }),
+      beforeInline.offset,
+    )
+    const bilingual = trace.samples.filter((sample) => sample.mode === 'bilingual')
+    assert.ok(bilingual.length > 30, `traced the bilingual frames (${bilingual.length})`)
+    // Two-column source slot height before the translated right page arrives.
+    // (At this height the document is too short to put 42% of the LAST page at
+    // the pane top, so the pre-growth restore is clamped by the browser; once
+    // the right page grows taller the pending restore can place the anchor.)
+    const twoColumnHeight = bilingual[0].height
+    assert.ok(
+      twoColumnHeight < beforeInline.height * 0.7,
+      `对照 really re-scaled page 2 to two columns (${beforeInline.height.toFixed(0)} → ${twoColumnHeight.toFixed(0)}px)`,
+    )
+    const growIndex = bilingual.findIndex((sample) => sample.height > twoColumnHeight * 1.15)
+    const after = await measureR01Anchor(page, 2)
+    assert.ok(
+      growIndex >= 0,
+      `the translated page really grew taller (${twoColumnHeight.toFixed(0)} → ${after.height.toFixed(0)}px)`,
+    )
+    const growth = bilingual[growIndex]
+    // The anchored restore must keep the pre-click text position, i.e. the
+    // pre-click fraction of the two-column source slot (NOT the same fraction
+    // of the much taller grown row, which would jump the text down).
+    const expectedPx = beforeInline.offset * twoColumnHeight
+    assert.ok(
+      growth.t < 900,
+      `growth arrived while the 对照 restore timeline was still active (t=${growth.t}ms)`,
+    )
+    const drift = r01Drifts(
+      bilingual.filter((sample) => sample.t >= growth.t),
+      expectedPx,
+      0,
+      'px',
+      6,
+    )
+    assert.ok(
+      drift.last <= 6 && Math.abs(after.px - expectedPx) <= 6,
+      `the anchor-row text stays at its pre-click pane position after async growth (expected ${expectedPx.toFixed(1)}px, last=${drift.last.toFixed(1)}px, final=${after.px.toFixed(1)}px; stale-fraction would be ${(beforeInline.offset * after.height).toFixed(0)}px; trace: ${trace.samples
+        .filter((_, index) => index % 8 === 0)
+        .map((sample) => `${sample.t}:${sample.px.toFixed(0)}/${sample.height.toFixed(0)}`)
+        .join(' ')})`,
+    )
+    assert.ok(
+      drift.bad <= 2,
+      `no sustained px drift while the translated page grows (bad=${drift.bad}/${drift.count}, max=${drift.max.toFixed(1)}px)`,
+    )
+    assert.equal(after.currentPage, 2, 'still on page 2 after async growth')
+    // No transition page was dragged into translation: only the reading page 2.
+    const translatedPages = await page.evaluate(() => [
+      ...new Set(
+        window.__RD_TEST__
+          .snapshot()
+          .logs.filter((log) => log.method === 'translate.attempt')
+          .map((log) => log.payload.page),
+      ),
+    ])
+    assert.deepEqual(
+      translatedPages,
+      [2],
+      `only the reading page was sent for translation (${JSON.stringify(translatedPages)})`,
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R01 Test: page 1's late translation (while the reader already sits in page 2)
+// makes a row ABOVE the anchor grow; the page-2 text must be compensated back.
+// ---------------------------------------------------------------------------
+test('R01: a late translated page above the anchor does not push the reading text down', async () => {
+  await withPage('r01-inline-growth-above', async (page) => {
+    await openR01Reader(page, '?tallMirror=1&delay=translate.attempt:2000')
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '中英对照', exact: true })
+      .click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-inline-toolbar="reader"]') !== null ? true : null),
+      undefined,
+      { message: 'inline status row appears', timeout: 5000 },
+    )
+    // Let the 对照 anchor transaction settle (700 ms timeline) before scrolling;
+    // page 1's translation RPC stays in flight for 2 s, so scrolling to page 2
+    // still happens while its late reply is pending.
+    await page.waitForTimeout(950)
+    await scrollR01To(page, 2, 0.36)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(250)
+    const baseline = await measureR01Anchor(page, 2)
+    const heightsBefore = await page.evaluate(() => ({
+      row1: document.querySelector('[data-rd-page="1"]').getBoundingClientRect().height,
+      row2: document.querySelector('[data-rd-page="2"]').getBoundingClientRect().height,
+    }))
+    await startR01Sampler(page, 2, 2400)
+    const samples = await collectR01Sampler(page)
+    const after = await measureR01Anchor(page, 2)
+    const heightsAfter = await page.evaluate(() => ({
+      row1: document.querySelector('[data-rd-page="1"]').getBoundingClientRect().height,
+      row2: document.querySelector('[data-rd-page="2"]').getBoundingClientRect().height,
+    }))
+    assert.ok(
+      heightsAfter.row1 > heightsBefore.row1 * 1.15,
+      `page 1 above the anchor really grew (${heightsBefore.row1.toFixed(0)} → ${heightsAfter.row1.toFixed(0)}px)`,
+    )
+    const drift = r01ContentDrifts(samples, baseline, 60, 6)
+    assert.equal(after.currentPage, 2, 'still reading page 2 after the page above grew')
+    assert.ok(
+      drift.last <= 6,
+      `the page-2 text stays at the pane top after the page above grows (last=${drift.last.toFixed(1)}px, max=${drift.max.toFixed(1)}px; rows ${heightsAfter.row1.toFixed(0)}/${heightsAfter.row2.toFixed(0)}px)`,
+    )
+    assert.ok(
+      drift.bad <= 3,
+      `no sustained drift while rows above/at the anchor grow (bad=${drift.bad}/${drift.count}, max=${drift.max.toFixed(1)}px)`,
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R02 Test: focus reading pins the 对照 status row inside the sticky focus
+// header; status progress changes never move the page text under it.
+// ---------------------------------------------------------------------------
+test('R02: focus compare status stays pinned and progress changes never move the page', async () => {
+  await withPage('r02-focus-sticky-progress', async (page) => {
+    await openR01Reader(page, '?delay=translate.attempt:2600')
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '中英对照', exact: true })
+      .click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-inline-toolbar="reader"]') !== null ? true : null),
+      undefined,
+      { message: 'reader inline status row appears', timeout: 5000 },
+    )
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '专注阅读', exact: true })
+      .click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-reader-topbar="focus"]') !== null ? true : null),
+      undefined,
+      { message: 'focus reading opens', timeout: 5000 },
+    )
+    // Let the 对照-in-focus anchor transaction settle (700 ms timeline) before
+    // scrolling; the translation stays in flight for 2.6 s.
+    await page.waitForTimeout(900)
+    // Scroll the focus section well past one screen.
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="focus"]')
+      if (!(scroller instanceof HTMLElement)) throw new Error('missing focus scroller')
+      scroller.scrollTop = 420
+    })
+    await page.waitForTimeout(250)
+    await page.evaluate(() => {
+      const wrapper = document.querySelector('[data-rd-page="1"]')
+      const scroller = document.querySelector('[data-rd-scroll-root="focus"]')
+      if (!(wrapper instanceof HTMLElement) || !(scroller instanceof HTMLElement)) {
+        throw new Error('missing focus geometry')
+      }
+      const state = { samples: [], done: false }
+      window.__RD_R02_STATUS__ = state
+      const startedAt = performance.now()
+      const sample = () => {
+        const bar = document.querySelector('[data-rd-reader-topbar="focus"]')
+        const toolbar = document.querySelector('[data-rd-inline-toolbar="focus"]')
+        const barRect = bar?.getBoundingClientRect()
+        const toolbarRect = toolbar?.getBoundingClientRect()
+        const rootRect = scroller.getBoundingClientRect()
+        state.samples.push({
+          t: performance.now() - startedAt,
+          pageTop: wrapper.getBoundingClientRect().top,
+          label: document.querySelector('[data-rd-inline-status]')?.textContent ?? '',
+          barTop: barRect?.top ?? -999,
+          barBottom: barRect?.bottom ?? -999,
+          rootTop: rootRect.top,
+          rootBottom: rootRect.bottom,
+          toolbarTop: toolbarRect?.top ?? -999,
+          toolbarBottom: toolbarRect?.bottom ?? -999,
+          viewportHeight: window.innerHeight,
+          exitVisible: [
+            ...document.querySelectorAll('[data-rd-reader-topbar="focus"] button'),
+          ].some(
+            (button) =>
+              (button.textContent ?? '').includes('退出专注阅读') &&
+              button.getBoundingClientRect().bottom > 0 &&
+              button.getBoundingClientRect().top < window.innerHeight,
+          ),
+        })
+        if (performance.now() - startedAt >= 2600) state.done = true
+        else requestAnimationFrame(sample)
+      }
+      requestAnimationFrame(sample)
+    })
+    // Stop the in-flight page batch from the focus bar while sampling: the
+    // progress → stopped label change must not move the page text either.
+    await page.waitForTimeout(550)
+    await page.locator('[data-rd-reader-topbar="focus"] [data-rd-inline-stop]').click()
+    const samples = await poll(
+      page,
+      () => {
+        const state = window.__RD_R02_STATUS__
+        return state?.done ? state.samples : null
+      },
+      undefined,
+      { message: 'focus/progress sampler finished', timeout: 15000 },
+    )
+    const labels = [
+      ...new Set(samples.map((sample) => sample.label).filter((label) => label.length > 0)),
+    ]
+    assert.ok(
+      labels.length >= 2,
+      `status progress changed while sampled: ${JSON.stringify(labels)}`,
+    )
+    assert.ok(
+      labels.some((label) => label.startsWith('已停止')),
+      `status reached the stopped state while sampled: ${JSON.stringify(labels)}`,
+    )
+    const settled = samples.filter((sample) => sample.t >= 200)
+    assert.ok(settled.length >= 20, 'enough painted samples were collected')
+    const tops = settled.map((sample) => sample.pageTop)
+    const spread = Math.max(...tops) - Math.min(...tops)
+    assert.ok(
+      spread <= 2.5,
+      `page text stays put while the status label changes (spread ${spread.toFixed(2)}px)`,
+    )
+    for (const sample of settled) {
+      assert.ok(
+        sample.barTop >= sample.rootTop - 2 && sample.barTop <= sample.rootTop + 14,
+        `focus header stays pinned to the focus scroller (top ${sample.barTop.toFixed(1)} vs ${sample.rootTop.toFixed(1)})`,
+      )
+      assert.ok(
+        sample.toolbarTop >= sample.barTop - 1 &&
+          sample.toolbarBottom <= Math.min(sample.rootBottom, sample.viewportHeight) + 1,
+        `compare status row is inside the sticky header and viewport (${sample.toolbarTop.toFixed(1)}–${sample.toolbarBottom.toFixed(1)})`,
+      )
+      assert.equal(sample.exitVisible, true, '退出专注阅读 stays reachable while scrolled')
+    }
+    const structure = await page.evaluate(() => {
+      const focusBar = document.querySelector('[data-rd-reader-topbar="focus"]')
+      const inline = focusBar?.querySelector('[data-rd-inline-toolbar="focus"]')
+      const pane = document.querySelector('.rd-reader-pane')
+      return {
+        inlineInsideBar: inline !== null && inline !== undefined,
+        inlineInsidePane:
+          pane?.querySelector('[data-rd-inline-toolbar]') !== null &&
+          pane?.querySelector('[data-rd-inline-toolbar]') !== undefined,
+        barPosition: focusBar instanceof HTMLElement ? getComputedStyle(focusBar).position : '',
+        inlinePosition: inline instanceof HTMLElement ? getComputedStyle(inline).position : '',
+        scrollTop: document.querySelector('[data-rd-scroll-root="focus"]')?.scrollTop ?? 0,
+      }
+    })
+    assert.equal(
+      structure.inlineInsideBar,
+      true,
+      'focus status row is a child of the sticky focus header',
+    )
+    assert.equal(
+      structure.inlineInsidePane,
+      false,
+      'focus status row is no longer inside the overflow-hidden pane',
+    )
+    assert.equal(structure.barPosition, 'sticky')
+    assert.notEqual(structure.inlinePosition, 'sticky')
+    assert.ok(structure.scrollTop > 300, 'the focus section really scrolled')
+
+    // Leaving focus returns to the normal sticky reader bar with its compare row.
+    await page
+      .locator('[data-rd-reader-topbar="focus"]')
+      .getByRole('button', { name: '退出专注阅读', exact: true })
+      .click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-reader-topbar="reader"]') !== null &&
+        document.querySelector('[data-rd-scroll-root="focus"]') === null
+          ? true
+          : null,
+      undefined,
+      { message: 'focus reading exits back to the normal bar', timeout: 5000 },
+    )
+    const normal = await page.evaluate(() => ({
+      compare:
+        document
+          .querySelector('[data-rd-reader-topbar="reader"]')
+          ?.textContent?.includes('退出对照') ?? false,
+      inlineRow:
+        document.querySelector(
+          '[data-rd-reader-topbar="reader"] [data-rd-sticky-inline="1"] [data-rd-inline-toolbar="reader"]',
+        ) !== null,
+    }))
+    assert.equal(normal.compare, true, 'normal sticky bar still offers 退出对照')
+    assert.equal(normal.inlineRow, true, 'normal sticky bar still hosts the compare progress row')
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R02 Test: notes / highlights opened from the sticky bar while scrolled deep
+// are visible and usable, opening/closing never shifts the page text.
+// ---------------------------------------------------------------------------
+test('R02: notes and highlights opened from the sticky bar at depth are visible and closable', async () => {
+  await withPage('r02-notes-overlay', async (page) => {
+    await openR01Reader(page, '?hl=1')
+    await scrollR01To(page, 2, 0.45)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(400)
+    const before = await page.evaluate(() => ({
+      pageTop: document.querySelector('[data-rd-page="2"]')?.getBoundingClientRect().top ?? 0,
+      scrollTop: document.querySelector('[data-rd-scroll-root="page"]')?.scrollTop ?? 0,
+    }))
+    assert.ok(before.scrollTop > 1500, `reader is scrolled deep (${before.scrollTop.toFixed(0)}px)`)
+
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-tools-panel="1"] [data-rd-tools-panel-body]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'notes overlay opens', timeout: 5000 },
+    )
+    await page.waitForTimeout(300)
+    const opened = await page.evaluate(() => {
+      const panel = document.querySelector('[data-rd-tools-panel-body]')
+      const bar = document.querySelector('[data-rd-reader-topbar="reader"]')
+      const page2 = document.querySelector('[data-rd-page="2"]')
+      if (
+        !(panel instanceof HTMLElement) ||
+        !(bar instanceof HTMLElement) ||
+        !(page2 instanceof HTMLElement)
+      ) {
+        throw new Error('missing overlay geometry')
+      }
+      const rect = panel.getBoundingClientRect()
+      const barRect = bar.getBoundingClientRect()
+      return {
+        top: rect.top,
+        bottom: rect.bottom,
+        left: rect.left,
+        right: rect.right,
+        height: rect.height,
+        barTop: barRect.top,
+        barBottom: barRect.bottom,
+        viewportHeight: window.innerHeight,
+        viewportWidth: window.innerWidth,
+        text: panel.innerText,
+        tagButtons: [...panel.querySelectorAll('button')].filter((button) =>
+          (button.textContent ?? '').includes('保存标签和状态'),
+        ).length,
+        highlightJumps: panel.querySelectorAll('[data-rd-highlight-jump]').length,
+        pageTop: page2.getBoundingClientRect().top,
+        scrollTop: document.querySelector('[data-rd-scroll-root="page"]').scrollTop,
+      }
+    })
+    assert.ok(opened.height > 60, `overlay renders its content (${opened.height.toFixed(0)}px)`)
+    assert.ok(
+      opened.top >= opened.barBottom - 2,
+      `overlay docks right below the sticky bar (top ${opened.top.toFixed(1)} ≥ bar bottom ${opened.barBottom.toFixed(1)})`,
+    )
+    assert.ok(
+      opened.bottom <= opened.viewportHeight + 1,
+      `overlay bottom stays in the viewport (${opened.bottom.toFixed(1)} ≤ ${opened.viewportHeight})`,
+    )
+    assert.ok(
+      opened.left >= -1 && opened.right <= opened.viewportWidth + 1,
+      'overlay stays inside the horizontal viewport',
+    )
+    assert.ok(
+      opened.barTop >= -2 && opened.barBottom <= opened.viewportHeight,
+      'sticky bar stays visible',
+    )
+    assert.ok(
+      opened.text.includes('笔记与摘要') && opened.text.includes('保存标签和状态'),
+      'notes/meta panel content is rendered and not hidden',
+    )
+    assert.equal(opened.tagButtons, 1, 'the tags/status save control is visible in the overlay')
+    assert.equal(opened.highlightJumps, 1, 'the seeded saved highlight is listed in the overlay')
+    assert.ok(
+      Math.abs(opened.pageTop - before.pageTop) < 1.5,
+      `opening the overlay does not shift the page text (Δ=${(opened.pageTop - before.pageTop).toFixed(2)}px)`,
+    )
+    assert.equal(
+      opened.scrollTop,
+      before.scrollTop,
+      'opening the overlay does not scroll the reader',
+    )
+
+    // Scroll further: the overlay stays pinned below the sticky bar.
+    await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (scroller instanceof HTMLElement) scroller.scrollTop += 220
+    })
+    await page.waitForTimeout(250)
+    const stayed = await page.evaluate(() => {
+      const panel = document.querySelector('[data-rd-tools-panel-body]')
+      const bar = document.querySelector('[data-rd-reader-topbar="reader"]')
+      if (!(panel instanceof HTMLElement) || !(bar instanceof HTMLElement)) {
+        throw new Error('missing overlay geometry')
+      }
+      const rect = panel.getBoundingClientRect()
+      const barRect = bar.getBoundingClientRect()
+      return {
+        top: rect.top,
+        bottom: rect.bottom,
+        barBottom: barRect.bottom,
+        viewportHeight: window.innerHeight,
+      }
+    })
+    assert.ok(
+      stayed.top >= stayed.barBottom - 2 && stayed.bottom <= stayed.viewportHeight + 1,
+      `overlay stays docked below the bar after scrolling further (top ${stayed.top.toFixed(1)}, bar bottom ${stayed.barBottom.toFixed(1)})`,
+    )
+
+    // Close with ×: page text and scroll position do not move.
+    const beforeClose = await page.evaluate(() => ({
+      pageTop: document.querySelector('[data-rd-page="2"]').getBoundingClientRect().top,
+      scrollTop: document.querySelector('[data-rd-scroll-root="page"]').scrollTop,
+    }))
+    await page.locator('[data-rd-tools-close="1"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel="1"]') === null ? true : null),
+      undefined,
+      { message: 'overlay closes via ×', timeout: 5000 },
+    )
+    const closed = await page.evaluate(() => ({
+      pageTop: document.querySelector('[data-rd-page="2"]').getBoundingClientRect().top,
+      scrollTop: document.querySelector('[data-rd-scroll-root="page"]').scrollTop,
+    }))
+    assert.ok(
+      Math.abs(closed.pageTop - beforeClose.pageTop) < 1.5,
+      'closing the overlay does not move the page text',
+    )
+    assert.equal(closed.scrollTop, beforeClose.scrollTop)
+
+    // Reopen and close with Escape; the reader stays on page 2.
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel="1"]') !== null ? true : null),
+      undefined,
+      { message: 'overlay reopens', timeout: 5000 },
+    )
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-tools-panel="1"]') === null ? true : null),
+      undefined,
+      { message: 'Escape closes the overlay', timeout: 5000 },
+    )
+    const final = await measureR01Anchor(page, 2)
+    assert.equal(final.currentPage, 2, 'still on page 2 after closing the overlay')
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+  })
+})
+
 async function main() {
   // Deterministic fixture preflight: a pure function of our own source.
   const secondBuild = buildMiniPdf()
@@ -3193,7 +4134,17 @@ async function main() {
   console.log(`[setup] isolated run dir: ${runDir}`)
   console.log(`[setup] tests: ${tests.length}\n`)
 
-  for (const entry of tests) {
+  // Optional local triage: RD_BROWSER_FILTER="R01|R02" runs matching tests only.
+  const nameFilter = process.env.RD_BROWSER_FILTER?.trim() ?? ''
+  const selected = nameFilter
+    ? tests.filter((entry) => nameFilter.split('|').some((part) => entry.name.includes(part)))
+    : tests
+  if (nameFilter) {
+    console.log(
+      `[filter] RD_BROWSER_FILTER=${JSON.stringify(nameFilter)}: ${selected.length}/${tests.length} tests\n`,
+    )
+  }
+  for (const entry of selected) {
     const startedAt = Date.now()
     try {
       await entry.fn()
@@ -3229,7 +4180,7 @@ try {
   if (server) {
     await new Promise((resolve) => server.close(resolve))
   }
-  if (passed === tests.length && failed === 0 && !setupFailed) {
+  if (passed + failed === tests.length && failed === 0 && !setupFailed) {
     rmSync(runDir, { recursive: true, force: true })
   } else {
     console.error(`\nArtifacts kept at: ${runDir}`)

@@ -920,6 +920,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const currentPageRef = React.useRef(1)
   const chatAnchorRef = React.useRef<{ page: number; offset: number } | null>(null)
   const layoutRestoreActiveRef = React.useRef(false)
+  /** Last measured reading anchor (page + fraction at the pane top), kept fresh on every scroll. */
+  const readingAnchorRef = React.useRef<{ page: number; offset: number } | null>(null)
+  /** Latest updateVisiblePages callback, for the async restore release (declared later in this component). */
+  const updateVisiblePagesRef = React.useRef<(() => void) | undefined>(undefined)
+  /** Bumping this re-arms the anchored restore timeline (ResizeObserver / async page growth). */
+  const [layoutRestoreTicket, setLayoutRestoreTicket] = React.useState(0)
+  /** Set by a deliberate user gesture; suppressed the legacy fallback scroll until the next transition. */
+  const layoutUserCancelledRef = React.useRef(false)
   /** Parsed data of the page currently painted (lets us repaint annotations only). */
   const currentPageDataRef = React.useRef<ParsedPage | undefined>(undefined)
   /** Id of the paper currently open, used to drop stale async responses. */
@@ -1017,6 +1025,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const [focusRect, setFocusRect] = React.useState<
     { left: number; top: number; width: number; height: number } | undefined
   >(undefined)
+  /** R02: measured height of the sticky reader bar; the notes overlay docks right below it. */
+  const readerTopbarRef = React.useRef<HTMLDivElement | null>(null)
+  const [readerTopbarHeight, setReaderTopbarHeight] = React.useState(0)
   // PDF page links + page-list thumbnails (M8 reading aids).
   const [thumbsOpen, setThumbsOpen] = React.useState(false)
   const readerLayout = React.useMemo(
@@ -1043,9 +1054,31 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const kickThumbnailsRef = React.useRef<() => void>(() => undefined)
   const thumbsRef = React.useRef<Record<number, string>>({})
   const captureLayoutTransition = React.useCallback((): void => {
+    layoutUserCancelledRef.current = false
     chatAnchorRef.current = captureReadingAnchor()
+    readingAnchorRef.current = chatAnchorRef.current
     layoutRestoreActiveRef.current = chatAnchorRef.current !== null
+    if (chatAnchorRef.current !== null) setLayoutRestoreTicket((ticket) => ticket + 1)
   }, [captureReadingAnchor])
+
+  /**
+   * R01: a measured width change (window resize, outer sidebar, viewport) resizes
+   * the pane after the browser has already reflowed it, so the pre-change anchor
+   * comes from the cached reading position. No anchor transaction may be started
+   * while another one is still restoring.
+   */
+  const beginObservedLayoutRestore = React.useCallback((): void => {
+    // Never take over while another transaction is restoring, before the PDF chunk
+    // is ready, or while the initial resume scroll is still pending.
+    if (layoutRestoreActiveRef.current || !chunkReady || resumePageRef.current !== null) return
+    const anchor = readingAnchorRef.current ?? captureReadingAnchor()
+    if (anchor === null) return
+    layoutUserCancelledRef.current = false
+    chatAnchorRef.current = anchor
+    readingAnchorRef.current = anchor
+    layoutRestoreActiveRef.current = true
+    setLayoutRestoreTicket((ticket) => ticket + 1)
+  }, [captureReadingAnchor, chunkReady])
 
   /** Close/open the dock while keeping the same paragraph at the pane top. */
   const updateChatDock = React.useCallback(
@@ -1114,13 +1147,19 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       window.setTimeout(restore, 120),
       window.setTimeout(restore, 320),
       window.setTimeout(() => {
+        if (cancelled) return
         restore()
         release()
+        // Refresh the visible-page window once the transition is over; this is also
+        // what records the final anchor and any page/progress save.
+        updateVisiblePagesRef.current?.()
       }, 700),
     )
     // Any deliberate reader input takes ownership immediately; a late timer
     // must never pull the viewport away from the user.
     const userTakesOver = (): void => {
+      readingAnchorRef.current = captureReadingAnchor() ?? readingAnchorRef.current
+      layoutUserCancelledRef.current = true
       release()
     }
     window.addEventListener('wheel', userTakesOver, { passive: true, once: true })
@@ -1142,12 +1181,77 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     inlineMode,
     inlineReadingPlan.single,
     inlineReadingSide,
+    layoutRestoreTicket,
     readerLayout.reservedRight,
     readerPaneWidth,
     readerScale,
+    captureReadingAnchor,
     restoreReadingAnchor,
     thumbsOpen,
   ])
+
+  // R01: inline translation arrives asynchronously and can make the translated
+  // right-hand page taller than the source slot (row grows) after the restore
+  // timers have expired. Growing rows ABOVE the anchor push the reading text
+  // down: compensate with the stored anchor. Growth of the anchor row itself
+  // leaves the content at the pane top where it is; only its fraction changes,
+  // so refresh the stored anchor instead of scrolling.
+  const inlineHeightsSeenRef = React.useRef(inlineHeights)
+  React.useLayoutEffect(() => {
+    const previous = inlineHeightsSeenRef.current
+    if (previous === inlineHeights) return
+    inlineHeightsSeenRef.current = inlineHeights
+    if (opened === undefined) return
+    const changed = new Set<number>()
+    for (const key of Object.keys(previous)) changed.add(Number(key))
+    for (const key of Object.keys(inlineHeights)) changed.add(Number(key))
+    const deltas = new Map<number, number>()
+    for (const page of changed) {
+      const entry = pageSizes.find((item) => item.page === page)
+      const size = entry ?? { width: opened.page.width, height: opened.page.height }
+      const slot = Math.max(100, Math.round(size.height * readerScaleRef.current))
+      const before = Math.max(slot, previous[page] ?? 0)
+      const after = Math.max(slot, inlineHeights[page] ?? 0)
+      if (after !== before) deltas.set(page, after - before)
+    }
+    if (deltas.size === 0) return
+    const current = chatAnchorRef.current ?? readingAnchorRef.current
+    if (current === null) return
+    let anchor = current
+    let above = 0
+    for (const [page, delta] of deltas) {
+      if (page < anchor.page) above += delta
+    }
+    const anchorDelta = deltas.get(anchor.page) ?? 0
+    if (anchorDelta !== 0) {
+      const height = pageWrapperRefs.current.get(anchor.page)?.getBoundingClientRect().height ?? 0
+      if (height > 0) {
+        anchor = {
+          page: anchor.page,
+          offset: (anchor.offset * Math.max(0, height - anchorDelta)) / height,
+        }
+      }
+    }
+    if (layoutRestoreActiveRef.current) {
+      if (anchorDelta !== 0) {
+        chatAnchorRef.current = anchor
+        readingAnchorRef.current = anchor
+        setLayoutRestoreTicket((ticket) => ticket + 1)
+      }
+      return
+    }
+    if (above !== 0) {
+      layoutUserCancelledRef.current = false
+      chatAnchorRef.current = anchor
+      readingAnchorRef.current = anchor
+      layoutRestoreActiveRef.current = true
+      restoreReadingAnchor(anchor)
+      setLayoutRestoreTicket((ticket) => ticket + 1)
+    } else if (anchorDelta !== 0) {
+      readingAnchorRef.current = captureReadingAnchor() ?? readingAnchorRef.current
+    }
+  }, [inlineHeights, opened, pageSizes, captureReadingAnchor, restoreReadingAnchor])
+
   const [pdfPath, setPdfPath] = React.useState('')
   const rpc = React.useCallback(
     async <T,>(
@@ -2416,6 +2520,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const updateVisiblePages = React.useCallback(() => {
     if (opened === undefined) return
+    // R01: while an anchored layout restore is in flight it is the only writer of
+    // scrollTop and the only authority for the current page. Do not fork
+    // currentPage / translation activity / lastPage saves on transient geometry.
+    if (layoutRestoreActiveRef.current) return
     const openEpoch = openEpochRef.current
     const container = focusReading ? readerSectionRef.current : pageRootRef.current
     if (container === null) return
@@ -2513,7 +2621,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }, RENDER_IDLE_DELAY_MS)
     }
     unloadFarPages(page ?? currentPageRef.current, visiblePages)
-  }, [focusReading, isOpenActive, opened, renderPageNow, rpc, unloadFarPages])
+    // Remember where the reader is: ResizeObserver-driven restores and async
+    // inline growth have no synchronous pre-change measurement of their own.
+    readingAnchorRef.current = captureReadingAnchor()
+  }, [captureReadingAnchor, focusReading, isOpenActive, opened, renderPageNow, rpc, unloadFarPages])
+
+  React.useLayoutEffect(() => {
+    updateVisiblePagesRef.current = updateVisiblePages
+  })
 
   const handleReaderScroll = React.useCallback(() => {
     if (layoutRestoreActiveRef.current) return
@@ -2584,6 +2699,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     }
     const resuming = resumePageRef.current !== null
     const target = resumePageRef.current ?? currentPageRef.current
+    // R01: when an anchored restore owns this reflow its layout effect re-applies
+    // the pre-change anchor; this legacy 35% fallback must stay out of the way.
+    const transactionOwnsViewport = layoutRestoreActiveRef.current
     const pane = focusReading ? readerSectionRef.current : pageRootRef.current
     const bounds = pageWrapperRefs.current.get(target)?.getBoundingClientRect()
     const offset =
@@ -2625,10 +2743,23 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
         if (generation !== renderEpochRef.current) return
-        scrollToPage(target)
-        const resized = pageWrapperRefs.current.get(target)?.getBoundingClientRect()
-        if (pane && resized && offset > 0) pane.scrollTop += resized.height * offset
-        updateVisiblePages()
+        // R01: an anchored restore transaction owns scrollTop (it re-applies the
+        // pre-change anchor on every frame and after async growth). This legacy
+        // "35% centre page" fallback only runs for an initial resume or when no
+        // anchored transaction was started for this reflow — and never after a
+        // deliberate user gesture took ownership.
+        if (resuming) {
+          layoutUserCancelledRef.current = false
+          scrollToPage(target)
+          const resized = pageWrapperRefs.current.get(target)?.getBoundingClientRect()
+          if (pane && resized && offset > 0) pane.scrollTop += resized.height * offset
+          updateVisiblePages()
+        } else if (!transactionOwnsViewport && !layoutUserCancelledRef.current) {
+          scrollToPage(target)
+          const resized = pageWrapperRefs.current.get(target)?.getBoundingClientRect()
+          if (pane && resized && offset > 0) pane.scrollTop += resized.height * offset
+          updateVisiblePages()
+        }
       })
     })
   }, [
@@ -3183,16 +3314,29 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   }, [citationMark, repaintHighlightsOnly])
 
   // Track the reader pane width so the page can be refitted after window resizes.
+  // R01: a width change (window resize, outer sidebar, viewport) is a layout
+  // transition too. The ResizeObserver fires after reflow, so the pre-change
+  // reading anchor comes from the cached position and is restored by the same
+  // anchored transaction as the in-app toggles.
   React.useEffect(() => {
     const pane = readerPaneRef.current
     if (pane === null) return
+    let lastWidth: number | undefined
     const observer = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width ?? 0
-      setReaderPaneWidth(Math.round(width))
+      const width = Math.round(entries[0]?.contentRect.width ?? 0)
+      if (lastWidth === undefined) {
+        lastWidth = width
+        setReaderPaneWidth(width)
+        return
+      }
+      if (width === lastWidth) return
+      lastWidth = width
+      if (width > 0) beginObservedLayoutRestore()
+      setReaderPaneWidth(width)
     })
     observer.observe(pane)
     return () => observer.disconnect()
-  }, [opened])
+  }, [beginObservedLayoutRestore, opened])
 
   // Measure the workbench panel while a paper is open. Focus mode uses it as a
   // full-panel overlay (keeping the DSH sidebar visible); the AI dock uses its
@@ -3218,6 +3362,25 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       observer.disconnect()
       window.removeEventListener('resize', update)
     }
+  }, [opened])
+
+  // R02: track the sticky reader bar's real height (it changes when the bar wraps
+  // or the inline status row appears) so the notes overlay can always dock just
+  // below it, at any scroll depth.
+  React.useEffect(() => {
+    const element = readerTopbarRef.current
+    if (element === null) {
+      setReaderTopbarHeight(0)
+      return
+    }
+    const update = (): void => {
+      const next = Math.ceil(element.getBoundingClientRect().height)
+      setReaderTopbarHeight((current) => (current === next ? current : next))
+    }
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(element)
+    return () => observer.disconnect()
   }, [opened])
 
   // R05: thumbnails run through one bounded ThumbnailScheduler per open
@@ -3967,7 +4130,18 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         return
       }
       if (thumbsOpen) {
+        // R01: closing the in-flow thumbnail rail widens the reader again; keep
+        // the anchored paragraph like the other layout toggles do.
+        captureLayoutTransition()
         setThumbsOpen(false)
+        return
+      }
+      if (readerMenuOpen) {
+        setReaderMenuOpen(false)
+        return
+      }
+      if (toolsOpen) {
+        setToolsOpen(false)
         return
       }
       if (readerToolsOpen) {
@@ -3982,12 +4156,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [
     chatOpen,
+    captureLayoutTransition,
     closeSelectionPopover,
     notePreview,
     popover,
+    readerMenuOpen,
     readerToolsOpen,
     selectionMenu,
     thumbsOpen,
+    toolsOpen,
     updateChatDock,
   ])
 
@@ -4301,6 +4478,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             'div',
             {
               'data-rd-reader-topbar': inFocus ? 'focus' : 'reader',
+              ref: readerTopbarRef,
               style: inFocus
                 ? {
                     display: 'flex',
@@ -4674,36 +4852,57 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                       )
                     : null,
                 ),
-            !inFocus && inlineMode
+            inlineMode
               ? h(
                   'div',
                   {
                     key: 'sticky-inline-toolbar',
-                    'data-rd-sticky-inline': '1',
+                    'data-rd-sticky-inline': inFocus ? 'focus' : '1',
                     style: { flexBasis: '100%', minWidth: 0 },
                   },
-                  renderInlineToolbar(false),
+                  renderInlineToolbar(inFocus),
                 )
               : null,
           ),
-          readerStatus.length > 0
-            ? h(
-                'p',
-                {
-                  style: {
-                    margin: '0 0 8px',
-                    fontSize: 13,
-                    color: colors.muted,
-                    display: inFocus ? 'none' : 'block',
-                  },
-                },
-                readerStatus,
-              )
-            : null,
+          // R02: fixed one-line slots — page labels, progress hints and highlight
+          // status text change while reading and must never change the height
+          // above the pages (that would shift the text under the reader's eyes).
+          h(
+            'p',
+            {
+              'data-rd-reader-status': '1',
+              title: readerStatus,
+              style: {
+                margin: '0 0 8px',
+                fontSize: 13,
+                color: colors.muted,
+                display: inFocus ? 'none' : 'block',
+                height: 20,
+                lineHeight: '20px',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              },
+            },
+            readerStatus.length > 0 ? readerStatus : '\u00a0',
+          ),
           // Fixed-height status slot so highlight saves/deletes never shift the page.
           h(
             'div',
-            { style: { minHeight: 18, margin: '0 0 6px', fontSize: 12, color: colors.muted } },
+            {
+              'data-rd-highlight-status': '1',
+              title: highlightStatus,
+              style: {
+                height: 18,
+                lineHeight: '18px',
+                margin: '0 0 6px',
+                fontSize: 12,
+                color: colors.muted,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              },
+            },
             highlightStatus,
           ),
           h(
@@ -4909,505 +5108,632 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 )
               : null,
           ),
-          toolsOpen && summary !== undefined
+          toolsOpen && !inFocus
             ? h(
                 'div',
                 {
+                  'data-rd-tools-panel': '1',
                   style: {
-                    display: inFocus ? 'none' : 'block',
-                    marginBottom: 10,
-                    padding: '8px 12px',
-                    border: `1px solid ${colors.border}`,
-                    borderRadius: 8,
-                    background: 'rgba(255,214,0,0.06)',
-                    fontSize: 12,
+                    position: 'sticky',
+                    top: readerTopbarHeight + 4,
+                    height: 0,
+                    zIndex: 30,
+                    overflow: 'visible',
                   },
                 },
                 h(
                   'div',
-                  { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 } },
-                  h('span', { style: { fontWeight: 600 } }, '摘要'),
-                  h(
-                    'span',
-                    { style: { color: colors.muted } },
-                    summary.state === 'ai'
-                      ? 'AI 草稿'
-                      : summary.state === 'edited'
-                        ? '你已修改'
-                        : '还没有摘要',
-                  ),
-                  h('span', { style: { flex: 1 } }),
-                  summaryDraftId !== undefined && !summaryEditing
-                    ? h(
-                        React.Fragment,
-                        null,
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            onClick: () => {
-                              void adoptSummaryDraft()
-                            },
-                            style: {
-                              padding: '2px 10px',
-                              borderRadius: 6,
-                              border: 'none',
-                              background: colors.accent,
-                              color: '#fff',
-                              cursor: 'pointer',
-                              fontSize: 12,
-                            },
-                          },
-                          '采用草稿',
-                        ),
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            onClick: () => {
-                              setSummaryDraftId(undefined)
-                              setSummaryStatus('已丢弃草稿，笔记未变化。')
-                              void refreshSummary(opened?.record.id ?? '')
-                            },
-                            style: {
-                              padding: '2px 10px',
-                              borderRadius: 6,
-                              border: `1px solid ${colors.border}`,
-                              background: 'transparent',
-                              color: colors.muted,
-                              cursor: 'pointer',
-                              fontSize: 12,
-                            },
-                          },
-                          '丢弃草稿',
-                        ),
-                      )
-                    : null,
-                  summaryEditing || summaryDraftId !== undefined
-                    ? null
-                    : h(
-                        'button',
-                        {
-                          type: 'button',
-                          onClick: () => {
-                            const paperId = opened?.record.id
-                            if (paperId === undefined || paperId !== activePaperRef.current) return
-                            // For an empty summary the note body holds a helper placeholder, not user text.
-                            const text =
-                              summary.hasContent === false ||
-                              (summary.hasContent === undefined && summary.state === 'none')
-                                ? ''
-                                : summary.markdown
-                            const draft: SummaryEditDraft = {
-                              paperId,
-                              baseSignature: summary.signature ?? '',
-                              markdown: text,
-                            }
-                            summaryEditRef.current = draft
-                            summaryDraftsRef.current.save(draft)
-                            setSummaryDraft(text)
-                            setSummaryDraftPaperId(undefined)
-                            setSummaryDraftId(undefined)
-                            setSummaryEditing(true)
-                            setSummaryStatus('')
-                          },
-                          style: {
-                            padding: '2px 10px',
-                            borderRadius: 6,
-                            border: `1px solid ${colors.border}`,
-                            background: 'transparent',
-                            color: colors.fg,
-                            cursor: 'pointer',
-                            fontSize: 12,
-                          },
-                        },
-                        '编辑',
-                      ),
-                  summaryEditing || summaryDraftId !== undefined
-                    ? null
-                    : h(
-                        'button',
-                        {
-                          type: 'button',
-                          onClick: () => {
-                            void generateSummaryForPaper()
-                          },
-                          disabled: summaryPending,
-                          style: {
-                            padding: '2px 10px',
-                            borderRadius: 6,
-                            border: `1px solid ${colors.border}`,
-                            background: 'transparent',
-                            color: colors.fg,
-                            cursor: summaryPending ? 'default' : 'pointer',
-                            fontSize: 12,
-                            opacity: summaryPending ? 0.6 : 1,
-                          },
-                        },
-                        summaryPending
-                          ? '生成中…'
-                          : summary.state === 'none'
-                            ? '生成摘要'
-                            : '重新生成',
-                      ),
-                ),
-                summaryDraftPaperId !== undefined &&
-                  summaryDraftPaperId === opened?.record.id &&
-                  !summaryEditing &&
-                  summaryDraftsRef.current.get(summaryDraftPaperId) !== undefined
-                  ? h(
-                      'div',
-                      {
-                        'data-rd-summary-draft': summaryDraftPaperId,
-                        role: 'status',
-                        style: {
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
-                          marginBottom: 6,
-                          padding: '6px 8px',
-                          borderRadius: 6,
-                          background: '#fff8dd',
-                          color: '#6b4e00',
-                        },
-                      },
-                      h('span', { style: { flex: 1 } }, '这篇论文有一份未保存的摘要草稿。'),
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          onClick: () => {
-                            const paperId = opened?.record.id
-                            if (paperId === undefined || paperId !== activePaperRef.current) return
-                            const draft = summaryDraftsRef.current.get(paperId)
-                            if (draft === undefined) return
-                            summaryEditRef.current = draft
-                            setSummaryDraft(draft.markdown)
-                            setSummaryDraftPaperId(undefined)
-                            setSummaryDraftId(undefined)
-                            setSummaryEditing(true)
-                            setSummaryStatus('已恢复草稿；保存前不会写入笔记。')
-                          },
-                          style: {
-                            padding: '2px 8px',
-                            borderRadius: 6,
-                            border: `1px solid ${colors.border}`,
-                            background: '#fff',
-                            cursor: 'pointer',
-                          },
-                        },
-                        '恢复草稿',
-                      ),
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          onClick: () => {
-                            const paperId = opened?.record.id
-                            if (paperId === undefined || paperId !== activePaperRef.current) return
-                            summaryDraftsRef.current.discard(paperId)
-                            setSummaryDraftPaperId(undefined)
-                            setSummaryDraft('')
-                            setSummaryStatus('已丢弃未保存的摘要草稿，笔记未变化。')
-                          },
-                          style: {
-                            padding: '2px 8px',
-                            borderRadius: 6,
-                            border: `1px solid ${colors.border}`,
-                            background: 'transparent',
-                            cursor: 'pointer',
-                          },
-                        },
-                        '丢弃草稿',
-                      ),
-                    )
-                  : null,
-                summaryEditing
-                  ? h(
-                      'div',
-                      null,
-                      h('textarea', {
-                        value: summaryDraft,
-                        onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
-                          const text = event.target.value
-                          setSummaryDraft(text)
-                          const edit = summaryEditRef.current
-                          if (edit === undefined) return
-                          summaryDraftsRef.current.update(edit.paperId, text)
-                          setSummaryDraftPaperId(edit.paperId)
-                        },
-                        rows: 10,
-                        style: {
-                          width: '100%',
-                          boxSizing: 'border-box',
-                          fontFamily: 'inherit',
-                          fontSize: 12,
-                          padding: 8,
-                          borderRadius: 6,
-                          border: `1px solid ${colors.border}`,
-                        },
-                      }),
-                      h(
-                        'div',
-                        { style: { display: 'flex', gap: 8, marginTop: 6 } },
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            onClick: () => {
-                              void saveSummaryEdit()
-                            },
-                            style: {
-                              padding: '2px 12px',
-                              borderRadius: 6,
-                              border: 'none',
-                              background: colors.accent,
-                              color: '#fff',
-                              cursor: 'pointer',
-                              fontSize: 12,
-                            },
-                          },
-                          '保存到笔记',
-                        ),
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            onClick: () => {
-                              const edit = summaryEditRef.current
-                              if (edit !== undefined) {
-                                summaryDraftsRef.current.update(edit.paperId, summaryDraft)
-                                setSummaryDraftPaperId(edit.paperId)
-                              }
-                              summaryEditRef.current = undefined
-                              setSummaryEditing(false)
-                              setSummaryStatus('草稿已暂存，可稍后恢复或丢弃。')
-                            },
-                            style: {
-                              padding: '2px 10px',
-                              borderRadius: 6,
-                              border: `1px solid ${colors.border}`,
-                              background: 'transparent',
-                              color: colors.muted,
-                              cursor: 'pointer',
-                              fontSize: 12,
-                            },
-                          },
-                          '取消',
-                        ),
-                      ),
-                    )
-                  : h(
-                      'div',
-                      { className: 'rd-chat-md', style: { lineHeight: 1.8 } },
-                      h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, summary.markdown),
-                    ),
-                summaryStatus.length > 0
-                  ? h('div', { style: { marginTop: 4, color: colors.muted } }, summaryStatus)
-                  : null,
-                summary.notice !== undefined &&
-                  collapseWhitespace(summary.notice).length > 0 &&
-                  !summaryStatus.includes(collapseWhitespace(summary.notice))
-                  ? h(
-                      'div',
-                      { style: { marginTop: 4, color: colors.muted } },
-                      collapseWhitespace(summary.notice),
-                    )
-                  : null,
-              )
-            : null,
-          toolsOpen && noteMeta !== undefined
-            ? h(
-                'div',
-                {
-                  style: {
-                    display: inFocus ? 'none' : 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    marginBottom: 8,
-                    fontSize: 12,
-                    flexWrap: 'wrap',
-                  },
-                },
-                h('span', { style: { color: colors.muted } }, '标签'),
-                h('input', {
-                  value: tagsInput,
-                  onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-                    setTagsInput(event.target.value),
-                  placeholder: '逗号分隔，最多 5 个',
-                  style: {
-                    flex: '0 1 320px',
-                    padding: '3px 8px',
-                    borderRadius: 6,
-                    border: `1px solid ${colors.border}`,
-                    fontSize: 12,
-                  },
-                }),
-                h('span', { style: { color: colors.muted } }, '状态'),
-                h(
-                  'select',
                   {
-                    value: metaStatusDraft ?? noteMeta.status,
-                    onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
-                      setMetaStatusDraft(event.target.value as NoteMeta['status']),
+                    role: 'dialog',
+                    'aria-label': '笔记与摘要',
+                    'data-rd-tools-panel-body': '1',
                     style: {
-                      padding: '3px 6px',
-                      borderRadius: 6,
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                      padding: '8px 10px 10px',
+                      background: '#fff',
                       border: `1px solid ${colors.border}`,
-                      fontSize: 12,
-                      background: 'transparent',
-                      color: colors.fg,
-                    },
-                  },
-                  ...(['待读', '在读', '已读'] as const).map((status) =>
-                    h('option', { key: status, value: status }, status),
-                  ),
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => {
-                      void saveNoteMeta()
-                    },
-                    style: {
-                      padding: '3px 10px',
-                      borderRadius: 6,
-                      border: `1px solid ${colors.border}`,
-                      background: 'transparent',
-                      color: colors.fg,
-                      cursor: 'pointer',
+                      borderRadius: 10,
+                      boxShadow: '0 14px 36px rgba(15, 23, 42, 0.22)',
+                      maxHeight: 'min(62vh, 560px)',
+                      overflowY: 'auto',
+                      boxSizing: 'border-box',
                       fontSize: 12,
                     },
                   },
-                  '保存标签和状态',
-                ),
-                metaStatus.length > 0
-                  ? h('span', { style: { color: colors.muted } }, metaStatus)
-                  : null,
-              )
-            : null,
-          toolsOpen && (highlights.length > 0 || highlightStatus.length > 0)
-            ? h(
-                'div',
-                { style: { marginBottom: 8, fontSize: 12, display: inFocus ? 'none' : 'block' } },
-                h(
-                  'div',
-                  { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 } },
                   h(
-                    'button',
+                    'div',
                     {
-                      type: 'button',
-                      onClick: () => setShowHighlights((value) => !value),
                       style: {
-                        padding: '2px 10px',
-                        borderRadius: 6,
-                        border: `1px solid ${colors.border}`,
-                        background: 'transparent',
-                        color: colors.fg,
-                        cursor: 'pointer',
-                        fontSize: 12,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        paddingBottom: 2,
                       },
                     },
-                    `${showHighlights ? '收起' : '展开'}高亮`,
+                    h(
+                      'span',
+                      { style: { fontWeight: 600, fontSize: 13, color: colors.fg } },
+                      '笔记与摘要',
+                    ),
+                    h(
+                      'span',
+                      { style: { fontSize: 11, color: colors.muted } },
+                      '摘要 · 标签 · 高亮',
+                    ),
+                    h('span', { style: { flex: 1 } }),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        'data-rd-tools-close': '1',
+                        title: '收起笔记与摘要',
+                        'aria-label': '收起笔记与摘要',
+                        onClick: () => setToolsOpen(false),
+                        style: {
+                          border: `1px solid ${colors.border}`,
+                          background: '#fff',
+                          borderRadius: 6,
+                          color: colors.fg,
+                          cursor: 'pointer',
+                          fontSize: 13,
+                          lineHeight: 1,
+                          padding: '4px 8px',
+                        },
+                      },
+                      '×',
+                    ),
                   ),
-                  h('span', { style: { color: colors.muted } }, `共 ${highlights.length} 条`),
-                ),
-                showHighlights && highlights.length > 0
-                  ? h(
-                      'ul',
-                      { style: { margin: 0, paddingLeft: 4, listStyle: 'none', lineHeight: 1.7 } },
-                      ...highlights.map((highlight) =>
+                  summary !== undefined
+                    ? h(
+                        'div',
+                        {
+                          style: {
+                            display: inFocus ? 'none' : 'block',
+                            marginBottom: 10,
+                            padding: '8px 12px',
+                            border: `1px solid ${colors.border}`,
+                            borderRadius: 8,
+                            background: 'rgba(255,214,0,0.06)',
+                            fontSize: 12,
+                          },
+                        },
                         h(
-                          'li',
-                          { key: highlight.id, style: { marginBottom: 2 } },
+                          'div',
+                          {
+                            style: {
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                              marginBottom: 4,
+                            },
+                          },
+                          h('span', { style: { fontWeight: 600 } }, '摘要'),
                           h(
                             'span',
-                            { style: { color: colors.accent, marginRight: 6 } },
-                            `[p${highlight.page}]`,
+                            { style: { color: colors.muted } },
+                            summary.state === 'ai'
+                              ? 'AI 草稿'
+                              : summary.state === 'edited'
+                                ? '你已修改'
+                                : '还没有摘要',
                           ),
-                          h(
-                            'button',
-                            {
-                              type: 'button',
-                              'data-rd-highlight-jump': highlight.id,
-                              onClick: () => {
-                                const paperId = opened.record.id
-                                const openEpoch = openEpochRef.current
-                                scrollToPage(highlight.page, true)
-                                setHighlightStatus(
-                                  `已定位到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 24)}`,
-                                )
-                                if (highlight.zhBlockId === undefined) return
-                                const targetId = highlight.zhBlockId
-                                let attempts = 0
-                                const reveal = (): void => {
-                                  if (!isOpenActive(paperId, openEpoch)) return
-                                  const target = [
-                                    ...document.querySelectorAll<HTMLElement>('[data-rd-block]'),
-                                  ].find((element) => element.dataset.rdBlock === targetId)
-                                  if (target === undefined) {
-                                    attempts += 1
-                                    if (attempts < 24) window.setTimeout(reveal, 100)
-                                    else
-                                      setHighlightStatus(
-                                        `已到第 ${highlight.page} 页，但未找到对应译文块（可能已重译或布局改变）`,
-                                      )
-                                    return
-                                  }
-                                  const previousOutline = target.style.outline
-                                  const previousOffset = target.style.outlineOffset
-                                  target.tabIndex = -1
-                                  target.style.outline = `2px solid ${colors.accent}`
-                                  target.style.outlineOffset = '4px'
-                                  target.scrollIntoView({ block: 'center', behavior: 'smooth' })
-                                  target.focus({ preventScroll: true })
-                                  window.setTimeout(() => {
-                                    target.style.outline = previousOutline
-                                    target.style.outlineOffset = previousOffset
-                                  }, 1800)
-                                }
-                                window.setTimeout(reveal, 60)
+                          h('span', { style: { flex: 1 } }),
+                          summaryDraftId !== undefined && !summaryEditing
+                            ? h(
+                                React.Fragment,
+                                null,
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    onClick: () => {
+                                      void adoptSummaryDraft()
+                                    },
+                                    style: {
+                                      padding: '2px 10px',
+                                      borderRadius: 6,
+                                      border: 'none',
+                                      background: colors.accent,
+                                      color: '#fff',
+                                      cursor: 'pointer',
+                                      fontSize: 12,
+                                    },
+                                  },
+                                  '采用草稿',
+                                ),
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    onClick: () => {
+                                      setSummaryDraftId(undefined)
+                                      setSummaryStatus('已丢弃草稿，笔记未变化。')
+                                      void refreshSummary(opened?.record.id ?? '')
+                                    },
+                                    style: {
+                                      padding: '2px 10px',
+                                      borderRadius: 6,
+                                      border: `1px solid ${colors.border}`,
+                                      background: 'transparent',
+                                      color: colors.muted,
+                                      cursor: 'pointer',
+                                      fontSize: 12,
+                                    },
+                                  },
+                                  '丢弃草稿',
+                                ),
+                              )
+                            : null,
+                          summaryEditing || summaryDraftId !== undefined
+                            ? null
+                            : h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  onClick: () => {
+                                    const paperId = opened?.record.id
+                                    if (paperId === undefined || paperId !== activePaperRef.current)
+                                      return
+                                    // For an empty summary the note body holds a helper placeholder, not user text.
+                                    const text =
+                                      summary.hasContent === false ||
+                                      (summary.hasContent === undefined && summary.state === 'none')
+                                        ? ''
+                                        : summary.markdown
+                                    const draft: SummaryEditDraft = {
+                                      paperId,
+                                      baseSignature: summary.signature ?? '',
+                                      markdown: text,
+                                    }
+                                    summaryEditRef.current = draft
+                                    summaryDraftsRef.current.save(draft)
+                                    setSummaryDraft(text)
+                                    setSummaryDraftPaperId(undefined)
+                                    setSummaryDraftId(undefined)
+                                    setSummaryEditing(true)
+                                    setSummaryStatus('')
+                                  },
+                                  style: {
+                                    padding: '2px 10px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${colors.border}`,
+                                    background: 'transparent',
+                                    color: colors.fg,
+                                    cursor: 'pointer',
+                                    fontSize: 12,
+                                  },
+                                },
+                                '编辑',
+                              ),
+                          summaryEditing || summaryDraftId !== undefined
+                            ? null
+                            : h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  onClick: () => {
+                                    void generateSummaryForPaper()
+                                  },
+                                  disabled: summaryPending,
+                                  style: {
+                                    padding: '2px 10px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${colors.border}`,
+                                    background: 'transparent',
+                                    color: colors.fg,
+                                    cursor: summaryPending ? 'default' : 'pointer',
+                                    fontSize: 12,
+                                    opacity: summaryPending ? 0.6 : 1,
+                                  },
+                                },
+                                summaryPending
+                                  ? '生成中…'
+                                  : summary.state === 'none'
+                                    ? '生成摘要'
+                                    : '重新生成',
+                              ),
+                        ),
+                        summaryDraftPaperId !== undefined &&
+                          summaryDraftPaperId === opened?.record.id &&
+                          !summaryEditing &&
+                          summaryDraftsRef.current.get(summaryDraftPaperId) !== undefined
+                          ? h(
+                              'div',
+                              {
+                                'data-rd-summary-draft': summaryDraftPaperId,
+                                role: 'status',
+                                style: {
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  marginBottom: 6,
+                                  padding: '6px 8px',
+                                  borderRadius: 6,
+                                  background: '#fff8dd',
+                                  color: '#6b4e00',
+                                },
                               },
-                              title: '跳到该页',
-                              'aria-label': `跳到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 60)}`,
-                              style: {
-                                cursor: 'pointer',
-                                border: 'none',
-                                background: 'transparent',
-                                color: colors.accent,
-                                padding: 0,
-                                font: 'inherit',
-                                textAlign: 'left',
-                              },
+                              h('span', { style: { flex: 1 } }, '这篇论文有一份未保存的摘要草稿。'),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  onClick: () => {
+                                    const paperId = opened?.record.id
+                                    if (paperId === undefined || paperId !== activePaperRef.current)
+                                      return
+                                    const draft = summaryDraftsRef.current.get(paperId)
+                                    if (draft === undefined) return
+                                    summaryEditRef.current = draft
+                                    setSummaryDraft(draft.markdown)
+                                    setSummaryDraftPaperId(undefined)
+                                    setSummaryDraftId(undefined)
+                                    setSummaryEditing(true)
+                                    setSummaryStatus('已恢复草稿；保存前不会写入笔记。')
+                                  },
+                                  style: {
+                                    padding: '2px 8px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${colors.border}`,
+                                    background: '#fff',
+                                    cursor: 'pointer',
+                                  },
+                                },
+                                '恢复草稿',
+                              ),
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  onClick: () => {
+                                    const paperId = opened?.record.id
+                                    if (paperId === undefined || paperId !== activePaperRef.current)
+                                      return
+                                    summaryDraftsRef.current.discard(paperId)
+                                    setSummaryDraftPaperId(undefined)
+                                    setSummaryDraft('')
+                                    setSummaryStatus('已丢弃未保存的摘要草稿，笔记未变化。')
+                                  },
+                                  style: {
+                                    padding: '2px 8px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${colors.border}`,
+                                    background: 'transparent',
+                                    cursor: 'pointer',
+                                  },
+                                },
+                                '丢弃草稿',
+                              ),
+                            )
+                          : null,
+                        summaryEditing
+                          ? h(
+                              'div',
+                              null,
+                              h('textarea', {
+                                value: summaryDraft,
+                                onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+                                  const text = event.target.value
+                                  setSummaryDraft(text)
+                                  const edit = summaryEditRef.current
+                                  if (edit === undefined) return
+                                  summaryDraftsRef.current.update(edit.paperId, text)
+                                  setSummaryDraftPaperId(edit.paperId)
+                                },
+                                rows: 10,
+                                style: {
+                                  width: '100%',
+                                  boxSizing: 'border-box',
+                                  fontFamily: 'inherit',
+                                  fontSize: 12,
+                                  padding: 8,
+                                  borderRadius: 6,
+                                  border: `1px solid ${colors.border}`,
+                                },
+                              }),
+                              h(
+                                'div',
+                                { style: { display: 'flex', gap: 8, marginTop: 6 } },
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    onClick: () => {
+                                      void saveSummaryEdit()
+                                    },
+                                    style: {
+                                      padding: '2px 12px',
+                                      borderRadius: 6,
+                                      border: 'none',
+                                      background: colors.accent,
+                                      color: '#fff',
+                                      cursor: 'pointer',
+                                      fontSize: 12,
+                                    },
+                                  },
+                                  '保存到笔记',
+                                ),
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    onClick: () => {
+                                      const edit = summaryEditRef.current
+                                      if (edit !== undefined) {
+                                        summaryDraftsRef.current.update(edit.paperId, summaryDraft)
+                                        setSummaryDraftPaperId(edit.paperId)
+                                      }
+                                      summaryEditRef.current = undefined
+                                      setSummaryEditing(false)
+                                      setSummaryStatus('草稿已暂存，可稍后恢复或丢弃。')
+                                    },
+                                    style: {
+                                      padding: '2px 10px',
+                                      borderRadius: 6,
+                                      border: `1px solid ${colors.border}`,
+                                      background: 'transparent',
+                                      color: colors.muted,
+                                      cursor: 'pointer',
+                                      fontSize: 12,
+                                    },
+                                  },
+                                  '取消',
+                                ),
+                              ),
+                            )
+                          : h(
+                              'div',
+                              { className: 'rd-chat-md', style: { lineHeight: 1.8 } },
+                              h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, summary.markdown),
+                            ),
+                        summaryStatus.length > 0
+                          ? h(
+                              'div',
+                              { style: { marginTop: 4, color: colors.muted } },
+                              summaryStatus,
+                            )
+                          : null,
+                        summary.notice !== undefined &&
+                          collapseWhitespace(summary.notice).length > 0 &&
+                          !summaryStatus.includes(collapseWhitespace(summary.notice))
+                          ? h(
+                              'div',
+                              { style: { marginTop: 4, color: colors.muted } },
+                              collapseWhitespace(summary.notice),
+                            )
+                          : null,
+                      )
+                    : null,
+                  noteMeta !== undefined
+                    ? h(
+                        'div',
+                        {
+                          style: {
+                            display: inFocus ? 'none' : 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            marginBottom: 8,
+                            fontSize: 12,
+                            flexWrap: 'wrap',
+                          },
+                        },
+                        h('span', { style: { color: colors.muted } }, '标签'),
+                        h('input', {
+                          value: tagsInput,
+                          onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
+                            setTagsInput(event.target.value),
+                          placeholder: '逗号分隔，最多 5 个',
+                          style: {
+                            flex: '0 1 320px',
+                            padding: '3px 8px',
+                            borderRadius: 6,
+                            border: `1px solid ${colors.border}`,
+                            fontSize: 12,
+                          },
+                        }),
+                        h('span', { style: { color: colors.muted } }, '状态'),
+                        h(
+                          'select',
+                          {
+                            value: metaStatusDraft ?? noteMeta.status,
+                            onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
+                              setMetaStatusDraft(event.target.value as NoteMeta['status']),
+                            style: {
+                              padding: '3px 6px',
+                              borderRadius: 6,
+                              border: `1px solid ${colors.border}`,
+                              fontSize: 12,
+                              background: 'transparent',
+                              color: colors.fg,
                             },
-                            (highlight.zhQuote ?? highlight.quote).slice(0, 60),
-                          ),
-                          h(
-                            'button',
-                            {
-                              type: 'button',
-                              onClick: () => {
-                                void removeHighlightEntry(highlight.id)
-                              },
-                              style: {
-                                marginLeft: 8,
-                                padding: '2px 10px',
-                                minWidth: 40,
-                                borderRadius: 4,
-                                border: `1px solid ${colors.border}`,
-                                background: 'transparent',
-                                color: colors.muted,
-                                cursor: 'pointer',
-                                fontSize: 11,
-                              },
-                            },
-                            '删除',
+                          },
+                          ...(['待读', '在读', '已读'] as const).map((status) =>
+                            h('option', { key: status, value: status }, status),
                           ),
                         ),
-                      ),
-                    )
-                  : null,
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            onClick: () => {
+                              void saveNoteMeta()
+                            },
+                            style: {
+                              padding: '3px 10px',
+                              borderRadius: 6,
+                              border: `1px solid ${colors.border}`,
+                              background: 'transparent',
+                              color: colors.fg,
+                              cursor: 'pointer',
+                              fontSize: 12,
+                            },
+                          },
+                          '保存标签和状态',
+                        ),
+                        metaStatus.length > 0
+                          ? h('span', { style: { color: colors.muted } }, metaStatus)
+                          : null,
+                      )
+                    : null,
+                  highlights.length > 0 || highlightStatus.length > 0
+                    ? h(
+                        'div',
+                        {
+                          style: {
+                            marginBottom: 8,
+                            fontSize: 12,
+                            display: inFocus ? 'none' : 'block',
+                          },
+                        },
+                        h(
+                          'div',
+                          {
+                            style: {
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                              marginBottom: 4,
+                            },
+                          },
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              onClick: () => setShowHighlights((value) => !value),
+                              style: {
+                                padding: '2px 10px',
+                                borderRadius: 6,
+                                border: `1px solid ${colors.border}`,
+                                background: 'transparent',
+                                color: colors.fg,
+                                cursor: 'pointer',
+                                fontSize: 12,
+                              },
+                            },
+                            `${showHighlights ? '收起' : '展开'}高亮`,
+                          ),
+                          h(
+                            'span',
+                            { style: { color: colors.muted } },
+                            `共 ${highlights.length} 条`,
+                          ),
+                        ),
+                        showHighlights && highlights.length > 0
+                          ? h(
+                              'ul',
+                              {
+                                style: {
+                                  margin: 0,
+                                  paddingLeft: 4,
+                                  listStyle: 'none',
+                                  lineHeight: 1.7,
+                                },
+                              },
+                              ...highlights.map((highlight) =>
+                                h(
+                                  'li',
+                                  { key: highlight.id, style: { marginBottom: 2 } },
+                                  h(
+                                    'span',
+                                    { style: { color: colors.accent, marginRight: 6 } },
+                                    `[p${highlight.page}]`,
+                                  ),
+                                  h(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      'data-rd-highlight-jump': highlight.id,
+                                      onClick: () => {
+                                        const paperId = opened.record.id
+                                        const openEpoch = openEpochRef.current
+                                        scrollToPage(highlight.page, true)
+                                        setHighlightStatus(
+                                          `已定位到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 24)}`,
+                                        )
+                                        if (highlight.zhBlockId === undefined) return
+                                        const targetId = highlight.zhBlockId
+                                        let attempts = 0
+                                        const reveal = (): void => {
+                                          if (!isOpenActive(paperId, openEpoch)) return
+                                          const target = [
+                                            ...document.querySelectorAll<HTMLElement>(
+                                              '[data-rd-block]',
+                                            ),
+                                          ].find((element) => element.dataset.rdBlock === targetId)
+                                          if (target === undefined) {
+                                            attempts += 1
+                                            if (attempts < 24) window.setTimeout(reveal, 100)
+                                            else
+                                              setHighlightStatus(
+                                                `已到第 ${highlight.page} 页，但未找到对应译文块（可能已重译或布局改变）`,
+                                              )
+                                            return
+                                          }
+                                          const previousOutline = target.style.outline
+                                          const previousOffset = target.style.outlineOffset
+                                          target.tabIndex = -1
+                                          target.style.outline = `2px solid ${colors.accent}`
+                                          target.style.outlineOffset = '4px'
+                                          target.scrollIntoView({
+                                            block: 'center',
+                                            behavior: 'smooth',
+                                          })
+                                          target.focus({ preventScroll: true })
+                                          window.setTimeout(() => {
+                                            target.style.outline = previousOutline
+                                            target.style.outlineOffset = previousOffset
+                                          }, 1800)
+                                        }
+                                        window.setTimeout(reveal, 60)
+                                      },
+                                      title: '跳到该页',
+                                      'aria-label': `跳到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 60)}`,
+                                      style: {
+                                        cursor: 'pointer',
+                                        border: 'none',
+                                        background: 'transparent',
+                                        color: colors.accent,
+                                        padding: 0,
+                                        font: 'inherit',
+                                        textAlign: 'left',
+                                      },
+                                    },
+                                    (highlight.zhQuote ?? highlight.quote).slice(0, 60),
+                                  ),
+                                  h(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      onClick: () => {
+                                        void removeHighlightEntry(highlight.id)
+                                      },
+                                      style: {
+                                        marginLeft: 8,
+                                        padding: '2px 10px',
+                                        minWidth: 40,
+                                        borderRadius: 4,
+                                        border: `1px solid ${colors.border}`,
+                                        background: 'transparent',
+                                        color: colors.muted,
+                                        cursor: 'pointer',
+                                        fontSize: 11,
+                                      },
+                                    },
+                                    '删除',
+                                  ),
+                                ),
+                              ),
+                            )
+                          : null,
+                      )
+                    : null,
+                ),
               )
             : null,
           h(
@@ -5443,7 +5769,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 userSelect: panning ? 'none' : undefined,
               },
             },
-            inFocus ? renderInlineToolbar(true) : null,
             ...Array.from({ length: opened.pageCount }, (_, index) => {
               const page = index + 1
               const size = pageSizeOf(page)

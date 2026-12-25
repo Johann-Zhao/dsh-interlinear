@@ -11,7 +11,13 @@ const h = React.createElement
 const STATUS_TITLE =
   '左页为原始 PDF；右页按原阅读顺序重排为可读中文，图、表和公式保留原页图形。点击「重译本页」会重新请求本页全部译文。'
 
-/** R03: narrow single-page reading owns the 原文/中文 choice; the focus bar hosts it inline. */
+/**
+ * R02: the bar is a single stable-height line. Text never wraps (it ellipsizes to
+ * its title) and action buttons never shrink, so progress strings, stop/retry/redo
+ * appearing or disappearing cannot change the height above the pages. In focus
+ * reading it is rendered INSIDE the sticky focus top bar (its previous own
+ * `position: sticky` lived inside an overflow-hidden pane and never stuck).
+ */
 export interface InlineStatusBarReadingSwitch {
   visible: boolean
   activeSide: InlineReadingSide
@@ -71,6 +77,7 @@ export function inlineStatusBar(props: InlineStatusBarProps): React.ReactElement
     cursor: 'pointer',
     fontSize: 12,
     whiteSpace: 'nowrap',
+    flexShrink: 0,
   }
   return h(
     'div',
@@ -80,17 +87,16 @@ export function inlineStatusBar(props: InlineStatusBarProps): React.ReactElement
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        gap: 12,
-        flexWrap: 'wrap',
+        gap: 10,
+        flexWrap: 'nowrap',
+        minHeight: 32,
+        boxSizing: 'border-box',
         padding: '4px 8px',
         fontSize: 12,
         color: colors.muted,
         ...(inFocus
           ? {
-              position: 'sticky',
-              top: 0,
-              zIndex: 12,
-              padding: '8px 12px',
+              padding: '4px 12px 8px',
               background: 'var(--dsw-alias-bg-base, #fff)',
               borderBottom: `1px solid ${colors.border}`,
             }
@@ -107,6 +113,11 @@ export function inlineStatusBar(props: InlineStatusBarProps): React.ReactElement
         style: {
           color: statusColor,
           fontWeight: 600,
+          minWidth: 0,
+          flex: '0 1 auto',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
         },
       },
       model.label,
@@ -136,7 +147,7 @@ export function inlineStatusBar(props: InlineStatusBarProps): React.ReactElement
     hasReferences
       ? h(
           'label',
-          { style: { cursor: 'pointer', whiteSpace: 'nowrap' } },
+          { style: { cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 } },
           h('input', {
             type: 'checkbox',
             checked: includeReferences,
