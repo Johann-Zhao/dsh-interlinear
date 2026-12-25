@@ -1425,7 +1425,9 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           })
         }
         // T07: serve a complete cached page (with its cached brief if present)
-        // before `preparePaperBrief` can reach the model.
+        // before `preparePaperBrief` can reach the model. A deferred partial
+        // (some cached, some pending) is also returned right now so the client
+        // can show cached blocks; only the pending ids are requested next.
         if (request.force !== true) {
           try {
             const hot = await translateInlineAttempt(
@@ -1443,7 +1445,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
                 ...(options.signal === undefined ? {} : { signal: options.signal }),
               },
             )
-            if (hot.missingIds.length === 0) return hot
+            if (hot.missingIds.length === 0 || (hot.pendingIds?.length ?? 0) > 0) return hot
           } catch {
             // Cache miss/partial hit; continue with the normal staged path.
           }

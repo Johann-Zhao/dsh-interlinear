@@ -88,10 +88,18 @@ export function mergeAcceptedResponse(
   result: InlineTranslationResult,
 ): PageTranslationState {
   const requestedIds = new Set(requested.map((unit) => unit.id))
+  // T07 deferred pending ids were not attempted in this reply. They are not
+  // "missing output" failures: keep them out of the failure merge so a later
+  // request can still pick them up.
+  const pendingIds = new Set(
+    Array.isArray(result.pendingIds)
+      ? result.pendingIds.filter((id): id is string => typeof id === 'string')
+      : [],
+  )
   const safe: InlineTranslationResult = {
     ...result,
     units: result.units.filter((unit) => requestedIds.has(unit.id)),
-    missingIds: result.missingIds.filter((id) => requestedIds.has(id)),
+    missingIds: result.missingIds.filter((id) => requestedIds.has(id) && !pendingIds.has(id)),
   }
   return applyTranslationResult(state, [...requestedIds], safe)
 }
@@ -306,6 +314,8 @@ export class PageTranslationSession {
     attemptId: string,
   ): Promise<void> {
     const attempted = new Set<string>()
+    /** Ids already deferred once in this run; a second defer without progress is a stall. */
+    const deferred = new Set<string>()
     while (
       !this.disposed &&
       this.active &&
@@ -347,6 +357,25 @@ export class PageTranslationSession {
       // Publish passing blocks before the Host spends another model call on
       // the rejected subset. A cancelled/timed-out repair keeps this snapshot.
       this.emit()
+      // T07 deferred partial: the Host may return cached blocks now and leave
+      // some requested ids pending for the next attempt. Pending ids are not
+      // failures; re-queue each once so this run continues with only the
+      // missing blocks. Repeating a pending id without accepting anything new
+      // is a protocol stall and falls through to the normal failure path.
+      const pending = new Set<string>()
+      const stalled = new Set<string>()
+      for (const id of Array.isArray(result.pendingIds) ? result.pendingIds : []) {
+        if (typeof id !== 'string' || !missing.some((unit) => unit.id === id)) continue
+        if (deferred.has(id)) stalled.add(id)
+        else pending.add(id)
+      }
+      for (const id of pending) {
+        deferred.add(id)
+        attempted.delete(id)
+      }
+      const realMissing = missing.filter((unit) => !pending.has(unit.id))
+      if (realMissing.length === 0 && pending.size > 0) continue
+      missing = realMissing
       let repairError: string | undefined
       const attemptResult = result as Partial<InlineTranslationAttemptResult>
       const repairToken =
@@ -385,7 +414,10 @@ export class PageTranslationSession {
           'rejected' in result && Array.isArray(result.rejected)
             ? (result.rejected as InlineTranslationAttemptResult['rejected'])
             : undefined
-        repairError = rejection?.[0]?.issues[0]?.message ?? '模型没有返回全部译文'
+        repairError =
+          stalled.size > 0
+            ? '翻译服务重复返回待处理段落，已停止等待；请重试'
+            : (rejection?.[0]?.issues[0]?.message ?? '模型没有返回全部译文')
       }
       this.running = 0
       this.runningIds = []

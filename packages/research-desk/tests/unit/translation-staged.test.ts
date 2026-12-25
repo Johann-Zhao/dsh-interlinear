@@ -686,3 +686,88 @@ describe('host gateway repair wiring', () => {
     expect(llm.requests).toHaveLength(2)
   })
 })
+
+describe('T07 deferred partial inside one page cache', () => {
+  const cachedUnit = unit('a', 'The method works.')
+  const missingUnit = unit('b', 'A second paragraph appears.')
+
+  it('returns cached blocks with pendingIds without a model call, then generates only the missing block once', async () => {
+    const root = tempRoot()
+    const warmer = fakeLlm(() => JSON.stringify({ b1: '该方法有效。' }))
+    const seeded = await translateInlineAttempt(root, context, 21, [cachedUnit], {
+      llm: warmer,
+      model: 'quality-model',
+    })
+    expect(seeded.units).toEqual([{ ...cachedUnit, zh: '该方法有效。' }])
+    expect(warmer.requests).toHaveLength(1)
+
+    const forbidden = fakeLlm(() => {
+      throw new Error('the deferred partial must not call the model')
+    })
+    const deferred = await translateInlineAttempt(root, context, 21, [cachedUnit, missingUnit], {
+      llm: forbidden,
+      model: 'quality-model',
+    })
+    expect(deferred).toMatchObject({
+      cached: true,
+      missingIds: ['b'],
+      pendingIds: ['b'],
+      rejected: [],
+    })
+    expect(deferred.units).toEqual([{ ...cachedUnit, zh: '该方法有效。' }])
+    expect(forbidden.requests).toHaveLength(0)
+    expect(Object.keys(cacheEntries(root, context.id, 21))).toEqual(['a'])
+
+    // Follow-up carries only the pending block and generates exactly that block.
+    const later = fakeLlm(() => JSON.stringify({ b1: '第二段已译。' }))
+    const resumed = await translateInlineAttempt(root, context, 21, [missingUnit], {
+      llm: later,
+      model: 'quality-model',
+    })
+    expect(resumed).toMatchObject({ cached: false, missingIds: [], rejected: [] })
+    expect(resumed.pendingIds).toBeUndefined()
+    expect(resumed.units).toEqual([{ ...missingUnit, zh: '第二段已译。' }])
+    expect(later.requests).toHaveLength(1)
+    expect(idsIn(at(later.requests, 0))).toEqual(['b1'])
+    expect(Object.keys(cacheEntries(root, context.id, 21)).sort()).toEqual(['a', 'b'])
+
+    // A complete request now serves both accepted blocks with zero model work.
+    const full = fakeLlm(() => {
+      throw new Error('a full cache hit must not call the model')
+    })
+    const complete = await translateInlineAttempt(root, context, 21, [cachedUnit, missingUnit], {
+      llm: full,
+      model: 'quality-model',
+    })
+    expect(complete).toMatchObject({ cached: true, missingIds: [], rejected: [] })
+    expect(complete.pendingIds).toBeUndefined()
+    expect(complete.units).toEqual([
+      { ...cachedUnit, zh: '该方法有效。' },
+      { ...missingUnit, zh: '第二段已译。' },
+    ])
+    expect(full.requests).toHaveLength(0)
+  })
+
+  it('keeps legacy translateInlineUnits settled when the cache has a partial hit', async () => {
+    const root = tempRoot()
+    const seeded = await translateInlineAttempt(root, context, 22, [cachedUnit], {
+      llm: fakeLlm(() => JSON.stringify({ b1: '该方法有效。' })),
+      model: 'quality-model',
+    })
+    expect(seeded.units).toHaveLength(1)
+
+    const llm = fakeLlm(() => JSON.stringify({ b1: '第二段已译。' }))
+    const result = await translateInlineUnits(root, context, 22, [cachedUnit, missingUnit], {
+      llm,
+      model: 'quality-model',
+    })
+    expect(result.units).toEqual([
+      { ...cachedUnit, zh: '该方法有效。' },
+      { ...missingUnit, zh: '第二段已译。' },
+    ])
+    expect(result.missingIds).toEqual([])
+    expect(result.pendingIds).toBeUndefined()
+    expect(llm.requests).toHaveLength(1)
+    expect(idsIn(at(llm.requests, 0))).toEqual(['b1'])
+  })
+})

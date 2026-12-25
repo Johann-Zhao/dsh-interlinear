@@ -70,7 +70,16 @@ export interface InlineTranslationResult {
   page: number
   /** Translated units only; missing/invalid response items are omitted. */
   units: InlineTranslatedUnit[]
+  /** Requested ids not contained in `units` (never accepted yet). */
   missingIds: string[]
+  /**
+   * T07 deferred partial response: ids that were not attempted in THIS reply
+   * because other requested blocks came from cache. Callers should show the
+   * accepted `units` now and request only these ids again. They are not
+   * failures: never mark them failed or send the accepted blocks back to the
+   * model. Absent for legacy replies and for settled results.
+   */
+  pendingIds?: string[]
   cached: boolean
   skipped?: 'references' | 'empty'
   /** Optional so older Hosts/clients remain wire-compatible (T07). */

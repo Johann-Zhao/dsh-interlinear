@@ -91,6 +91,13 @@ export interface InlineTranslateDeps {
   signal?: AbortSignal
   /** Lifetime of the in-memory one-shot repair token (default 120s). */
   repairTtlMs?: number
+  /**
+   * T07: when a non-forced request has both accepted cache hits and missing
+   * blocks, return the cached blocks immediately with `pendingIds` instead of
+   * waiting for brief/model work on the missing blocks. Callers then request
+   * only the pending ids. Legacy one-shot composition disables this.
+   */
+  deferPartial?: boolean
   /** Test clock; defaults to Date.now. */
   now?: () => number
   /** Random id correlating opt-in timing diagnostics (never part of any key). */
@@ -662,6 +669,34 @@ export async function translateInlineAttempt(
         durationMs: Date.now() - cacheStartedAt,
       })
     }
+    // T07: never hold already accepted blocks behind brief/model work for the
+    // rest of the request. Return the cached subset now; the caller merges and
+    // displays it, then asks again for only the pending ids. This branch only
+    // fires when at least one block was genuinely accepted from cache, so the
+    // follow-up request cannot defer the same blocks forever.
+    if (options.deferPartial !== false && !options.force && result.size > 0 && missing.length > 0) {
+      const pendingIds = missing.map((unit) => unit.id)
+      diagnostics?.emit({
+        stage: 'defer',
+        attempt: 1,
+        status: 'cached-partial',
+        blocks: pendingIds.length,
+        cachedBlocks: result.size,
+        missingBlocks: pendingIds.length,
+      })
+      return {
+        page,
+        units: units.flatMap((unit) => {
+          const item = result.get(unit.id)
+          return item === undefined ? [] : [item]
+        }),
+        missingIds: [...pendingIds],
+        pendingIds,
+        cached: true,
+        rejected: [],
+        ...(options.briefStatus === undefined ? {} : { briefStatus: options.briefStatus }),
+      }
+    }
     const translatedNow = new Map<string, { zh: string; qualityKey: string }>()
     const failures = new Map<string, PendingFailure>()
     let lastError: unknown
@@ -1081,7 +1116,14 @@ export async function translateInlineUnits(
   requested: readonly InlineSourceUnit[],
   options: InlineTranslateDeps & { force?: boolean } = {},
 ): Promise<InlineTranslationResult> {
-  const attemptOnce = () => translateInlineAttempt(vaultRoot, context, page, requested, options)
+  // Legacy one-shot composition must return a settled result: it keeps the
+  // old behavior (cached hits plus generated/repaired missing blocks) and is
+  // not the deferred-partial protocol used by `translate.attempt` clients.
+  const attemptOnce = () =>
+    translateInlineAttempt(vaultRoot, context, page, requested, {
+      ...options,
+      deferPartial: false,
+    })
   let attempt: InlineTranslationAttemptResult
   try {
     attempt = await attemptOnce()

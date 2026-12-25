@@ -318,4 +318,127 @@ describe('PageTranslationSession', () => {
     })
     expect(session.getSnapshot().error).toBeUndefined()
   })
+
+  it('publishes cached blocks immediately from a deferred partial and continues with only pending ids', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const pendingResult = deferred<InlineTranslationResult>()
+    const batches: string[][] = []
+    session.configure(async (batch) => {
+      batches.push(batch.map((item) => item.id))
+      if (batches.length === 1) {
+        return {
+          page: 1,
+          units: [{ ...unit('a'), zh: '缓存译文 a' }],
+          missingIds: ['b'],
+          pendingIds: ['b'],
+          rejected: [],
+          cached: true,
+        }
+      }
+      return pendingResult.promise
+    })
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    for (let index = 0; index < 10 && batches.length < 2; index += 1) await turn()
+
+    // The follow-up request for b is still in flight: a is already visible,
+    // b is pending (not failed), and the cached block was not requested again.
+    expect(batches).toEqual([['a', 'b'], ['b']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'translating',
+      translated: 1,
+      pending: 1,
+      failedCount: 0,
+      inFlight: 1,
+      zh: { a: '缓存译文 a' },
+    })
+    expect(session.getSnapshot().failed.b).toBeUndefined()
+
+    pendingResult.resolve(resultFor([unit('b')], '补译'))
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      pending: 0,
+      failedCount: 0,
+      zh: { a: '缓存译文 a', b: '补译 b' },
+    })
+  })
+
+  it('stops with a retryable error instead of looping when pending ids repeat without progress', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const batches: string[][] = []
+    session.configure(async (batch) => {
+      batches.push(batch.map((item) => item.id))
+      const accepted = batch.filter((item) => item.id === 'a')
+      const pendingIds = batch.filter((item) => item.id !== 'a').map((item) => item.id)
+      return {
+        page: 1,
+        units: accepted.map((item) => ({ ...item, zh: '缓存译文 a' })),
+        missingIds: pendingIds,
+        pendingIds,
+        rejected: [],
+        cached: accepted.length > 0,
+      }
+    })
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+
+    expect(batches).toEqual([['a', 'b'], ['b']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      pending: 0,
+      failedCount: 1,
+      zh: { a: '缓存译文 a' },
+      error: '翻译服务重复返回待处理段落，已停止等待；请重试',
+    })
+    expect(session.getSnapshot().failed.b).toBe('翻译服务重复返回待处理段落，已停止等待；请重试')
+  })
+
+  it('keeps a deferred cached block when the pending follow-up fails and retries only the pending id', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const batches: string[][] = []
+    let fail = true
+    session.configure(async (batch) => {
+      batches.push(batch.map((item) => item.id))
+      if (batch.every((item) => item.id === 'b')) {
+        if (fail) throw new Error('限流')
+        return resultFor(batch, '补译')
+      }
+      return {
+        page: 1,
+        units: [{ ...unit('a'), zh: '缓存译文 a' }],
+        missingIds: ['b'],
+        pendingIds: ['b'],
+        rejected: [],
+        cached: true,
+      }
+    })
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+
+    expect(batches).toEqual([['a', 'b'], ['b']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      failedCount: 1,
+      error: '限流',
+      zh: { a: '缓存译文 a' },
+    })
+
+    fail = false
+    session.retry()
+    await session.idle()
+    expect(batches).toEqual([['a', 'b'], ['b'], ['b']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      failedCount: 0,
+      zh: { a: '缓存译文 a', b: '补译 b' },
+    })
+    expect(session.getSnapshot().error).toBeUndefined()
+  })
 })

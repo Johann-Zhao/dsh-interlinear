@@ -303,12 +303,26 @@ describe('T07 hot page translation before brief preparation', () => {
       PAPER_ID,
       requestFor(PAPER_ID, [UNIT_A, secondUnit]),
     )
-    expect(second.briefStatus).toBe('failed')
-    expect(second.units).toEqual([
-      { ...UNIT_A, zh: '该方法有效。' },
-      { ...secondUnit, zh: '第二段已译。' },
-    ])
+    // The cached block is shown first; brief cooldown is resolved when the
+    // pending block is actually requested in the follow-up.
+    expect(second).toMatchObject({
+      cached: true,
+      briefStatus: 'missing',
+      missingIds: ['p1-b'],
+      pendingIds: ['p1-b'],
+    })
+    expect(second.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+
+    const resumed = await gateway.translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [secondUnit]),
+    )
+    expect(resumed.briefStatus).toBe('failed')
+    expect(resumed.pendingIds).toBeUndefined()
+    expect(resumed.units).toEqual([{ ...secondUnit, zh: '第二段已译。' }])
     expect(model.calls.filter((call) => call.kind === 'brief')).toHaveLength(1)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline', 'inline'])
     const secondInline = model.calls[2]
     expect(secondInline?.kind).toBe('inline')
     expect(secondInline?.user).toContain('未提供论文简报')
@@ -525,5 +539,105 @@ describe('T07 protocol compatibility', () => {
       rejected: [],
     }
     expect(legacy.briefStatus).toBeUndefined()
+  })
+})
+
+describe('T07 deferred partial cache hits', () => {
+  const UNIT_B: InlineSourceUnit = {
+    id: 'p1-b',
+    text: 'A second paragraph appears.',
+    kind: 'body',
+  }
+
+  it('returns a briefless cached block before brief preparation or model work on missing blocks', async () => {
+    seed(PAPER_ID, 'The method works. A second paragraph appears.')
+    const document = await createVaultReader(vault).identify?.(PAPER_ID)
+    if (document === undefined) throw new Error('the seeded paper has no document identity')
+    const direct: LlmTextPort = {
+      async complete() {
+        return JSON.stringify({ b1: '该方法有效。' })
+      },
+    }
+    const wrote = await translateInlineAttempt(
+      vault,
+      { id: PAPER_ID, title: PAPER_TITLE },
+      1,
+      [UNIT_A],
+      { llm: direct, model: MODEL, document },
+    )
+    expect(wrote.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+
+    // Both the brief model and the missing-block model would hang forever.
+    const hung = fakeModel(() => 'hang')
+    const deferred = await within(
+      gatewayWith(hung.service).translateInlineAttempt(
+        PAPER_ID,
+        requestFor(PAPER_ID, [UNIT_A, UNIT_B]),
+      ),
+    )
+    expect(deferred).toMatchObject({
+      cached: true,
+      briefStatus: 'missing',
+      missingIds: ['p1-b'],
+      pendingIds: ['p1-b'],
+    })
+    expect(deferred.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(hung.calls).toHaveLength(0)
+  })
+
+  it('defers only the missing block, generates it once on the follow-up, then serves a full zero-model hit', async () => {
+    seed(PAPER_ID, 'The method works. A second paragraph appears.')
+    await warmBrief()
+    const warm = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const warmGateway = gatewayWith(warm.service)
+    const first = await warmGateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A]))
+    expect(first).toMatchObject({ briefStatus: 'ready', cached: false })
+    expect(first.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(warm.calls.map((call) => call.kind)).toEqual(['inline'])
+
+    const hung = fakeModel(() => 'hang')
+    const hungGateway = gatewayWith(hung.service)
+    const deferred = await within(
+      hungGateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A, UNIT_B])),
+    )
+    expect(deferred).toMatchObject({
+      cached: true,
+      briefStatus: 'ready',
+      missingIds: ['p1-b'],
+      pendingIds: ['p1-b'],
+    })
+    expect(deferred.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(hung.calls).toHaveLength(0)
+
+    // The follow-up asks only for B; A must not be sent to the model again.
+    const later = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '第二段已译。'),
+    )
+    const laterGateway = gatewayWith(later.service)
+    const second = await laterGateway.translateInlineAttempt(
+      PAPER_ID,
+      requestFor(PAPER_ID, [UNIT_B]),
+    )
+    expect(second).toMatchObject({ briefStatus: 'ready', cached: false, missingIds: [] })
+    expect(second.pendingIds).toBeUndefined()
+    expect(second.units).toEqual([{ ...UNIT_B, zh: '第二段已译。' }])
+    expect(later.calls.map((call) => call.kind)).toEqual(['inline'])
+    expect(later.calls[0]?.user).toContain(UNIT_B.text)
+    expect(later.calls[0]?.user).not.toContain(UNIT_A.text)
+
+    // With both blocks accepted, the complete request is a zero-model hit.
+    const complete = await within(
+      hungGateway.translateInlineAttempt(PAPER_ID, requestFor(PAPER_ID, [UNIT_A, UNIT_B])),
+    )
+    expect(complete).toMatchObject({ cached: true, missingIds: [], briefStatus: 'ready' })
+    expect(complete.pendingIds).toBeUndefined()
+    expect(complete.units).toEqual([
+      { ...UNIT_A, zh: '该方法有效。' },
+      { ...UNIT_B, zh: '第二段已译。' },
+    ])
+    expect(hung.calls).toHaveLength(0)
+    expect(later.calls).toHaveLength(1)
   })
 })

@@ -351,7 +351,7 @@ describe('E01 opt-in page timing diagnostics', () => {
     expectOnlyAllowListedRecords(lines)
   })
 
-  it('distinguishes a partial cache hit and sends only the missing block to the model', async () => {
+  it('distinguishes a partial cache hit: returns cached blocks first, then sends only the missing block', async () => {
     seed(PAPER_ID, 'The method works. A second paragraph appears.')
     enableSink()
     const warm = fakeModel((call) =>
@@ -372,19 +372,50 @@ describe('E01 opt-in page timing diagnostics', () => {
     const model = fakeModel((call) => inlineReply(call.user, () => '第二段译文出现。'))
     const rpc = rpcFor(gatewayWith(model.service))
     const requestId = newDiagnosticRequestId()
-    const result = await rpc(
+    const first = await rpc(
       'translate.attempt',
       attemptPayload([UNIT_A, UNIT_B], requestId),
       signal,
     )
-    expect(result.ok).toBe(true)
-    if (result.ok) {
-      const value = result.value as InlineTranslationAttemptResult
-      expect(value.units).toHaveLength(2)
+    expect(first.ok).toBe(true)
+    if (first.ok) {
+      const value = first.value as InlineTranslationAttemptResult
+      expect(value.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+      expect(value.missingIds).toEqual(['p1-b'])
+      expect(value.pendingIds).toEqual(['p1-b'])
+      expect(value.cached).toBe(true)
+      expect(value.rejected).toEqual([])
+    }
+    // The deferred cached reply must not wait for brief/model work on B.
+    expect(model.calls).toHaveLength(0)
+    let events = eventsOf(lines, 'page-attempt', requestId)
+    expect(events.find((event) => event.stage === 'defer')).toMatchObject({
+      status: 'cached-partial',
+      blocks: 1,
+      cachedBlocks: 1,
+      missingBlocks: 1,
+    })
+    expect(events.some((event) => event.stage === 'model-start')).toBe(false)
+    expect(events.find((event) => event.stage === 'complete')).toMatchObject({
+      status: 'partial',
+      cacheHit: true,
+      blocks: 2,
+      translatedBlocks: 1,
+      missingBlocks: 1,
+    })
+
+    // The follow-up requests only B; A stays a zero-model cached block.
+    const second = await rpc('translate.attempt', attemptPayload([UNIT_B], requestId), signal)
+    expect(second.ok).toBe(true)
+    if (second.ok) {
+      const value = second.value as InlineTranslationAttemptResult
+      expect(value.units).toEqual([{ ...UNIT_B, zh: '第二段译文出现。' }])
       expect(value.missingIds).toEqual([])
+      expect(value.pendingIds).toBeUndefined()
+      expect(value.cached).toBe(false)
     }
     expect(model.calls.map((call) => call.kind)).toEqual(['inline'])
-    const events = eventsOf(lines, 'page-attempt', requestId)
+    events = eventsOf(lines, 'page-attempt', requestId)
     expect(events.find((event) => event.stage === 'cache')).toMatchObject({
       status: 'partial',
       cacheHit: true,
@@ -402,11 +433,13 @@ describe('E01 opt-in page timing diagnostics', () => {
       blocks: 1,
       rejectedBlocks: 0,
     })
-    expect(events.find((event) => event.stage === 'complete')).toMatchObject({
+    const completes = events.filter((event) => event.stage === 'complete')
+    expect(completes).toHaveLength(2)
+    expect(completes[1]).toMatchObject({
       status: 'ok',
       cacheHit: false,
-      blocks: 2,
-      translatedBlocks: 2,
+      blocks: 1,
+      translatedBlocks: 1,
       missingBlocks: 0,
     })
     expectOnlyAllowListedRecords(lines)
