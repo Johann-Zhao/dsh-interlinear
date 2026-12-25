@@ -54,7 +54,9 @@
 
 ### 干净导出最终复验
 
-（在最终文档提交之后执行 `npm run verify:clean` 并回填结果；该命令从当前 HEAD 重新克隆，不读取本机 PDF/node_modules/审查清单。）
+- 在提交 `0dcfea9`（代码与文档齐备）上执行 `npm run verify:clean`（日志 `.tmp/audit/final-clean-verify.log`）：**exit 0**。
+- 克隆内容：313 个跟踪文件，无 `node_modules`、无本机 PDF、CRLF 0；`npm ci` 安装 292 包；`check` 100 测试文件通过 / 3 skipped、1011 条通过 / 10 skipped；`build` Host 435.1 KB / Client 1014.5 KB / PDF chunk 2762.0 KB；`test:browser` 29/29；成功清理临时检出。
+- 该命令从已提交 HEAD 重新克隆，不读取本机 PDF、node_modules、审查清单或真实 vault。其后只补充本复验段落到文档，代码与测试未变。
 
 ## 5. 35 项状态更新
 
