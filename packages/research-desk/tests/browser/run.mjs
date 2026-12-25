@@ -1696,7 +1696,7 @@ test('library: returning keeps loaded pages, scroll, selection and property draf
       (expectedQueries) => {
         const snapshot = window.__RD_LIB_TEST__?.snapshot()
         if (!snapshot || snapshot.rows !== 100) return null
-        if (snapshot.queryCalls.length < expectedQueries + 2) return null
+        if (snapshot.queryCalls.length < expectedQueries + 1) return null
         if (snapshot.titleValue !== 'Reader draft title') return null
         const rowText = document.getElementById('lib-row-p120')?.innerText ?? ''
         if (!rowText.includes('External first-page title')) return null
@@ -1708,6 +1708,16 @@ test('library: returning keeps loaded pages, scroll, selection and property draf
       { message: 'background refresh applied server title without dropping draft', timeout: 10000 },
     )
     assert.match(refreshed.bodyText, /检测到论文库有更新/, 'user is told why the list refreshed')
+    assert.equal(
+      refreshed.queryCalls.length,
+      returned.queryCalls.length + 1,
+      'one fresh range query revalidates all 100 loaded rows',
+    )
+    assert.equal(
+      refreshed.queryCalls[refreshed.queryCalls.length - 1]?.payload.limit,
+      100,
+      'revalidation asks for the whole loaded range in one request',
+    )
     assert.ok(
       Math.abs(refreshed.scrollTop - before.scrollTop) <= 2,
       `scroll still restored after refresh (${refreshed.scrollTop} vs ${before.scrollTop})`,
@@ -2435,6 +2445,552 @@ test('A04: closing the AI dock preserves a pending question; leaving cancels the
     assert.equal(settled.dock, false, 'late poll does not reopen the dock')
     assert.ok(settled.body.includes('A04 Beta Paper — 快回包乙'), 'library remains visible')
     assert.deepEqual(settled.errors, [], 'no in-page runtime errors')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R05 thumbnail replay helpers (real Workbench + ThumbnailScheduler + drawer UI;
+// `?thumbs=N` presents an N-page virtual book and mocks only renderThumbnails).
+// ---------------------------------------------------------------------------
+async function waitR05Workbench(page) {
+  await poll(page, () => (window.__RD_TEST__?.snapshot().ready === true ? true : null), undefined, {
+    message: 'R05 workbench ready',
+    timeout: 15000,
+  })
+}
+
+async function waitReaderAtPage(page, pageNumber, pageCount) {
+  await poll(
+    page,
+    ({ pageNumber, pageCount }) => {
+      const jump = document.querySelector('[data-rd-page-jump="1"]')
+      const text = jump?.textContent?.replace(/\s+/g, ' ').trim() ?? ''
+      return text.includes(`第 ${pageNumber} / ${pageCount} 页`) ? true : null
+    },
+    { pageNumber, pageCount },
+    { message: `reader is at page ${pageNumber} / ${pageCount}`, timeout: 20000 },
+  )
+}
+
+async function readThumbState(page) {
+  return await page.evaluate(() => {
+    const snapshot = window.__RD_TEST__?.snapshot()
+    const drawer = document.querySelector('[data-rd-thumbs="1"]')
+    const imgs = [...document.querySelectorAll('[data-rd-thumbs="1"] img')].map((img) => ({
+      alt: Number((img.getAttribute('alt') ?? '').replace(/\D/g, '')),
+      src: img.getAttribute('src') ?? '',
+    }))
+    const items = [...document.querySelectorAll('[data-rd-thumbs="1"] [data-rd-thumb-page]')].map(
+      (item) => ({
+        page: Number(item.getAttribute('data-rd-thumb-page')),
+        state: item.getAttribute('data-rd-thumb-state'),
+      }),
+    )
+    const retry = drawer?.querySelector('[data-rd-thumbs-retry="1"]')
+    return {
+      calls: (snapshot?.thumbs.calls ?? []).map((call) => ({
+        index: call.index,
+        pages: [...call.pages],
+        finished: call.finishedAt !== undefined,
+        failed: call.failed === true,
+      })),
+      imgs,
+      items,
+      retry: retry === null || retry === undefined ? null : (retry.textContent ?? '').trim(),
+      drawerText: drawer?.innerText ?? '',
+      drawerOpen: drawer !== null,
+      errors: snapshot?.errors ?? [],
+    }
+  })
+}
+
+const sortedNumbers = (values) => [...values].sort((a, b) => a - b)
+const pageRange = (from, to) => Array.from({ length: to - from + 1 }, (_, index) => from + index)
+
+// ---------------------------------------------------------------------------
+// R05 Test 16: a 100-page book resumed at page 80 — thumbnail batches start at
+// the current page, grow outward, stop after a bounded number of batches, never
+// re-queue evicted pages automatically, and a focus change reloads only the
+// 24-page retention window around the new page.
+// ---------------------------------------------------------------------------
+test('R05: 100-page thumbnail drawer starts at page 80, stops in bounded batches and reloads only the new focus window', async () => {
+  await withPage('r05-thumbnail-priority', async (page) => {
+    await page.goto(`${origin}/workbench.html?thumbs=100&lastPage=80`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await waitR05Workbench(page)
+    assert.equal(
+      (await readThumbState(page)).calls.length,
+      0,
+      'no thumbnail batch before the drawer',
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await waitReaderAtPage(page, 80, 100)
+    assert.equal(
+      (await readThumbState(page)).calls.length,
+      0,
+      'resuming the reader does not load thumbnails',
+    )
+
+    await page.locator('[data-rd-page-jump="1"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-thumbs="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'thumbnail drawer opens at page 80',
+        timeout: 5000,
+      },
+    )
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 25 ? true : null
+      },
+      undefined,
+      { message: '100 pages rendered in 25 four-page batches', timeout: 15000 },
+    )
+    // The drawer is an in-flow-width change: its anchor restore timers run up to
+    // 700 ms. Wait until they are released before scrolling the reader ourselves.
+    await page.waitForTimeout(900)
+    const first = await readThumbState(page)
+    assert.equal(first.calls.length, 25, 'finite: exactly 25 batches, no automatic 26th')
+    assert.ok(
+      first.calls.every((call) => call.finished && !call.failed),
+      'all batches succeeded',
+    )
+    const pagesByCall = first.calls.map((call) => call.pages)
+    assert.deepEqual(
+      pagesByCall.slice(0, 3),
+      [
+        [80, 81, 79, 82],
+        [78, 83, 77, 84],
+        [76, 85, 75, 86],
+      ],
+      'first batches start at the current page and grow outward',
+    )
+    assert.deepEqual(pagesByCall[9], [62, 99, 61, 100])
+    assert.deepEqual(pagesByCall[24], [4, 3, 2, 1])
+    const flattened = pagesByCall.flat()
+    assert.equal(flattened.length, 100, 'each page rendered exactly once')
+    assert.deepEqual(
+      sortedNumbers(flattened),
+      pageRange(1, 100),
+      'no page repeated and none missing',
+    )
+    // The 24 nearest pages to 80 stay cached (smaller page wins the distance-12 tie).
+    assert.deepEqual(
+      sortedNumbers(first.imgs.map((img) => img.alt)),
+      pageRange(68, 91),
+      'bounded cache keeps the 24 pages around 80',
+    )
+    assert.equal(first.items.length, 100, 'drawer still lists all 100 pages')
+    assert.equal(first.items.find((item) => item.page === 68)?.state, 'loaded')
+    assert.equal(
+      first.items.find((item) => item.page === 92)?.state,
+      'pending',
+      'an evicted page stays a placeholder and is not queued again',
+    )
+    assert.equal(
+      first.drawerText.includes('加载中'),
+      false,
+      'loading indicator cleared after the pass',
+    )
+    assert.equal(first.errors.length, 0, 'no in-page runtime errors so far')
+
+    // Jump the real reader to page 20 (same effect as a fast page change): only the
+    // 24 pages around the new focus may load again; the other 76 stay attempted.
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-rd-page="20"]')
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      if (target === null || scroller === null)
+        throw new Error('missing page 20 wrapper / scroller')
+      scroller.scrollTop +=
+        target.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+    })
+    await waitReaderAtPage(page, 20, 100)
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 31 ? true : null
+      },
+      undefined,
+      { message: 'focus change reloads a 24-page window around page 20', timeout: 15000 },
+    )
+    await page.waitForTimeout(500)
+    const second = await readThumbState(page)
+    assert.equal(
+      second.calls.length,
+      31,
+      'exactly 6 more batches (24 pages); no document-wide refill',
+    )
+    assert.deepEqual(
+      second.calls.slice(25).map((call) => call.pages),
+      [
+        [20, 21, 19, 22],
+        [18, 23, 17, 24],
+        [16, 25, 15, 26],
+        [14, 27, 13, 28],
+        [12, 29, 11, 30],
+        [10, 31, 9, 8],
+      ],
+    )
+    assert.deepEqual(
+      sortedNumbers(second.imgs.map((img) => img.alt)),
+      pageRange(8, 31),
+      'cache now holds the 24 pages around page 20',
+    )
+    assert.equal(second.items.find((item) => item.page === 7)?.state, 'pending')
+    assert.equal(second.items.find((item) => item.page === 32)?.state, 'pending')
+    assert.deepEqual(second.errors, [], 'no in-page runtime errors')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R05 Test 17: closing the drawer while a batch is in flight cancels that
+// generation (its late result is discarded, no next batch is issued) and
+// reopening starts a fresh generation from the current page.
+// ---------------------------------------------------------------------------
+test('R05: closing the drawer cancels the in-flight batch and reopening starts a fresh generation', async () => {
+  await withPage('r05-thumbnail-cancel-reopen', async (page) => {
+    await page.goto(`${origin}/workbench.html?thumbs=100&lastPage=80&thumbsDelay=150,150,800,500`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await waitR05Workbench(page)
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await waitReaderAtPage(page, 80, 100)
+    await page.locator('[data-rd-page-jump="1"]').click()
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 3 ? true : null
+      },
+      undefined,
+      { message: 'third thumbnail batch is in flight', timeout: 8000 },
+    )
+    const beforeClose = await readThumbState(page)
+    assert.equal(
+      beforeClose.calls[2].finished,
+      false,
+      'third batch is still rendering when the drawer closes',
+    )
+    assert.equal(beforeClose.imgs.length, 8, 'first two batches (8 pages) are already shown')
+
+    await page.locator('[data-rd-thumbs-close="1"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-thumbs="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'drawer closes',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(1200) // longer than the 800 ms in-flight batch
+    const closed = await readThumbState(page)
+    assert.equal(closed.calls.length, 3, 'no further batch was issued after closing')
+    assert.equal(
+      closed.calls[2].finished,
+      true,
+      'the in-flight render finished, its result was discarded',
+    )
+    assert.equal(closed.drawerOpen, false)
+
+    // Reopen: a new generation starts at the current page again. The cancelled
+    // generation's third batch (pages 76/85/75/86) must never reach the drawer.
+    await page.locator('[data-rd-page-jump="1"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-thumbs="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'drawer reopens',
+        timeout: 5000,
+      },
+    )
+    const reopened = await readThumbState(page)
+    assert.deepEqual(
+      sortedNumbers(reopened.imgs.map((img) => img.alt)),
+      [77, 78, 79, 80, 81, 82, 83, 84],
+      'retained bitmaps from the previous generation stay visible until replaced',
+    )
+    assert.ok(
+      reopened.imgs.every((img) => /c[12]p/.test(img.src)),
+      'no bitmap from the cancelled third batch is shown',
+    )
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 4 ? true : null
+      },
+      undefined,
+      { message: 'new generation issues its first batch', timeout: 5000 },
+    )
+    const fourth = (await readThumbState(page)).calls[3]
+    assert.deepEqual(
+      fourth.pages,
+      [80, 81, 79, 82],
+      'new generation queues from the focus page again',
+    )
+    await page.waitForTimeout(150)
+    const mid = await readThumbState(page)
+    assert.equal(
+      mid.calls.length,
+      4,
+      'the 500 ms batch is still in flight; no duplicate request for its pages',
+    )
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 5 ? true : null
+      },
+      undefined,
+      { message: 'new generation continues with the next batch', timeout: 8000 },
+    )
+    assert.deepEqual((await readThumbState(page)).calls[4].pages, [78, 83, 77, 84])
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 6 ? true : null
+      },
+      undefined,
+      { message: 'second new-generation batch commits', timeout: 8000 },
+    )
+    const fifth = await readThumbState(page)
+    assert.equal(fifth.imgs.length, 8)
+    assert.ok(
+      fifth.imgs.every((img) => /c[45]p/.test(img.src)),
+      'drawer shows only bitmaps produced by the new generation',
+    )
+    assert.ok(
+      fifth.imgs.every((img) => !img.src.includes('c3p')),
+      'the cancelled generation result never reached the drawer',
+    )
+    assert.deepEqual(fifth.errors, [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R05 Test 18: switching papers (A → library → B) cancels A's thumbnail
+// generation, issues no more batches for A, and B starts clean from its own
+// current page without inheriting A's in-flight result.
+// ---------------------------------------------------------------------------
+test('R05: switching papers cancels the old thumbnail generation and the new paper starts clean at its page 80', async () => {
+  await withPage('r05-thumbnail-paper-switch', async (page) => {
+    await page.goto(
+      `${origin}/workbench.html?a04=1&thumbs=100&lastPage=80&thumbsDelay=300,300,300,600,300`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true &&
+          document.getElementById('lib-row-paper-a') !== null &&
+          document.getElementById('lib-row-paper-b') !== null
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'A04 two-paper library loaded for R05 replay', timeout: 15000 },
+    )
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await waitReaderAtPage(page, 80, 100)
+    await page.locator('[data-rd-page-jump="1"]').click()
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 3 ? true : null
+      },
+      undefined,
+      { message: 'paper A drawer is on its third batch', timeout: 10000 },
+    )
+    const duringA = await readThumbState(page)
+    assert.equal(duringA.calls[2].finished, false, 'A third batch is in flight when leaving')
+
+    await backA04ToLibrary(page)
+    await page.waitForTimeout(900) // the in-flight A batch resolves while A's scheduler is cancelled
+    const afterBack = await readThumbState(page)
+    assert.equal(afterBack.calls.length, 3, 'leaving the paper issues no further thumbnail batch')
+    assert.equal(afterBack.drawerOpen, false, 'drawer closes with the paper')
+
+    await openA04Paper(page, A04_B_ID, A04_B_TITLE)
+    await waitA04Reader(page, A04_B_TITLE)
+    await waitReaderAtPage(page, 80, 100)
+    assert.equal(
+      (await readThumbState(page)).calls.length,
+      3,
+      'opening paper B reuses no paper A thumbnail work',
+    )
+    await page.locator('[data-rd-page-jump="1"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-thumbs="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'paper B drawer opens',
+        timeout: 5000,
+      },
+    )
+    const opened = await readThumbState(page)
+    assert.equal(
+      opened.imgs.length,
+      0,
+      'paper B shows no thumbnails before its own first batch lands',
+    )
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 4 ? true : null
+      },
+      undefined,
+      { message: 'paper B issues its first batch', timeout: 5000 },
+    )
+    const firstOfB = (await readThumbState(page)).calls[3]
+    assert.equal(firstOfB.index, 4)
+    assert.deepEqual(firstOfB.pages, [80, 81, 79, 82], 'paper B queues from its own focus page')
+    await page.waitForTimeout(200)
+    const stillWaiting = await readThumbState(page)
+    assert.equal(stillWaiting.imgs.length, 0, 'first B batch (600 ms) is still in flight')
+    assert.equal(stillWaiting.calls.length, 4, 'no duplicate batch while B renders')
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 5 ? true : null
+      },
+      undefined,
+      { message: 'paper B first commit lands and the next batch starts', timeout: 8000 },
+    )
+    const committed = await readThumbState(page)
+    assert.deepEqual(
+      sortedNumbers(committed.imgs.map((img) => img.alt)),
+      [79, 80, 81, 82],
+      'B drawer shows only its own first batch',
+    )
+    assert.ok(
+      committed.imgs.every((img) => img.src.includes('c4p')),
+      'paper B thumbnails come from B batches only (no A-generation bitmap leaks in)',
+    )
+    assert.ok(committed.imgs.every((img) => /c[123]p/.test(img.src) === false))
+    assert.deepEqual(committed.errors, [])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R05 Test 19: one failed batch only marks its own pages (the loop continues);
+// failed placeholders can be retried individually and the drawer action retries
+// exactly the remaining failed pages.
+// ---------------------------------------------------------------------------
+test('R05: a failed thumbnail batch only marks its own pages; the rest continue and failures retry explicitly', async () => {
+  await withPage('r05-thumbnail-failure-retry', async (page) => {
+    await page.goto(`${origin}/workbench.html?thumbs=100&lastPage=80&thumbsDelay=15&thumbsFail=2`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await waitR05Workbench(page)
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await waitReaderAtPage(page, 80, 100)
+    await page.locator('[data-rd-page-jump="1"]').click()
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 25 ? true : null
+      },
+      undefined,
+      { message: 'all batches attempted despite one failure', timeout: 15000 },
+    )
+    await page.waitForTimeout(500)
+    const failedPass = await readThumbState(page)
+    assert.equal(failedPass.calls.length, 25, 'the loop continued after the failed second batch')
+    assert.equal(failedPass.calls[1].failed, true, 'second batch failed')
+    assert.deepEqual(failedPass.calls[1].pages, [78, 83, 77, 84])
+    assert.deepEqual(
+      failedPass.calls[2].pages,
+      [76, 85, 75, 86],
+      'next batch is dispatched right after the failure',
+    )
+    const renderedPages = failedPass.calls
+      .filter((call) => !call.failed)
+      .flatMap((call) => call.pages)
+    assert.equal(renderedPages.length, 96, '96 pages rendered; only the failed batch is missing')
+    assert.equal(new Set(renderedPages).size, 96, 'no successful page is rendered twice')
+    assert.deepEqual(
+      sortedNumbers(
+        failedPass.items.filter((item) => item.state === 'failed').map((item) => item.page),
+      ),
+      [77, 78, 83, 84],
+    )
+    assert.equal(failedPass.retry, '重试失败的 4 页')
+    assert.deepEqual(
+      sortedNumbers(failedPass.imgs.map((img) => img.alt)),
+      [
+        66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 79, 80, 81, 82, 85, 86, 87, 88, 89, 90, 91, 92,
+        93,
+      ],
+      'failed pages do not appear in the cache; the 24 nearest rendered pages take their slots',
+    )
+    assert.ok((await page.locator('[data-rd-thumb-page="77"]').innerText()).includes('加载失败'))
+
+    // Clicking a failed placeholder retries only that page.
+    await page.locator('[data-rd-thumb-page="77"]').click()
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 26 ? true : null
+      },
+      undefined,
+      { message: 'failed placeholder retries its page', timeout: 5000 },
+    )
+    await page.waitForTimeout(300)
+    const oneRetried = await readThumbState(page)
+    assert.deepEqual(oneRetried.calls[25].pages, [77], 'only the clicked failed page is requested')
+    assert.deepEqual(
+      sortedNumbers(
+        oneRetried.items.filter((item) => item.state === 'failed').map((item) => item.page),
+      ),
+      [78, 83, 84],
+    )
+    assert.deepEqual(
+      sortedNumbers(oneRetried.imgs.map((img) => img.alt)),
+      [
+        67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 79, 80, 81, 82, 85, 86, 87, 88, 89, 90, 91, 92,
+        93,
+      ],
+      'the retried page joins the cache and displaces the farthest retained page',
+    )
+    assert.equal(oneRetried.retry, '重试失败的 3 页')
+
+    // The drawer action retries exactly the remaining failed pages, in priority order.
+    await page.locator('[data-rd-thumbs-retry="1"]').click()
+    await poll(
+      page,
+      () => {
+        const calls = window.__RD_TEST__?.snapshot().thumbs.calls ?? []
+        return calls.length === 27 ? true : null
+      },
+      undefined,
+      { message: 'retry action loads the remaining failed pages', timeout: 5000 },
+    )
+    await page.waitForTimeout(500)
+    const repaired = await readThumbState(page)
+    assert.equal(repaired.calls.length, 27, 'no extra batch after the retries completed')
+    assert.deepEqual(repaired.calls[26].pages, [78, 83, 84])
+    assert.deepEqual(sortedNumbers(repaired.imgs.map((img) => img.alt)), pageRange(68, 91))
+    assert.equal(repaired.items.filter((item) => item.state === 'failed').length, 0)
+    assert.equal(repaired.retry, null, 'retry action disappears once nothing failed')
+    assert.equal(repaired.imgs.length, 24)
+    assert.deepEqual(repaired.errors, [])
   })
 })
 

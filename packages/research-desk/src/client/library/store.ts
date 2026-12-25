@@ -29,7 +29,7 @@ export interface LibrarySession {
   scrollTop: number
   /** Last successful page (possibly stale after returning from the reader). */
   result: WorkspacePageResult | null
-  /** First page of the currently accumulated list, used for silent revalidation. */
+  /** First response of the current fresh snapshot (covers up to the loaded range after validation). */
   firstPage?: WorkspacePageResult
   /** Accumulated pages matching `query`. */
   items: WorkspacePaper[]

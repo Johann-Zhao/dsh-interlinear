@@ -27,6 +27,15 @@ interface RpcLogEntry {
   error?: string
 }
 
+/** R05 thumbnail replay: one call of the mocked `renderThumbnails`. */
+interface ThumbCall {
+  index: number
+  pages: number[]
+  startedAt: number
+  finishedAt?: number
+  failed?: boolean
+}
+
 interface WorkbenchTestApi {
   snapshot(): {
     ready: boolean
@@ -34,6 +43,7 @@ interface WorkbenchTestApi {
     errors: string[]
     delays: Record<string, number>
     pdfStats: { documentLoads: number; pageRenders: number }
+    thumbs: { calls: ThumbCall[] }
   }
   /** A04 browser replay controls: override one method/paper delay at runtime. */
   setDelay(method: string, paperId: string | null, ms: number): void
@@ -54,6 +64,40 @@ const testWindow = window as unknown as TestWindow
 const fixtureMeta = testWindow.__RD_FIXTURE_META__
 const params = new URL(location.href).searchParams
 const a04Mode = params.get('a04') === '1'
+// R05 replay mode: `?thumbs=N` presents an N-page book to the real Workbench
+// while the thumbnail renderer is mocked in-page (no N-page PDF is generated).
+const thumbsPages = Number(params.get('thumbs') ?? 'NaN')
+const thumbsMode = Number.isInteger(thumbsPages) && thumbsPages > 0
+const bookMeta: FixtureMeta = thumbsMode
+  ? {
+      ...fixtureMeta,
+      pageCount: thumbsPages,
+      pages: Array.from({ length: thumbsPages }, (_, index) => ({
+        page: index + 1,
+        width: 612,
+        height: 792,
+      })),
+    }
+  : fixtureMeta
+const resumePage = thumbsMode
+  ? Math.min(
+      bookMeta.pageCount,
+      Math.max(1, Math.floor(Number(params.get('lastPage') ?? '1')) || 1),
+    )
+  : 1
+/** 1-based call indexes that reject, e.g. `?thumbsFail=2`. */
+const THUMB_FAIL = new Set(
+  (params.get('thumbsFail') ?? '')
+    .split(',')
+    .map((part) => Number(part))
+    .filter((value) => Number.isInteger(value) && value > 0),
+)
+/** Per-call delays in ms; the last entry repeats, e.g. `?thumbsDelay=150,150,800,60`. */
+const THUMB_DELAYS = (params.get('thumbsDelay') ?? '')
+  .split(',')
+  .map((part) => Number(part))
+  .filter((value) => Number.isFinite(value) && value >= 0)
+const thumbState: { calls: ThumbCall[] } = { calls: [] }
 
 const DEFAULT_DELAYS: Record<string, number> = {
   'library.page': 180,
@@ -104,6 +148,46 @@ const sleep = (ms: number): Promise<void> =>
     window.setTimeout(resolve, ms)
   })
 
+/** A tiny valid SVG data URL whose marker `c{call}p{page}` is readable from `img.src`. */
+function thumbImage(page: number, call: number): string {
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="24">` +
+    `<desc>c${call}p${page}</desc><rect width="16" height="24" fill="#e5e9f0"/></svg>`
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`
+}
+
+/**
+ * R05 deterministic stand-in for the pdf.js thumbnail renderer: records the
+ * page order/timing of every batch, can delay selected calls and reject selected
+ * calls, and otherwise returns a tiny inline image per requested page.
+ */
+async function mockRenderThumbnails(options: {
+  bytes: Uint8Array
+  width: number
+  pages: readonly number[]
+}): Promise<Record<number, string>> {
+  const index = thumbState.calls.length + 1
+  const record: ThumbCall = { index, pages: [...options.pages], startedAt: Date.now() }
+  thumbState.calls.push(record)
+  const delay =
+    THUMB_DELAYS.length === 0
+      ? 0
+      : (THUMB_DELAYS[Math.min(index - 1, THUMB_DELAYS.length - 1)] ?? 0)
+  if (delay > 0) await sleep(delay)
+  record.finishedAt = Date.now()
+  if (THUMB_FAIL.has(index)) {
+    record.failed = true
+    throw new Error(`thumbnail batch ${index} failed (R05 fixture)`)
+  }
+  const rendered: Record<number, string> = {}
+  for (const page of options.pages) rendered[page] = thumbImage(page, index)
+  return rendered
+}
+
+const thumbChunk = thumbsMode
+  ? ({ ...pdfChunk, renderThumbnails: mockRenderThumbnails } as typeof pdfChunk)
+  : pdfChunk
+
 function base64Of(bytes: Uint8Array): string {
   let binary = ''
   const step = 0x8000
@@ -114,7 +198,7 @@ function base64Of(bytes: Uint8Array): string {
 }
 
 const PAPER_ID = 'fixture-paper'
-const TITLE = fixtureMeta.title
+const TITLE = bookMeta.title
 const AUTHORS = ['Ada Lovelace', 'Alan Turing']
 const YEAR = 2026
 const NOTE_PATH = '/isolated/fixture-vault/Research/Papers/fixture-paper/fixture-paper.md'
@@ -134,7 +218,7 @@ const libraryItem = {
   ...vaultSummary,
   added: '2026-01-01',
   lastPage: 1,
-  pageCount: fixtureMeta.pageCount,
+  pageCount: bookMeta.pageCount,
   fileSize: state.bytes.length,
   highlightCount: 0,
   hasSummary: false,
@@ -160,7 +244,7 @@ const workspacePaper = {
   status: '待读' as const,
   added: '2026-01-01',
   lastPage: 1,
-  pageCount: fixtureMeta.pageCount,
+  pageCount: bookMeta.pageCount,
   summaryState: 'none' as const,
   hasSummary: false,
   highlightCount: 0,
@@ -266,8 +350,8 @@ const a04PageResult = {
 }
 
 function parsedPage(pageNumber: number, paperId?: string): ParsedPage {
-  const page = Math.min(Math.max(1, pageNumber), fixtureMeta.pageCount)
-  const size = fixtureMeta.pages[page - 1] ?? { page, width: 612, height: 792 }
+  const page = Math.min(Math.max(1, pageNumber), bookMeta.pageCount)
+  const size = bookMeta.pages[page - 1] ?? { page, width: 612, height: 792 }
   const paperLabel =
     paperId === A04_A_ID ? 'A04 ALPHA PAPER' : paperId === A04_B_ID ? 'A04 BETA PAPER' : ''
   return {
@@ -331,14 +415,15 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       const title = paper?.title ?? TITLE
       return ok({
         record: { id: paper?.id ?? PAPER_ID, title, authors: AUTHORS, year: YEAR },
-        pageCount: fixtureMeta.pageCount,
+        pageCount: bookMeta.pageCount,
         page: parsedPage(1, paper?.id),
-        pageSizes: fixtureMeta.pages,
+        pageSizes: bookMeta.pages,
         pdfSize: state.bytes.length,
       })
     }
     case 'paper.lastPage.get':
-      return ok(1)
+      // R05 replay can resume at a chosen page (e.g. `?thumbs=100&lastPage=80`).
+      return ok(resumePage)
     case 'paper.lastPage.set':
     case 'note.meta.set':
       return ok(method === 'paper.lastPage.set' ? Number(payload.page ?? 1) : undefined)
@@ -386,13 +471,13 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
           return ok({
             id: paper.id,
             title: paper.title,
-            pageCount: fixtureMeta.pageCount,
+            pageCount: bookMeta.pageCount,
             chars: 2300,
             keywords: ['fixture', 'pagination'],
             cached: true,
             coverage: {
-              totalPages: fixtureMeta.pageCount,
-              includedPages: Array.from({ length: fixtureMeta.pageCount }, (_, index) => index + 1),
+              totalPages: bookMeta.pageCount,
+              includedPages: Array.from({ length: bookMeta.pageCount }, (_, index) => index + 1),
               omittedPages: [],
               sentChars: 2300,
               totalChars: 2300,
@@ -405,13 +490,13 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       return ok({
         id: PAPER_ID,
         title: TITLE,
-        pageCount: fixtureMeta.pageCount,
+        pageCount: bookMeta.pageCount,
         chars: 2300,
         keywords: ['fixture', 'pagination'],
         cached: true,
         coverage: {
-          totalPages: fixtureMeta.pageCount,
-          includedPages: Array.from({ length: fixtureMeta.pageCount }, (_, index) => index + 1),
+          totalPages: bookMeta.pageCount,
+          includedPages: Array.from({ length: bookMeta.pageCount }, (_, index) => index + 1),
           omittedPages: [],
           sentChars: 2300,
           totalChars: 2300,
@@ -625,6 +710,9 @@ const api: WorkbenchTestApi = {
     errors: [...state.errors],
     delays: { ...delays },
     pdfStats: pdfChunk.pdfStats(),
+    thumbs: {
+      calls: thumbState.calls.map((call) => ({ ...call, pages: [...call.pages] })),
+    },
   }),
   setDelay: (method, paperId, ms) => {
     if (!Number.isFinite(ms) || ms < 0) return
@@ -643,7 +731,7 @@ async function boot(): Promise<void> {
   const response = await fetch('/fixtures/reading-fixture.pdf', { cache: 'no-store' })
   if (!response.ok) throw new Error(`fixture fetch failed: ${response.status}`)
   state.bytes = new Uint8Array(await response.arrayBuffer())
-  globalThis.__RD_LOAD_CHUNK__ = async () => pdfChunk
+  globalThis.__RD_LOAD_CHUNK__ = async () => thumbChunk
   const rootElement = document.getElementById('root')
   if (rootElement === null) throw new Error('missing #root')
   createRoot(rootElement).render(React.createElement(App))

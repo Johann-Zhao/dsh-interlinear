@@ -87,7 +87,7 @@ import {
 } from './reader-zoom.js'
 import { RenderScheduler, shouldCancelActiveRender } from './render-scheduler.js'
 import { type SummaryEditDraft, SummaryEditDraftStore } from './summary-edit-draft.js'
-import { orderThumbnailPages, retainThumbnailsNear } from './thumbnail-queue.js'
+import { ThumbnailScheduler } from './thumbnail-queue.js'
 
 const h = React.createElement
 
@@ -1022,8 +1022,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const narrowInline = inlineReadingPlan.single
   const [thumbs, setThumbs] = React.useState<Record<number, string>>({})
   const [thumbsLoading, setThumbsLoading] = React.useState(false)
-  const thumbsLoadedRef = React.useRef<Set<number>>(new Set())
-  const thumbsFailedRef = React.useRef<Set<number>>(new Set())
+  const [thumbsFailedCount, setThumbsFailedCount] = React.useState(0)
+  /** R05: single-flight scheduler for the open thumbnail drawer (one generation each). */
+  const thumbnailSchedulerRef = React.useRef<ThumbnailScheduler<string> | undefined>(undefined)
+  /** Wakes the current scheduler loop (focus change, retry button, placeholder retry). */
+  const kickThumbnailsRef = React.useRef<() => void>(() => undefined)
   const thumbsRef = React.useRef<Record<number, string>>({})
   const captureLayoutTransition = React.useCallback((): void => {
     chatAnchorRef.current = captureReadingAnchor()
@@ -1974,7 +1977,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setChunkReady(false)
         setThumbs({})
         thumbsRef.current = {}
-        thumbsLoadedRef.current.clear()
         try {
           const last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
           if (!isCurrentOpen()) return
@@ -3194,51 +3196,90 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     }
   }, [opened])
 
-  // Thumbnail work is driven by the current page, not by page 1. Four small
-  // pages per batch show the reading area first; a bounded nearest-page cache
-  // drops distant bitmaps and allows them to be rendered again if revisited.
+  // R05: thumbnails run through one bounded ThumbnailScheduler per open
+  // generation. It starts at the current page and grows outward in small
+  // batches; a page rendered once is never queued again automatically after it
+  // leaves the 24-bitmap cache. Closing/switching cancels the generation, so an
+  // in-flight batch is rejected and no further batch is issued.
   React.useEffect(() => {
-    if (!thumbsOpen || opened === undefined) return
-    const bytes = pdfBytesRef.current
     const chunk = chunkRef.current
-    if (bytes === undefined || chunk === undefined) return
-    const total = opened.pageCount
-    let cancelled = false
-    thumbsFailedRef.current.clear()
-    void (async () => {
-      while (true) {
-        if (cancelled) return
-        const pages = orderThumbnailPages(
-          total,
-          currentPageRef.current,
-          thumbsLoadedRef.current,
-          thumbsFailedRef.current,
-        ).slice(0, 4)
-        if (pages.length === 0) break
-        setThumbsLoading(true)
-        try {
-          const batch = await chunk.renderThumbnails({ bytes, width: 150, pages })
-          if (cancelled) return
-          const next = retainThumbnailsNear(
-            { ...thumbsRef.current, ...batch },
-            currentPageRef.current,
-            24,
-          )
-          thumbsRef.current = next
-          thumbsLoadedRef.current = new Set(Object.keys(next).map(Number))
-          setThumbs(next)
-        } catch {
-          for (const page of pages) thumbsFailedRef.current.add(page)
-          break
-        }
-      }
-    })().finally(() => {
-      if (!cancelled) setThumbsLoading(false)
-    })
-    return () => {
-      cancelled = true
+    const bytes = pdfBytesRef.current
+    if (
+      !thumbsOpen ||
+      opened === undefined ||
+      !chunkReady ||
+      chunk === undefined ||
+      bytes === undefined
+    ) {
+      setThumbsLoading(false)
+      setThumbsFailedCount(0)
+      return
     }
-  }, [thumbsOpen, opened])
+    const scheduler = new ThumbnailScheduler<string>({
+      totalPages: opened.pageCount,
+      focusPage: currentPageRef.current,
+    })
+    thumbnailSchedulerRef.current = scheduler
+    let disposed = false
+    let running = false
+    const kick = (): void => {
+      if (disposed || running || thumbnailSchedulerRef.current !== scheduler) return
+      running = true
+      setThumbsLoading(true)
+      void (async () => {
+        try {
+          for (;;) {
+            const batch = scheduler.nextBatch()
+            if (batch === undefined || disposed) return
+            try {
+              const rendered = await chunk.renderThumbnails({
+                bytes,
+                width: 150,
+                pages: [...batch.pages],
+              })
+              const commit = scheduler.completeBatch(batch, rendered)
+              if (disposed || !commit.accepted) return
+              thumbsRef.current = { ...commit.retained }
+              setThumbs(thumbsRef.current)
+              setThumbsFailedCount(scheduler.stats().failed)
+            } catch {
+              const commit = scheduler.failBatch(batch)
+              if (disposed || !commit.accepted) return
+              // Only this batch is marked failed; keep going for the other pages.
+              setThumbsFailedCount(scheduler.stats().failed)
+            }
+          }
+        } finally {
+          running = false
+          if (!disposed) {
+            setThumbsLoading(false)
+            // A focus change may have re-armed pages while this loop was winding down.
+            if (scheduler.stats().pending > 0 && scheduler.stats().inflight === 0) kick()
+          }
+        }
+      })()
+    }
+    kickThumbnailsRef.current = kick
+    kick()
+    return () => {
+      disposed = true
+      if (kickThumbnailsRef.current === kick) kickThumbnailsRef.current = () => undefined
+      if (thumbnailSchedulerRef.current === scheduler) thumbnailSchedulerRef.current = undefined
+      scheduler.cancel()
+    }
+  }, [thumbsOpen, opened, chunkReady])
+
+  // R05: refocusing re-arms the evicted/failed pages around the new page; wake the
+  // loop if it had already finished its previous pass. The short debounce keeps a
+  // fast scroll / smooth page jump from re-arming every window it passes through.
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const scheduler = thumbnailSchedulerRef.current
+      if (scheduler === undefined) return
+      if (scheduler.setFocus(currentPage)) kickThumbnailsRef.current()
+    }, 120)
+    return () => window.clearTimeout(timer)
+  }, [currentPage])
 
   const selectionBounds = React.useCallback(() => {
     const right = Math.max(240, window.innerWidth - (chatOpen ? readerLayout.chatDockWidth : 0) - 8)
@@ -4287,7 +4328,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         setThumbsOpen(false)
                         setThumbs({})
                         thumbsRef.current = {}
-                        thumbsLoadedRef.current.clear()
                         setReaderStatus('')
                         setSelectionMenu(undefined)
                         setPopover(undefined)
@@ -5769,6 +5809,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               'button',
               {
                 type: 'button',
+                'data-rd-thumbs-close': '1',
+                title: '关闭页面缩略图',
+                'aria-label': '关闭页面缩略图',
                 onClick: () => {
                   captureLayoutTransition()
                   setThumbsOpen(false)
@@ -5796,15 +5839,55 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 gap: 8,
               },
             },
-            ...Array.from({ length: opened.pageCount }, (_, index) => index + 1).map((page) =>
-              h(
+            thumbsFailedCount > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    'data-rd-thumbs-retry': '1',
+                    title: '只重新加载失败的缩略图；已成功加载的页不会重发',
+                    onClick: () => {
+                      const scheduler = thumbnailSchedulerRef.current
+                      if (scheduler === undefined) return
+                      scheduler.retryFailed()
+                      setThumbsFailedCount(scheduler.stats().failed)
+                      kickThumbnailsRef.current()
+                    },
+                    style: {
+                      padding: '5px 8px',
+                      borderRadius: 6,
+                      border: `1px solid ${colors.border}`,
+                      background: '#fff',
+                      color: colors.accent,
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    },
+                  },
+                  `重试失败的 ${thumbsFailedCount} 页`,
+                )
+              : null,
+            ...Array.from({ length: opened.pageCount }, (_, index) => index + 1).map((page) => {
+              const scheduler = thumbnailSchedulerRef.current
+              const failed = thumbs[page] === undefined && scheduler?.statusOf(page) === 'failed'
+              return h(
                 'div',
                 {
                   key: page,
+                  'data-rd-thumb-page': page,
+                  'data-rd-thumb-state':
+                    thumbs[page] !== undefined ? 'loaded' : failed ? 'failed' : 'pending',
                   onClick: () => {
+                    const active = thumbnailSchedulerRef.current
+                    if (thumbs[page] === undefined && active?.statusOf(page) === 'failed') {
+                      if (active.requestPage(page)) {
+                        setThumbsFailedCount(active.stats().failed)
+                        kickThumbnailsRef.current()
+                      }
+                      return
+                    }
                     scrollToPage(page, true)
                   },
-                  title: `跳到第 ${page} 页`,
+                  title: failed ? `第 ${page} 页缩略图加载失败，点击重试` : `跳到第 ${page} 页`,
                   style: {
                     cursor: 'pointer',
                     borderRadius: 6,
@@ -5825,12 +5908,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'center',
-                          color: colors.muted,
+                          color: failed ? '#b42318' : colors.muted,
                           background: 'rgba(127,127,127,0.06)',
                           borderRadius: 4,
+                          fontSize: 12,
                         },
                       },
-                      '…',
+                      failed ? '加载失败 · 点击重试' : '…',
                     )
                   : h('img', {
                       src: thumbs[page],
@@ -5850,8 +5934,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   },
                   String(page),
                 ),
-              ),
-            ),
+              )
+            }),
           ),
         )
       : null,

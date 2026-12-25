@@ -8,6 +8,7 @@ import type {
   WorkspacePageResult,
   WorkspacePaper,
 } from '../../shared/workspace.js'
+import { appendUniquePapers } from './query.js'
 import {
   applyFocusOutcome,
   type LibraryFocus,
@@ -56,6 +57,151 @@ export function sameCachedFirstPage(
 
 export function sameWorkspaceDetail(left: WorkspaceDetail, right: WorkspaceDetail): boolean {
   return sameJsonValue(left, right)
+}
+
+/** Server-side maximum for one `library.query` page. */
+export const WORKSPACE_QUERY_MAX_LIMIT = 200
+
+export interface LoadedRangeFetchPlan {
+  /** Number of already visible rows the fresh snapshot must cover. */
+  targetItems: number
+  /** Limit for the first request: one request covers up to one server page. */
+  firstLimit: number
+}
+
+/**
+ * Plan a fresh snapshot that covers the currently loaded rows. The first
+ * request asks for exactly the loaded count when the server allows it, so a
+ * revalidation of a 100-row list (two normal pages) still needs one request.
+ */
+export function planLoadedRangeFetch(loadedCount: number): LoadedRangeFetchPlan {
+  const targetItems = Math.max(1, Math.trunc(loadedCount))
+  return {
+    targetItems,
+    firstLimit: Math.min(WORKSPACE_QUERY_MAX_LIMIT, targetItems),
+  }
+}
+
+/** Limit for the next cursor page while collecting `targetItems` rows. */
+export function nextLoadedRangeLimit(targetItems: number, fetchedItems: number): number {
+  return Math.min(WORKSPACE_QUERY_MAX_LIMIT, Math.max(1, targetItems - fetchedItems))
+}
+
+export interface LoadedRangePageRequest {
+  limit: number
+  cursor?: string
+}
+
+export interface LoadedRangeSnapshot {
+  items: WorkspacePaper[]
+  firstPage: WorkspacePageResult
+  lastResult: WorkspacePageResult
+  /** Cursor after `items` in this fresh snapshot (undefined at the end). */
+  cursor: string | undefined
+}
+
+/**
+ * Collect a fresh snapshot covering at least `loadedCount` rows. `loadPage`
+ * owns transport, focus hints and cancellation; returning undefined aborts
+ * the whole collection so callers keep their cached range, selection, draft
+ * and cursor instead of applying a partial mix of old and new snapshots.
+ */
+export async function collectLoadedRangeSnapshot(
+  loadedCount: number,
+  loadPage: (request: LoadedRangePageRequest) => Promise<WorkspacePageResult | undefined>,
+): Promise<LoadedRangeSnapshot | undefined> {
+  const plan = planLoadedRangeFetch(loadedCount)
+  const firstPage = await loadPage({ limit: plan.firstLimit })
+  if (firstPage === undefined) return undefined
+  let items: WorkspacePaper[] = [...firstPage.items]
+  let lastResult = firstPage
+  let cursor = firstPage.nextCursor ?? undefined
+  let guard = 0
+  while (cursor !== undefined && items.length < plan.targetItems && guard < 100) {
+    guard += 1
+    const page = await loadPage({
+      cursor,
+      limit: nextLoadedRangeLimit(plan.targetItems, items.length),
+    })
+    if (page === undefined) return undefined
+    items = appendUniquePapers(items, page.items)
+    lastResult = page
+    cursor = page.nextCursor ?? undefined
+  }
+  return { items, firstPage, lastResult, cursor }
+}
+
+type WorkspacePageEnvelope = Pick<
+  WorkspacePageResult,
+  'totalMatched' | 'totalAll' | 'facets' | 'projects' | 'issues'
+>
+
+export function sameWorkspacePageEnvelope(
+  left: WorkspacePageEnvelope,
+  right: WorkspacePageEnvelope,
+): boolean {
+  return (
+    left.totalMatched === right.totalMatched &&
+    left.totalAll === right.totalAll &&
+    sameJsonValue(left.facets, right.facets) &&
+    sameJsonValue(left.projects, right.projects) &&
+    sameJsonValue(left.issues, right.issues)
+  )
+}
+
+/**
+ * True only when the fresh snapshot has the exact loaded rows in the same
+ * order plus the same counts, facets, projects and issues. Cursor tokens,
+ * snapshot ids and `vault.checkedAt` are intentionally ignored.
+ */
+export function sameLoadedRange(
+  cachedItems: readonly WorkspacePaper[],
+  cachedResult: WorkspacePageEnvelope | null | undefined,
+  freshItems: readonly WorkspacePaper[],
+  fresh: WorkspacePageResult,
+): boolean {
+  if (cachedResult === null || cachedResult === undefined) return false
+  if (cachedItems.length !== freshItems.length) return false
+  return sameJsonValue(cachedItems, freshItems) && sameWorkspacePageEnvelope(cachedResult, fresh)
+}
+
+export interface LoadedRangeApplication {
+  items: WorkspacePaper[]
+  firstPage: WorkspacePageResult
+  result: WorkspacePageResult
+  cursor: string | undefined
+  selection: LibrarySelection
+  notice?: LibraryFocusNotice
+  selectionChanged: boolean
+  focusedChanged: boolean
+}
+
+/**
+ * Apply a collected fresh range to the visible session model. The returned
+ * cursor/items always belong to the same fresh snapshot, so paging can
+ * continue without the old cursor. Selection is reconciled with the same
+ * rules as a normal refresh; callers keep drafts/detail (unless focus left).
+ */
+export function applyLoadedRangeResult(
+  current: { selection: LibrarySelection },
+  snapshot: LoadedRangeSnapshot,
+): LoadedRangeApplication {
+  const reconciled = reconcileRevalidatedSelection(
+    current.selection,
+    snapshot.firstPage.focus,
+    snapshot.items,
+    snapshot.cursor === undefined,
+  )
+  return {
+    items: snapshot.items,
+    firstPage: snapshot.firstPage,
+    result: snapshot.lastResult,
+    cursor: snapshot.cursor,
+    selection: reconciled.selection,
+    ...(reconciled.notice === undefined ? {} : { notice: reconciled.notice }),
+    selectionChanged: reconciled.selectionChanged,
+    focusedChanged: reconciled.focusedChanged,
+  }
 }
 
 export interface CachedListSnapshot {

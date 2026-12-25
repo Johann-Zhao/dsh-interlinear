@@ -12,11 +12,18 @@ import {
   reconcilePropertyForm,
 } from '../../src/client/library/property-drafts'
 import {
+  applyLoadedRangeResult,
+  collectLoadedRangeSnapshot,
+  type LoadedRangeSnapshot,
+  nextLoadedRangeLimit,
   planCachedRevalidation,
+  planLoadedRangeFetch,
   reconcileRevalidatedSelection,
   sameCachedFirstPage,
   sameJsonValue,
+  sameLoadedRange,
   sameWorkspaceDetail,
+  WORKSPACE_QUERY_MAX_LIMIT,
 } from '../../src/client/library/revalidate'
 import { singleSelection } from '../../src/client/library/selection'
 import type {
@@ -368,5 +375,225 @@ describe('L03 silent revalidation helpers', () => {
     expect(outcome.selection).toEqual({ selectedIds: [] })
     expect(outcome.notice?.message).toContain('已不在当前论文库')
     expect(outcome.focusedChanged).toBe(true)
+  })
+})
+
+describe('L03 loaded-range revalidation', () => {
+  function loadedPapers(count: number): WorkspacePaper[] {
+    return Array.from({ length: count }, (_, index) =>
+      paper(`p${String(index + 1).padStart(3, '0')}`),
+    )
+  }
+
+  it('plans one request for the loaded range and respects the 200-row server cap', () => {
+    expect(WORKSPACE_QUERY_MAX_LIMIT).toBe(200)
+    expect(planLoadedRangeFetch(50)).toEqual({ targetItems: 50, firstLimit: 50 })
+    expect(planLoadedRangeFetch(100)).toEqual({ targetItems: 100, firstLimit: 100 })
+    expect(planLoadedRangeFetch(250)).toEqual({ targetItems: 250, firstLimit: 200 })
+    expect(nextLoadedRangeLimit(250, 200)).toBe(50)
+    expect(nextLoadedRangeLimit(450, 200)).toBe(200)
+    expect(nextLoadedRangeLimit(450, 400)).toBe(50)
+  })
+
+  it('detects second-page title, status, tag, highlight and facet changes in the loaded range', () => {
+    const cachedItems = loadedPapers(100)
+    const cached = page(cachedItems, { totalMatched: 120, nextCursor: 'old:100' })
+    const freshItems = cachedItems.map((item) => ({ ...item, tags: [...item.tags] }))
+    const fresh = page(freshItems, {
+      totalMatched: 120,
+      nextCursor: 'fresh:100',
+      snapshotId: 'snap-fresh',
+      vault: { ...cached.vault, checkedAt: '2026-12-25T12:00:00.000Z' },
+    })
+    expect(sameLoadedRange(cachedItems, cached, freshItems, fresh)).toBe(true)
+
+    const changes: Array<Partial<WorkspacePaper>> = [
+      { title: 'External title on row 76' },
+      { status: '在读' },
+      { tags: ['ml', 'external'] },
+      { highlightCount: 3 },
+    ]
+    for (const change of changes) {
+      const changed = cachedItems.map((item, index) =>
+        index === 75 ? { ...item, ...change } : item,
+      )
+      expect(
+        sameLoadedRange(cachedItems, cached, changed, page(changed, { totalMatched: 120 })),
+      ).toBe(false)
+    }
+
+    const facetsOnly = page(freshItems, {
+      totalMatched: 120,
+      nextCursor: 'fresh:100',
+      facets: {
+        ...cached.facets,
+        status: { 待读: 119, 在读: 1, 已读: 0 },
+      },
+    })
+    expect(sameLoadedRange(cachedItems, cached, freshItems, facetsOnly)).toBe(false)
+  })
+
+  it('collects 250 loaded rows through the fresh snapshot cursor and adopts a new cursor', async () => {
+    const all = loadedPapers(300)
+    const requests: Array<{ limit: number; cursor?: string }> = []
+    const snapshot = await collectLoadedRangeSnapshot(250, async (request) => {
+      requests.push(request)
+      const offset = request.cursor === undefined ? 0 : Number(request.cursor.replace('fresh:', ''))
+      const next = offset + request.limit
+      return page(all.slice(offset, next), {
+        totalMatched: 300,
+        totalAll: 300,
+        nextCursor: next < 300 ? `fresh:${next}` : null,
+        snapshotId: 'snap-fresh',
+      })
+    })
+    expect(requests).toEqual([{ limit: 200 }, { limit: 50, cursor: 'fresh:200' }])
+    expect(snapshot?.items.map((item) => item.id)).toEqual(all.slice(0, 250).map((item) => item.id))
+    expect(snapshot?.lastResult.nextCursor).toBe('fresh:250')
+    expect(snapshot?.cursor).toBe('fresh:250')
+  })
+
+  it('validates 100 rows in one request and continues paging with the new snapshot cursor', async () => {
+    const all = loadedPapers(120)
+    const loadPage = async (request: { limit: number; cursor?: string }) => {
+      // The old Host snapshot is gone; only cursors minted by this fresh
+      // snapshot are valid. Asking with an old cursor returns no page.
+      if (request.cursor?.startsWith('old:')) return undefined
+      const offset = request.cursor === undefined ? 0 : Number(request.cursor.replace('fresh:', ''))
+      const next = offset + request.limit
+      return page(all.slice(offset, next), {
+        totalMatched: 120,
+        totalAll: 120,
+        nextCursor: next < 120 ? `fresh:${next}` : null,
+        snapshotId: 'snap-fresh',
+      })
+    }
+    expect(await loadPage({ cursor: 'old:100', limit: 50 })).toBeUndefined()
+    const snapshot = await collectLoadedRangeSnapshot(100, loadPage)
+    expect(snapshot?.items).toHaveLength(100)
+    expect(snapshot?.cursor).toBe('fresh:100')
+    const applied = applyLoadedRangeResult(
+      { selection: singleSelection('p051') },
+      snapshot as NonNullable<typeof snapshot>,
+    )
+    expect(applied.items).toHaveLength(100)
+    expect(applied.cursor).toBe('fresh:100')
+    expect(applied.selection.focusedId).toBe('p051')
+    expect(applied.focusedChanged).toBe(false)
+
+    const nextPage = await loadPage({ cursor: applied.cursor, limit: 50 })
+    expect(nextPage?.items.map((item) => item.id)).toEqual(
+      all.slice(100, 120).map((item) => item.id),
+    )
+    expect(nextPage?.nextCursor).toBeNull()
+  })
+
+  it('keeps all 100 rows after a post-save refresh with a cursor for the fresh snapshot', async () => {
+    const before = loadedPapers(120).slice(0, 100)
+    const after = before.map((item) =>
+      item.id === 'p051' ? { ...item, status: '在读' as const } : item,
+    )
+    const snapshot = await collectLoadedRangeSnapshot(100, async (request) => {
+      const offset = request.cursor === undefined ? 0 : Number(request.cursor.replace('fresh:', ''))
+      const next = offset + request.limit
+      return page(after.slice(offset, next), {
+        totalMatched: 120,
+        totalAll: 120,
+        nextCursor: next < 120 ? `fresh:${next}` : null,
+        snapshotId: 'after-save',
+      })
+    })
+    const applied = applyLoadedRangeResult(
+      { selection: singleSelection('p051') },
+      snapshot as NonNullable<typeof snapshot>,
+    )
+    expect(applied.items).toHaveLength(100)
+    expect(applied.items.find((item) => item.id === 'p051')?.status).toBe('在读')
+    expect(applied.selection).toEqual(singleSelection('p051'))
+    expect(applied.cursor).toBe('fresh:100')
+    // The loaded rows plus their cursor both belong to the fresh snapshot.
+    expect(applied.result.items.every((item) => item.id !== 'p051' || item.status === '在读')).toBe(
+      true,
+    )
+  })
+
+  it('keeps a dirty property draft when the loaded range and focused detail change externally', () => {
+    const registry = new PropertyDraftRegistry()
+    registry.capture(editedState('p051'))
+    const cached = loadedPapers(100)
+    const freshItems = cached.map((item) =>
+      item.id === 'p051' ? { ...item, title: 'External title for p051' } : item,
+    )
+    const snapshot: LoadedRangeSnapshot = {
+      items: freshItems,
+      firstPage: page(freshItems, {
+        totalMatched: 120,
+        nextCursor: 'fresh:100',
+        focus: { matched: true },
+      }),
+      lastResult: page(freshItems, { totalMatched: 120, nextCursor: 'fresh:100' }),
+      cursor: 'fresh:100',
+    }
+    const applied = applyLoadedRangeResult({ selection: singleSelection('p051') }, snapshot)
+    expect(applied.selection).toEqual(singleSelection('p051'))
+    expect(applied.items.find((item) => item.id === 'p051')?.title).toBe('External title for p051')
+    expect(registry.get('p051')?.form.title).toBe('Draft title')
+
+    const serverDetail = detail('p051', {
+      title: 'External title for p051',
+      bases: { ...detail('p051').bases, title: 'External title for p051' },
+    })
+    const draft = registry.get('p051')
+    const reconciled = reconcilePropertyForm({
+      detail: serverDetail,
+      current: propertyDraftFormState(draft as NonNullable<typeof draft>),
+      draft,
+    })
+    expect(reconciled.source).toBe('current')
+    expect(reconciled.state.form?.title).toBe('Draft title')
+    expect(reconciled.state.formBase?.title).toBe('Paper p051')
+    expect(registry.get('p051')?.form.title).toBe('Draft title')
+  })
+
+  it('returns no snapshot when any page fails and clears selection for an empty fresh range', async () => {
+    const all = loadedPapers(250)
+    const failed = await collectLoadedRangeSnapshot(250, async (request) => {
+      if (request.cursor !== undefined) return undefined
+      return page(all.slice(0, 200), {
+        totalMatched: 300,
+        totalAll: 300,
+        nextCursor: 'fresh:200',
+      })
+    })
+    expect(failed).toBeUndefined()
+    // Callers only apply a returned snapshot, so a failed collection leaves
+    // cached items, selection, cursor and drafts untouched by construction.
+    const cachedSelection = singleSelection('p051')
+    expect(cachedSelection).toEqual(singleSelection('p051'))
+
+    const empty = await collectLoadedRangeSnapshot(100, async () =>
+      page([], {
+        totalMatched: 0,
+        totalAll: 0,
+        nextCursor: null,
+        facets: {
+          status: { 待读: 0, 在读: 0, 已读: 0 },
+          flags: { 'with-summary': 0, 'with-highlights': 0, 'needs-info': 0 },
+          tags: [],
+          projects: [],
+        },
+      }),
+    )
+    expect(empty?.items).toEqual([])
+    expect(empty?.cursor).toBeUndefined()
+    const applied = applyLoadedRangeResult(
+      { selection: singleSelection('p051') },
+      empty as NonNullable<typeof empty>,
+    )
+    expect(applied.items).toEqual([])
+    expect(applied.cursor).toBeUndefined()
+    expect(applied.selection.focusedId).toBeUndefined()
+    expect(applied.focusedChanged).toBe(true)
+    expect(applied.notice?.removedIds).toEqual(['p051'])
   })
 })

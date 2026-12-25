@@ -113,8 +113,11 @@ import {
   worklistCounts,
 } from './library/query.js'
 import {
-  planCachedRevalidation,
-  reconcileRevalidatedSelection,
+  applyLoadedRangeResult,
+  collectLoadedRangeSnapshot,
+  type LoadedRangeApplication,
+  type LoadedRangeSnapshot,
+  sameLoadedRange,
   sameWorkspaceDetail,
 } from './library/revalidate.js'
 import { callLibraryRpc, errorMessage } from './library/rpc.js'
@@ -773,7 +776,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         result.status === 'saved' ? 'success' : 'info',
         result.status === 'saved' ? successText : '内容已是目标状态，无需更改',
       )
-      await loadFirstPage(target, { refreshDetail: !(focused && applied) })
+      await reloadLoadedRange(target, { refreshDetail: !(focused && applied) })
     } catch (error) {
       if (!isCurrentSession(target)) return
       updateUi({ mutationBusy: false, pendingReset: null })
@@ -855,7 +858,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           pendingReset: null,
         })
         pushNotice('success', result.status === 'saved' ? '属性已保存' : '没有需要保存的更改')
-        await loadFirstPage(target, { refreshDetail: true })
+        await reloadLoadedRange(target, { refreshDetail: true })
         return
       }
       if (result.detail !== undefined) {
@@ -883,7 +886,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       })
       bump()
       pushNotice('success', result.status === 'saved' ? '属性已保存' : '没有需要保存的更改')
-      await loadFirstPage(target, { refreshDetail: result.detail === undefined })
+      await reloadLoadedRange(target, { refreshDetail: result.detail === undefined })
     } catch (error) {
       if (!isCurrentSession(target)) return
       // Failed writes leave the draft and its baselines untouched.
@@ -1055,7 +1058,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           }
         }
         updateUi({ formBusy: false })
-        await loadFirstPage(target, { refreshDetail: true })
+        await reloadLoadedRange(target, { refreshDetail: true })
         return
       }
       // The confirmed delta applied the status part; only the other fields remain dirty.
@@ -1077,7 +1080,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         if (target.selection.focusedId !== id) {
           if (second.status !== 'conflict') target.drafts.discard(id)
           updateUi({ formBusy: false })
-          await loadFirstPage(target, { refreshDetail: true })
+          await reloadLoadedRange(target, { refreshDetail: true })
           return
         }
         if (second.status === 'conflict') {
@@ -1088,7 +1091,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           snapshotFormDraft(target)
           updateUi({ formBusy: false, conflicts: second.conflicts ?? [], formError: null })
           bump()
-          await loadFirstPage(target, { refreshDetail: false })
+          await reloadLoadedRange(target, { refreshDetail: false })
           return
         }
         target.drafts.discard(id)
@@ -1118,7 +1121,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           'success',
           second.status === 'saved' ? '状态和属性已保存' : '状态已退回待读，其余属性无需修改',
         )
-        await loadFirstPage(target, { refreshDetail: false })
+        await reloadLoadedRange(target, { refreshDetail: false })
         return
       }
       target.drafts.discard(id)
@@ -1142,12 +1145,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         'success',
         first.status === 'saved' ? '已退回待读，并重置上次页码' : '没有需要保存的更改',
       )
-      await loadFirstPage(target, { refreshDetail: false })
+      await reloadLoadedRange(target, { refreshDetail: false })
     } catch (error) {
       if (!isCurrentSession(target)) return
       snapshotFormDraft(target)
       updateUi({ formBusy: false, formError: `保存失败：${errorMessage(error)}` })
-      if (deltaApplied) void loadFirstPage(target, { refreshDetail: false })
+      if (deltaApplied) void reloadLoadedRange(target, { refreshDetail: false })
     }
   }
 
@@ -1192,7 +1195,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         result.status === 'saved' ? 'success' : 'info',
         result.status === 'saved' ? '已关联课题' : '已经关联过该课题',
       )
-      await loadFirstPage(target, {
+      await reloadLoadedRange(target, {
         refreshDetail: !(applied && target.selection.focusedId === detail.id),
       })
     } catch (error) {
@@ -1221,7 +1224,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       updateUi({ projectBusy: false, projectPanelError: null })
       const applied = applyDetailIfSelected(target, detail.id, result.detail)
       pushNotice('success', `已移出课题「${title}」（仅移除链接，不删除课题笔记）`)
-      await loadFirstPage(target, {
+      await reloadLoadedRange(target, {
         refreshDetail: !(applied && target.selection.focusedId === detail.id),
       })
     } catch (error) {
@@ -1325,7 +1328,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         })
       }
       const appliedNow = stillSame && linkApplied && target.selection.focusedId === targetId
-      await loadFirstPage(target, { refreshDetail: !appliedNow })
+      await reloadLoadedRange(target, { refreshDetail: !appliedNow })
     } catch (error) {
       if (!isCurrentSession(target)) return
       updateUi({ projectBusy: false, projectPanelError: `新建课题失败：${errorMessage(error)}` })
@@ -1413,7 +1416,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         ? `批量完成：成功 ${okCount} 篇，失败 ${failCount} 篇`
         : `批量完成：${okCount} 篇已处理`,
     )
-    if (okCount > 0) await loadFirstPage(target, { refreshDetail: true })
+    if (okCount > 0) await reloadLoadedRange(target, { refreshDetail: true })
   }
 
   async function copyPaperLink(
@@ -1934,12 +1937,136 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     }
   }
 
+  async function fetchLoadedRange(
+    target: LibrarySession,
+    tracker: RequestTracker,
+    ticket: number,
+    loadedCount: number,
+    options: { focusCandidate?: string; fresh?: boolean } = {},
+  ): Promise<{ snapshot?: LoadedRangeSnapshot; error?: string; stale?: boolean }> {
+    let stale = false
+    let failure: string | undefined
+    const snapshot = await collectLoadedRangeSnapshot(loadedCount, async (request) => {
+      let page: WorkspacePageResult
+      try {
+        const payload: Record<string, unknown> = {
+          ...toWorkspaceQuery(target.query, {
+            limit: request.limit,
+            ...(request.cursor !== undefined ? { cursor: request.cursor } : {}),
+            ...(request.cursor === undefined && options.focusCandidate !== undefined
+              ? { focusId: options.focusCandidate }
+              : {}),
+          }),
+        }
+        if (request.cursor === undefined && options.fresh === true) payload.fresh = true
+        page = await callLibraryRpc<WorkspacePageResult>(
+          propsRef.current.connection,
+          'library.query',
+          payload,
+        )
+      } catch (error) {
+        if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) {
+          stale = true
+          return undefined
+        }
+        failure = errorMessage(error)
+        return undefined
+      }
+      if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) {
+        stale = true
+        return undefined
+      }
+      return page
+    })
+    if (stale) return { stale: true }
+    if (snapshot === undefined) return { error: failure ?? '读取论文库失败' }
+    return { snapshot }
+  }
+
+  function applyLoadedRangeToTarget(
+    target: LibrarySession,
+    snapshot: LoadedRangeSnapshot,
+  ): LoadedRangeApplication {
+    const applied = applyLoadedRangeResult(target, snapshot)
+    target.items = applied.items
+    target.firstPage = applied.firstPage
+    target.result = applied.result
+    target.query = { ...target.query, cursor: applied.cursor }
+    target.selection = applied.selection
+    if (applied.selection.focusedId !== undefined) {
+      target.lastViewedId = applied.selection.focusedId
+    }
+    const focused = applied.selection.focusedId
+    if (focused === undefined || target.detailId !== focused) {
+      target.detail = null
+      target.detailId = undefined
+    }
+    if (applied.selectionChanged && applied.focusedChanged) clearSelectionScopedUi(target)
+    return applied
+  }
+
   /**
-   * Show the cached pages immediately, then quietly ask the server for the
-   * first page (and focused detail). Identical answers keep every cached page,
-   * scroll offset, selection and draft. A proven difference refreshes enough
-   * pages to cover what was loaded before swapping, preserving the scroll
-   * offset and still-valid drafts/selections.
+   * Refresh the already loaded range after a successful mutation. The same
+   * number of rows (or fewer when the server total shrank) and a cursor for
+   * this fresh snapshot replace the old pages; scroll, selection and drafts
+   * are not reset.
+   */
+  async function reloadLoadedRange(
+    target: LibrarySession,
+    options: { refreshDetail?: boolean; notifyActivity?: boolean } = {},
+  ): Promise<boolean> {
+    const tracker = queryTrackerRef.current as RequestTracker
+    const ticket = tracker.begin()
+    updateUi({ queryLoading: true, queryError: null, loadingMore: false })
+    const focusCandidate = target.selection.focusedId ?? target.lastViewedId
+    const outcome = await fetchLoadedRange(
+      target,
+      tracker,
+      ticket,
+      target.items.length > 0 ? target.items.length : LIBRARY_PAGE_SIZE,
+      focusCandidate !== undefined ? { focusCandidate } : {},
+    )
+    if (outcome.stale === true || !isCurrentSession(target) || !tracker.isCurrent(ticket)) {
+      return false
+    }
+    if (outcome.snapshot === undefined) {
+      updateUi({
+        queryLoading: false,
+        loadingMore: false,
+        queryError: outcome.error ?? '读取论文库失败',
+      })
+      return false
+    }
+    const applied = applyLoadedRangeToTarget(target, outcome.snapshot)
+    updateUi({
+      queryLoading: false,
+      queryError: null,
+      loadingMore: false,
+      rowMenu: null,
+      focusNotice: applied.notice ?? (applied.selectionChanged ? null : uiRef.current.focusNotice),
+    })
+    if (options.refreshDetail !== false || applied.focusedChanged) {
+      if (applied.selection.focusedId !== undefined) {
+        void loadDetail(target, applied.selection.focusedId)
+      }
+    }
+    if (options.notifyActivity === true) {
+      try {
+        propsRef.current.onActivity?.()
+      } catch {
+        // A notification callback must not break the library view.
+      }
+    }
+    return true
+  }
+
+  /**
+   * Show the cached pages immediately, then quietly ask the server for a
+   * snapshot covering every loaded row (and focused detail). One request
+   * covers the whole loaded range up to the server's 200-row limit; larger
+   * lists continue through the fresh snapshot's own cursor. Identical answers
+   * only adopt the fresh metadata/cursor. A proven difference swaps in the
+   * fresh rows/facets, preserves scroll, and keeps drafts protected.
    */
   async function validateCachedSession(target: LibrarySession): Promise<void> {
     const tracker = queryTrackerRef.current as RequestTracker
@@ -1947,103 +2074,44 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const initialFocus = target.selection.focusedId
     const hadCachedDetail =
       initialFocus !== undefined && target.detail !== null && target.detail.id === initialFocus
+    const loadedCount = target.items.length
+    if (loadedCount === 0) return
     const focusCandidate = initialFocus ?? target.lastViewedId
-    const payload = toWorkspaceQuery(
-      target.query,
-      focusCandidate !== undefined ? { focusId: focusCandidate } : {},
+    const outcome = await fetchLoadedRange(
+      target,
+      tracker,
+      ticket,
+      loadedCount,
+      focusCandidate !== undefined ? { focusCandidate } : {},
     )
-    let firstPage: WorkspacePageResult
-    try {
-      firstPage = await callLibraryRpc<WorkspacePageResult>(
-        propsRef.current.connection,
-        'library.query',
-        payload,
-      )
-    } catch {
-      return
-    }
+    if (outcome.stale === true || outcome.snapshot === undefined) return
     if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
-    const plan = planCachedRevalidation(
-      {
-        firstPage: target.firstPage ?? null,
-        items: target.items,
-        nextCursor: target.query.cursor,
-      },
-      firstPage,
-    )
-    let skipDetailValidation = false
-    if (plan.kind === 'unchanged') {
-      if (!plan.hasExtraPages) {
-        // Same first page: adopt the fresh snapshot cursor/metadata so a later
-        // "load more" uses a live cursor. Visible items, scroll, selection and
-        // drafts are untouched.
-        target.firstPage = firstPage
-        target.result = firstPage
-        target.query = { ...target.query, cursor: firstPage.nextCursor ?? undefined }
-      }
+    if (target.selection.focusedId !== initialFocus) return
+    const fetched = outcome.snapshot
+    if (sameLoadedRange(target.items, target.result, fetched.items, fetched.firstPage)) {
+      // Same visible rows/facets: adopt this fresh snapshot's cursor/metadata
+      // so "load more" never depends on an old in-memory Host snapshot.
+      target.items = fetched.items
+      target.firstPage = fetched.firstPage
+      target.result = fetched.lastResult
+      target.query = { ...target.query, cursor: fetched.cursor }
     } else {
-      let refreshedItems: WorkspacePaper[] = [...firstPage.items]
-      let lastResult = firstPage
-      let cursor = firstPage.nextCursor ?? undefined
-      let guard = 0
-      while (cursor !== undefined && refreshedItems.length < plan.targetItems && guard < 200) {
-        guard += 1
-        let page: WorkspacePageResult
-        try {
-          page = await callLibraryRpc<WorkspacePageResult>(
-            propsRef.current.connection,
-            'library.query',
-            toWorkspaceQuery(target.query, { cursor }),
-          )
-        } catch {
-          // Never replace already loaded pages with a partial refresh.
-          return
-        }
-        if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
-        if (target.selection.focusedId !== initialFocus) return
-        refreshedItems = appendUniquePapers(refreshedItems, page.items)
-        lastResult = page
-        cursor = page.nextCursor ?? undefined
-      }
-      if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
-      if (target.selection.focusedId !== initialFocus) return
-      const previous = target.selection
-      const reconciled = reconcileRevalidatedSelection(
-        previous,
-        firstPage.focus,
-        refreshedItems,
-        cursor === undefined,
-      )
-      target.items = refreshedItems
-      target.firstPage = firstPage
-      target.result = lastResult
-      target.query = { ...target.query, cursor }
-      target.selection = reconciled.selection
-      if (reconciled.selection.focusedId !== undefined) {
-        target.lastViewedId = reconciled.selection.focusedId
-      }
-      const focused = reconciled.selection.focusedId
-      if (focused === undefined || target.detailId !== focused) {
-        target.detail = null
-        target.detailId = undefined
-      }
-      if (reconciled.selectionChanged && reconciled.focusedChanged) {
-        clearSelectionScopedUi(target)
-      }
+      const applied = applyLoadedRangeToTarget(target, fetched)
       updateUi({
         queryLoading: false,
         queryError: null,
         loadingMore: false,
         rowMenu: null,
-        focusNotice: reconciled.notice ?? uiRef.current.focusNotice,
+        focusNotice: applied.notice ?? uiRef.current.focusNotice,
       })
       pushNotice('info', '检测到论文库有更新，已刷新列表并保留阅读位置与未保存的草稿。')
-      if (reconciled.focusedChanged) {
-        skipDetailValidation = true
-        if (focused !== undefined) void loadDetail(target, focused)
+      if (applied.focusedChanged) {
+        if (applied.selection.focusedId !== undefined) {
+          void loadDetail(target, applied.selection.focusedId)
+        }
+        return
       }
     }
-    if (skipDetailValidation) return
     if (
       hadCachedDetail &&
       initialFocus !== undefined &&
