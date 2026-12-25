@@ -14,6 +14,7 @@ import fsPromises from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { configureDiagnostics } from '../../src/host/diagnostics'
 import { buildContextSelection } from '../../src/host/vault/chat'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import {
@@ -79,11 +80,13 @@ beforeEach(() => {
   parseState.calls.length = 0
   root = mkdtempSync(path.join(os.tmpdir(), 'rd-text-snapshot-'))
   vault = path.join(root, 'vault')
+  configureDiagnostics(root, { enabled: false })
   createVaultReader(vault)
 })
 
 afterEach(() => {
   vi.restoreAllMocks()
+  configureDiagnostics(root, { enabled: false })
   rmSync(root, { recursive: true, force: true })
 })
 
@@ -615,5 +618,278 @@ describe('whole-paper context from one text read (E02)', () => {
     expect(readdirSync(path.dirname(contextCacheFile(id)))).toEqual([`${id}.json`])
     expect(existsSync(parseCacheFile(id))).toBe(true)
     expect(parseState.calls).toHaveLength(0)
+  })
+})
+
+describe('E02 opt-in first-read and context timing diagnostics', () => {
+  interface DiagnosticRecord {
+    ts: string
+    event: string
+    source?: string
+    status?: string
+    cacheHit?: boolean
+    durationMs?: number
+    pageCount?: number
+    chars?: number
+    version?: string
+    [key: string]: unknown
+  }
+
+  const timingKeys = [
+    'cacheHit',
+    'chars',
+    'durationMs',
+    'event',
+    'pageCount',
+    'source',
+    'status',
+    'ts',
+    'version',
+  ]
+
+  function timingRecords(lines: readonly string[]): DiagnosticRecord[] {
+    return lines.map((line) => JSON.parse(line) as DiagnosticRecord)
+  }
+
+  function expectTimingShape(record: DiagnosticRecord): void {
+    expect(Object.keys(record).sort()).toEqual([...timingKeys].sort())
+    expect(typeof record.durationMs).toBe('number')
+    expect(record.durationMs).toBeGreaterThanOrEqual(0)
+  }
+
+  it('stays silent while disabled: no sink line and no diagnostic log file', async () => {
+    const id = 'quiet-e02-paper'
+    const first = 'QUIET first page body'
+    const second = 'QUIET second page body'
+    const raw = `${first}\f${second}`
+    seedPaper(id, raw)
+    const dataRoot = path.join(root, 'diag-disabled')
+    const lines: string[] = []
+    configureDiagnostics(dataRoot, {
+      enabled: false,
+      sink: (line) => {
+        lines.push(line)
+      },
+    })
+    const reader = createVaultReader(vault)
+
+    expect(await reader.fullText?.(id)).toEqual([
+      { page: 1, text: first },
+      { page: 2, text: second },
+    ])
+    expect((await reader.readText?.(id))?.pages).toEqual([
+      { page: 1, text: first },
+      { page: 2, text: second },
+    ])
+    const prepared = await prepareContext(vault, id, createVaultReader(vault))
+    expect(prepared.cached).toBe(false)
+    expect(prepared.context.pages.map((page) => page.text)).toEqual([first, second])
+
+    expect(parseState.calls).toEqual([raw])
+    expect(lines).toEqual([])
+    expect(existsSync(path.join(dataRoot, '.cache', 'host-diag.log'))).toBe(false)
+  })
+
+  it('records fullText cold parse as miss and warm snapshot as hit without reparsing', async () => {
+    const id = 'timed-fulltext-paper'
+    const first = 'E02 FIRST full-text body for cold timing'
+    const second = 'E02 SECOND full-text body for warm reuse'
+    const raw = `${first}\f${second}`
+    seedPaper(id, raw)
+    const lines: string[] = []
+    configureDiagnostics(path.join(root, 'diag-fulltext'), {
+      enabled: true,
+      sink: (line) => {
+        lines.push(line)
+      },
+    })
+
+    const cold = await createVaultReader(vault).fullText?.(id)
+    const warm = await createVaultReader(vault).fullText?.(id)
+    expect(cold).toEqual([
+      { page: 1, text: first },
+      { page: 2, text: second },
+    ])
+    expect(warm).toEqual(cold)
+    expect(parseState.calls).toEqual([raw])
+
+    const records = timingRecords(lines).filter(
+      (record) => record.event === 'text-read' && record.source === 'fullText',
+    )
+    expect(records).toHaveLength(2)
+    for (const record of records) expectTimingShape(record)
+    expect(records[0]).toMatchObject({
+      event: 'text-read',
+      source: 'fullText',
+      status: 'miss',
+      cacheHit: false,
+      pageCount: 2,
+      chars: first.length + second.length,
+      version: 'parse-test-v1',
+    })
+    expect(records[1]).toMatchObject({
+      event: 'text-read',
+      source: 'fullText',
+      status: 'hit',
+      cacheHit: true,
+      pageCount: 2,
+      chars: first.length + second.length,
+      version: 'parse-test-v1',
+    })
+  })
+
+  it('records readText with the same cold miss, warm hit and timing fields', async () => {
+    const id = 'timed-readtext-paper'
+    const first = 'E02 FIRST read-text body for parsing'
+    const second = 'E02 SECOND read-text body for reuse'
+    const raw = `${first}\f${second}`
+    seedPaper(id, raw)
+    const lines: string[] = []
+    configureDiagnostics(path.join(root, 'diag-readtext'), {
+      enabled: true,
+      sink: (line) => {
+        lines.push(line)
+      },
+    })
+
+    const reader = createVaultReader(vault)
+    const cold = await reader.readText?.(id)
+    const warm = await createVaultReader(vault).readText?.(id)
+    expect(cold?.pages).toEqual([
+      { page: 1, text: first },
+      { page: 2, text: second },
+    ])
+    expect(warm?.pages).toEqual(cold?.pages)
+    expect(parseState.calls).toEqual([raw])
+
+    const records = timingRecords(lines).filter(
+      (record) => record.event === 'text-read' && record.source === 'readText',
+    )
+    expect(records).toHaveLength(2)
+    for (const record of records) expectTimingShape(record)
+    expect(records[0]).toMatchObject({
+      source: 'readText',
+      status: 'miss',
+      cacheHit: false,
+      pageCount: 2,
+      chars: first.length + second.length,
+      version: 'parse-test-v1',
+    })
+    expect(records[1]).toMatchObject({
+      source: 'readText',
+      status: 'hit',
+      cacheHit: true,
+      pageCount: 2,
+      chars: first.length + second.length,
+      version: 'parse-test-v1',
+    })
+  })
+
+  it('labels open/page/identify reads by source and reuses the parsed geometry', async () => {
+    const id = 'timed-open-paper'
+    const first = 'E02 FIRST open-read page body'
+    const second = 'E02 SECOND open-read page body'
+    const raw = `${first}\f${second}`
+    seedPaper(id, raw)
+    const lines: string[] = []
+    configureDiagnostics(path.join(root, 'diag-open'), {
+      enabled: true,
+      sink: (line) => {
+        lines.push(line)
+      },
+    })
+    const reader = createVaultReader(vault)
+
+    const opened = await reader.open(id)
+    const secondPage = await reader.page(id, 2)
+    const identity = await reader.identify?.(id)
+    expect(opened.page.text).toBe(first)
+    expect(opened.page.lines[0]?.text).toBe(first)
+    expect(secondPage.page.text).toBe(second)
+    expect(identity?.contentSha256).toBe(sha256(raw))
+    expect(parseState.calls).toEqual([raw])
+
+    const records = timingRecords(lines)
+    expect(records).toHaveLength(3)
+    for (const record of records) expectTimingShape(record)
+    expect(records.map(({ source, status, cacheHit }) => ({ source, status, cacheHit }))).toEqual([
+      { source: 'open', status: 'miss', cacheHit: false },
+      { source: 'page', status: 'hit', cacheHit: true },
+      { source: 'identify', status: 'hit', cacheHit: true },
+    ])
+    for (const record of records) {
+      expect(record).toMatchObject({
+        event: 'text-read',
+        pageCount: 2,
+        chars: first.length + second.length,
+        version: 'parse-test-v1',
+      })
+    }
+  })
+
+  it('distinguishes context disk hit from cold build and leaks no paper content or paths', async () => {
+    const id = 'secret-e02-paper-0042'
+    const title = 'CONFIDENTIAL TITLE 9f832'
+    const authors = ['PRIVATE AUTHOR 77ab']
+    const first = 'PRIVATE MANUSCRIPT BODY zx81'
+    const second = 'SECOND PRIVATE PASSAGE qw62'
+    const raw = `${first}\f${second}`
+    const { pdf } = seedPaper(id, raw, { title, authors })
+    const lines: string[] = []
+    configureDiagnostics(path.join(root, 'diag-context'), {
+      enabled: true,
+      sink: (line) => {
+        lines.push(line)
+      },
+    })
+
+    const cold = await prepareContext(vault, id, createVaultReader(vault))
+    const warm = await prepareContext(vault, id, createVaultReader(vault))
+    expect(cold.cached).toBe(false)
+    expect(warm.cached).toBe(true)
+    expect(warm.context.pages).toEqual(cold.context.pages)
+    expect(cold.context.pages.map((page) => page.text)).toEqual([first, second])
+    expect(cold.context.chars).toBe(first.length + second.length)
+    expect(parseState.calls).toEqual([raw])
+
+    const records = timingRecords(lines)
+    for (const record of records) expectTimingShape(record)
+    expect(records.map(({ event, source, status }) => ({ event, source, status }))).toEqual([
+      { event: 'text-read', source: 'identify', status: 'miss' },
+      { event: 'text-read', source: 'fullText', status: 'hit' },
+      { event: 'context-prepare', source: 'prepareContext', status: 'miss' },
+      { event: 'text-read', source: 'identify', status: 'hit' },
+      { event: 'text-read', source: 'fullText', status: 'hit' },
+      { event: 'context-prepare', source: 'prepareContext', status: 'hit' },
+    ])
+    const contextRecords = records.filter((record) => record.event === 'context-prepare')
+    expect(contextRecords).toHaveLength(2)
+    expect(contextRecords[0]).toMatchObject({
+      event: 'context-prepare',
+      source: 'prepareContext',
+      status: 'miss',
+      cacheHit: false,
+      pageCount: 2,
+      chars: first.length + second.length,
+      version: 'parse-test-v1',
+    })
+    expect(contextRecords[1]).toMatchObject({
+      event: 'context-prepare',
+      source: 'prepareContext',
+      status: 'hit',
+      cacheHit: true,
+      pageCount: 2,
+      chars: first.length + second.length,
+      version: 'parse-test-v1',
+    })
+
+    const textReads = records.filter((record) => record.event === 'text-read')
+    expect(textReads).toHaveLength(4)
+    for (const record of textReads) expect(record.ts).toEqual(expect.any(String))
+
+    const serialized = lines.join('\n')
+    for (const secret of [id, title, ...authors, first, second, pdf, vault, root]) {
+      expect(serialized).not.toContain(secret)
+    }
   })
 })

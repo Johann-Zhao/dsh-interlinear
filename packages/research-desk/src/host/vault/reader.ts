@@ -20,6 +20,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { ParsedPage, ParsedPaper } from '../../shared/documents.js'
 import { appError } from '../../shared/errors.js'
+import { diag, diagnosticsEnabled } from '../diagnostics.js'
 import { PARSER_VERSION, parsePdf } from '../ingest/parse.js'
 import { ensureVaultLayout, isSafePaperId, vaultPaths } from './config.js'
 import {
@@ -125,6 +126,43 @@ interface ParseCacheWrite {
 interface LoadedPaper {
   snapshot: PaperTextSnapshot
   parsed?: ParsedPaper
+  /**
+   * Diagnostic classification only (never affects what is returned):
+   * - memory: served from the retained snapshot/geometry without disk reads;
+   * - parse-cache: rebuilt the snapshot from a validated disk parse cache;
+   * - parsed: the PDF was actually parsed to build this snapshot.
+   */
+  cacheKind: 'memory' | 'parse-cache' | 'parsed'
+}
+
+type TextReadSource = 'fullText' | 'readText' | 'open' | 'page' | 'identify'
+
+function textReadTiming(): number | undefined {
+  // E02 opt-in timing: disabled adds only this boolean check, no clock/alloc.
+  return diagnosticsEnabled() ? performance.now() : undefined
+}
+
+function emitTextRead(
+  source: TextReadSource,
+  startedAt: number | undefined,
+  loaded: LoadedPaper,
+): void {
+  if (startedAt === undefined) return
+  const snapshot = loaded.snapshot
+  diag('text-read', {
+    source,
+    status:
+      loaded.cacheKind === 'memory'
+        ? 'hit'
+        : loaded.cacheKind === 'parse-cache'
+          ? 'rebuilt'
+          : 'miss',
+    cacheHit: loaded.cacheKind !== 'parsed',
+    durationMs: Math.max(0, performance.now() - startedAt),
+    pageCount: snapshot.pageCount,
+    chars: snapshot.totalChars,
+    version: PARSER_VERSION,
+  })
 }
 
 interface GeometryEntry {
@@ -360,6 +398,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       // cache miss/corrupt is normal
     }
     let parsed: ParsedPaper | undefined
+    let parseFromCache = false
     const cachedSha =
       typeof cached?.contentSha256 === 'string' && cached.contentSha256.length > 0
         ? cached.contentSha256
@@ -374,6 +413,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
         // Fully bound hit: parser + content hash + settled stat all match.
         assertTargetStillCurrent(target)
         parsed = candidate
+        parseFromCache = true
         contentSha256 = cachedSha
       } else if (
         cached.parserVersion === PARSER_VERSION &&
@@ -384,7 +424,10 @@ export function createVaultReader(vaultRoot: string): VaultReader {
         // real PDF and reuse the cached parse only when content proves equal.
         await loadBytes()
         assertTargetStillCurrent(target)
-        if (contentSha256 === cachedSha) parsed = candidate
+        if (contentSha256 === cachedSha) {
+          parsed = candidate
+          parseFromCache = true
+        }
       }
     }
     if (parsed === undefined) {
@@ -429,7 +472,11 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     // Full geometry is only a single short-lived cache entry; the long-lived
     // cache above stores text/dimensions only.
     rememberGeometry(snapshot, resolvedParsed)
-    return { snapshot, parsed: resolvedParsed }
+    return {
+      snapshot,
+      parsed: resolvedParsed,
+      cacheKind: parseFromCache ? 'parse-cache' : 'parsed',
+    }
   }
 
   const loadPaper = async (id: string, wantGeometry: boolean): Promise<LoadedPaper> => {
@@ -441,14 +488,14 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       const geometry = peekGeometry(requestKey)
       if (geometry !== undefined) {
         putSnapshot(geometry.snapshot)
-        return { snapshot: geometry.snapshot, parsed: geometry.parsed }
+        return { snapshot: geometry.snapshot, parsed: geometry.parsed, cacheKind: 'memory' }
       }
       // Text-only callers can keep using the snapshot after geometry expires.
       // open/page ask for geometry and reload it once from the parse cache.
       const memory = snapshots.get(docKey)
       if (!wantGeometry && memory !== undefined && memory.requestKey === requestKey) {
         touchSnapshot(docKey)
-        return { snapshot: memory }
+        return { snapshot: memory, cacheKind: 'memory' }
       }
       let task = inflightLoads.get(requestKey)
       if (task === undefined) {
@@ -487,8 +534,13 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     throw appError('ERR_INTERNAL', 'PDF 在读取期间持续变化，请重试')
   }
 
-  const readTextOf = async (id: string): Promise<VaultDocumentText> => {
+  const readTextOf = async (
+    id: string,
+    source: 'fullText' | 'readText',
+  ): Promise<VaultDocumentText> => {
+    const startedAt = textReadTiming()
     const loaded = await loadPaper(id, false)
+    emitTextRead(source, startedAt, loaded)
     return {
       pages: loaded.snapshot.pages.map((page) => ({ page: page.page, text: page.text })),
       document: loaded.snapshot.document,
@@ -516,8 +568,10 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     },
 
     async open(id) {
+      const startedAt = textReadTiming()
       const info = noteToInfo(locatePaperNote(vaultRoot, id))
       const loaded = await loadPaper(id, true)
+      emitTextRead('open', startedAt, loaded)
       const parsed = loaded.parsed
       const page = parsed?.pages[0]
       if (parsed === undefined || page === undefined) {
@@ -540,7 +594,9 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     },
 
     async page(id, pageNumber) {
+      const startedAt = textReadTiming()
       const loaded = await loadPaper(id, true)
+      emitTextRead('page', startedAt, loaded)
       const page = loaded.parsed?.pages.find((candidate) => candidate.page === pageNumber)
       if (page === undefined) throw appError('ERR_NOT_FOUND', `第 ${pageNumber} 页不存在`)
       const document = loaded.snapshot.document
@@ -552,14 +608,16 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       }
     },
 
-    readText: readTextOf,
+    readText: (id) => readTextOf(id, 'readText'),
 
     async fullText(id) {
-      return (await readTextOf(id)).pages
+      return (await readTextOf(id, 'fullText')).pages
     },
 
     async identify(id) {
+      const startedAt = textReadTiming()
       const loaded = await loadPaper(id, false)
+      emitTextRead('identify', startedAt, loaded)
       return loaded.snapshot.document
     },
 

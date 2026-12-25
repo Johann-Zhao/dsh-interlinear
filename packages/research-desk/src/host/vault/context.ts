@@ -16,6 +16,7 @@ import path from 'node:path'
 import type { ParsedPaper } from '../../shared/documents.js'
 import { appError } from '../../shared/errors.js'
 import type { ContextSummary, PaperContext } from '../../shared/vault.js'
+import { diag, diagnosticsEnabled } from '../diagnostics.js'
 import { PARSER_VERSION } from '../ingest/parse.js'
 import { buildContextSelection } from './chat.js'
 import { vaultPaths } from './config.js'
@@ -145,6 +146,19 @@ export interface PrepareResult {
   document?: DocumentRef
 }
 
+function emitContextPrepare(startedAt: number | undefined, result: PrepareResult): void {
+  if (startedAt === undefined) return
+  diag('context-prepare', {
+    source: 'prepareContext',
+    status: result.cached ? 'hit' : 'miss',
+    cacheHit: result.cached,
+    durationMs: Math.max(0, performance.now() - startedAt),
+    pageCount: result.context.pageCount,
+    chars: result.context.chars,
+    version: result.context.parserVersion,
+  })
+}
+
 /**
  * File/content binding fields stored in `context/<id>.json`. Older caches
  * without `pdfContentSha256` are rebuilt once from one reader snapshot instead
@@ -259,15 +273,23 @@ export async function prepareContext(
   id: string,
   reader: VaultReader,
 ): Promise<PrepareResult> {
+  // E02 opt-in timing covers the whole request; disabled adds one boolean check.
+  const startedAt = diagnosticsEnabled() ? performance.now() : undefined
   // Do not join an in-flight job that started for different current bytes.
   const identityKey = pdfIdentityKey(inspectVaultPdf(vaultRoot, id))
   const key = `${path.resolve(vaultRoot)}\u0000${id}\u0000${identityKey}\u0000${PARSER_VERSION}`
   const running = prepareTasks.get(key)
-  if (running !== undefined) return running
+  if (running !== undefined) {
+    const result = await running
+    emitContextPrepare(startedAt, result)
+    return result
+  }
   const task = prepareContextNow(vaultRoot, id, reader)
   prepareTasks.set(key, task)
   try {
-    return await task
+    const result = await task
+    emitContextPrepare(startedAt, result)
+    return result
   } finally {
     prepareTasks.delete(key)
   }
