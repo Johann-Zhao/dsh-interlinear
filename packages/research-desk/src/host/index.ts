@@ -54,6 +54,7 @@ import {
 import {
   askPaper,
   buildChatPrompt,
+  CHAT_QUOTE_MAX_CHARS,
   finalizeChatAnswer,
   finalizeExplainAnswer,
 } from './vault/chat.js'
@@ -649,6 +650,12 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     mode: ChatMode
     /** The user question this job answers; bound at start and checked on save. */
     question: string
+    /**
+     * The selected quote shown with the question. Absent for a plain question.
+     * The text is kept exactly as received (after the shared 12,000 clip) so
+     * the saved display form can be compared without re-trimming a client slice.
+     */
+    quote?: { text: string; page?: number }
     paperId: string
     /** DocumentRef.contentKey the answer was generated from. */
     documentKey?: string
@@ -678,18 +685,40 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }
     }
   }
+  const normalizeChatDisplayText = (text: string): string => text.replace(/\r\n/g, '\n').trim()
+
+  /** Bind only the quote shape the client actually sent with this chat.start. */
+  const chatQuoteFromQuestion = (question: ChatQuestion): ChatRuntimeJob['quote'] | undefined => {
+    const quoteText = question.quoteText
+    if (quoteText === undefined || quoteText.trim().length === 0) return undefined
+    const page = question.quotePage
+    return {
+      // Match rpc.parseChatQuestion and the client's trim+slice display limit.
+      // Do not trim again after clipping: a 12,000-unit client slice can end in
+      // whitespace that remains visible before "\n\n<question>".
+      text: quoteText.slice(0, CHAT_QUOTE_MAX_CHARS),
+      ...(typeof page === 'number' && Number.isInteger(page) && page >= 1 ? { page } : {}),
+    }
+  }
+
   /**
    * The client renders a quoted question as "引用 p.N：<quote>\n\n<question>" in
-   * the user message and sends that displayed message to aiExcerpt.save. Accept
-   * the exact submitted question, or that display form only when its trailing
-   * question equals the question this job actually answered.
+   * the user message and sends that displayed message to aiExcerpt.save.
+   * Accept only the exact normalized display form of the job that actually ran:
+   * plain jobs reject any quote prefix, and quoted jobs bind page + quote + asked.
    */
-  const savedQuestionMatchesJob = (saved: string, asked: string): boolean => {
-    const savedText = saved.replace(/\r\n/g, '\n').trim()
-    const askedText = asked.replace(/\r\n/g, '\n').trim()
+  const savedQuestionMatchesJob = (
+    saved: string,
+    job: Pick<ChatRuntimeJob, 'question' | 'quote'>,
+  ): boolean => {
+    const savedText = normalizeChatDisplayText(saved)
+    const askedText = normalizeChatDisplayText(job.question)
     if (askedText.length === 0) return false
-    if (savedText === askedText) return true
-    return /^引用 p\.\d+：/.test(savedText) && savedText.endsWith(`\n\n${askedText}`)
+    if (job.quote === undefined) return savedText === askedText
+    const page = job.quote.page
+    if (page === undefined) return false
+    const expected = normalizeChatDisplayText(`引用 p.${page}：${job.quote.text}\n\n${askedText}`)
+    return savedText === expected
   }
   const summaryDrafts = new Map<
     string,
@@ -941,11 +970,13 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       const prompt = buildChatPrompt(prepared.context, question)
       const jobId = randomUUID()
+      const quote = chatQuoteFromQuestion(question)
       const job: ChatRuntimeJob = {
         text: '',
         done: false,
         mode: prompt.mode,
         question: question.question,
+        ...(quote === undefined ? {} : { quote }),
         paperId: id,
         ...(prepared.document === undefined ? {} : { documentKey: prepared.document.contentKey }),
         cancelled: false,
@@ -1143,12 +1174,12 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           job.error === undefined &&
           job.answer?.answer.trim() === answer &&
           (input.mode === undefined || job.mode === input.mode) &&
-          savedQuestionMatchesJob(input.question, job.question),
+          savedQuestionMatchesJob(input.question, job),
       )
       if (answer.length === 0 || matching.length === 0) {
         throw appError(
           'ERR_VALIDATION',
-          '只能保存当前论文已经完整完成、且问题与模式一致的问答；未完成、失败或错配的内容没有写入笔记',
+          '只能保存当前论文已经完整完成、且问题、引用与模式一致的问答；未完成、失败或错配的内容没有写入笔记',
         )
       }
       // AI excerpts are citations of one concrete PDF content. Refuse to write

@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createGateway } from '../../src/host/index'
+import { parseChatQuestion } from '../../src/host/rpc'
 import { collectStreamAnswer } from '../../src/host/vault/chat'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import { buildPaperContext } from '../../src/host/vault/context'
@@ -378,7 +379,7 @@ describe('A02 save binding: answer must match the completed job question and mod
     expect(await readNote()).toContain('## AI 摘录')
   })
 
-  it('accepts the client display form of a quoted question only for the same trailing question', async () => {
+  it('binds a quoted job to its page and quote, and accepts only the real client display form', async () => {
     const quote = 'The three-pass approach helps beginners read papers efficiently.'
     const asked = '原文怎么解释？'
     const gateway = makeGateway(() => chunks([textDelta(FULL_ANSWER), finish({ kind: 'stop' })]))
@@ -395,12 +396,33 @@ describe('A02 save binding: answer must match the completed job question and mod
 
     await expect(
       saveAnswer(gateway, FULL_ANSWER, {
+        question: `引用 p.99：${quote}\n\n${asked}`,
+        mode: 'evidence',
+      }),
+    ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
+    await expect(
+      saveAnswer(gateway, FULL_ANSWER, {
+        question: `引用 p.1：完全不同的引文\n\n${asked}`,
+        mode: 'evidence',
+      }),
+    ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
+    await expect(
+      saveAnswer(gateway, FULL_ANSWER, {
+        question: `引用 p.99：完全不同的伪造引文\n\n${asked}`,
+        mode: 'evidence',
+      }),
+    ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
+    await expect(
+      saveAnswer(gateway, FULL_ANSWER, {
         question: `引用 p.1：${quote}\n\n另一个问题？`,
         mode: 'evidence',
       }),
     ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
     await expect(
       saveAnswer(gateway, FULL_ANSWER, { question: `前缀\n\n${asked}`, mode: 'evidence' }),
+    ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
+    await expect(
+      saveAnswer(gateway, FULL_ANSWER, { question: asked, mode: 'evidence' }),
     ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
     expect(await readNote()).toBe(before)
 
@@ -410,6 +432,98 @@ describe('A02 save binding: answer must match the completed job question and mod
     })
     expect(saved.created).toBe(true)
     expect(await readNote()).toContain('## AI 摘录')
+  })
+
+  it('never accepts a quote display prefix for a task started without a quote', async () => {
+    const asked = '没有附引用的问题？'
+    const gateway = makeGateway(() => chunks([textDelta(FULL_ANSWER), finish({ kind: 'stop' })]))
+    const started = await gateway.startChat(PAPER_ID, { question: asked, mode: 'explain' })
+    await waitForDone(gateway, started.jobId)
+    const before = await readNote()
+
+    for (const fabricated of [
+      `引用 p.1：模型没有引用这段\n\n${asked}`,
+      `引用 p.99：\n\n${asked}`,
+      `引用 p.1：${asked}\n\n${asked}`,
+    ]) {
+      await expect(
+        saveAnswer(gateway, FULL_ANSWER, { question: fabricated, mode: 'explain' }),
+      ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
+    }
+    expect(await readNote()).toBe(before)
+
+    const saved = await saveAnswer(gateway, FULL_ANSWER, { question: asked, mode: 'explain' })
+    expect(saved.created).toBe(true)
+  })
+
+  it('accepts the normalized display form of a multi-line CRLF quoted question', async () => {
+    const quote = 'First quoted line.\r\nSecond quoted line.'
+    const asked = '第一行怎么理解？\n第二行呢？'
+    const gateway = makeGateway(() => chunks([textDelta(FULL_ANSWER), finish({ kind: 'stop' })]))
+    const started = await gateway.startChat(PAPER_ID, {
+      question: asked,
+      mode: 'explain',
+      quoteText: quote,
+      quotePage: 2,
+    })
+    await waitForDone(gateway, started.jobId)
+
+    const displayedCrlf = `引用 p.2：${quote}\r\n\r\n${asked.replace(/\n/g, '\r\n')}`
+    const saved = await saveAnswer(gateway, FULL_ANSWER, {
+      question: displayedCrlf,
+      mode: 'explain',
+    })
+    expect(saved.created).toBe(true)
+    expect(await readNote()).toContain('## AI 摘录')
+  })
+
+  it('keeps a 12,000-unit client quote slice exactly as received, including trailing whitespace', async () => {
+    const clientQuote = `${'x'.repeat(11_999)} tail`.trim().slice(0, 12_000)
+    expect(clientQuote).toHaveLength(12_000)
+    expect(clientQuote.endsWith(' ')).toBe(true)
+    const asked = '截断边界后的引用还能保存吗？'
+    const gateway = makeGateway(() => chunks([textDelta(FULL_ANSWER), finish({ kind: 'stop' })]))
+    const started = await gateway.startChat(PAPER_ID, {
+      question: asked,
+      mode: 'explain',
+      quoteText: clientQuote,
+      quotePage: 3,
+    })
+    await waitForDone(gateway, started.jobId)
+
+    const saved = await saveAnswer(gateway, FULL_ANSWER, {
+      question: `引用 p.3：${clientQuote}\n\n${asked}`,
+      mode: 'explain',
+    })
+    expect(saved.created).toBe(true)
+  })
+
+  it('keeps RPC-clipped 12,000-unit quote text aligned with the saved client display', async () => {
+    const rawQuote = `${'q'.repeat(12_000)}TAIL`
+    const clippedQuote = rawQuote.slice(0, 12_000)
+    const asked = '宿主收到超长引用时如何保存？'
+    const gateway = makeGateway(() => chunks([textDelta(FULL_ANSWER), finish({ kind: 'stop' })]))
+    const parsed = parseChatQuestion({
+      question: asked,
+      mode: 'explain',
+      quoteText: rawQuote,
+      quotePage: 4,
+    })
+    expect(parsed.quoteText).toBe(clippedQuote)
+    const started = await gateway.startChat(PAPER_ID, parsed)
+    await waitForDone(gateway, started.jobId)
+
+    await expect(
+      saveAnswer(gateway, FULL_ANSWER, {
+        question: `引用 p.4：${rawQuote}\n\n${asked}`,
+        mode: 'explain',
+      }),
+    ).rejects.toMatchObject({ code: 'ERR_VALIDATION' })
+    const saved = await saveAnswer(gateway, FULL_ANSWER, {
+      question: `引用 p.4：${clippedQuote}\n\n${asked}`,
+      mode: 'explain',
+    })
+    expect(saved.created).toBe(true)
   })
 })
 
