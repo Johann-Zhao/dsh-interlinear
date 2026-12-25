@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-25 · 审计后整改实施（自动验收达 9/35；真实桌面/模型未验）
+
+- **关键正确性（先失败/探针，再修复并补回归）**：`2240fbd` E03 禁止“旧快照内容 + 新全盘指纹”固化外部修改；`4a8619e` A04 统一打开代次、切篇前原子清理、全部异步绑定 `(paperId, epoch)`、离开/卸载取消 Host chat（5 条真实 Workbench 回放）；`f671071` + `5e3b903` A02 只有唯一 `finish:stop` 且非空才可完成/保存，AI 摘录绑定任务实际引用页码/引文/问题，拒绝静默 EOF、截断与伪造引用。
+- **翻译与诊断**：`a174b36` + `926fc18` T07 部分命中先展示已缓存块再只补缺失（`pendingIds`），并由新版客户端显式 `acceptDeferredPartial` opt-in，旧客户端保持旧式完整返回；`8f3dc2d` T03 `idle/empty+total>0` 不再误显“已译 0/N”，部分失败显示真实安全原因；`a51af04` T09 每次 run 真 `AbortController`、取消/刷新/重试串行等旧 runner settle、停止后立即补译不并发、被动离页不自动返修、返页续 `pendingRepair`、划词 60s/lookup 30s 超时与重试浮层；`ab8b6d5` E02 默认关闭的 `text-read`/`context-prepare` 计时埋点（首次解析/热命中/上下文构建）。
+- **阅读器与论文库**：`70fff41` + `db42d7c` R05 有界单飞 `ThumbnailScheduler`（>24 页不再死循环，100 页第 80 页 25 批停止、关闭/切篇代次取消、失败局部重试）；`db42d7c` L03 返回校验覆盖全部已加载行并为新快照取新 cursor，保存属性/状态/课题/批量后保留行数与草稿；`5b50678` R01/R02 统一锚点事务（改宽、Esc、右页异步增高、用户接管），专注对照状态行移入吸顶顶栏、工具条/状态槽固定高度不挤正文、笔记/高亮改为锚定顶栏浮层；`d977d96` + `31885ae` + `273997c` L04 失败上传自动 abort、Host `import.uploadAbort` 与分块/完成失败清理、24h 陈旧上传清扫；`273997c` L02 非 PDF 计 `notProcessed`、计数与 total 守恒、只重试失败 File 并合并计数、刷新失败独立“重新刷新”不重传。
+- **发布卫生**：`59e05dd` 新增可重复 `npm run verify:clean`（干净克隆 → `npm ci/check/build/test:browser`）；`f0361f7` 删除旧 `sample-pdf.d.ts` 与浏览器空 stub，同步 29 项浏览器清单。
+- **验证（代码提交 `f0361f7`）**：`npm run check` 通过（100 测试文件通过 / 3 skipped，1011 条通过 / 10 skipped；Biome 211 files 0 error / 95 warnings / 137 infos）；`npm run test:browser` **29/29**；`npm run build` Host 435.1 KB / Client 1014.5 KB / PDF chunk 2762.0 KB；`npm run verify:clean` 在最终 HEAD 复验通过（详见 [整改实施记录](docs/verification/2026-12-25-implementation.md)）。
+- **状态更新**：35 项由审计基线 4/29/2 更新为 **9 项自动验收完成**（新增 A02、A04、R05、L02、E05）、**24 项部分完成**、**2 项未开始**（T10、L05）。独立复核确认 A04/A02 修复成立；其发现的 T07 旧客户端兼容与 A02 引用伪造已分别由 `926fc18`、`5e3b903` 收口（复核报告 `.tmp/audit/review-wave1.md`）。**真实 DSH 桌面、真实模型质量/延迟/费用与真实 Obsidian 并发写入仍未验收**；D04/D01/D02/D03/A03/E04/R03/R04/R06/L05/T10/E06 等仍待续作，见实施记录第 5 节。
+
 ## 2026-12-25 · 只读审计后的口径纠偏（仅文档，未改产品代码）
 
 - **审计结论**：对 `docs/30` 35 项按 HEAD `34747a4` 逐项复核：**4 项明确完成（T02/T04/T06/T08）、29 项部分完成、2 项未开始/未实现（T10/L05）**。完整逐项实现/证据/缺口/批次见 [35 项闭环状态矩阵](docs/verification/2026-12-25-closure-matrix.md)。`docs/30` 未跟踪且保持只读原件；真实 DSH 桌面与真实模型验收仍未进行。
