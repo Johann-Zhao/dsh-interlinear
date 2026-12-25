@@ -594,6 +594,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const chatAbortRef = React.useRef<AbortController | undefined>(undefined)
   const chatMessageSeqRef = React.useRef(0)
   const chatJobIdRef = React.useRef<string | undefined>(undefined)
+  /** True once the current open session has a question/answer or is generating. */
+  const chatConversationRef = React.useRef(false)
+  /** One in-flight/settled context preheat per open epoch; prevents duplicate stale status updates. */
+  const contextPrepRef = React.useRef<
+    { paperId: string; epoch: number; promise: Promise<void> } | undefined
+  >(undefined)
   /** Latest citation jump only: an older in-flight jump must not repaint. */
   const citationJumpRef = React.useRef(0)
   const [globalError, setGlobalError] = React.useState('')
@@ -904,6 +910,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const currentPageDataRef = React.useRef<ParsedPage | undefined>(undefined)
   /** Id of the paper currently open, used to drop stale async responses. */
   const activePaperRef = React.useRef<string | undefined>(undefined)
+  /** Monotonic generation for one open/close of the reader (A04). */
+  const openEpochRef = React.useRef(0)
+  /** True only for the latest open request and its currently active paper. */
+  const isOpenActive = React.useCallback(
+    (paperId: string, epoch: number = openEpochRef.current): boolean =>
+      epoch === openEpochRef.current && activePaperRef.current === paperId,
+    [],
+  )
   /** Reader zoom multiplier on top of the fit-to-width scale. */
   const zoomRef = React.useRef(1)
   /** Materialized pdf.js scale target (updated when a zoom gesture settles). */
@@ -1133,6 +1147,94 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [props.connection],
   )
 
+  const cancelHostChatJob = React.useCallback(
+    (jobId: string | undefined): void => {
+      if (jobId === undefined) return
+      void rpc('chat.cancel', { jobId }).catch(() => undefined)
+    },
+    [rpc],
+  )
+
+  /**
+   * A04: detach every paper-scoped view from the previous open before another
+   * paper can become visible. Per-paper draft stores are intentionally kept;
+   * only the active UI/refs and in-flight chat are reset. Newer async results
+   * are rejected by openEpochRef in their own callbacks.
+   */
+  const resetPaperSessionUi = React.useCallback((): void => {
+    chatGenerationRef.current += 1
+    chatAbortRef.current?.abort()
+    chatAbortRef.current = undefined
+    const jobId = chatJobIdRef.current
+    chatJobIdRef.current = undefined
+    chatSubmittingRef.current = false
+    chatComposingRef.current = false
+    chatConversationRef.current = false
+    contextPrepRef.current = undefined
+    setChatPending(false)
+    setChatMessages([])
+    setChatInput('')
+    setChatMode('explain')
+    setQuoteChip(undefined)
+    setChatStatus('')
+    setContextSummary(undefined)
+    if (jobId !== undefined) cancelHostChatJob(jobId)
+
+    popoverRequestSeqRef.current += 1
+    setPopover(undefined)
+    setSelectionMenu(undefined)
+    setNotePreview(undefined)
+    searchTicketRef.current += 1
+    citationJumpRef.current += 1
+    citationReturnAnchorRef.current = null
+    setCitationMark(undefined)
+    setSearchQuery('')
+    setSearchMatches([])
+    setSearchIndex(0)
+    setSearchStatus('')
+
+    setSummary(undefined)
+    setSummaryEditing(false)
+    setSummaryDraft('')
+    setSummaryDraftId(undefined)
+    setSummaryDraftPaperId(undefined)
+    setSummaryPending(false)
+    setSummaryStatus('')
+    summaryEditRef.current = undefined
+
+    setNoteMeta(undefined)
+    setTagsInput('')
+    setMetaStatusDraft(undefined)
+    metaStatusDraftRef.current = undefined
+    setNoteLastPage(undefined)
+    setMetaStatus('')
+
+    highlightsRef.current = []
+    setHighlights([])
+    setHighlightStatus('')
+  }, [cancelHostChatJob])
+
+  const rpcRef = React.useRef(rpc)
+  rpcRef.current = rpc
+  React.useEffect(
+    () => () => {
+      // A true unmount is a real close: invalidate the session and best-effort
+      // cancel the Host job. Closing only the dock hides it without this.
+      openEpochRef.current += 1
+      chatGenerationRef.current += 1
+      chatAbortRef.current?.abort()
+      chatAbortRef.current = undefined
+      chatSubmittingRef.current = false
+      const jobId = chatJobIdRef.current
+      chatJobIdRef.current = undefined
+      contextPrepRef.current = undefined
+      if (jobId !== undefined) {
+        void rpcRef.current('chat.cancel', { jobId }).catch(() => undefined)
+      }
+    },
+    [],
+  )
+
   const refreshVault = React.useCallback(async () => {
     try {
       const info = await rpc<VaultInfo>('vault.get')
@@ -1332,41 +1434,47 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   )
 
   const refreshHighlights = React.useCallback(
-    async (paperId: string): Promise<HighlightEntry[]> => {
+    async (paperId: string, epoch: number = openEpochRef.current): Promise<HighlightEntry[]> => {
+      if (!isOpenActive(paperId, epoch)) return []
       try {
         const list = (await rpc<HighlightEntry[]>('highlight.list', { id: paperId })) ?? []
+        if (!isOpenActive(paperId, epoch)) return []
         highlightsRef.current = list
         setHighlights(list)
         return list
       } catch (error) {
-        setHighlightStatus(
-          `读取高亮失败：${error instanceof Error ? error.message : String(error)}`,
-        )
+        if (isOpenActive(paperId, epoch)) {
+          setHighlightStatus(
+            `读取高亮失败：${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
         return []
       }
     },
-    [rpc],
+    [isOpenActive, rpc],
   )
 
   /** Load the stored summary (note `## 摘要`) into state. */
   const refreshSummary = React.useCallback(
-    async (paperId: string): Promise<void> => {
-      if (activePaperRef.current !== paperId) return
+    async (paperId: string, epoch: number = openEpochRef.current): Promise<void> => {
+      if (!isOpenActive(paperId, epoch)) return
       try {
         const stored = await rpc<StoredSummary>('summary.get', { id: paperId })
-        if (stored === undefined || activePaperRef.current !== paperId) return
+        if (stored === undefined || !isOpenActive(paperId, epoch)) return
         setSummary(stored)
       } catch (error) {
-        if (activePaperRef.current !== paperId) return
+        if (!isOpenActive(paperId, epoch)) return
         setSummaryStatus(`读取摘要失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [rpc],
+    [isOpenActive, rpc],
   )
 
   const generateSummaryForPaper = React.useCallback(async () => {
     if (opened === undefined) return
     const paperId = opened.record.id
+    const epoch = openEpochRef.current
+    if (!isOpenActive(paperId, epoch)) return
     const highlightHint =
       highlights.length === 0 ? '（未划高亮，基于全文生成；先划几句关键句会更贴合你的关注点）' : ''
     setSummaryPending(true)
@@ -1376,7 +1484,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         'summary.draft',
         { id: paperId },
       )
-      if (draft !== undefined && activePaperRef.current === paperId) {
+      if (!isOpenActive(paperId, epoch)) return
+      if (draft !== undefined) {
         setSummaryDraftId(draft.draftId)
         setSummary({
           markdown: draft.markdown,
@@ -1389,18 +1498,22 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         pushDebug('summary.draft ok')
       }
     } catch (error) {
-      if (activePaperRef.current !== paperId) return
+      if (!isOpenActive(paperId, epoch)) return
       const message = `生成摘要失败：${error instanceof Error ? error.message : String(error)}`
       setSummaryStatus(message)
       pushDebug(message)
     } finally {
-      if (activePaperRef.current === paperId) setSummaryPending(false)
+      if (isOpenActive(paperId, epoch)) setSummaryPending(false)
     }
-  }, [highlights.length, opened, pushDebug, rpc])
+  }, [highlights.length, isOpenActive, opened, pushDebug, rpc])
 
   const adoptSummaryDraft = React.useCallback(
     async (override = false): Promise<void> => {
       if (opened === undefined || summaryDraftId === undefined) return
+      const paperId = opened.record.id
+      const draftId = summaryDraftId
+      const epoch = openEpochRef.current
+      if (!isOpenActive(paperId, epoch)) return
       try {
         const result = await rpc<
           | { status: 'saved'; summary: StoredSummary }
@@ -1413,8 +1526,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 draftMarkdown: string
               }
             }
-        >('summary.commitDraft', { id: opened.record.id, draftId: summaryDraftId, override })
-        if (result === undefined) return
+        >('summary.commitDraft', { id: paperId, draftId, override })
+        if (result === undefined || !isOpenActive(paperId, epoch)) return
         if (result.status === 'conflict') {
           const reasons = [
             result.conflict.summaryChanged ? '摘要已被修改' : '',
@@ -1425,6 +1538,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           setSummary(result.conflict.current)
           setSummaryStatus(`草稿未写入：${reasons}。草稿仍保留，可比较后明确覆盖。`)
           if (
+            isOpenActive(paperId, epoch) &&
             window.confirm(
               `检测到${reasons}，草稿没有写入。\n\n当前磁盘摘要：\n${result.conflict.current.markdown || '（空）'}\n\n本次草稿：\n${result.conflict.draftMarkdown}\n\n确认用草稿覆盖当前摘要吗？`,
             )
@@ -1437,38 +1551,40 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setSummaryDraftId(undefined)
         setSummaryStatus('已采用 AI 草稿')
       } catch (error) {
+        if (!isOpenActive(paperId, epoch)) return
         setSummaryStatus(`采用摘要失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [opened, rpc, summaryDraftId],
+    [isOpenActive, opened, rpc, summaryDraftId],
   )
 
   /** Load editable note metadata (tags / reading status). */
   const refreshNoteMeta = React.useCallback(
-    async (paperId: string): Promise<void> => {
-      if (activePaperRef.current !== paperId) return
+    async (paperId: string, epoch: number = openEpochRef.current): Promise<void> => {
+      if (!isOpenActive(paperId, epoch)) return
       try {
         const [meta, lastPage] = await Promise.all([
           rpc<NoteMeta>('note.meta.get', { id: paperId }),
           rpc<number | null>('paper.lastPage.get', { id: paperId }).catch(() => null),
         ])
-        if (meta === undefined || activePaperRef.current !== paperId) return
+        if (meta === undefined || !isOpenActive(paperId, epoch)) return
         setNoteMeta(meta)
         setTagsInput(meta.tags.join(', '))
         setMetaStatusDraft(undefined)
         setNoteLastPage(typeof lastPage === 'number' ? lastPage : undefined)
       } catch (error) {
-        if (activePaperRef.current !== paperId) return
+        if (!isOpenActive(paperId, epoch)) return
         setMetaStatus(`读取元数据失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [rpc],
+    [isOpenActive, rpc],
   )
 
   const saveNoteMeta = React.useCallback(async () => {
     if (opened === undefined || noteMeta === undefined || noteMeta.id !== opened.record.id) return
     const paperId = opened.record.id
-    if (activePaperRef.current !== paperId) return
+    const epoch = openEpochRef.current
+    if (!isOpenActive(paperId, epoch)) return
     const tags = [
       ...new Set(
         tagsInput
@@ -1514,7 +1630,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         id: paperId,
         delta,
       })
-      if (result === undefined || activePaperRef.current !== paperId) return
+      if (result === undefined || !isOpenActive(paperId, epoch)) return
       if (result.status === 'conflict') {
         setMetaStatus('保存冲突：笔记已被其他程序修改，请刷新后再改。')
         return
@@ -1533,19 +1649,20 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       setMetaStatus(result.status === 'saved' ? '已保存标签和状态' : '没有需要保存的改动')
       if (result.status === 'saved') await refreshVault()
     } catch (error) {
-      if (activePaperRef.current !== paperId) return
+      if (!isOpenActive(paperId, epoch)) return
       setMetaStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [metaStatusDraft, noteLastPage, noteMeta, opened, refreshVault, rpc, tagsInput])
+  }, [isOpenActive, metaStatusDraft, noteLastPage, noteMeta, opened, refreshVault, rpc, tagsInput])
 
   const saveSummaryEdit = React.useCallback(async () => {
     const edit = summaryEditRef.current
-    if (edit === undefined || activePaperRef.current !== edit.paperId) return
+    const epoch = openEpochRef.current
+    if (edit === undefined || !isOpenActive(edit.paperId, epoch)) return
     const latest = summaryDraftsRef.current.get(edit.paperId) ?? edit
     const paperId = edit.paperId
     const baseSignature = edit.baseSignature
     const markdown = latest.markdown
-    const targetStillActive = (): boolean => activePaperRef.current === paperId
+    const targetStillActive = (): boolean => isOpenActive(paperId, epoch)
     try {
       const result = await rpc<
         | { status: 'saved'; summary: StoredSummary }
@@ -1605,45 +1722,80 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       if (!targetStillActive()) return
       setSummaryStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  }, [rpc])
+  }, [isOpenActive, rpc])
 
   /** Preheat the whole-paper context so the first question is instant. */
   const prepareChatContext = React.useCallback(
-    async (paperId: string): Promise<void> => {
-      setChatStatus('正在预读全文…')
-      try {
-        const summary = await rpc<ContextSummary>('context.prepare', { id: paperId })
-        if (summary !== undefined) {
-          setContextSummary(summary)
-          setChatStatus(formatContextSummaryStatus(summary))
-          pushDebug(
-            summary.coverage === undefined
-              ? `context.prepare ok：${summary.pageCount} 页`
-              : `context.prepare ok：${summary.pageCount} 页，附上 ${summary.coverage.includedPages.length} 页${summary.coverage.truncated ? '（受限）' : ''}`,
-          )
-        }
-      } catch (error) {
-        const message = `预读失败：${error instanceof Error ? error.message : String(error)}`
-        setChatStatus(message)
-        pushDebug(message)
+    async (paperId: string, epoch: number = openEpochRef.current): Promise<void> => {
+      if (!isOpenActive(paperId, epoch)) return
+      const existing = contextPrepRef.current
+      if (existing !== undefined && existing.paperId === paperId && existing.epoch === epoch) {
+        return existing.promise
       }
+      let succeeded = false
+      const record: { paperId: string; epoch: number; promise: Promise<void> } = {
+        paperId,
+        epoch,
+        promise: Promise.resolve(),
+      }
+      const promise = (async () => {
+        if (!isOpenActive(paperId, epoch)) return
+        if (!chatConversationRef.current) setChatStatus('正在预读全文…')
+        try {
+          const summary = await rpc<ContextSummary>('context.prepare', { id: paperId })
+          if (!isOpenActive(paperId, epoch)) return
+          if (summary !== undefined) {
+            setContextSummary(summary)
+            if (!chatConversationRef.current) {
+              setChatStatus(formatContextSummaryStatus(summary))
+            }
+            pushDebug(
+              summary.coverage === undefined
+                ? `context.prepare ok：${summary.pageCount} 页`
+                : `context.prepare ok：${summary.pageCount} 页，附上 ${summary.coverage.includedPages.length} 页${summary.coverage.truncated ? '（受限）' : ''}`,
+            )
+          }
+          succeeded = true
+        } catch (error) {
+          if (!isOpenActive(paperId, epoch)) return
+          const message = `预读失败：${error instanceof Error ? error.message : String(error)}`
+          if (!chatConversationRef.current) setChatStatus(message)
+          pushDebug(message)
+        } finally {
+          // Keep a successful preheat memoized for this open epoch so a later
+          // caller cannot duplicate it and overwrite an active question status.
+          // A failure is cleared to allow an explicit retry.
+          if (!succeeded && contextPrepRef.current === record) {
+            contextPrepRef.current = undefined
+          }
+        }
+      })()
+      record.promise = promise
+      contextPrepRef.current = record
+      return promise
     },
-    [pushDebug, rpc],
+    [isOpenActive, pushDebug, rpc],
   )
 
   const loadPdfBytes = React.useCallback(
-    async (id: string, size: number): Promise<Uint8Array> => {
+    async (
+      id: string,
+      size: number,
+      isCurrent?: () => boolean,
+    ): Promise<Uint8Array | undefined> => {
       // Host caps one pdfChunk response at 1 MiB; larger requests roughly
       // halve RPC round-trips for typical 6–12 MB papers.
       const chunkSize = 1024 * 1024
       const bytes = new Uint8Array(size)
       let offset = 0
       while (offset < size) {
+        if (isCurrent !== undefined && !isCurrent()) return undefined
         const part = await rpc<{ base64: string; bytesRead: number }>('paper.pdfChunk', {
           id,
           offset,
           length: chunkSize,
         })
+        if (isCurrent !== undefined && !isCurrent()) return undefined
         if (part === undefined || part.bytesRead <= 0) throw new Error('读取 PDF 分块失败')
         bytes.set(base64ToBytes(part.base64), offset)
         offset += part.bytesRead
@@ -1733,48 +1885,41 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const openPaper = React.useCallback(
     async (id: string, target?: { page: number; highlightId?: string }) => {
       openTargetRef.current = target
-      // Any answer still arriving belongs to the previous open session. Stop
-      // its polling and detach its UI updates before the first await so a
-      // fast B cannot receive A's streaming text or completion.
-      chatGenerationRef.current += 1
-      chatAbortRef.current?.abort()
-      chatAbortRef.current = undefined
-      chatJobIdRef.current = undefined
-      chatSubmittingRef.current = false
-      setChatPending(false)
-      searchTicketRef.current += 1
-      citationJumpRef.current += 1
-      citationReturnAnchorRef.current = null
-      setCitationMark(undefined)
+      // A04: a new open gets a fresh generation before the first await. All
+      // paper-scoped view state is detached here, before any B UI can render.
+      openEpochRef.current += 1
+      const epoch = openEpochRef.current
+      activePaperRef.current = undefined
+      resetPaperSessionUi()
+      resumePageRef.current = target?.page ?? null
       pushDebug(`openPaper(${id}) 开始`)
       setReaderStatus('正在打开 PDF…')
       setLibraryStatus(`正在打开：${id}…`)
+      const isCurrentOpen = (): boolean => openEpochRef.current === epoch
       try {
         const result = await rpc<OpenPaperResult>('paper.open', { id })
+        if (!isCurrentOpen()) return
         pushDebug(`paper.open 返回：${result === undefined ? 'undefined' : 'ok'}`)
         if (result === undefined) {
           setLibraryStatus(`打开失败：${id} 的 RPC 无响应`)
           return
         }
-        setOpened(result)
+        if (result.record.id !== id) {
+          const message = `打开失败：返回的论文身份与请求不一致（${result.record.id}）`
+          setReaderStatus(message)
+          setLibraryStatus(message)
+          pushDebug(message)
+          return
+        }
         activePaperRef.current = result.record.id
-        setSummary(undefined)
-        setSummaryEditing(false)
-        setSummaryDraft('')
-        setSummaryDraftId(undefined)
-        setSummaryPending(false)
-        setSummaryStatus('')
-        summaryEditRef.current = undefined
+        setOpened(result)
+        // Summary/meta/highlight/chat state was atomically cleared at entry.
+        // Only restore the per-paper draft pointer for this new paper here.
         setSummaryDraftPaperId(
           summaryDraftsRef.current.get(result.record.id) === undefined
             ? undefined
             : result.record.id,
         )
-        setNoteMeta(undefined)
-        setTagsInput('')
-        setMetaStatusDraft(undefined)
-        setNoteLastPage(undefined)
-        setMetaStatus('')
         renderEpochRef.current += 1
         renderSchedulerRef.current?.cancelAll()
         if (renderIdleTimerRef.current !== undefined) {
@@ -1832,19 +1977,21 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         thumbsLoadedRef.current.clear()
         try {
           const last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
+          if (!isCurrentOpen()) return
           resumePageRef.current = target?.page ?? last ?? null
         } catch {
-          resumePageRef.current = null
+          if (!isCurrentOpen()) return
+          resumePageRef.current = target?.page ?? null
         }
         setLibraryStatus(`正在读取 PDF 字节（${Math.round(result.pdfSize / 1024)} KB）…`)
         // Bytes transfer and lazy renderer import are independent: overlap
         // them instead of paying the ~0.6 s transfer + ~1 s module load serially.
         const [bytes, chunk] = await Promise.all([
-          loadPdfBytes(result.record.id, result.pdfSize),
+          loadPdfBytes(result.record.id, result.pdfSize, isCurrentOpen),
           ensurePdfChunk(),
         ])
+        if (!isCurrentOpen() || bytes === undefined) return
         pushDebug(`PDF 字节读取完成：${bytes.length}`)
-        if (activePaperRef.current !== result.record.id) return
         pdfBytesRef.current = bytes
         setChunkReady(true)
         if (
@@ -1856,12 +2003,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           void chunk
             .pageSizes({ bytes })
             .then((sizes) => {
-              if (activePaperRef.current !== result.record.id || sizes.length === 0) return
+              if (!isCurrentOpen() || activePaperRef.current !== result.record.id) return
+              if (sizes.length === 0) return
               setPageSizes(sizes)
             })
             .catch(() => undefined)
         }
-        const saved = await refreshHighlights(result.record.id)
+        const saved = await refreshHighlights(result.record.id, epoch)
+        if (!isCurrentOpen() || activePaperRef.current !== result.record.id) return
         if (
           target?.highlightId !== undefined &&
           !saved.some((entry) => entry.id === target.highlightId)
@@ -1874,19 +2023,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           if (overlay !== undefined && page !== undefined) paintPageHighlights(overlay, page)
         }
         setHighlightStatus(saved.length > 0 ? `已恢复 ${saved.length} 条高亮` : '')
-        setChatMessages([])
-        setChatInput('')
-        setChatMode('explain')
-        setQuoteChip(undefined)
-        setChatStatus('')
-        setContextSummary(undefined)
-        void prepareChatContext(result.record.id)
-        void refreshSummary(result.record.id)
-        void refreshNoteMeta(result.record.id)
+        // A question asked while the PDF bytes were loading belongs to this
+        // same open session; never clear chat state after this point.
+        void prepareChatContext(result.record.id, epoch)
+        void refreshSummary(result.record.id, epoch)
+        void refreshNoteMeta(result.record.id, epoch)
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
         pushDebug('打开完成')
       } catch (error) {
+        if (!isCurrentOpen()) return
         const message = `打开失败：${error instanceof Error ? error.message : String(error)}`
         setReaderStatus(message)
         setLibraryStatus(message)
@@ -1900,6 +2046,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       prepareChatContext,
       pushDebug,
       refreshHighlights,
+      refreshNoteMeta,
+      refreshSummary,
+      resetPaperSessionUi,
       rpc,
     ],
   )
@@ -1971,6 +2120,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const loadPageData = React.useCallback(
     (paperId: string, pageNumber: number): Promise<ParsedPage | undefined> => {
+      const openEpoch = openEpochRef.current
+      if (!isOpenActive(paperId, openEpoch)) return Promise.resolve(undefined)
       const cached = pageDataRefs.current.get(pageNumber)
       if (cached !== undefined) return Promise.resolve(cached)
       if (opened?.record.id === paperId && opened.page.page === pageNumber) {
@@ -1982,7 +2133,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       const task = rpc<{ page: ParsedPage }>('paper.page', { id: paperId, page: pageNumber })
         .then((response) => {
           const page = response?.page
-          if (page !== undefined && activePaperRef.current === paperId) {
+          if (page !== undefined && isOpenActive(paperId, openEpoch)) {
             pageDataRefs.current.set(pageNumber, page)
           }
           return page
@@ -1996,7 +2147,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       pageRequestTasksRef.current.set(pageNumber, task)
       return task
     },
-    [opened, rpc],
+    [isOpenActive, opened, rpc],
   )
 
   /**
@@ -2239,6 +2390,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const updateVisiblePages = React.useCallback(() => {
     if (opened === undefined) return
+    const openEpoch = openEpochRef.current
     const container = focusReading ? readerSectionRef.current : pageRootRef.current
     if (container === null) return
     // Continuous zoom previews stretch the existing bitmaps/text layers with
@@ -2271,9 +2423,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       if (lastPageTimerRef.current !== undefined) clearTimeout(lastPageTimerRef.current)
       lastPageTimerRef.current = setTimeout(() => {
         const paperId = opened.record.id
+        if (!isOpenActive(paperId, openEpoch)) return
         void rpc<number>('paper.lastPage.set', { id: paperId, page })
           .then((savedPage) => {
-            if (typeof savedPage !== 'number' || activePaperRef.current !== paperId) return
+            if (typeof savedPage !== 'number' || !isOpenActive(paperId, openEpoch)) return
             setNoteLastPage(savedPage)
             if (savedPage > 1) {
               setNoteMeta((current) =>
@@ -2334,7 +2487,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }, RENDER_IDLE_DELAY_MS)
     }
     unloadFarPages(page ?? currentPageRef.current, visiblePages)
-  }, [focusReading, opened, renderPageNow, rpc, unloadFarPages])
+  }, [focusReading, isOpenActive, opened, renderPageNow, rpc, unloadFarPages])
 
   const handleReaderScroll = React.useCallback(() => {
     if (layoutRestoreActiveRef.current) return
@@ -3364,14 +3517,19 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     if (question.length === 0 || chatPending || chatSubmittingRef.current) return
     const paperId = opened.record.id
     if (activePaperRef.current !== paperId) return
+    const openEpoch = openEpochRef.current
+    if (!isOpenActive(paperId, openEpoch)) return
     chatSubmittingRef.current = true
+    chatConversationRef.current = true
     const generation = chatGenerationRef.current
     if (chatAbortRef.current === undefined || chatAbortRef.current.signal.aborted) {
       chatAbortRef.current = new AbortController()
     }
     const controller = chatAbortRef.current
     const isCurrent = (): boolean =>
-      generation === chatGenerationRef.current && activePaperRef.current === paperId
+      generation === chatGenerationRef.current &&
+      openEpoch === openEpochRef.current &&
+      activePaperRef.current === paperId
     const quote = quoteChip
     const displayContent =
       quote === undefined ? question : `引用 p.${quote.page}：${quote.text}\n\n${question}`
@@ -3423,7 +3581,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           : { quoteText: quote.quoteText ?? quote.text, quotePage: quote.page }),
         ...(history.length === 0 ? {} : { history }),
       })
-      if (!isCurrent()) return
+      if (!isCurrent()) {
+        // The paper changed (or the user stopped) while chat.start was in
+        // flight. The Host job now exists but we never polled it; cancel it.
+        if (job !== undefined) cancelHostChatJob(job.jobId)
+        return
+      }
       if (job === undefined) throw new Error('无法创建问答任务')
       chatJobIdRef.current = job.jobId
       let streamed = ''
@@ -3490,7 +3653,18 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         if (chatAbortRef.current === controller) chatAbortRef.current = undefined
       }
     }
-  }, [chatInput, chatMessages, chatMode, chatPending, opened, pushDebug, quoteChip, rpc])
+  }, [
+    cancelHostChatJob,
+    chatInput,
+    chatMessages,
+    chatMode,
+    chatPending,
+    isOpenActive,
+    opened,
+    pushDebug,
+    quoteChip,
+    rpc,
+  ])
 
   const stopChatGeneration = React.useCallback(() => {
     if (!chatPending) return
@@ -3513,10 +3687,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       ),
     )
     setChatStatus('已停止生成。')
-    if (jobId !== undefined) {
-      void rpc('chat.cancel', { jobId }).catch(() => undefined)
-    }
-  }, [chatPending, rpc])
+    if (jobId !== undefined) cancelHostChatJob(jobId)
+  }, [cancelHostChatJob, chatPending])
 
   // Selecting text and choosing 问 AI opens the existing dock with the quote
   // attached; put the caret in its input so the reader can ask immediately.
@@ -3544,6 +3716,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     const quote = selectionMenu.quote.trim()
     if (quote.length === 0) return
     const paperId = opened.record.id
+    const openEpoch = openEpochRef.current
+    if (!isOpenActive(paperId, openEpoch)) return
     const toggleId = selectionMenu.toggleId
     // Second click on the same sentence removes the existing highlight.
     if (toggleId !== undefined) {
@@ -3554,7 +3728,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           highlightId: toggleId,
         })
         if (list !== undefined) {
-          if (activePaperRef.current !== paperId) return
+          if (!isOpenActive(paperId, openEpoch)) return
           highlightsRef.current = list
           setHighlights(list)
           const report = repaintHighlightsOnly(selectionMenu.page)
@@ -3565,11 +3739,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           pushDebug(`highlight.toggle remove：${toggleId}，剩 ${list.length} 条`)
         }
       } catch (error) {
+        if (!isOpenActive(paperId, openEpoch)) return
         const message = `取消高亮失败：${error instanceof Error ? error.message : String(error)}`
         setHighlightStatus(message)
         pushDebug(message)
       } finally {
-        setSelectionMenu(undefined)
+        if (isOpenActive(paperId, openEpoch)) setSelectionMenu(undefined)
       }
       return
     }
@@ -3592,7 +3767,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         ...(zhEnd === undefined ? {} : { zhEnd }),
       })
       if (list !== undefined) {
-        if (activePaperRef.current !== paperId) return
+        if (!isOpenActive(paperId, openEpoch)) return
         highlightsRef.current = list
         setHighlights(list)
         // T1: repaint the annotation layer only — no page re-render, no jump.
@@ -3607,18 +3782,21 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         )
       }
     } catch (error) {
+      if (!isOpenActive(paperId, openEpoch)) return
       const message = `高亮失败：${error instanceof Error ? error.message : String(error)}`
       setHighlightStatus(message)
       pushDebug(message)
     } finally {
-      setSelectionMenu(undefined)
+      if (isOpenActive(paperId, openEpoch)) setSelectionMenu(undefined)
     }
-  }, [opened, pushDebug, repaintHighlightsOnly, rpc, selectionMenu])
+  }, [isOpenActive, opened, pushDebug, repaintHighlightsOnly, rpc, selectionMenu])
 
   const removeHighlightEntry = React.useCallback(
     async (highlightId: string) => {
       if (opened === undefined) return
       const paperId = opened.record.id
+      const openEpoch = openEpochRef.current
+      if (!isOpenActive(paperId, openEpoch)) return
       const highlightPage = highlightsRef.current.find((entry) => entry.id === highlightId)?.page
       setHighlightStatus('正在删除高亮…')
       try {
@@ -3627,7 +3805,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           highlightId,
         })
         if (list !== undefined) {
-          if (activePaperRef.current !== paperId) return
+          if (!isOpenActive(paperId, openEpoch)) return
           highlightsRef.current = list
           setHighlights(list)
           const report = repaintHighlightsOnly(highlightPage ?? currentPageRef.current)
@@ -3637,10 +3815,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           )
         }
       } catch (error) {
+        if (!isOpenActive(paperId, openEpoch)) return
         setHighlightStatus(`删除失败：${error instanceof Error ? error.message : String(error)}`)
       }
     },
-    [opened, repaintHighlightsOnly, rpc],
+    [isOpenActive, opened, repaintHighlightsOnly, rpc],
   )
 
   // Dismiss the selection toolbar on outside click.
@@ -4039,6 +4218,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                     onClick: () => {
                       const paperId = opened.record.id
                       const page = currentPageRef.current
+                      const epoch = openEpochRef.current
                       if (lastPageTimerRef.current !== undefined) {
                         clearTimeout(lastPageTimerRef.current)
                         lastPageTimerRef.current = undefined
@@ -4047,13 +4227,19 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         try {
                           await rpc('paper.lastPage.set', { id: paperId, page })
                         } catch (error) {
+                          if (!isOpenActive(paperId, epoch)) return
                           setReaderStatus(
                             `页码未保存：${error instanceof Error ? error.message : String(error)}。请重试返回，或先保持本页。`,
                           )
                           return
                         }
-                        setOpened(undefined)
+                        if (!isOpenActive(paperId, epoch)) return
+                        // A04: leaving is a real close. Invalidate all pending
+                        // reader work and best-effort cancel the Host chat job.
+                        openEpochRef.current += 1
                         activePaperRef.current = undefined
+                        resetPaperSessionUi()
+                        setOpened(undefined)
                         currentPageDataRef.current = undefined
                         resumePageRef.current = null
                         openTargetRef.current = undefined
@@ -4335,11 +4521,17 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                             onClick: () => {
                               setReaderMenuOpen(false)
                               if (opened === undefined) return
-                              void rpc<string>('note.preview', { id: opened.record.id })
+                              const paperId = opened.record.id
+                              const openEpoch = openEpochRef.current
+                              if (!isOpenActive(paperId, openEpoch)) return
+                              void rpc<string>('note.preview', { id: paperId })
                                 .then((markdown) => {
-                                  if (markdown !== undefined) setNotePreview(markdown)
+                                  if (markdown !== undefined && isOpenActive(paperId, openEpoch)) {
+                                    setNotePreview(markdown)
+                                  }
                                 })
                                 .catch((error: unknown) => {
+                                  if (!isOpenActive(paperId, openEpoch)) return
                                   setGlobalError(
                                     `预览笔记失败：${error instanceof Error ? error.message : String(error)}`,
                                   )
@@ -5021,6 +5213,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                               'data-rd-highlight-jump': highlight.id,
                               onClick: () => {
                                 const paperId = opened.record.id
+                                const openEpoch = openEpochRef.current
                                 scrollToPage(highlight.page, true)
                                 setHighlightStatus(
                                   `已定位到第 ${highlight.page} 页的高亮：${(highlight.zhQuote ?? highlight.quote).slice(0, 24)}`,
@@ -5029,7 +5222,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                 const targetId = highlight.zhBlockId
                                 let attempts = 0
                                 const reveal = (): void => {
-                                  if (activePaperRef.current !== paperId) return
+                                  if (!isOpenActive(paperId, openEpoch)) return
                                   const target = [
                                     ...document.querySelectorAll<HTMLElement>('[data-rd-block]'),
                                   ].find((element) => element.dataset.rdBlock === targetId)
@@ -6032,6 +6225,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                 ) {
                                   return
                                 }
+                                const openEpoch = openEpochRef.current
+                                if (!isOpenActive(paperId, openEpoch)) return
                                 const question =
                                   chatMessages
                                     .slice(0, index)
@@ -6050,7 +6245,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                   citations: message.citations ?? [],
                                 })
                                   .then((saved) => {
-                                    if (activePaperRef.current !== paperId) return
+                                    if (!isOpenActive(paperId, openEpoch)) return
                                     const result = saved as { created?: boolean } | undefined
                                     setChatStatus(
                                       result?.created === false
@@ -6059,7 +6254,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                                     )
                                   })
                                   .catch((error) => {
-                                    if (activePaperRef.current !== paperId) return
+                                    if (!isOpenActive(paperId, openEpoch)) return
                                     setChatStatus(
                                       `保存 AI 摘录失败：${error instanceof Error ? error.message : String(error)}`,
                                     )

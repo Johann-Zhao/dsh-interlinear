@@ -91,6 +91,10 @@ const fixtureMeta = {
 writeFileSync(path.join(fixtureDir, 'reading-fixture.pdf'), fixtureBytes)
 
 const TITLE = MINI_PDF_META.title
+const A04_A_ID = 'paper-a'
+const A04_B_ID = 'paper-b'
+const A04_A_TITLE = 'A04 Alpha Paper — 慢回包甲'
+const A04_B_TITLE = 'A04 Beta Paper — 快回包乙'
 
 let browser
 let server
@@ -327,6 +331,83 @@ async function withPage(slug, fn) {
   } finally {
     await context.close()
   }
+}
+
+// ---------------------------------------------------------------------------
+// A04 replay helpers: real Workbench with two fixture papers (paper-a/paper-b)
+// and per-call slow/queued RPC replies controlled through __RD_TEST__.
+// ---------------------------------------------------------------------------
+async function gotoA04Library(page) {
+  await page.goto(`${origin}/workbench.html?a04=1`, { waitUntil: 'domcontentloaded' })
+  await poll(
+    page,
+    () => {
+      const snapshot = window.__RD_TEST__?.snapshot()
+      const a = document.getElementById('lib-row-paper-a')
+      const b = document.getElementById('lib-row-paper-b')
+      return snapshot?.ready && a && b ? true : null
+    },
+    undefined,
+    { message: 'A04 two-paper library loaded', timeout: 15000 },
+  )
+}
+
+async function focusA04Paper(page, id, title) {
+  await page.locator(`#lib-row-${id}`).click()
+  await poll(
+    page,
+    ({ id, title }) => {
+      const row = document.getElementById(`lib-row-${id}`)
+      const detail = document.getElementById('lib-detail-pane')
+      const open = document.querySelector('button[title="打开阅读器继续阅读"]')
+      if (row?.getAttribute('data-focused') !== 'true') return null
+      if (!detail?.innerText.includes(title) || open === null) return null
+      return true
+    },
+    { id, title },
+    { message: `A04 detail focused for ${id}`, timeout: 10000 },
+  )
+}
+
+async function openA04Paper(page, id, title) {
+  await focusA04Paper(page, id, title)
+  await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+}
+
+async function waitA04Reader(page, title) {
+  await poll(
+    page,
+    (title) => {
+      const back = document.querySelector('[data-rd-reader-back]')
+      return back !== null && document.body.innerText.includes(title) ? true : null
+    },
+    title,
+    { message: `A04 reader shows ${title}`, timeout: 15000 },
+  )
+}
+
+async function backA04ToLibrary(page) {
+  await page.locator('[data-rd-reader-back]').click()
+  await poll(
+    page,
+    () =>
+      document.querySelector('[data-rd-reader-back]') === null &&
+      document.getElementById('lib-row-paper-a') !== null &&
+      document.getElementById('lib-row-paper-b') !== null
+        ? true
+        : null,
+    undefined,
+    { message: 'A04 returned to library', timeout: 10000 },
+  )
+}
+
+async function waitA04PagePainted(page) {
+  await poll(
+    page,
+    () => Boolean(document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')),
+    undefined,
+    { message: 'A04 page 1 painted', timeout: 30000 },
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,6 +1727,714 @@ test('library: returning keeps loaded pages, scroll, selection and property draf
     const focusedText = await page.locator('#lib-detail-pane').innerText()
     assert.match(focusedText, /External focused title/, 'server detail shows the external title')
     assert.equal(refreshed.titleValue, 'Reader draft title', 'the form keeps the user draft')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// A04 regressions: real Workbench open-session epoch and cross-paper isolation.
+// ---------------------------------------------------------------------------
+test('A04: a slow paper.open(A) reply cannot replace the fast paper B that was opened last', async () => {
+  await withPage('a04-slow-open-b-fast', async (page) => {
+    await gotoA04Library(page)
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.setDelay('paper.open', 'paper-a', 1500)
+      api.setDelay('paper.open', 'paper-b', 20)
+      api.setDelay('paper.pdfChunk', 'paper-b', 60)
+    })
+
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await poll(
+      page,
+      () => {
+        const logs = window.__RD_TEST__?.snapshot().logs ?? []
+        const a = logs.find((log) => log.method === 'paper.open' && log.payload.id === 'paper-a')
+        return a !== undefined && a.finishedAt === undefined ? { seq: a.seq } : null
+      },
+      undefined,
+      { message: 'slow paper.open(A) is in flight', timeout: 5000 },
+    )
+
+    // The library remains interactive while A is pending: choose B next.
+    await openA04Paper(page, A04_B_ID, A04_B_TITLE)
+    const bFirst = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const a = snapshot.logs.find(
+          (log) => log.method === 'paper.open' && log.payload.id === 'paper-a',
+        )
+        const b = snapshot.logs.find(
+          (log) => log.method === 'paper.open' && log.payload.id === 'paper-b',
+        )
+        if (!a || !b || b.finishedAt === undefined || b.ok !== true) return null
+        if (a.finishedAt !== undefined) return null
+        if (document.querySelector('[data-rd-reader-back]') === null) return null
+        if (!document.body.innerText.includes('A04 Beta Paper — 快回包乙')) return null
+        return { aSeq: a.seq, bSeq: b.seq, bFinishedAt: b.finishedAt }
+      },
+      undefined,
+      { message: 'fast B became visible while slow A is still pending', timeout: 5000 },
+    )
+    assert.ok(bFirst.aSeq > 0 && bFirst.bSeq > bFirst.aSeq, 'request order: A then B')
+
+    await poll(
+      page,
+      () => {
+        const logs = window.__RD_TEST__?.snapshot().logs ?? []
+        const a = logs.find((log) => log.method === 'paper.open' && log.payload.id === 'paper-a')
+        return a !== undefined && a.finishedAt !== undefined ? true : null
+      },
+      undefined,
+      { message: 'slow paper.open(A) reply finally arrived', timeout: 5000 },
+    )
+    await page.waitForTimeout(300)
+    await waitA04PagePainted(page)
+    const result = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__.snapshot()
+      return {
+        body: document.body.innerText,
+        logs: snapshot.logs,
+        errors: snapshot.errors,
+        hasReader: document.querySelector('[data-rd-reader-back]') !== null,
+        hasChat: document.querySelector('[data-rd-chat]') !== null,
+      }
+    })
+    assert.equal(result.hasReader, true, 'reader remains open after stale A reply')
+    assert.equal(result.hasChat, false, 'stale A must not open any chat dock')
+    assert.ok(result.body.includes(A04_B_TITLE), 'last-requested paper B stays visible')
+    assert.ok(!result.body.includes(A04_A_TITLE), 'old paper A title never replaces B')
+    assert.equal(
+      result.logs.filter((log) => log.method === 'paper.pdfChunk' && log.payload.id === 'paper-a')
+        .length,
+      0,
+      'stale A stops before fetching its PDF bytes',
+    )
+    assert.equal(
+      result.logs.filter(
+        (log) => log.method === 'paper.lastPage.get' && log.payload.id === 'paper-a',
+      ).length,
+      0,
+      'stale A stops before its last-page lookup',
+    )
+    assert.deepEqual(result.errors, [], 'no in-page runtime errors')
+  })
+})
+
+test('A04: B loading window shows no A answer/citation/input and an early B question survives PDF load', async () => {
+  await withPage('a04-b-loading-chat', async (page) => {
+    await gotoA04Library(page)
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.setDelay('paper.open', 'paper-a', 20)
+      api.setDelay('paper.open', 'paper-b', 20)
+      api.setDelay('paper.pdfChunk', 'paper-a', 40)
+      api.setDelay('paper.pdfChunk', 'paper-b', 3000)
+      api.setDelay('chat.poll', null, 0)
+    })
+
+    // A: complete one evidence-mode answer with a verified citation, then
+    // leave an unsent draft in the input.
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await waitA04PagePainted(page)
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    const dock = page.locator('[data-rd-chat]')
+    await dock.waitFor({ state: 'visible', timeout: 10000 })
+    await dock.getByRole('button', { name: '原文依据', exact: true }).click()
+    await dock.locator('textarea').fill('A 专属问题 alpha-1')
+    await dock.getByRole('button', { name: '发送', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const text = document.querySelector('[data-rd-chat]')?.innerText ?? ''
+        return text.includes('A_ONLY_ANSWER_alpha_9f3') &&
+          text.includes('A_ONLY_CITATION_QUOTE_7c1') &&
+          text.includes('已定位引文 1 条')
+          ? { text }
+          : null
+      },
+      undefined,
+      { message: 'A completed answer with visible verified citation', timeout: 10000 },
+    )
+    await dock.locator('textarea').fill('A_ONLY_DRAFT_7d2')
+    assert.equal(
+      await dock.locator('textarea').inputValue(),
+      'A_ONLY_DRAFT_7d2',
+      'A draft is in the chat input before switching',
+    )
+    await backA04ToLibrary(page)
+
+    // B: PDF chunk transfer is slow, so the chat dock is usable while the
+    // reader is still loading. It must start empty and in the default mode.
+    await openA04Paper(page, A04_B_ID, A04_B_TITLE)
+    const duringLoad = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const chunk = snapshot.logs.find(
+          (log) => log.method === 'paper.pdfChunk' && log.payload.id === 'paper-b',
+        )
+        if (!chunk || chunk.finishedAt !== undefined) return null
+        if (document.querySelector('[data-rd-reader-back]') === null) return null
+        if (!document.body.innerText.includes('A04 Beta Paper — 快回包乙')) return null
+        const dock = document.querySelector('[data-rd-chat]')
+        if (dock === null) return null
+        const textarea = dock.querySelector('textarea')
+        if (!(textarea instanceof HTMLTextAreaElement)) return null
+        const pressed = dock.querySelector('[data-rd-chat-modes] button[aria-pressed="true"]')
+        return {
+          chatText: dock.innerText,
+          input: textarea.value,
+          mode: pressed?.textContent?.trim() ?? '',
+          body: document.body.innerText,
+        }
+      },
+      undefined,
+      { message: 'B is visible while its PDF chunks are still pending', timeout: 10000 },
+    )
+    assert.equal(duringLoad.input, '', 'A chat draft is cleared before B is shown')
+    assert.equal(duringLoad.mode, '讲解', 'B starts in the default explain mode')
+    assert.ok(
+      !duringLoad.chatText.includes('A_ONLY_ANSWER_alpha_9f3') &&
+        !duringLoad.chatText.includes('A_ONLY_CITATION_QUOTE_7c1') &&
+        !duringLoad.chatText.includes('A_ONLY_DRAFT_7d2') &&
+        !duringLoad.chatText.includes('A 专属问题 alpha-1'),
+      'B loading window shows no A answer, citation, question or draft',
+    )
+    assert.ok(
+      !duringLoad.chatText.includes('已定位引文') && !duringLoad.chatText.includes('原文已定位'),
+      'B loading window carries no A evidence badge',
+    )
+
+    // Ask immediately while the PDF is still loading. The mock chat job
+    // completes in ~400ms, well before the 3s PDF transfer.
+    await dock.locator('textarea').fill('B_EARLY_QUESTION_42')
+    await dock.getByRole('button', { name: '发送', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const chunk = snapshot.logs.find(
+          (log) => log.method === 'paper.pdfChunk' && log.payload.id === 'paper-b',
+        )
+        const started = snapshot.logs.some(
+          (log) => log.method === 'chat.start' && log.payload.id === 'paper-b',
+        )
+        if (!chunk || chunk.finishedAt !== undefined || !started) return null
+        const text = document.querySelector('[data-rd-chat]')?.innerText ?? ''
+        return text.includes('B_EARLY_QUESTION_42') && text.includes('B_ONLY_ANSWER_beta_5a2')
+          ? { text }
+          : null
+      },
+      undefined,
+      { message: 'early B answer appears while its PDF chunk is pending', timeout: 5000 },
+    )
+    // After the PDF transfer and openPaper's trailing refreshes finish, the
+    // already-visible B conversation must still be there.
+    const afterLoad = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const chunk = snapshot.logs.find(
+          (log) => log.method === 'paper.pdfChunk' && log.payload.id === 'paper-b',
+        )
+        const tail = snapshot.logs.find(
+          (log) =>
+            log.method === 'summary.get' &&
+            log.payload.id === 'paper-b' &&
+            log.finishedAt !== undefined,
+        )
+        const painted = document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')
+        if (!chunk || chunk.finishedAt === undefined || !tail || painted === null) return null
+        const text = document.querySelector('[data-rd-chat]')?.innerText ?? ''
+        return text.includes('B_EARLY_QUESTION_42') && text.includes('B_ONLY_ANSWER_beta_5a2')
+          ? {
+              text,
+              snapshot,
+              body: document.body.innerText,
+            }
+          : null
+      },
+      undefined,
+      { message: 'B question/answer survive PDF load completion', timeout: 20000 },
+    )
+    assert.ok(
+      !afterLoad.text.includes('A_ONLY_ANSWER_alpha_9f3') &&
+        !afterLoad.text.includes('A_ONLY_CITATION_QUOTE_7c1') &&
+        !afterLoad.text.includes('A 专属问题 alpha-1'),
+      'A content never returns after B PDF load',
+    )
+    const starts = afterLoad.snapshot.logs.filter((log) => log.method === 'chat.start')
+    assert.equal(starts.length, 2, 'exactly A and B chat tasks were started')
+    const bStart = starts.find((log) => log.payload.id === 'paper-b')
+    assert.ok(bStart, 'B chat.start logged')
+    assert.equal(bStart.payload.question, 'B_EARLY_QUESTION_42')
+    const bHistory = bStart.payload.history
+    assert.ok(
+      bHistory === undefined || (Array.isArray(bHistory) && bHistory.length === 0),
+      `B history must not contain A answers (history=${JSON.stringify(bHistory)})`,
+    )
+    assert.equal(bStart.payload.quoteText, undefined, 'B carries no stale A quote')
+    assert.deepEqual(afterLoad.snapshot.errors, [], 'no in-page runtime errors')
+  })
+})
+
+test('A04: delayed A1 summary/context/meta replies cannot overwrite reopened A2', async () => {
+  await withPage('a04-a-b-a-stale', async (page) => {
+    const A1_SUMMARY = 'A1_STALE_SUMMARY_4c0b'
+    const A2_SUMMARY = 'A2_CURRENT_SUMMARY_5d1e'
+    const A1_TAG = 'a1-stale-tag'
+    const A2_TAG = 'a2-current-tag'
+    const A1_CONTEXT_TITLE = 'A1_STALE_CONTEXT_TITLE_77aa'
+    const A2_CONTEXT_TITLE = 'A2_CURRENT_CONTEXT_TITLE_88bb'
+    await gotoA04Library(page)
+    await page.evaluate(
+      ({ A1_SUMMARY, A2_SUMMARY, A1_TAG, A2_TAG, A1_CONTEXT_TITLE, A2_CONTEXT_TITLE }) => {
+        const api = window.__RD_TEST__
+        if (!api) throw new Error('missing test api')
+        api.setDelay('paper.open', 'paper-a', 20)
+        api.setDelay('paper.open', 'paper-b', 20)
+        api.setDelay('paper.pdfChunk', 'paper-a', 40)
+        api.setDelay('paper.pdfChunk', 'paper-b', 40)
+        api.queue('summary.get', 'paper-a', [
+          {
+            delay: 3500,
+            value: {
+              state: 'edited',
+              hasContent: true,
+              markdown: A1_SUMMARY,
+              signature: 'a1-stale-summary-signature',
+            },
+          },
+          {
+            delay: 20,
+            value: {
+              state: 'edited',
+              hasContent: true,
+              markdown: A2_SUMMARY,
+              signature: 'a2-current-summary-signature',
+            },
+          },
+        ])
+        api.queue('note.meta.get', 'paper-a', [
+          {
+            delay: 3400,
+            value: {
+              id: 'paper-a',
+              tags: [A1_TAG],
+              status: '待读',
+              title: 'A04 Alpha Paper — 慢回包甲',
+              authors: ['Ada Lovelace', 'Alan Turing'],
+              year: 2026,
+            },
+          },
+          {
+            delay: 20,
+            value: {
+              id: 'paper-a',
+              tags: [A2_TAG],
+              status: '在读',
+              title: 'A04 Alpha Paper — 慢回包甲',
+              authors: ['Ada Lovelace', 'Alan Turing'],
+              year: 2026,
+            },
+          },
+        ])
+        const context = (title, pages, chars, cached) => ({
+          id: 'paper-a',
+          title,
+          pageCount: pages,
+          chars,
+          keywords: ['fixture'],
+          cached,
+          coverage: {
+            totalPages: pages,
+            includedPages: Array.from({ length: pages }, (_, index) => index + 1),
+            omittedPages: [],
+            sentChars: chars,
+            totalChars: chars,
+            estimatedTokens: chars / 4,
+            truncated: false,
+          },
+        })
+        api.queue('context.prepare', 'paper-a', [
+          { delay: 3600, value: context(A1_CONTEXT_TITLE, 7, 7000, false) },
+          { delay: 20, value: context(A2_CONTEXT_TITLE, 2, 2300, true) },
+        ])
+      },
+      { A1_SUMMARY, A2_SUMMARY, A1_TAG, A2_TAG, A1_CONTEXT_TITLE, A2_CONTEXT_TITLE },
+    )
+
+    // A1: reach the reader and wait until all three background refreshes are
+    // actually in flight, then open the tools drawer and leave.
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await poll(
+      page,
+      () => {
+        const logs = window.__RD_TEST__?.snapshot().logs ?? []
+        const started = ['summary.get', 'context.prepare', 'note.meta.get'].every((method) =>
+          logs.some(
+            (log) =>
+              log.method === method && log.payload.id === 'paper-a' && log.finishedAt === undefined,
+          ),
+        )
+        return started ? true : null
+      },
+      undefined,
+      { message: 'A1 delayed summary/context/meta calls are in flight', timeout: 10000 },
+    )
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    await backA04ToLibrary(page)
+
+    // B intervenes and must be clean.
+    await openA04Paper(page, A04_B_ID, A04_B_TITLE)
+    await waitA04Reader(page, A04_B_TITLE)
+    await backA04ToLibrary(page)
+
+    // A2: its fast replies become the visible state.
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    const a2 = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const summaries = snapshot.logs.filter(
+          (log) => log.method === 'summary.get' && log.payload.id === 'paper-a',
+        )
+        const contexts = snapshot.logs.filter(
+          (log) => log.method === 'context.prepare' && log.payload.id === 'paper-a',
+        )
+        const metas = snapshot.logs.filter(
+          (log) => log.method === 'note.meta.get' && log.payload.id === 'paper-a',
+        )
+        if (summaries.length < 2 || contexts.length < 2 || metas.length < 2) return null
+        if (
+          summaries[1]?.finishedAt === undefined ||
+          contexts[1]?.finishedAt === undefined ||
+          metas[1]?.finishedAt === undefined
+        ) {
+          return null
+        }
+        const body = document.body.innerText
+        const tags = document.querySelector('input[placeholder="逗号分隔，最多 5 个"]')
+        if (!body.includes('A2_CURRENT_SUMMARY_5d1e')) return null
+        if (!(tags instanceof HTMLInputElement) || tags.value !== 'a2-current-tag') return null
+        return {
+          a1Pending:
+            summaries[0]?.finishedAt === undefined &&
+            contexts[0]?.finishedAt === undefined &&
+            metas[0]?.finishedAt === undefined,
+        }
+      },
+      undefined,
+      {
+        message: 'A2 current summary/meta visible while A1 replies are still pending',
+        timeout: 5000,
+      },
+    )
+    assert.equal(a2.a1Pending, true, 'A1 background replies were genuinely still in flight')
+
+    // Context status becomes visible through the chat dock header; opening it
+    // after A2's preheat finishes must not start a duplicate that hides the
+    // stale reply check.
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    await page.locator('[data-rd-chat]').waitFor({ state: 'visible', timeout: 10000 })
+    await page.waitForTimeout(100)
+    const beforeLate = await page.locator('[data-rd-chat]').innerText()
+    assert.ok(beforeLate.includes('已读入全文 2 页'), 'A2 context status visible in chat dock')
+    assert.ok(!beforeLate.includes('7 页'), 'A1 stale context status is not visible')
+
+    // Let every delayed A1 reply land, then verify none changed A2's UI.
+    await poll(
+      page,
+      () => {
+        const logs = window.__RD_TEST__?.snapshot().logs ?? []
+        for (const method of ['summary.get', 'context.prepare', 'note.meta.get']) {
+          const first = logs.find((log) => log.method === method && log.payload.id === 'paper-a')
+          if (!first || first.finishedAt === undefined) return null
+        }
+        return true
+      },
+      undefined,
+      { message: 'all delayed A1 background replies have landed', timeout: 12000 },
+    )
+    await page.waitForTimeout(250)
+    const afterLate = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__.snapshot()
+      const tags = document.querySelector('input[placeholder="逗号分隔，最多 5 个"]')
+      const status = document.querySelector('[data-rd-chat] header, [data-rd-chat]')
+      return {
+        body: document.body.innerText,
+        chat: document.querySelector('[data-rd-chat]')?.innerText ?? '',
+        tags: tags instanceof HTMLInputElement ? tags.value : null,
+        errors: snapshot.errors,
+        statusText: status?.textContent ?? '',
+      }
+    })
+    assert.ok(afterLate.body.includes('A2_CURRENT_SUMMARY_5d1e'), 'A2 summary is still shown')
+    assert.ok(
+      !afterLate.body.includes('A1_STALE_SUMMARY_4c0b'),
+      'late A1 summary must not overwrite A2',
+    )
+    assert.equal(afterLate.tags, 'a2-current-tag', 'late A1 tags must not overwrite A2')
+    assert.ok(!afterLate.body.includes('a1-stale-tag'), 'stale A1 tag never appears')
+    assert.ok(
+      afterLate.chat.includes('已读入全文 2 页'),
+      'late A1 context must not overwrite A2 context status',
+    )
+    assert.ok(!afterLate.chat.includes('7 页'), 'stale A1 7-page context is absent')
+    assert.ok(
+      !afterLate.body.includes('A1_STALE_CONTEXT_TITLE_77aa'),
+      'stale A1 context title never enters visible state',
+    )
+    assert.deepEqual(afterLate.errors, [], 'no in-page runtime errors')
+  })
+})
+
+test('A04: a late A1 highlight list cannot overwrite reopened A2 highlights', async () => {
+  await withPage('a04-a-b-a-stale-highlights', async (page) => {
+    const A1_HIGHLIGHT = 'A1_STALE_HIGHLIGHT_marker_3e2f'
+    const A2_HIGHLIGHT = 'A2_CURRENT_HIGHLIGHT_marker_6a9c'
+    await gotoA04Library(page)
+    await page.evaluate(
+      ({ A1_HIGHLIGHT, A2_HIGHLIGHT }) => {
+        const api = window.__RD_TEST__
+        if (!api) throw new Error('missing test api')
+        api.setDelay('paper.open', 'paper-a', 20)
+        api.setDelay('paper.open', 'paper-b', 20)
+        api.setDelay('paper.pdfChunk', 'paper-a', 40)
+        api.setDelay('paper.pdfChunk', 'paper-b', 40)
+        api.queue('highlight.list', 'paper-a', [
+          {
+            delay: 3200,
+            value: [
+              {
+                id: 'hl-a1-stale',
+                page: 1,
+                quote: A1_HIGHLIGHT,
+                storage: 'reference',
+              },
+            ],
+          },
+          {
+            delay: 20,
+            value: [
+              {
+                id: 'hl-a2-current',
+                page: 1,
+                quote: A2_HIGHLIGHT,
+                storage: 'reference',
+              },
+            ],
+          },
+        ])
+      },
+      { A1_HIGHLIGHT, A2_HIGHLIGHT },
+    )
+
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    // Expand the notes drawer while A1's highlight request is still pending.
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const logs = window.__RD_TEST__?.snapshot().logs ?? []
+        const list = logs.find(
+          (log) => log.method === 'highlight.list' && log.payload.id === 'paper-a',
+        )
+        return list !== undefined && list.finishedAt === undefined ? true : null
+      },
+      undefined,
+      { message: 'A1 delayed highlight.list is in flight', timeout: 10000 },
+    )
+    await backA04ToLibrary(page)
+
+    await openA04Paper(page, A04_B_ID, A04_B_TITLE)
+    await waitA04Reader(page, A04_B_TITLE)
+    await backA04ToLibrary(page)
+
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await poll(
+      page,
+      (currentMarker) => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const lists = snapshot.logs.filter(
+          (log) => log.method === 'highlight.list' && log.payload.id === 'paper-a',
+        )
+        if (lists.length < 2 || lists[1]?.finishedAt === undefined) return null
+        const items = [...document.querySelectorAll('[data-rd-highlight-jump]')].map((button) =>
+          (button.textContent ?? '').trim(),
+        )
+        if (!items.some((text) => text.includes(currentMarker))) return null
+        return { a1Pending: lists[0]?.finishedAt === undefined, items }
+      },
+      A2_HIGHLIGHT,
+      { message: 'A2 current highlight is visible while A1 is still pending', timeout: 5000 },
+    ).then((value) => {
+      assert.equal(value.a1Pending, true, 'A1 highlight reply was still in flight')
+    })
+
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const first = snapshot.logs.find(
+          (log) => log.method === 'highlight.list' && log.payload.id === 'paper-a',
+        )
+        return first !== undefined && first.finishedAt !== undefined ? true : null
+      },
+      undefined,
+      { message: 'A1 delayed highlight.list reply landed', timeout: 12000 },
+    )
+    await page.waitForTimeout(250)
+    const afterLate = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__.snapshot()
+      return {
+        body: document.body.innerText,
+        items: [...document.querySelectorAll('[data-rd-highlight-jump]')].map((button) =>
+          (button.textContent ?? '').trim(),
+        ),
+        errors: snapshot.errors,
+        summaryCalls: snapshot.logs.filter(
+          (log) => log.method === 'summary.get' && log.payload.id === 'paper-a',
+        ).length,
+      }
+    })
+    assert.equal(afterLate.items.length, 1, 'exactly A2 highlight remains in the list')
+    assert.ok(
+      afterLate.items[0]?.includes('A2_CURRENT_HIGHLIGHT_marker_6a9c'),
+      'late A1 highlight did not replace A2',
+    )
+    assert.ok(!afterLate.body.includes('A1_STALE_HIGHLIGHT_marker_3e2f'))
+    assert.equal(
+      afterLate.summaryCalls,
+      1,
+      'late A1 openPaper stops after stale highlight and only A2 launches summary.get',
+    )
+    assert.deepEqual(afterLate.errors, [], 'no in-page runtime errors')
+  })
+})
+
+test('A04: closing the AI dock preserves a pending question; leaving cancels the Host chat job', async () => {
+  await withPage('a04-close-dock-vs-leave', async (page) => {
+    await gotoA04Library(page)
+    await page.evaluate(() => {
+      const api = window.__RD_TEST__
+      if (!api) throw new Error('missing test api')
+      api.setDelay('paper.open', 'paper-a', 20)
+      api.setDelay('paper.pdfChunk', 'paper-a', 40)
+      api.setDelay('chat.poll', null, 2200)
+    })
+    await openA04Paper(page, A04_A_ID, A04_A_TITLE)
+    await waitA04Reader(page, A04_A_TITLE)
+    await waitA04PagePainted(page)
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    const dock = page.locator('[data-rd-chat]')
+    await dock.waitFor({ state: 'visible', timeout: 10000 })
+    await dock.locator('textarea').fill('A_PENDING_QUESTION_c31')
+    await dock.getByRole('button', { name: '发送', exact: true }).click()
+    const pollJob = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const poll = snapshot.logs.find(
+          (log) => log.method === 'chat.poll' && log.finishedAt === undefined,
+        )
+        if (!poll || typeof poll.payload.jobId !== 'string') return null
+        const cancels = snapshot.logs.filter((log) => log.method === 'chat.cancel')
+        return { jobId: poll.payload.jobId, cancels: cancels.length }
+      },
+      undefined,
+      { message: 'A chat.poll is in flight while the answer is pending', timeout: 5000 },
+    )
+    assert.equal(pollJob.cancels, 0, 'no cancellation before closing the dock')
+
+    // Hiding the dock is not stopping/cancelling the question.
+    await dock.locator('button[aria-label="关闭 AI"]').click()
+    await page.locator('[data-rd-chat]').waitFor({ state: 'detached', timeout: 5000 })
+    assert.equal(
+      await page.evaluate(
+        () =>
+          window.__RD_TEST__.snapshot().logs.filter((log) => log.method === 'chat.cancel').length,
+      ),
+      0,
+      'closing the dock sends no chat.cancel',
+    )
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    await dock.waitFor({ state: 'visible', timeout: 5000 })
+    assert.ok(
+      (await dock.innerText()).includes('A_PENDING_QUESTION_c31'),
+      'reopening the dock still shows the pending question',
+    )
+
+    // Legitimately leaving for the library must invalidate and cancel.
+    await backA04ToLibrary(page)
+    const cancel = await poll(
+      page,
+      (jobId) => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const found = snapshot.logs.find(
+          (log) => log.method === 'chat.cancel' && log.payload.jobId === jobId,
+        )
+        return found !== undefined && found.finishedAt !== undefined ? { seq: found.seq } : null
+      },
+      pollJob.jobId,
+      { message: 'leaving the paper sends chat.cancel for the pending job', timeout: 5000 },
+    )
+    assert.ok(cancel.seq > 0)
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        return snapshot.logs.some(
+          (log) => log.method === 'chat.poll' && log.finishedAt !== undefined,
+        )
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'the delayed poll reply eventually lands', timeout: 6000 },
+    )
+    await page.waitForTimeout(150)
+    const settled = await page.evaluate(() => ({
+      reader: document.querySelector('[data-rd-reader-back]') !== null,
+      dock: document.querySelector('[data-rd-chat]') !== null,
+      body: document.body.innerText,
+      errors: window.__RD_TEST__.snapshot().errors,
+    }))
+    assert.equal(settled.reader, false, 'library stays open after the late poll')
+    assert.equal(settled.dock, false, 'late poll does not reopen the dock')
+    assert.ok(settled.body.includes('A04 Beta Paper — 快回包乙'), 'library remains visible')
+    assert.deepEqual(settled.errors, [], 'no in-page runtime errors')
   })
 })
 
