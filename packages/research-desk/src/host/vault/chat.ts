@@ -19,6 +19,7 @@ import type {
 } from '../../shared/vault.js'
 import { type BindTier, normalizeText, QuoteBinder } from '../evidence/binder.js'
 import type { LlmTextPort } from '../llm/port.js'
+import { collectCompleteStreamText } from '../llm/stream-answer.js'
 
 /** Paper-body character budget for one prompt (covers a 79-page English paper). */
 export const CONTEXT_CHAR_BUDGET = 600_000
@@ -543,35 +544,29 @@ export function finalizeExplainAnswer(
   }
 }
 
-/** Stream text deltas into a single answer (used by the polling chat job). */
+/**
+ * Stream text deltas into a single answer. Completion follows the shared Host
+ * chat contract in `llm/stream-answer.ts`: only an explicit `finish` with kind
+ * `stop`, no text after it, and non-blank text produce an answer. Silent EOF,
+ * truncation (`max-tokens`/`length`), `tool-calls`, `aborted`, `error` and
+ * unknown finish kinds throw instead of finalizing a partial answer.
+ */
 export async function collectStreamAnswer(
   stream: AsyncIterable<Record<string, unknown>>,
   context: PaperContext,
   coverage?: ContextCoverage,
   mode: ChatMode = 'evidence',
 ): Promise<ChatAnswer> {
-  let text = ''
-  for await (const chunk of stream) {
-    const type = chunk.type
-    if (type === 'text-delta' && typeof chunk.text === 'string') {
-      text += chunk.text
-      continue
-    }
-    if (type === 'finish') {
-      const reason = chunk.reason as { kind?: string; failure?: { message?: string } } | undefined
-      if (reason?.kind === 'error' || reason?.kind === 'aborted') {
-        throw appError(
-          'ERR_MODEL_TIMEOUT',
-          `模型调用失败：${reason.failure?.message ?? reason.kind}`,
-        )
-      }
-    }
-  }
-  if (text.trim().length === 0) throw appError('ERR_MODEL_RESPONSE_INVALID', '模型返回为空')
+  const text = await collectCompleteStreamText(stream)
   const effective = coverage ?? buildContextSelection(context).coverage
-  return mode === 'explain'
-    ? finalizeExplainAnswer(context, text, effective)
-    : finalizeChatAnswer(context, text, effective)
+  const answer =
+    mode === 'explain'
+      ? finalizeExplainAnswer(context, text, effective)
+      : finalizeChatAnswer(context, text, effective)
+  if (answer.answer.trim().length === 0) {
+    throw appError('ERR_MODEL_RESPONSE_INVALID', '模型返回为空')
+  }
+  return answer
 }
 
 export async function askPaper(

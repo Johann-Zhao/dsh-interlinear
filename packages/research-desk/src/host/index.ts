@@ -34,6 +34,7 @@ import { configureDiagnostics, diag, diagnosticsEnabled } from './diagnostics.js
 import type { HttpClient } from './ingest/metadata.js'
 import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
 import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
+import { collectCompleteStreamText } from './llm/stream-answer.js'
 import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
 import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
@@ -622,6 +623,8 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     text: string
     done: boolean
     mode: ChatMode
+    /** The user question this job answers; bound at start and checked on save. */
+    question: string
     paperId: string
     /** DocumentRef.contentKey the answer was generated from. */
     documentKey?: string
@@ -650,6 +653,19 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         chatJobs.delete(jobId)
       }
     }
+  }
+  /**
+   * The client renders a quoted question as "引用 p.N：<quote>\n\n<question>" in
+   * the user message and sends that displayed message to aiExcerpt.save. Accept
+   * the exact submitted question, or that display form only when its trailing
+   * question equals the question this job actually answered.
+   */
+  const savedQuestionMatchesJob = (saved: string, asked: string): boolean => {
+    const savedText = saved.replace(/\r\n/g, '\n').trim()
+    const askedText = asked.replace(/\r\n/g, '\n').trim()
+    if (askedText.length === 0) return false
+    if (savedText === askedText) return true
+    return /^引用 p\.\d+：/.test(savedText) && savedText.endsWith(`\n\n${askedText}`)
   }
   const summaryDrafts = new Map<
     string,
@@ -887,6 +903,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         text: '',
         done: false,
         mode: prompt.mode,
+        question: question.question,
         paperId: id,
         ...(prepared.document === undefined ? {} : { documentKey: prepared.document.contentKey }),
         cancelled: false,
@@ -906,41 +923,39 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
             signal: job.controller.signal,
           })
           if (stream === undefined) throw new Error('llm.stream 不可用')
-          let text = ''
-          for await (const chunk of stream) {
-            if (job.cancelled || job.controller.signal.aborted) break
-            if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
-              text += chunk.text
-              job.text = text
-              continue
-            }
-            if (chunk.type === 'finish') {
-              const reason = chunk.reason as
-                | { kind?: string; failure?: { message?: string } }
-                | undefined
-              if (reason?.kind === 'error' || reason?.kind === 'aborted') {
-                throw new Error(`模型调用失败：${reason.failure?.message ?? reason.kind}`)
-              }
-            }
+          // Only an explicit finish(kind: 'stop') with non-blank text proves a
+          // complete answer. Silent EOF, truncation (`max-tokens`/`length`),
+          // tool-calls, aborted/error and unknown finishes keep the partial
+          // draft in `job.text` for display but never set `job.answer`.
+          const text = await collectCompleteStreamText(stream, {
+            onText: (next) => {
+              job.text = next
+            },
+            isCancelled: () => job.cancelled || job.controller.signal.aborted,
+          })
+          const answer =
+            prompt.mode === 'explain'
+              ? finalizeExplainAnswer(prepared.context, text)
+              : finalizeChatAnswer(prepared.context, text)
+          if (answer.answer.trim().length === 0) {
+            throw appError('ERR_MODEL_RESPONSE_INVALID', '模型返回为空')
           }
-          if (job.cancelled || job.controller.signal.aborted) {
-            job.error = '已取消生成'
-          } else {
-            job.answer =
-              prompt.mode === 'explain'
-                ? finalizeExplainAnswer(prepared.context, text)
-                : finalizeChatAnswer(prepared.context, text)
-            diag('chat-stream-done', {
-              id,
-              chars: text.length,
-              citations: job.answer.citations.length,
-            })
-          }
+          job.answer = answer
+          diag('chat-stream-done', {
+            id,
+            chars: text.length,
+            citations: answer.citations.length,
+          })
         } catch (error) {
           if (job.cancelled || job.controller.signal.aborted) {
             job.error = '已取消生成'
           } else {
-            job.error = error instanceof Error ? error.message : String(error)
+            job.answer = undefined
+            job.error = isAppError(error)
+              ? error.message
+              : error instanceof Error
+                ? error.message
+                : String(error)
             diag('chat-stream-error', { id, message: job.error })
           }
         } finally {
@@ -1084,12 +1099,14 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           job.done &&
           !job.cancelled &&
           job.error === undefined &&
-          job.answer?.answer.trim() === answer,
+          job.answer?.answer.trim() === answer &&
+          (input.mode === undefined || job.mode === input.mode) &&
+          savedQuestionMatchesJob(input.question, job.question),
       )
       if (answer.length === 0 || matching.length === 0) {
         throw appError(
           'ERR_VALIDATION',
-          '只能保存当前论文已经完整完成的回答，未完成或失败的内容没有写入笔记',
+          '只能保存当前论文已经完整完成、且问题与模式一致的问答；未完成、失败或错配的内容没有写入笔记',
         )
       }
       // AI excerpts are citations of one concrete PDF content. Refuse to write
