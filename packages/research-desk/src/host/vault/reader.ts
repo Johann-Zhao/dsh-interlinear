@@ -137,6 +137,68 @@ interface LoadedPaper {
 
 type TextReadSource = 'fullText' | 'readText' | 'open' | 'page' | 'identify'
 
+/**
+ * Deterministic, read-only observation seam for E02. Counters describe real
+ * work performed by VaultReader since the last reset; reading them never
+ * changes cache policy or returns cached state. They are process-local and
+ * contain no paths, paper ids or document text.
+ */
+export interface VaultReaderRuntimeStats {
+  readersCreated: number
+  openCalls: number
+  pageCalls: number
+  readTextCalls: number
+  fullTextCalls: number
+  identifyCalls: number
+  pdfChunkCalls: number
+  pdfChunkBytes: number
+  geometryHits: number
+  geometryMisses: number
+  snapshotHits: number
+  inflightJoins: number
+  parseCacheReadAttempts: number
+  parseCacheHits: number
+  parseCacheWrites: number
+  pdfReadCalls: number
+  pdfBytesRead: number
+  parsePdfCalls: number
+}
+
+function emptyReaderRuntimeStats(): VaultReaderRuntimeStats {
+  return {
+    readersCreated: 0,
+    openCalls: 0,
+    pageCalls: 0,
+    readTextCalls: 0,
+    fullTextCalls: 0,
+    identifyCalls: 0,
+    pdfChunkCalls: 0,
+    pdfChunkBytes: 0,
+    geometryHits: 0,
+    geometryMisses: 0,
+    snapshotHits: 0,
+    inflightJoins: 0,
+    parseCacheReadAttempts: 0,
+    parseCacheHits: 0,
+    parseCacheWrites: 0,
+    pdfReadCalls: 0,
+    pdfBytesRead: 0,
+    parsePdfCalls: 0,
+  }
+}
+
+let readerRuntimeStats = emptyReaderRuntimeStats()
+
+/** Reset counters only; never clears snapshots, geometry or in-flight loads. */
+export function resetVaultReaderRuntimeStats(): void {
+  readerRuntimeStats = emptyReaderRuntimeStats()
+}
+
+/** Detached read-only snapshot of E02 counters for tests and diagnostics. */
+export function vaultReaderRuntimeStats(): Readonly<VaultReaderRuntimeStats> {
+  return { ...readerRuntimeStats }
+}
+
 function textReadTiming(): number | undefined {
   // E02 opt-in timing: disabled adds only this boolean check, no clock/alloc.
   return diagnosticsEnabled() ? performance.now() : undefined
@@ -345,6 +407,7 @@ function missingPdfError(id: string): ReturnType<typeof appError> {
 
 export function createVaultReader(vaultRoot: string): VaultReader {
   ensureVaultLayout(vaultRoot)
+  readerRuntimeStats.readersCreated += 1
 
   const rootKey = path.resolve(vaultRoot)
   const docKeyFor = (id: string): string => `${rootKey}\u0000${id}`
@@ -383,6 +446,8 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       if (bytes === undefined) {
         try {
           bytes = await fs.readFile(target.pdfPath)
+          readerRuntimeStats.pdfReadCalls += 1
+          readerRuntimeStats.pdfBytesRead += bytes.length
         } catch {
           throw missingPdfError(id)
         }
@@ -391,6 +456,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       return bytes
     }
     let cached: CachedParseRecord | undefined
+    readerRuntimeStats.parseCacheReadAttempts += 1
     try {
       const value: unknown = JSON.parse(await fs.readFile(cacheFile, 'utf8'))
       if (typeof value === 'object' && value !== null) cached = value as CachedParseRecord
@@ -432,6 +498,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     }
     if (parsed === undefined) {
       const pdfBytes = await loadBytes()
+      readerRuntimeStats.parsePdfCalls += 1
       const nextParsed = await parsePdf(new Uint8Array(pdfBytes))
       assertTargetStillCurrent(target)
       const digest = contentSha256 ?? createHash('sha256').update(pdfBytes).digest('hex')
@@ -447,6 +514,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
         dev: target.dev,
         contentSha256: digest,
       })
+      readerRuntimeStats.parseCacheWrites += 1
       assertTargetStillCurrent(target)
       parsed = nextParsed
       contentSha256 = digest
@@ -472,6 +540,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     // Full geometry is only a single short-lived cache entry; the long-lived
     // cache above stores text/dimensions only.
     rememberGeometry(snapshot, resolvedParsed)
+    if (parseFromCache) readerRuntimeStats.parseCacheHits += 1
     return {
       snapshot,
       parsed: resolvedParsed,
@@ -487,13 +556,16 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       const requestKey = `${docKey}\u0000${target.fileKey}\u0000${PARSER_VERSION}`
       const geometry = peekGeometry(requestKey)
       if (geometry !== undefined) {
+        readerRuntimeStats.geometryHits += 1
         putSnapshot(geometry.snapshot)
         return { snapshot: geometry.snapshot, parsed: geometry.parsed, cacheKind: 'memory' }
       }
+      if (wantGeometry) readerRuntimeStats.geometryMisses += 1
       // Text-only callers can keep using the snapshot after geometry expires.
       // open/page ask for geometry and reload it once from the parse cache.
       const memory = snapshots.get(docKey)
       if (!wantGeometry && memory !== undefined && memory.requestKey === requestKey) {
+        readerRuntimeStats.snapshotHits += 1
         touchSnapshot(docKey)
         return { snapshot: memory, cacheKind: 'memory' }
       }
@@ -508,6 +580,8 @@ export function createVaultReader(vaultRoot: string): VaultReader {
           loader.then(release, release)
         }
         task = loader
+      } else {
+        readerRuntimeStats.inflightJoins += 1
       }
       let loaded: LoadedPaper
       try {
@@ -568,6 +642,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     },
 
     async open(id) {
+      readerRuntimeStats.openCalls += 1
       const startedAt = textReadTiming()
       const info = noteToInfo(locatePaperNote(vaultRoot, id))
       const loaded = await loadPaper(id, true)
@@ -594,6 +669,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     },
 
     async page(id, pageNumber) {
+      readerRuntimeStats.pageCalls += 1
       const startedAt = textReadTiming()
       const loaded = await loadPaper(id, true)
       emitTextRead('page', startedAt, loaded)
@@ -608,13 +684,18 @@ export function createVaultReader(vaultRoot: string): VaultReader {
       }
     },
 
-    readText: (id) => readTextOf(id, 'readText'),
+    readText: (id) => {
+      readerRuntimeStats.readTextCalls += 1
+      return readTextOf(id, 'readText')
+    },
 
     async fullText(id) {
+      readerRuntimeStats.fullTextCalls += 1
       return (await readTextOf(id, 'fullText')).pages
     },
 
     async identify(id) {
+      readerRuntimeStats.identifyCalls += 1
       const startedAt = textReadTiming()
       const loaded = await loadPaper(id, false)
       emitTextRead('identify', startedAt, loaded)
@@ -622,6 +703,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
     },
 
     async pdfChunk(id, offset, length) {
+      readerRuntimeStats.pdfChunkCalls += 1
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const { target } = resolveTarget(id)
         const pdf = target.pdfPath
@@ -640,6 +722,7 @@ export function createVaultReader(vaultRoot: string): VaultReader {
           const buffer = Buffer.alloc(safeLength)
           const { bytesRead } = await handle.read(buffer, 0, safeLength, offset)
           if (!isTargetStillCurrent(target)) continue
+          readerRuntimeStats.pdfChunkBytes += bytesRead
           return {
             offset,
             size,

@@ -33,22 +33,19 @@ import {
 import { BatchPanel, BatchReport, type BatchReportItem } from './library/batch-panel.js'
 import { copyTextToClipboard } from './library/clipboard.js'
 import { classifyListView, type ListViewState } from './library/detail.js'
+import { DetailHeader } from './library/detail-header.js'
 import { DetailTabBar, HighlightsTab, NotesTab } from './library/detail-tabs.js'
 import {
   formatCheckedAt,
-  formatFirstAuthor,
   formatHighlightBlockRef,
   formatIssueLocation,
   formatPaperWikiLink,
   formatPdfPageLink,
-  formatReadingProgress,
   formatVaultSource,
-  formatYear,
   libraryDisplayName,
   ORDER_LABELS,
   PROPERTY_LABELS,
   projectLabel,
-  rowIndicators,
   SORT_OPTIONS,
   STATUS_VALUES,
   sanitizeWikiAlias,
@@ -61,6 +58,7 @@ import {
   planLibraryColumns,
   planLibraryFooter,
 } from './library/layout.js'
+import { PaperRows, rowDomId } from './library/list-rows.js'
 import {
   type AuthoritativePaperMutation,
   detailAfterAcceptedDeltas,
@@ -336,18 +334,6 @@ function createInitialUi(loading: boolean): UiState {
     importFolderPath: '',
     importFilePath: '',
   }
-}
-
-function statusBadgeStyle(status: ReadingStatus): React.CSSProperties {
-  if (status === '已读') {
-    return { color: 'var(--dsw-alias-label-success, #1a7f37)', background: 'rgba(26,127,55,0.10)' }
-  }
-  if (status === '在读') return { color: COLORS.accent, background: 'rgba(31,111,235,0.10)' }
-  return { color: COLORS.muted, background: COLORS.surface }
-}
-
-function rowDomId(id: string): string {
-  return `lib-row-${id}`
 }
 
 interface ImportBatchMemory {
@@ -964,13 +950,21 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const d02 = d02State(target)
     for (const update of merged.updates) {
       if (target.detail?.id === update.id && target.selection.focusedId === update.id) {
-        const detail = detailAfterAcceptedDeltas(target.detail, update.deltas, catalog)
+        const detail = detailAfterAcceptedDeltas(
+          target.detail,
+          update.deltas,
+          catalog,
+          update.title,
+        )
         applyDetailIfSelected(target, update.id, detail)
         continue
       }
       if (update.paper !== undefined) {
         rememberPaperLabels(d02, [update.paper])
         continue
+      }
+      if (update.title !== undefined) {
+        rememberPaperLabels(d02, [{ id: update.id, title: update.title }])
       }
       // An accepted hidden/unloaded selected row has no local row to replace;
       // still advance its D03 status baseline so the next batch is not stale.
@@ -4016,139 +4010,6 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     )
   }
 
-  function renderRows(
-    items: readonly WorkspacePaper[],
-    orderedIds: readonly string[],
-  ): React.ReactNode {
-    void orderedIds
-    return h(
-      'div',
-      { style: { minWidth: 0 } },
-      ...items.map((paper) => {
-        const selection = session.selection
-        const selected = selection.selectedIds.includes(paper.id)
-        const focused = selection.focusedId === paper.id
-        const progress = formatReadingProgress(paper.lastPage, paper.pageCount)
-        const metaParts = [
-          formatFirstAuthor(paper.authors),
-          formatYear(paper.year),
-          ...(progress === undefined ? [] : [progress]),
-          ...rowIndicators(paper),
-        ]
-        const meta = metaParts.join(' · ')
-        return h(
-          'div',
-          {
-            key: paper.id,
-            style: { position: 'relative', minWidth: 0 },
-            onContextMenu: (event: React.MouseEvent) => openRowMenuFromContext(paper.id, event),
-          },
-          h(
-            'button',
-            {
-              id: rowDomId(paper.id),
-              type: 'button',
-              role: 'option',
-              className: 'lib-row',
-              'aria-selected': selected,
-              'aria-controls': 'lib-detail-pane',
-              'data-focused': focused ? 'true' : 'false',
-              title: '单击预览，双击或按 Enter 继续阅读',
-              onClick: (event: React.MouseEvent<HTMLButtonElement>) =>
-                handleRowClick(paper.id, event),
-              onDoubleClick: () => propsRef.current.onOpen(paper.id),
-              onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) =>
-                handleRowKeyDown(paper.id, event),
-            },
-            h(
-              'div',
-              { style: { display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 } },
-              h(
-                'span',
-                {
-                  title: paper.title,
-                  style: {
-                    flex: '1 1 auto',
-                    minWidth: 0,
-                    fontWeight: focused ? 600 : 500,
-                    fontSize: 13,
-                    lineHeight: 1.4,
-                    display: '-webkit-box',
-                    WebkitLineClamp: 2,
-                    WebkitBoxOrient: 'vertical',
-                    overflow: 'hidden',
-                    overflowWrap: 'anywhere',
-                    wordBreak: 'break-word',
-                  },
-                },
-                paper.title,
-              ),
-              h(
-                'span',
-                {
-                  style: {
-                    flexShrink: 0,
-                    borderRadius: 999,
-                    padding: '1px 7px',
-                    fontSize: 11,
-                    fontWeight: 600,
-                    lineHeight: 1.5,
-                    whiteSpace: 'nowrap',
-                    ...statusBadgeStyle(paper.status),
-                  },
-                },
-                paper.status,
-              ),
-            ),
-            h(
-              'div',
-              {
-                title: meta,
-                style: {
-                  marginTop: 3,
-                  fontSize: 12,
-                  color: COLORS.muted,
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  minWidth: 0,
-                },
-              },
-              meta,
-            ),
-          ),
-          h(
-            'button',
-            {
-              id: `lib-more-${paper.id}`,
-              type: 'button',
-              className: 'lib-btn',
-              'aria-haspopup': 'menu',
-              'aria-expanded': ui.rowMenu?.paperId === paper.id,
-              'aria-controls': ui.rowMenu?.paperId === paper.id ? 'lib-row-menu' : undefined,
-              'aria-label': `更多操作：${paper.title}`,
-              title: '更多操作',
-              onClick: (event: React.MouseEvent<HTMLButtonElement>) =>
-                openRowMenuFromButton(paper.id, event),
-              style: {
-                position: 'absolute',
-                right: 6,
-                top: 8,
-                padding: '0 5px',
-                minWidth: 24,
-                height: 24,
-                lineHeight: '20px',
-                color: COLORS.muted,
-                borderColor: 'transparent',
-              },
-            },
-            '⋯',
-          ),
-        )
-      }),
-    )
-  }
-
   function renderBatchReport(): React.ReactElement | null {
     return h(BatchReport, {
       report: ui.batchReport,
@@ -4416,10 +4277,16 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
             },
           },
           listState === 'ready'
-            ? renderRows(
+            ? h(PaperRows, {
                 items,
-                items.map((paper) => paper.id),
-              )
+                selection: session.selection,
+                openMenuPaperId: ui.rowMenu?.paperId,
+                onRowClick: handleRowClick,
+                onOpen: (id) => propsRef.current.onOpen(id),
+                onRowKeyDown: handleRowKeyDown,
+                onRowContextMenu: openRowMenuFromContext,
+                onRowMenuButton: openRowMenuFromButton,
+              })
             : renderListEmpty(listState),
         ),
         renderFooter(),
@@ -4623,311 +4490,6 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   // --- render: right detail pane -------------------------------------------
-  function renderProjectPanel(
-    detail: WorkspaceDetail,
-    incompatibleProjects: boolean,
-  ): React.ReactNode {
-    if (!ui.projectPanelOpen || incompatibleProjects) return null
-    const candidates = (session.result?.projects ?? []).filter(
-      (project) => !detail.projects.some((existing) => existing.key === project.key),
-    )
-    return h(
-      'div',
-      {
-        id: 'lib-project-panel',
-        style: {
-          border: `1px solid ${COLORS.border}`,
-          borderRadius: 8,
-          padding: '8px 10px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 8,
-          background: COLORS.surface,
-          minWidth: 0,
-        },
-      },
-      candidates.length === 0
-        ? h(
-            'div',
-            { style: MUTED_SMALL },
-            session.result === null ? '正在读取课题列表…' : '没有其他可关联的已有课题。',
-          )
-        : h(
-            'div',
-            { style: { display: 'flex', gap: 6, flexWrap: 'wrap', minWidth: 0 } },
-            ...candidates.map((project) =>
-              h(
-                'button',
-                {
-                  key: project.key,
-                  type: 'button',
-                  className: 'lib-btn',
-                  disabled: ui.projectBusy,
-                  title: project.key,
-                  onClick: () => void addExistingProject(project.key),
-                  style: { whiteSpace: 'normal', textAlign: 'left' },
-                },
-                `+ ${projectLabel(project)}`,
-              ),
-            ),
-          ),
-      h(
-        'div',
-        { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', minWidth: 0 } },
-        h('input', {
-          id: 'lib-new-project-input',
-          type: 'text',
-          className: 'lib-input',
-          value: ui.projectNewName,
-          placeholder: '新建课题名称',
-          'aria-label': '新建课题名称',
-          disabled: ui.projectBusy,
-          onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-            updateUi({ projectNewName: event.target.value, projectPanelError: null }),
-          onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
-            if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-              event.preventDefault()
-              void createAndLinkProject()
-            }
-          },
-          style: { flex: '1 1 150px', minWidth: 0 },
-        }),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'lib-btn',
-            disabled: ui.projectBusy || ui.projectNewName.trim().length === 0,
-            onClick: () => void createAndLinkProject(),
-          },
-          ui.projectBusy ? '正在创建…' : '新建并关联',
-        ),
-      ),
-      h(
-        'label',
-        {
-          style: {
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            fontSize: 12,
-            color: COLORS.fg,
-            lineHeight: 1.5,
-            cursor: ui.projectBusy ? 'default' : 'pointer',
-            minWidth: 0,
-          },
-        },
-        h('input', {
-          type: 'checkbox',
-          checked: ui.projectUsePapersTemplate,
-          disabled: ui.projectBusy,
-          onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-            updateUi({ projectUsePapersTemplate: event.target.checked }),
-        }),
-        h(
-          'span',
-          { style: { minWidth: 0, overflowWrap: 'anywhere' } },
-          '附上「本课题论文」动态清单（Bases）',
-        ),
-      ),
-      h(
-        'div',
-        { style: MUTED_SMALL },
-        '新建会在当前库的 Research/Projects 中创建课题笔记，并自动关联到这篇论文。勾选后模板会自带只读的关联论文表；课题正文仍由你在 Obsidian 中维护。',
-      ),
-      ui.projectPanelError !== null
-        ? h(
-            'div',
-            {
-              role: 'alert',
-              style: {
-                fontSize: 12,
-                color: COLORS.danger,
-                lineHeight: 1.55,
-                overflowWrap: 'anywhere',
-              },
-            },
-            ui.projectPanelError,
-          )
-        : null,
-    )
-  }
-
-  function renderDetailHeader(detail: WorkspaceDetail): React.ReactNode {
-    const incompatibleProjects = detail.incompatibleFields.includes('projects')
-    return h(
-      'div',
-      { style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } },
-      h(
-        'h3',
-        {
-          style: {
-            margin: 0,
-            fontSize: 16,
-            lineHeight: 1.45,
-            overflowWrap: 'anywhere',
-            wordBreak: 'break-word',
-          },
-        },
-        detail.title,
-      ),
-      h(
-        'div',
-        { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', minWidth: 0 } },
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'lib-btn lib-btn-primary',
-            disabled: !detail.pdfAvailable,
-            'aria-describedby': !detail.pdfAvailable ? 'lib-pdf-unavailable' : undefined,
-            title: detail.pdfAvailable
-              ? '打开阅读器继续阅读'
-              : 'PDF 不可用：请先重新关联 PDF，或仅查看笔记',
-            onClick: () => {
-              if (detail.pdfAvailable) propsRef.current.onOpen(detail.id)
-            },
-          },
-          detail.lastPage !== undefined && detail.lastPage > 1
-            ? `继续阅读 · 第 ${detail.lastPage} 页`
-            : '继续阅读',
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'lib-btn',
-            title: '在 Obsidian 中打开这篇论文的笔记文件',
-            onClick: () => propsRef.current.onOpenObsidian(detail.notePath),
-          },
-          '在 Obsidian 打开',
-        ),
-        ui.mutationBusy ? h('span', { role: 'status', style: MUTED_SMALL }, '正在保存…') : null,
-        ui.detailLoading
-          ? h('span', { role: 'status', style: MUTED_SMALL }, '正在刷新详情…')
-          : null,
-      ),
-      !detail.pdfAvailable
-        ? h(
-            'div',
-            {
-              id: 'lib-pdf-unavailable',
-              style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.55 },
-            },
-            '没有可用的 PDF：请先重新关联 PDF，或仅查看笔记。',
-          )
-        : null,
-      h(
-        'div',
-        {
-          role: 'group',
-          'aria-label': '关联课题',
-          style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', minWidth: 0 },
-        },
-        h('span', { style: { fontSize: 12, color: COLORS.muted } }, '课题'),
-        detail.projects.length === 0
-          ? h('span', { style: { fontSize: 12, color: COLORS.muted } }, '未关联')
-          : detail.projects.map((project) =>
-              h(
-                'span',
-                {
-                  key: project.key,
-                  className: 'lib-chip',
-                  style: {
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 3,
-                    maxWidth: '100%',
-                    borderRadius: 999,
-                    padding: '2px 4px 2px 9px',
-                  },
-                },
-                h(
-                  'span',
-                  { style: { minWidth: 0, overflowWrap: 'anywhere' } },
-                  projectLabel(project),
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    'aria-label': `移除关联课题：${projectLabel(project)}`,
-                    title: incompatibleProjects
-                      ? '现有类型不兼容，在 Obsidian 修复'
-                      : '移出课题（只移除链接，不删除课题笔记）',
-                    disabled: incompatibleProjects || ui.projectBusy || ui.mutationBusy,
-                    onClick: () => void removeProjectFromDetail(project.key, projectLabel(project)),
-                    style: {
-                      border: 0,
-                      background: 'transparent',
-                      padding: '0 3px',
-                      color: 'inherit',
-                      lineHeight: 1,
-                      fontSize: 13,
-                      flexShrink: 0,
-                    },
-                  },
-                  '×',
-                ),
-              ),
-            ),
-        h(
-          'button',
-          {
-            ref: projectButtonRef,
-            type: 'button',
-            className: 'lib-btn',
-            'aria-expanded': ui.projectPanelOpen,
-            'aria-controls': 'lib-project-panel',
-            disabled: incompatibleProjects || ui.projectBusy,
-            title: incompatibleProjects
-              ? '现有类型不兼容，在 Obsidian 修复'
-              : '关联已有课题或新建课题',
-            onClick: toggleProjectPanel,
-            style: { padding: '2px 8px' },
-          },
-          ui.projectPanelOpen ? '收起课题面板' : '+ 关联课题',
-        ),
-      ),
-      incompatibleProjects
-        ? h(
-            'div',
-            { style: { fontSize: 12, color: COLORS.danger, lineHeight: 1.55 } },
-            '课题字段现有类型不兼容，在 Obsidian 修复后才能增删关联。',
-          )
-        : null,
-      renderProjectPanel(detail, incompatibleProjects),
-      h(
-        'div',
-        {
-          role: 'group',
-          'aria-label': '阅读状态',
-          style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 },
-        },
-        h('span', { style: { fontSize: 12, color: COLORS.muted } }, '状态'),
-        ...STATUS_VALUES.map((status) =>
-          h(
-            'button',
-            {
-              key: status,
-              type: 'button',
-              className: 'lib-chip',
-              'aria-pressed': detail.status === status,
-              disabled: ui.mutationBusy,
-              title:
-                status === '待读' && needsResetPagePrompt('待读', detail.lastPage)
-                  ? '退回待读会先询问是否同时重置上次页码'
-                  : `改为「${status}」`,
-              onClick: () => handleQuickStatus(status),
-              style: { padding: '2px 10px', fontSize: 12 },
-            },
-            status,
-          ),
-        ),
-      ),
-    )
-  }
-
   function renderPropertiesTab(detail: WorkspaceDetail): React.ReactNode {
     return h(PropertiesTab, {
       detail,
@@ -5103,7 +4665,32 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
             ),
           )
         : null,
-      renderDetailHeader(detail),
+      h(DetailHeader, {
+        detail,
+        mutationBusy: ui.mutationBusy,
+        detailLoading: ui.detailLoading,
+        projectBusy: ui.projectBusy,
+        projectPanelOpen: ui.projectPanelOpen,
+        projectButtonRef,
+        onOpen: (id) => propsRef.current.onOpen(id),
+        onOpenObsidian: (notePath) => propsRef.current.onOpenObsidian(notePath),
+        onRemoveProject: (key, title) => void removeProjectFromDetail(key, title),
+        onToggleProjectPanel: toggleProjectPanel,
+        onQuickStatus: (status) => void handleQuickStatus(status),
+        projectPanel: {
+          projects: session.result?.projects ?? [],
+          projectsLoaded: session.result !== null,
+          projectBusy: ui.projectBusy,
+          projectNewName: ui.projectNewName,
+          usePapersTemplate: ui.projectUsePapersTemplate,
+          panelError: ui.projectPanelError,
+          onAddExisting: (key) => void addExistingProject(key),
+          onNewProjectNameChange: (value) =>
+            updateUi({ projectNewName: value, projectPanelError: null }),
+          onCreateProject: () => void createAndLinkProject(),
+          onUsePapersTemplateChange: (checked) => updateUi({ projectUsePapersTemplate: checked }),
+        },
+      }),
       h(DetailTabBar, { activeTab: session.tab, onSelectTab: setTab }),
       h(
         'div',

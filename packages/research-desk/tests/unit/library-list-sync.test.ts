@@ -443,4 +443,79 @@ describe('L03 S4 accepted batch local merge', () => {
     expect(next.bases.title).toBe(original.bases.title)
     expect(original).toEqual(before)
   })
+
+  it('carries accepted server titles (including title-only outcomes) and ignores rejected titles', () => {
+    const shared = [{ op: 'add-tag' as const, value: 'title-case' }]
+    expect(
+      acceptedBatchDeltas({ delta: shared }, [
+        { id: 'p1', status: 'saved', title: '服务器新标题' },
+        { id: 'p2', status: 'conflict', title: '冲突标题不落地' },
+        { id: 'p3', status: 'failed', title: '失败标题不落地' },
+        { id: 'p4', status: 'skipped', title: '跳过标题不落地' },
+        { id: 'p5', status: 'unchanged', title: '未改动服务器标题' },
+      ]),
+    ).toEqual([
+      { id: 'p1', deltas: shared, title: '服务器新标题' },
+      { id: 'p5', deltas: shared, title: '未改动服务器标题' },
+    ])
+    expect(
+      acceptedBatchDeltas({}, [
+        { id: 'p1', status: 'saved', title: '仅服务器标题' },
+        { id: 'p2', status: 'failed', title: '拒绝' },
+      ]),
+    ).toEqual([{ id: 'p1', deltas: [], title: '仅服务器标题' }])
+  })
+
+  it('writes accepted server titles to loaded rows/detail/bases without touching rejected rows', () => {
+    const p1 = paper('p1', { title: '旧本地标题' })
+    const p2 = paper('p2', { title: '冲突旧标题' })
+    const p3 = paper('p3', { title: '仅增量旧标题' })
+    const result = mergeAcceptedBatchRows(
+      [p1, p2, p3],
+      [
+        { id: 'p1', status: 'saved', title: '服务器优先标题' },
+        { id: 'p2', status: 'conflict', title: '不能写入的标题' },
+        { id: 'p3', status: 'unchanged', title: '仅标题更新' },
+        { id: 'hidden', status: 'saved', title: '隐藏项标题' },
+      ],
+      { delta: [{ op: 'add-tag', value: 's4-title' }] },
+    )
+    expect(result.items.map((entry) => entry.title)).toEqual([
+      '服务器优先标题',
+      '冲突旧标题',
+      '仅标题更新',
+    ])
+    expect(result.items[1]).toBe(p2)
+    expect(result.items[0]?.tags).toEqual(['ml', 'fixture', 's4-title'])
+    expect(result.items[2]?.tags).toEqual(['ml', 'fixture', 's4-title'])
+    expect(p1.title).toBe('旧本地标题')
+    expect(result.updates.map((entry) => [entry.id, entry.title, entry.paper?.title])).toEqual([
+      ['p1', '服务器优先标题', '服务器优先标题'],
+      ['p3', '仅标题更新', '仅标题更新'],
+      ['hidden', '隐藏项标题', undefined],
+    ])
+
+    const original = detail('p1', {
+      title: '旧详情标题',
+      bases: { title: '旧基线标题', status: '待读' },
+    })
+    const next = detailAfterAcceptedDeltas(
+      original,
+      [...markRead, { op: 'add-tag', value: 's4-title' }],
+      catalog,
+      '服务器优先标题',
+    )
+    expect(next.title).toBe('服务器优先标题')
+    expect(next.bases.title).toBe('服务器优先标题')
+    expect(next.status).toBe('已读')
+    expect(next.bases.status).toBe('已读')
+    expect(next.bases.tags).toEqual(['ml', 'fixture', 's4-title'])
+    expect(next.summary).toBe(original.summary)
+    expect(original.title).toBe('旧详情标题')
+    expect(original.bases.title).toBe('旧基线标题')
+
+    const noTitle = detailAfterAcceptedDeltas(original, [], catalog)
+    expect(noTitle.title).toBe('旧详情标题')
+    expect(noTitle.bases.title).toBe('旧基线标题')
+  })
 })

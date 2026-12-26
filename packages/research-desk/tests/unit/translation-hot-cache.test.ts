@@ -6,6 +6,7 @@ import { createGateway } from '../../src/host/index'
 import type { DshLlmService } from '../../src/host/llm/dsh-adapter'
 import type { LlmTextPort } from '../../src/host/llm/port'
 import { createRpcHandler } from '../../src/host/rpc'
+import * as briefModule from '../../src/host/translate/brief'
 import { loadCachedPaperBrief, preparePaperBrief } from '../../src/host/translate/brief'
 import { translateInlineAttempt } from '../../src/host/translate/inline'
 import { noteFilePath, pdfFilePath } from '../../src/host/vault/config'
@@ -882,5 +883,149 @@ describe('T03 opt-in waiting phase protocol', () => {
     })
     expect(refreshed.units).toEqual([{ ...UNIT_A, zh: '该方法同样有效。' }])
     expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline', 'inline'])
+  })
+
+  it('reuses a successful ack-brief outcome on first-batch without re-reading or re-preparing brief', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const prepareSpy = vi.spyOn(briefModule, 'preparePaperBrief')
+    const loadSpy = vi.spyOn(briefModule, 'loadCachedPaperBrief')
+    const model = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const gateway = gatewayWith(model.service)
+    const base = {
+      ...requestFor(PAPER_ID, [UNIT_A]),
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    }
+    expect((await gateway.translateInlineAttempt(PAPER_ID, base)).waitingPhase).toBe('cache')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'cache',
+        })
+      ).waitingPhase,
+    ).toBe('brief')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'brief',
+        })
+      ).waitingPhase,
+    ).toBe('first-batch')
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    const readsAfterBrief = loadSpy.mock.calls.length
+    expect(readsAfterBrief).toBe(1)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief'])
+
+    const final = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(final.waitingPhase).toBeUndefined()
+    expect(final).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+    expect(final.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(loadSpy.mock.calls.length).toBe(readsAfterBrief)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+  })
+
+  it('reuses an explicit brief failure on first-batch without re-preparing or re-reading brief', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const prepareSpy = vi.spyOn(briefModule, 'preparePaperBrief')
+    const loadSpy = vi.spyOn(briefModule, 'loadCachedPaperBrief')
+    const model = fakeModel((call) =>
+      call.kind === 'brief' ? '{}' : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const gateway = gatewayWith(model.service)
+    const base = {
+      ...requestFor(PAPER_ID, [UNIT_A]),
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    }
+    expect((await gateway.translateInlineAttempt(PAPER_ID, base)).waitingPhase).toBe('cache')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'cache',
+        })
+      ).waitingPhase,
+    ).toBe('brief')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'brief',
+        })
+      ).waitingPhase,
+    ).toBe('first-batch')
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    const readsAfterBrief = loadSpy.mock.calls.length
+    expect(readsAfterBrief).toBe(1)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief'])
+
+    const final = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(final.waitingPhase).toBeUndefined()
+    expect(final).toMatchObject({ briefStatus: 'failed', missingIds: [] })
+    expect(final.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(loadSpy.mock.calls.length).toBe(readsAfterBrief)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+  })
+
+  it('does not cache or cooldown an aborted ack-brief outcome and prepares once on retry', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const prepareSpy = vi.spyOn(briefModule, 'preparePaperBrief')
+    let hangBrief = true
+    const model = fakeModel((call) => {
+      if (call.kind === 'brief') return hangBrief ? 'hang' : BRIEF_JSON
+      return inlineReply(call.user, () => '该方法有效。')
+    })
+    const gateway = gatewayWith(model.service)
+    const base = {
+      ...requestFor(PAPER_ID, [UNIT_A]),
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    }
+    expect((await gateway.translateInlineAttempt(PAPER_ID, base)).waitingPhase).toBe('cache')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'cache',
+        })
+      ).waitingPhase,
+    ).toBe('brief')
+    const abort = new AbortController()
+    const pending = gateway.translateInlineAttempt(
+      PAPER_ID,
+      { ...base, acknowledgedWaitingPhase: 'brief' },
+      { signal: abort.signal },
+    )
+    for (let index = 0; index < 100 && model.calls.length === 0; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2))
+    }
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief'])
+    abort.abort()
+    await expect(pending).rejects.toMatchObject({ code: 'ERR_MODEL_TIMEOUT' })
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief'])
+
+    hangBrief = false
+    const retried = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(retried.waitingPhase).toBeUndefined()
+    expect(retried).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+    expect(retried.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(prepareSpy).toHaveBeenCalledTimes(2)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'brief', 'inline'])
   })
 })

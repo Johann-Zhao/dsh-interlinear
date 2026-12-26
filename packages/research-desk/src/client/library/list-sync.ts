@@ -103,6 +103,7 @@ export function paperAfterDeltas<T extends WorkspacePaper>(
   paper: T,
   deltas: readonly PropertyDelta[],
   catalog: readonly WorkspaceProject[] = [],
+  title?: string,
 ): T {
   const next = {
     ...paper,
@@ -125,6 +126,7 @@ export function paperAfterDeltas<T extends WorkspacePaper>(
       next.projects = next.projects.filter((project) => project.key !== delta.project)
     }
   }
+  if (title !== undefined) next.title = title
   return next
 }
 
@@ -133,9 +135,11 @@ export function detailAfterAcceptedDeltas(
   detail: WorkspaceDetail,
   deltas: readonly PropertyDelta[],
   catalog: readonly WorkspaceProject[] = [],
+  title?: string,
 ): WorkspaceDetail {
-  const next = paperAfterDeltas(detail, deltas, catalog)
+  const next = paperAfterDeltas(detail, deltas, catalog, title)
   const bases = { ...detail.bases }
+  if (title !== undefined) bases.title = next.title
   for (const delta of deltas) {
     if (delta.op === 'set-status') bases.status = next.status
     else if (delta.op === 'add-tag' || delta.op === 'remove-tag') bases.tags = [...next.tags]
@@ -154,6 +158,8 @@ export interface BatchDeltasRequest {
 export interface AcceptedBatchDelta {
   id: string
   deltas: readonly PropertyDelta[]
+  /** Accepted server title wins over stale local row/detail title when present. */
+  title?: string
 }
 
 /**
@@ -162,7 +168,7 @@ export interface AcceptedBatchDelta {
  */
 export function acceptedBatchDeltas(
   request: BatchDeltasRequest,
-  items: readonly Pick<WorkspaceBatchItemResult, 'id' | 'status'>[],
+  items: readonly Pick<WorkspaceBatchItemResult, 'id' | 'status' | 'title'>[],
 ): AcceptedBatchDelta[] {
   const perItem =
     request.itemDeltas === undefined
@@ -171,9 +177,14 @@ export function acceptedBatchDeltas(
   const accepted: AcceptedBatchDelta[] = []
   for (const item of items) {
     if (item.status !== 'saved' && item.status !== 'unchanged') continue
-    const deltas = perItem === undefined ? request.delta : perItem.get(item.id)
-    if (deltas === undefined || deltas.length === 0) continue
-    accepted.push({ id: item.id, deltas })
+    const requested = perItem === undefined ? request.delta : perItem.get(item.id)
+    const deltas = requested ?? []
+    if (deltas.length === 0 && item.title === undefined) continue
+    accepted.push({
+      id: item.id,
+      deltas,
+      ...(item.title === undefined ? {} : { title: item.title }),
+    })
   }
   return accepted
 }
@@ -185,7 +196,7 @@ export interface AcceptedBatchRowUpdate extends AcceptedBatchDelta {
 /** Apply only accepted batch items to already-loaded rows, preserving order. */
 export function mergeAcceptedBatchRows(
   items: readonly WorkspacePaper[],
-  resultItems: readonly Pick<WorkspaceBatchItemResult, 'id' | 'status'>[],
+  resultItems: readonly Pick<WorkspaceBatchItemResult, 'id' | 'status' | 'title'>[],
   request: BatchDeltasRequest,
   catalog: readonly WorkspaceProject[] = [],
 ): { items: WorkspacePaper[]; updates: AcceptedBatchRowUpdate[] } {
@@ -194,7 +205,9 @@ export function mergeAcceptedBatchRows(
   for (const accepted of acceptedBatchDeltas(request, resultItems)) {
     const current = nextItems.find((paper) => paper.id === accepted.id)
     const paper =
-      current === undefined ? undefined : paperAfterDeltas(current, accepted.deltas, catalog)
+      current === undefined
+        ? undefined
+        : paperAfterDeltas(current, accepted.deltas, catalog, accepted.title)
     if (paper !== undefined) nextItems = mergeLoadedPaper(nextItems, paper)
     updates.push({ ...accepted, ...(paper === undefined ? {} : { paper }) })
   }

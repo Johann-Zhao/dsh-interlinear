@@ -236,17 +236,29 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const needsRepair =
         'repairToken' in result &&
         typeof (result as { repairToken?: unknown }).repairToken === 'string'
+      if (waitingPhase !== undefined) {
+        // Synthetic waiting replies are progress notifications, not completed
+        // attempts. Keep them out of `complete` duration/success statistics;
+        // the actual first-batch request emits the one real `complete` event.
+        emit({
+          stage: 'waiting',
+          attempt: 1,
+          status: waitingPhase,
+          blocks: input.units.length,
+          translatedBlocks: 0,
+          missingBlocks: input.units.length,
+        })
+        return result
+      }
       emit({
         stage: 'complete',
         attempt: 1,
         status:
-          waitingPhase !== undefined
-            ? `waiting-${waitingPhase}`
-            : result.missingIds.length === 0
-              ? 'ok'
-              : result.units.length > 0 || needsRepair
-                ? 'partial'
-                : 'failed',
+          result.missingIds.length === 0
+            ? 'ok'
+            : result.units.length > 0 || needsRepair
+              ? 'partial'
+              : 'failed',
         blocks: input.units.length,
         translatedBlocks: result.units.length,
         missingBlocks: result.missingIds.length,
@@ -651,6 +663,60 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     const activeLlm = getLlm()
     const info = reader.info(id)
     return { root, reader, document, activeLlm, title: info?.title ?? id }
+  }
+
+  type InlineBriefOutcome = {
+    brief: TranslationBrief | undefined
+    briefStatus: TranslationBriefStatus
+  }
+  const INLINE_BRIEF_OUTCOME_TTL_MS = 30_000
+  const INLINE_BRIEF_OUTCOME_LIMIT = 8
+  const inlineBriefOutcomes = new Map<string, { outcome: InlineBriefOutcome; expiresAt: number }>()
+  const inlineBriefOutcomeKey = (paper: InlinePaperTarget, id: string): string =>
+    JSON.stringify([
+      path.resolve(paper.root),
+      id,
+      paper.document.contentKey,
+      translationModel,
+      paper.title,
+    ])
+  /**
+   * T03 polish: ack `brief` resolved the recipe (or its explicit failure)
+   * already. The immediately following ack `first-batch` request must not
+   * reload the brief cache or run preparation/cooldown checks again. The
+   * outcome is one-shot and short-lived; a new cache/brief phase clears any
+   * stale entry, and aborted preparation is never stored.
+   */
+  const rememberInlineBriefOutcome = (
+    paper: InlinePaperTarget,
+    id: string,
+    outcome: InlineBriefOutcome,
+  ): void => {
+    const now = Date.now()
+    for (const [key, entry] of inlineBriefOutcomes) {
+      if (entry.expiresAt <= now) inlineBriefOutcomes.delete(key)
+    }
+    const key = inlineBriefOutcomeKey(paper, id)
+    inlineBriefOutcomes.delete(key)
+    while (inlineBriefOutcomes.size >= INLINE_BRIEF_OUTCOME_LIMIT) {
+      const oldest = inlineBriefOutcomes.keys().next().value
+      if (oldest === undefined) break
+      inlineBriefOutcomes.delete(oldest)
+    }
+    inlineBriefOutcomes.set(key, { outcome, expiresAt: now + INLINE_BRIEF_OUTCOME_TTL_MS })
+  }
+  const takeInlineBriefOutcome = (
+    paper: InlinePaperTarget,
+    id: string,
+  ): InlineBriefOutcome | undefined => {
+    const key = inlineBriefOutcomeKey(paper, id)
+    const entry = inlineBriefOutcomes.get(key)
+    if (entry === undefined) return undefined
+    inlineBriefOutcomes.delete(key)
+    return entry.expiresAt > Date.now() ? entry.outcome : undefined
+  }
+  const clearInlineBriefOutcome = (paper: InlinePaperTarget, id: string): void => {
+    inlineBriefOutcomes.delete(inlineBriefOutcomeKey(paper, id))
   }
 
   /** Read-only peek at an existing valid brief; never starts model work. */
@@ -1811,43 +1877,64 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         const paper = await resolveInlinePaper(id)
         if (diagOn)
           emit({ stage: 'resolve', attempt: 1, durationMs: Date.now() - resolveStartedAt })
-        const briefStartedAt = diagOn ? Date.now() : 0
-        const cachedBrief = await loadInlineCachedBrief(paper, id)
-        const hotStatus: TranslationBriefStatus = cachedBrief === undefined ? 'missing' : 'ready'
-        if (diagOn) {
-          emit({
-            stage: 'brief',
-            attempt: 1,
-            status: hotStatus,
-            cacheHit: cachedBrief !== undefined,
-            durationMs: Date.now() - briefStartedAt,
-          })
+        if (waitingOptIn && (waitingAck === 'cache' || waitingAck === 'brief')) {
+          // A new handshake phase invalidates any unconsumed outcome from a
+          // cancelled predecessor on this same paper.
+          clearInlineBriefOutcome(paper, id)
         }
-        // T07: serve a complete cached page (with its cached brief if present)
-        // before `preparePaperBrief` can reach the model. For newer clients
-        // that opt in with acceptDeferredPartial, a partial cache hit is also
-        // returned now (pendingIds); older clients keep the settled full reply.
-        if (request.force !== true) {
-          try {
-            const hot = await translateInlineAttempt(
-              paper.root,
-              { id, title: paper.title },
-              request.page,
-              request.units,
-              {
-                model: translationModel,
-                ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
-                document: paper.document,
-                briefStatus: hotStatus,
-                ...(request.context === undefined ? {} : { context: request.context }),
-                deferPartial: request.acceptDeferredPartial === true,
-                ...extra,
-                ...(options.signal === undefined ? {} : { signal: options.signal }),
-              },
-            )
-            if (hot.missingIds.length === 0 || (hot.pendingIds?.length ?? 0) > 0) return hot
-          } catch {
-            // Cache miss/partial hit; continue with the normal staged path.
+        const briefContinuation =
+          waitingOptIn && waitingAck === 'first-batch'
+            ? takeInlineBriefOutcome(paper, id)
+            : undefined
+        let cachedBrief: TranslationBrief | undefined
+        let hotStatus: TranslationBriefStatus
+        if (briefContinuation !== undefined || (waitingOptIn && waitingAck === 'brief')) {
+          // ack `brief`: the cache was already inspected by ack `cache`; go
+          // straight to brief preparation without another cache read/hot probe.
+          // ack `first-batch`: reuse the exact result (including explicit
+          // failure) already resolved by ack `brief`; no second brief-cache
+          // read, hot probe, preparation/cooldown check or duplicate diagnostic.
+          cachedBrief = briefContinuation?.brief
+          hotStatus = briefContinuation?.briefStatus ?? 'missing'
+        } else {
+          const briefStartedAt = diagOn ? Date.now() : 0
+          cachedBrief = await loadInlineCachedBrief(paper, id)
+          hotStatus = cachedBrief === undefined ? 'missing' : 'ready'
+          if (diagOn) {
+            emit({
+              stage: 'brief',
+              attempt: 1,
+              status: hotStatus,
+              cacheHit: cachedBrief !== undefined,
+              durationMs: Date.now() - briefStartedAt,
+            })
+          }
+          // T07: serve a complete cached page (with its cached brief if present)
+          // before `preparePaperBrief` can reach the model. For newer clients
+          // that opt in with acceptDeferredPartial, a partial cache hit is also
+          // returned now (pendingIds); older clients keep the settled full reply.
+          if (request.force !== true) {
+            try {
+              const hot = await translateInlineAttempt(
+                paper.root,
+                { id, title: paper.title },
+                request.page,
+                request.units,
+                {
+                  model: translationModel,
+                  ...(cachedBrief === undefined ? {} : { brief: cachedBrief }),
+                  document: paper.document,
+                  briefStatus: hotStatus,
+                  ...(request.context === undefined ? {} : { context: request.context }),
+                  deferPartial: request.acceptDeferredPartial === true,
+                  ...extra,
+                  ...(options.signal === undefined ? {} : { signal: options.signal }),
+                },
+              )
+              if (hot.missingIds.length === 0 || (hot.pendingIds?.length ?? 0) > 0) return hot
+            } catch {
+              // Cache miss/partial hit; continue with the normal staged path.
+            }
           }
         }
         const prepareStartedAt = diagOn ? Date.now() : 0
@@ -1868,10 +1955,20 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           if (options.signal?.aborted === true) {
             throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消，已保留通过的段落')
           }
+          rememberInlineBriefOutcome(paper, id, {
+            brief: resolved.brief,
+            briefStatus: resolved.briefStatus,
+          })
           return waitingResult('first-batch')
         }
-        const resolved = await resolveInlineBrief(paper, id, cachedBrief, options.signal)
-        if (diagOn && cachedBrief === undefined) {
+        const resolved =
+          briefContinuation !== undefined
+            ? {
+                brief: briefContinuation.brief,
+                briefStatus: briefContinuation.briefStatus,
+              }
+            : await resolveInlineBrief(paper, id, cachedBrief, options.signal)
+        if (briefContinuation === undefined && diagOn && cachedBrief === undefined) {
           emit({
             stage: 'brief',
             attempt: 1,

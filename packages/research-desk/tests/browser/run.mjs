@@ -13592,6 +13592,421 @@ test('workbench T03: forced refresh consumes real waiting phases and finishes wi
   })
 })
 
+test('R01: focus, AI dock and exit keep the page-2 reading anchor without drift', async () => {
+  await withPage('r01-focus-ai-anchor', async (page) => {
+    await openR01Reader(page)
+    await scrollR01To(page, 2, 0.2)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(160)
+    const measurePane = async (selector) =>
+      await page.evaluate(
+        ({ selector }) => {
+          const scroller = document.querySelector(selector)
+          const wrapper =
+            selector === '[data-rd-scroll-root="focus"]'
+              ? document.querySelector('[data-rd-scroll-root="focus"] [data-rd-page="2"]')
+              : document.querySelector('[data-rd-page="2"]')
+          if (!(scroller instanceof HTMLElement) || !(wrapper instanceof HTMLElement)) return null
+          const rect = wrapper.getBoundingClientRect()
+          const px = scroller.getBoundingClientRect().top + 8 - rect.top
+          const jump =
+            document.querySelector('[data-rd-page-jump="1"]')?.textContent ??
+            document.querySelector('[data-rd-reader-status]')?.textContent ??
+            ''
+          return {
+            offset: px / Math.max(1, rect.height),
+            px,
+            height: rect.height,
+            scrollTop: scroller.scrollTop,
+            currentPage: Number((jump.match(/第\s*(\d+)\s*\//) ?? [])[1] ?? 0),
+          }
+        },
+        { selector },
+      )
+    const baseline = await measurePane('[data-rd-scroll-root="page"]')
+    assert.equal(baseline.currentPage, 2)
+    assert.ok(baseline.scrollTop > 200, 'starts deep inside page 2')
+
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '专注阅读', exact: true })
+      .click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-reader-topbar="focus"]') !== null ? true : null),
+      undefined,
+      { message: 'focus reader opens', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    const focused = await measurePane('[data-rd-scroll-root="focus"]')
+    assert.ok(focused !== null, 'focus page geometry exists')
+    assert.equal(focused.currentPage, 2)
+    assert.ok(
+      Math.abs(focused.offset - baseline.offset) <= 0.025,
+      `focus transition keeps page-2 anchor (${baseline.offset.toFixed(4)} → ${focused.offset.toFixed(4)})`,
+    )
+
+    await page
+      .locator('[data-rd-reader-topbar="focus"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+      undefined,
+      { message: 'AI opens in focus', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    const withAi = await measurePane('[data-rd-scroll-root="focus"]')
+    assert.ok(withAi !== null)
+    assert.equal(withAi.currentPage, 2)
+    assert.ok(
+      Math.abs(withAi.offset - baseline.offset) <= 0.025,
+      `focus AI open keeps page-2 anchor (${baseline.offset.toFixed(4)} → ${withAi.offset.toFixed(4)})`,
+    )
+
+    await page
+      .locator('[data-rd-reader-topbar="focus"]')
+      .getByRole('button', { name: '关闭 AI', exact: true })
+      .click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') === null ? true : null),
+      undefined,
+      { message: 'AI closes in focus', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    await page
+      .locator('[data-rd-reader-topbar="focus"]')
+      .getByRole('button', { name: '退出专注阅读', exact: true })
+      .click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-reader-topbar="reader"]') !== null &&
+        document.querySelector('[data-rd-scroll-root="focus"]') === null
+          ? true
+          : null,
+      undefined,
+      { message: 'focus exits back to normal reader', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    const normal = await measurePane('[data-rd-scroll-root="page"]')
+    assert.ok(normal !== null)
+    assert.equal(normal.currentPage, 2)
+    assert.ok(
+      Math.abs(normal.offset - baseline.offset) <= 0.025,
+      `focus exit keeps page-2 anchor (${baseline.offset.toFixed(4)} → ${normal.offset.toFixed(4)})`,
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+    console.log(
+      `[R01-focus-ai] offset=${baseline.offset.toFixed(4)}→focus ${focused.offset.toFixed(4)} AI ${withAi.offset.toFixed(4)} back ${normal.offset.toFixed(4)}`,
+    )
+  })
+})
+
+test('R02: T03 waiting, redo failure, retry and non-retryable auth stay operable on the last page at depth', async () => {
+  await withPage('r02-t03-depth-status', async (page) => {
+    await openR01Reader(page)
+    await scrollR01To(page, 2, 0.2)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(150)
+    await page.evaluate(() => {
+      const waiting = (phase, delay) => ({
+        delay,
+        value: {
+          page: 2,
+          units: [],
+          missingIds: [],
+          cached: false,
+          rejected: [],
+          waitingPhase: phase,
+        },
+      })
+      window.__RD_TEST__.queue('translate.attempt', null, [
+        waiting('cache', 280),
+        waiting('brief', 280),
+        waiting('first-batch', 280),
+        { delay: 100, value: { __rdDefault: true } },
+      ])
+    })
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '中英对照', exact: true })
+      .click()
+
+    const readStatus = async () =>
+      await page.evaluate(() => {
+        const bar = document.querySelector('[data-rd-reader-topbar="reader"]')
+        const toolbar = bar?.querySelector('[data-rd-inline-toolbar="reader"]')
+        const status = toolbar?.querySelector('[data-rd-inline-status]')
+        const stop = toolbar?.querySelector('[data-rd-inline-stop]')
+        const retry = toolbar?.querySelector('[data-rd-inline-retry]')
+        const redo = toolbar?.querySelector('[data-rd-inline-redo]')
+        const rect = (node) => {
+          if (!(node instanceof HTMLElement)) return null
+          const r = node.getBoundingClientRect()
+          return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }
+        }
+        return {
+          label: status?.textContent ?? '',
+          title: status?.getAttribute('title') ?? '',
+          value: status?.getAttribute('title') ?? '',
+          bar: rect(bar),
+          toolbar: rect(toolbar),
+          status: rect(status),
+          stop: rect(stop),
+          retry: rect(retry),
+          redo: rect(redo),
+          stopText: stop?.textContent ?? '',
+          retryText: retry?.textContent ?? '',
+          scrollTop: document.querySelector('[data-rd-scroll-root="page"]')?.scrollTop ?? 0,
+          currentPageText: document.querySelector('[data-rd-page-jump="1"]')?.textContent ?? '',
+          zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+        }
+      })
+    const insideViewportBar = (view, box) => {
+      assert.ok(box !== null, `missing ${view.label} geometry`)
+      assert.ok(view.bar !== null, 'sticky reader bar exists')
+      assert.ok(
+        box.top >= view.bar.top - 1 && box.bottom <= Math.min(view.bar.bottom + 1, 1000),
+        `${view.label} control stays inside sticky bar/viewport`,
+      )
+      assert.ok(box.left >= 0 && box.right <= 1440, 'control is horizontally within viewport')
+    }
+
+    const waitingViews = []
+    for (const label of ['正在读取缓存…', '正在准备简报…', '正在生成首批译文…']) {
+      const seen = await poll(
+        page,
+        (expected) => {
+          const status = document.querySelector(
+            '[data-rd-reader-topbar="reader"] [data-rd-inline-status]',
+          )
+          return (status?.textContent ?? '') === expected ? true : null
+        },
+        label,
+        { message: `R02 deep waiting label ${label}`, timeout: 4000 },
+      )
+      assert.equal(seen, true)
+      const view = await readStatus()
+      assert.equal(view.label, label)
+      assert.ok(view.scrollTop > 200, 'still deep in the last page')
+      assert.match(view.currentPageText, /第 2 \/ 2 页/)
+      insideViewportBar(view, view.toolbar)
+      insideViewportBar(view, view.status)
+      assert.ok(view.stop !== null, 'stop remains available during waiting phase')
+      insideViewportBar(view, view.stop)
+      waitingViews.push(view)
+    }
+
+    const complete = await poll(
+      page,
+      () => {
+        const status = document.querySelector(
+          '[data-rd-reader-topbar="reader"] [data-rd-inline-status]',
+        )
+        if (!/^右页已译 (\d+)\/\1 段/.test(status?.textContent ?? '')) return null
+        return document.querySelectorAll('[data-rd-zh="1"]').length > 0 ? true : null
+      },
+      undefined,
+      { message: 'R02 deep translation completes after waiting phases', timeout: 8000 },
+    )
+    assert.equal(complete, true)
+    const done = await readStatus()
+    insideViewportBar(done, done.toolbar)
+    insideViewportBar(done, done.status)
+    assert.ok(done.redo !== null, 'redo is available at depth')
+    insideViewportBar(done, done.redo)
+    assert.match(done.currentPageText, /第 2 \/ 2 页/)
+
+    await page.evaluate(() => {
+      window.__RD_TEST__.queue('translate.attempt', null, [
+        {
+          delay: 60,
+          value: {
+            __rdQueuedError: true,
+            error: { code: 'ERR_MODEL_RATE_LIMIT', message: '限流：深页重译失败' },
+          },
+        },
+        { delay: 60, value: { __rdDefault: true } },
+      ])
+    })
+    await page.locator('[data-rd-reader-topbar="reader"] [data-rd-inline-redo]').click()
+    const redoFailed = await poll(
+      page,
+      () => {
+        const status = document.querySelector(
+          '[data-rd-reader-topbar="reader"] [data-rd-inline-status]',
+        )
+        if (!(status?.textContent ?? '').startsWith('重译失败 · 已保留旧稿')) return null
+        return document.querySelector('[data-rd-inline-retry]') !== null ? true : null
+      },
+      undefined,
+      { message: 'R02 deep redo failure keeps old draft and retry', timeout: 6000 },
+    )
+    assert.equal(redoFailed, true)
+    const failed = await readStatus()
+    insideViewportBar(failed, failed.toolbar)
+    insideViewportBar(failed, failed.status)
+    assert.ok(failed.retry !== null, 'retry is visible at depth after redo failure')
+    insideViewportBar(failed, failed.retry)
+    assert.match(failed.retryText, /重试重译/)
+    await page.locator('[data-rd-reader-topbar="reader"] [data-rd-inline-retry]').click()
+    const recovered = await poll(
+      page,
+      () => {
+        const status = document.querySelector(
+          '[data-rd-reader-topbar="reader"] [data-rd-inline-status]',
+        )
+        return /^右页已译 (\d+)\/\1 段/.test(status?.textContent ?? '') ? true : null
+      },
+      undefined,
+      { message: 'R02 deep retry recovers', timeout: 8000 },
+    )
+    assert.equal(recovered, true)
+
+    await page.evaluate(() => {
+      window.__RD_TEST__.queue('translate.attempt', null, [
+        {
+          delay: 50,
+          value: {
+            __rdQueuedError: true,
+            error: {
+              code: 'ERR_MODEL_AUTH',
+              message: 'provider raw auth secret deep-page-never-show',
+            },
+          },
+        },
+      ])
+    })
+    await page.locator('[data-rd-reader-topbar="reader"] [data-rd-inline-redo]').click()
+    const auth = await poll(
+      page,
+      () => {
+        const status = document.querySelector(
+          '[data-rd-reader-topbar="reader"] [data-rd-inline-status]',
+        )
+        return (status?.textContent ?? '').includes('翻译模型鉴权或配置有误') ? true : null
+      },
+      undefined,
+      { message: 'R02 deep auth notice appears', timeout: 6000 },
+    )
+    assert.equal(auth, true)
+    const authView = await readStatus()
+    insideViewportBar(authView, authView.toolbar)
+    insideViewportBar(authView, authView.status)
+    assert.ok(!authView.label.includes('deep-page-never-show'))
+    assert.ok(!authView.title.includes('deep-page-never-show'))
+    assert.equal(authView.stop, null)
+    assert.equal(authView.retry, null)
+    assert.equal(authView.redo, null)
+    assert.ok(
+      authView.zhCount > 0,
+      'previous completion remains readable after non-retryable auth failure',
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+    console.log(
+      `[R02-depth-status] scrollTop=${done.scrollTop.toFixed(0)} waiting=${waitingViews.map((view) => view.label).join('→')} redoRetry=ok authControlsHidden=ok`,
+    )
+  })
+})
+
+test('R02: Escape closes menu then AI one layer at a time at depth; fixed menu stays inside the viewport', async () => {
+  await withPage('r02-escape-layer-menu', async (page) => {
+    await openR01Reader(page)
+    await scrollR01To(page, 2, 0.2)
+    await waitR01AtPage(page, 2)
+    await waitR01PagePainted(page, 2)
+    await page.waitForTimeout(150)
+    const before = await measureR01Anchor(page, 2)
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+      undefined,
+      { message: 'AI dock opens at depth', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    const afterAiOpen = await measureR01Anchor(page, 2)
+    assert.equal(afterAiOpen.currentPage, 2)
+    assert.ok(
+      Math.abs(afterAiOpen.offset - before.offset) <= 0.025,
+      `opening AI at depth keeps page-2 anchor (${before.offset.toFixed(4)} → ${afterAiOpen.offset.toFixed(4)})`,
+    )
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    const menu = page.locator('[role="menu"][aria-label="笔记与摘要"]')
+    await menu.waitFor({ state: 'visible', timeout: 3000 })
+    const menuGeometry = await page.evaluate(() => {
+      const menuNode = document.querySelector('[role="menu"][aria-label="笔记与摘要"]')
+      const bar = document.querySelector('[data-rd-reader-topbar="reader"]')
+      if (!(menuNode instanceof HTMLElement) || !(bar instanceof HTMLElement)) return null
+      const m = menuNode.getBoundingClientRect()
+      const b = bar.getBoundingClientRect()
+      return {
+        top: m.top,
+        bottom: m.bottom,
+        left: m.left,
+        right: m.right,
+        barBottom: b.bottom,
+        style: getComputedStyle(menuNode).position,
+        items: [...menuNode.querySelectorAll('[role="menuitem"]')].map(
+          (item) => item.textContent ?? '',
+        ),
+      }
+    })
+    assert.ok(menuGeometry !== null)
+    assert.equal(menuGeometry.style, 'fixed', 'R06 fixed menu remains fixed under R02')
+    assert.ok(
+      menuGeometry.top >= menuGeometry.barBottom - 2,
+      'menu docks below sticky bar, not above the first screen',
+    )
+    assert.ok(menuGeometry.bottom <= 1000, 'menu stays inside viewport')
+    assert.ok(menuGeometry.left >= 0 && menuGeometry.right <= 1440)
+    assert.ok(menuGeometry.items.some((item) => item.includes('展开笔记与摘要')))
+
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () =>
+        document.querySelector('[role="menu"][aria-label="笔记与摘要"]') === null &&
+        document.querySelector('[data-rd-chat="1"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'first Escape closes only the reader menu, AI stays open', timeout: 3000 },
+    )
+    const afterMenu = await measureR01Anchor(page, 2)
+    assert.equal(afterMenu.currentPage, 2)
+    assert.ok(
+      Math.abs(afterMenu.offset - before.offset) <= 0.02,
+      `closing fixed menu leaves page-2 anchor (${before.offset.toFixed(4)} → ${afterMenu.offset.toFixed(4)})`,
+    )
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') === null ? true : null),
+      undefined,
+      { message: 'second Escape closes AI dock', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    const afterAi = await measureR01Anchor(page, 2)
+    assert.equal(afterAi.currentPage, 2)
+    assert.ok(
+      Math.abs(afterAi.offset - before.offset) <= 0.025,
+      `Esc closing AI keeps page-2 anchor (${before.offset.toFixed(4)} → ${afterAi.offset.toFixed(4)})`,
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+    console.log(
+      `[R02-escape] menuTop=${menuGeometry.top.toFixed(0)} barBottom=${menuGeometry.barBottom.toFixed(0)} menuClosedKeepsAi=1 aiClosedBySecondEsc=1 anchor=${before.offset.toFixed(3)}→${afterAi.offset.toFixed(3)}`,
+    )
+  })
+})
 async function main() {
   // Deterministic fixture preflight: a pure function of our own source.
   const secondBuild = buildMiniPdf()

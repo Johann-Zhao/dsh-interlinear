@@ -939,3 +939,74 @@ describe('E01 disabled diagnostics', () => {
     expect(lines).toEqual([])
   })
 })
+
+describe('T03 waiting diagnostic semantics', () => {
+  it('records synthetic waiting phases as waiting stages and only the real result as complete', async () => {
+    seed(PAPER_ID, 'The method works. Additional paper source text.')
+    const lines = enableSink()
+    const model = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const rpc = rpcFor(gatewayWith(model.service))
+    const requestId = newDiagnosticRequestId()
+    const base = attemptPayload([UNIT_A], requestId, {
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    })
+    const cache = await rpc('translate.attempt', base, signal)
+    expect(cache.ok).toBe(true)
+    if (cache.ok) expect(cache.value).toMatchObject({ waitingPhase: 'cache', units: [] })
+    const brief = await rpc(
+      'translate.attempt',
+      { ...base, acknowledgedWaitingPhase: 'cache' },
+      signal,
+    )
+    expect(brief.ok).toBe(true)
+    if (brief.ok) expect(brief.value).toMatchObject({ waitingPhase: 'brief', units: [] })
+    const firstBatch = await rpc(
+      'translate.attempt',
+      { ...base, acknowledgedWaitingPhase: 'brief' },
+      signal,
+    )
+    expect(firstBatch.ok).toBe(true)
+    if (firstBatch.ok) {
+      expect(firstBatch.value).toMatchObject({ waitingPhase: 'first-batch', units: [] })
+    }
+    const final = await rpc(
+      'translate.attempt',
+      { ...base, acknowledgedWaitingPhase: 'first-batch' },
+      signal,
+    )
+    expect(final.ok).toBe(true)
+    if (final.ok) {
+      expect(final.value).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+      expect((final.value as InlineTranslationAttemptResult).units[0]?.zh).toBe('该方法有效。')
+    }
+
+    const events = eventsOf(lines, 'page-attempt', requestId)
+    const waiting = events.filter((event) => event.stage === 'waiting')
+    expect(waiting.map((event) => event.status)).toEqual(['cache', 'brief', 'first-batch'])
+    expect(waiting.every((event) => event.durationMs === undefined)).toBe(true)
+    expect(events.filter((event) => event.stage === 'brief').map((event) => event.status)).toEqual([
+      'missing',
+      'ready',
+    ])
+    const completed = events.filter((event) => event.stage === 'complete')
+    expect(completed).toHaveLength(1)
+    expect(completed[0]).toMatchObject({
+      status: 'ok',
+      blocks: 1,
+      translatedBlocks: 1,
+      missingBlocks: 0,
+    })
+    expect(
+      events.some(
+        (event) =>
+          event.stage === 'complete' &&
+          typeof event.status === 'string' &&
+          event.status.startsWith('waiting-'),
+      ),
+    ).toBe(false)
+    expectOnlyAllowListedRecords(lines)
+  })
+})
