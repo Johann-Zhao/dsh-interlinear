@@ -1,4 +1,14 @@
-import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -91,6 +101,23 @@ function seed(id: string, raw: string, title = PAPER_TITLE): string {
   mkdirSync(path.dirname(note), { recursive: true })
   writeFileSync(note, renderNote({ id, title, authors: ['Ada'] }), 'utf8')
   return pdf
+}
+
+function briefCacheDir(): string {
+  return path.join(
+    vault,
+    'Research',
+    '.research-desk',
+    'translations',
+    'paper-quality-v1',
+    'briefs',
+  )
+}
+
+function onlyBriefCacheFile(): string {
+  const files = readdirSync(briefCacheDir()).filter((name) => name.endsWith('-brief.json'))
+  expect(files).toHaveLength(1)
+  return path.join(briefCacheDir(), files[0] as string)
 }
 
 function requestFor(
@@ -1028,4 +1055,352 @@ describe('T03 opt-in waiting phase protocol', () => {
     expect(prepareSpy).toHaveBeenCalledTimes(2)
     expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'brief', 'inline'])
   })
+})
+
+describe('T03/T07 outcome narrowing and cache revalidation', () => {
+  it('does not remember a transient non-cooldown brief failure so first-batch can prepare and recover', async () => {
+    seed(PAPER_ID, 'The method transient reader failure can recover.')
+    const realPrepare = briefModule.preparePaperBrief
+    const prepareSpy = vi.spyOn(briefModule, 'preparePaperBrief')
+    prepareSpy.mockImplementationOnce(async () => undefined)
+    prepareSpy.mockImplementation((...args) => realPrepare(...args))
+    const model = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const gateway = gatewayWith(model.service)
+    const base = {
+      ...requestFor(PAPER_ID, [UNIT_A]),
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    }
+    expect((await gateway.translateInlineAttempt(PAPER_ID, base)).waitingPhase).toBe('cache')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'cache',
+        })
+      ).waitingPhase,
+    ).toBe('brief')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'brief',
+        })
+      ).waitingPhase,
+    ).toBe('first-batch')
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(model.calls).toHaveLength(0)
+
+    const recovered = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(recovered.waitingPhase).toBeUndefined()
+    expect(recovered).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+    expect(recovered.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(prepareSpy).toHaveBeenCalledTimes(2)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+  })
+
+  it('does not remember missing outcome and prepares once an LLM becomes available', async () => {
+    seed(PAPER_ID, 'The method awaits an available model.')
+    const model = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    let service: DshLlmService | undefined
+    const ctx = {
+      get(name: string): unknown {
+        return name === 'llm' ? service : undefined
+      },
+      inject() {},
+    }
+    const gateway = createGateway(ctx, {
+      dataRoot: path.join(root, 'data'),
+      vaultPath: vault,
+      model: 'test-model',
+      translationModel: MODEL,
+    })
+    const base = {
+      ...requestFor(PAPER_ID, [UNIT_A]),
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    }
+    expect((await gateway.translateInlineAttempt(PAPER_ID, base)).waitingPhase).toBe('cache')
+    const missing = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...base,
+      acknowledgedWaitingPhase: 'brief',
+    })
+    expect(missing.waitingPhase).toBe('first-batch')
+    expect(model.calls).toHaveLength(0)
+
+    service = model.service
+    const recovered = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(recovered.waitingPhase).toBeUndefined()
+    expect(recovered).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+    expect(recovered.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+  })
+
+  it('reuses a cooldown-backed explicit failure without retrying or extending the cooldown', async () => {
+    seed('t09-cooldown-paper', 'The method cooldown-backed explicit failure source.')
+    let now = 4_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    let validBrief = false
+    const model = fakeModel((call) =>
+      call.kind === 'brief'
+        ? validBrief
+          ? BRIEF_JSON
+          : '{}'
+        : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const prepareSpy = vi.spyOn(briefModule, 'preparePaperBrief')
+    const gateway = gatewayWith(model.service)
+    const base = {
+      ...requestFor('t09-cooldown-paper', [UNIT_A], true),
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    }
+    expect((await gateway.translateInlineAttempt('t09-cooldown-paper', base)).waitingPhase).toBe(
+      'cache',
+    )
+    expect(
+      (
+        await gateway.translateInlineAttempt('t09-cooldown-paper', {
+          ...base,
+          acknowledgedWaitingPhase: 'cache',
+        })
+      ).waitingPhase,
+    ).toBe('brief')
+    expect(
+      (
+        await gateway.translateInlineAttempt('t09-cooldown-paper', {
+          ...base,
+          acknowledgedWaitingPhase: 'brief',
+        })
+      ).waitingPhase,
+    ).toBe('first-batch')
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief'])
+
+    const reused = await gateway.translateInlineAttempt('t09-cooldown-paper', {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(reused).toMatchObject({ briefStatus: 'failed', missingIds: [] })
+    expect(reused.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+
+    // 4m50s after the explicit failure the original 5m cooldown is still
+    // active: ack brief must not call the model again, and the cooldown-backed
+    // outcome is remembered for the pending first-batch.
+    now += 290_000
+    expect((await gateway.translateInlineAttempt('t09-cooldown-paper', base)).waitingPhase).toBe(
+      'cache',
+    )
+    expect(
+      (
+        await gateway.translateInlineAttempt('t09-cooldown-paper', {
+          ...base,
+          acknowledgedWaitingPhase: 'cache',
+        })
+      ).waitingPhase,
+    ).toBe('brief')
+    expect(
+      (
+        await gateway.translateInlineAttempt('t09-cooldown-paper', {
+          ...base,
+          acknowledgedWaitingPhase: 'brief',
+        })
+      ).waitingPhase,
+    ).toBe('first-batch')
+    expect(prepareSpy).toHaveBeenCalledTimes(2)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+
+    // Cross the original 5m deadline but stay inside the 30s outcome TTL:
+    // the failed outcome must be discarded by cooldown recheck and normal
+    // preparation now succeeds, proving the cooldown was not extended.
+    now += 10_001
+    validBrief = true
+    const recovered = await gateway.translateInlineAttempt('t09-cooldown-paper', {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(recovered.waitingPhase).toBeUndefined()
+    expect(recovered).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+    expect(recovered.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(prepareSpy).toHaveBeenCalledTimes(3)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline', 'brief', 'inline'])
+  })
+
+  it('discards a ready outcome when its brief cache file is modified, even with same size and mtime', async () => {
+    seed(PAPER_ID, 'The method external cache revalidation source.')
+    const prepareSpy = vi.spyOn(briefModule, 'preparePaperBrief')
+    const loadSpy = vi.spyOn(briefModule, 'loadCachedPaperBrief')
+    const model = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const gateway = gatewayWith(model.service)
+    const base = {
+      ...requestFor(PAPER_ID, [UNIT_A]),
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    }
+    expect((await gateway.translateInlineAttempt(PAPER_ID, base)).waitingPhase).toBe('cache')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'cache',
+        })
+      ).waitingPhase,
+    ).toBe('brief')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'brief',
+        })
+      ).waitingPhase,
+    ).toBe('first-batch')
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+
+    // Freshness/outcome-staleness test, not a tamper-resistance claim: the
+    // local cache is non-malicious and the normal reader intentionally accepts
+    // a valid cache record whose stored digest was recomputed after the edit.
+    const file = onlyBriefCacheFile()
+    const beforeStat = statSync(file)
+    const mutated = JSON.parse(readFileSync(file, 'utf8')) as {
+      brief: { focus: string } & Record<string, unknown>
+      briefDigest: string
+    }
+    expect(mutated.brief.focus).toContain('实验方法')
+    mutated.brief.focus = mutated.brief.focus.replace('实验方法', '实验方案')
+    mutated.briefDigest = createHash('sha256')
+      .update(`brief-body\0${JSON.stringify(mutated.brief)}`)
+      .digest('hex')
+    const nextText = `${JSON.stringify(mutated, null, 2)}\n`
+    expect(Buffer.byteLength(nextText, 'utf8')).toBe(beforeStat.size)
+    writeFileSync(file, nextText, 'utf8')
+    utimesSync(file, beforeStat.atime, beforeStat.mtime)
+    expect(statSync(file).size).toBe(beforeStat.size)
+
+    const result = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(result).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+    expect(result.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+    expect(model.calls.find((call) => call.kind === 'inline')?.user).toContain('实验方案')
+  })
+
+  it('discards a ready outcome when its brief cache file is deleted and re-prepares through normal flow', async () => {
+    seed(PAPER_ID, 'The method deleted cache revalidation source.')
+    const prepareSpy = vi.spyOn(briefModule, 'preparePaperBrief')
+    const loadSpy = vi.spyOn(briefModule, 'loadCachedPaperBrief')
+    const model = fakeModel((call) =>
+      call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+    )
+    const gateway = gatewayWith(model.service)
+    const base = {
+      ...requestFor(PAPER_ID, [UNIT_A]),
+      acceptDeferredPartial: true,
+      acceptWaitingPhases: true,
+    }
+    expect((await gateway.translateInlineAttempt(PAPER_ID, base)).waitingPhase).toBe('cache')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'cache',
+        })
+      ).waitingPhase,
+    ).toBe('brief')
+    expect(
+      (
+        await gateway.translateInlineAttempt(PAPER_ID, {
+          ...base,
+          acknowledgedWaitingPhase: 'brief',
+        })
+      ).waitingPhase,
+    ).toBe('first-batch')
+    expect(prepareSpy).toHaveBeenCalledTimes(1)
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+
+    rmSync(onlyBriefCacheFile())
+    const result = await gateway.translateInlineAttempt(PAPER_ID, {
+      ...base,
+      acknowledgedWaitingPhase: 'first-batch',
+    })
+    expect(result).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+    expect(result.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+    expect(prepareSpy).toHaveBeenCalledTimes(2)
+    expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'brief', 'inline'])
+  })
+})
+
+describe('T03/T07 snapshot backing availability', () => {
+  for (const status of ['not-backed-by-disk', 'capture-failed'] as const) {
+    it(`does not silently reuse a ready outcome when snapshot status is ${status}`, async () => {
+      seed(PAPER_ID, `The method snapshot ${status} fallback source.`)
+      const snapshotSpy = vi
+        .spyOn(briefModule, 'snapshotPaperBriefCache')
+        .mockReturnValueOnce({ status })
+      const prepareSpy = vi.spyOn(briefModule, 'preparePaperBrief')
+      const loadSpy = vi.spyOn(briefModule, 'loadCachedPaperBrief')
+      const model = fakeModel((call) =>
+        call.kind === 'brief' ? BRIEF_JSON : inlineReply(call.user, () => '该方法有效。'),
+      )
+      const gateway = gatewayWith(model.service)
+      const base = {
+        ...requestFor(PAPER_ID, [UNIT_A]),
+        acceptDeferredPartial: true,
+        acceptWaitingPhases: true,
+      }
+      expect((await gateway.translateInlineAttempt(PAPER_ID, base)).waitingPhase).toBe('cache')
+      expect(
+        (
+          await gateway.translateInlineAttempt(PAPER_ID, {
+            ...base,
+            acknowledgedWaitingPhase: 'cache',
+          })
+        ).waitingPhase,
+      ).toBe('brief')
+      expect(
+        (
+          await gateway.translateInlineAttempt(PAPER_ID, {
+            ...base,
+            acknowledgedWaitingPhase: 'brief',
+          })
+        ).waitingPhase,
+      ).toBe('first-batch')
+      expect(snapshotSpy).toHaveBeenCalledTimes(1)
+      expect(prepareSpy).toHaveBeenCalledTimes(1)
+      expect(loadSpy).toHaveBeenCalledTimes(1)
+      expect(model.calls.map((call) => call.kind)).toEqual(['brief'])
+
+      const result = await gateway.translateInlineAttempt(PAPER_ID, {
+        ...base,
+        acknowledgedWaitingPhase: 'first-batch',
+      })
+      expect(result.waitingPhase).toBeUndefined()
+      expect(result).toMatchObject({ briefStatus: 'ready', missingIds: [] })
+      expect(result.units).toEqual([{ ...UNIT_A, zh: '该方法有效。' }])
+      // Conservative drop: first-batch falls back to normal disk load (already
+      // valid here), not the unvalidated in-memory ready outcome.
+      expect(loadSpy).toHaveBeenCalledTimes(2)
+      expect(prepareSpy).toHaveBeenCalledTimes(1)
+      expect(model.calls.map((call) => call.kind)).toEqual(['brief', 'inline'])
+    })
+  }
 })

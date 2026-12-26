@@ -119,7 +119,7 @@ export function ProjectPanel(props: ProjectPanelProps): React.ReactElement | nul
         {
           type: 'button',
           className: 'lib-btn',
-          disabled: props.projectBusy || props.projectNewName.trim().length === 0,
+          disabled: !canCreateProject(props.projectBusy, props.projectNewName),
           onClick: () => props.onCreateProject(),
         },
         props.projectBusy ? '正在创建…' : '新建并关联',

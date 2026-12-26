@@ -73,7 +73,13 @@ export interface PageTranslationSnapshot extends PageTranslationState {
 export interface PageTranslationSessionOptions {
   maxChars?: number
   maxUnits?: number
-  /** Test hook; defaults to a random UUID. */
+  /**
+   * E01: diagnostic correlation ids are opt-in like the reporter. When false
+   * (the default) constructing or rotating a run never touches crypto/randomUUID;
+   * a function is re-evaluated so an opt-in Host ping can enable later runs.
+   */
+  diagnosticsEnabled?: boolean | (() => boolean)
+  /** Test hook; defaults to a random UUID and is called only while diagnostics are enabled. */
   createRequestId?: () => string
 }
 
@@ -233,7 +239,10 @@ export class PageTranslationSession {
   private revision = 0
   private disposed = false
   private readonly createRequestId: () => string
+  /** Empty while opt-in diagnostics are off; never a synthetic placeholder UUID. */
   private attemptId: string
+  /** Once a run starts (or rotates), later opt-in changes must not re-id that run. */
+  private attemptIdLocked = false
 
   constructor(
     readonly paperId: string,
@@ -241,8 +250,19 @@ export class PageTranslationSession {
     private readonly options: PageTranslationSessionOptions = {},
   ) {
     this.createRequestId = options.createRequestId ?? newDiagnosticRequestId
-    this.attemptId = this.createRequestId()
+    this.attemptId = this.nextAttemptId()
+    this.attemptIdLocked = this.attemptId !== ''
     this.snapshot = this.buildSnapshot()
+  }
+
+  private diagnosticsEnabled(): boolean {
+    const enabled = this.options.diagnosticsEnabled
+    return typeof enabled === 'function' ? enabled() : enabled === true
+  }
+
+  /** Only opt-in diagnostics allocate a correlation id (E01 zero-overhead path). */
+  private nextAttemptId(): string {
+    return this.diagnosticsEnabled() ? this.createRequestId() : ''
   }
 
   getSnapshot = (): PageTranslationSnapshot => this.snapshot
@@ -316,7 +336,8 @@ export class PageTranslationSession {
       return
     }
     this.abortActiveRun()
-    this.attemptId = requestId ?? this.createRequestId()
+    this.attemptId = requestId ?? this.nextAttemptId()
+    this.attemptIdLocked = true
     this.runSequence += 1
     this.pendingRepair = undefined
     this.failed = {}
@@ -343,7 +364,8 @@ export class PageTranslationSession {
       return
     }
     this.abortActiveRun()
-    this.attemptId = requestId ?? this.createRequestId()
+    this.attemptId = requestId ?? this.nextAttemptId()
+    this.attemptIdLocked = true
     this.runSequence += 1
     this.pendingRepair = undefined
     this.halted = false
@@ -443,6 +465,14 @@ export class PageTranslationSession {
     const runId = this.runSequence
     const request = this.request
     const repair = this.repair
+    // If diagnostics were enabled after mount but before the first real pump,
+    // the run may start with an id. Once a run has started (even id-free), a
+    // later Host ping never retroactively assigns one to that same run; only
+    // refresh/retry rotates in an id for the next run.
+    if (!this.attemptIdLocked) {
+      this.attemptIdLocked = true
+      this.attemptId = this.nextAttemptId()
+    }
     const attemptId = this.attemptId
     const controller = new AbortController()
     this.runController = controller

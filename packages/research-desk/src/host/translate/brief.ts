@@ -12,7 +12,16 @@
  * unbound/custom readers; they are never trusted for a real content identity.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  type Stats,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import type {
   TranslationBrief,
@@ -94,6 +103,107 @@ const failedBriefScopeUntil = new Map<string, number>()
 
 function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex')
+}
+
+export interface PaperBriefCacheSnapshot {
+  file: string
+  size: number
+  sha256: string
+}
+
+/** A brief cache larger than this is not a normal small JSON record. */
+export const MAX_PAPER_BRIEF_CACHE_BYTES = 1024 * 1024
+
+/**
+ * Result of looking for a real disk-backed brief cache file:
+ * - `not-backed-by-disk`: no cache file exists at the content-addressed path
+ *   (e.g. an in-memory/custom provider result);
+ * - `capture-failed`: the path exists but cannot safely be snapshotted
+ *   (symlink/non-regular file, empty/oversized/invalid size, read error/race).
+ */
+export type PaperBriefCacheSnapshotResult =
+  | { status: 'ok'; snapshot: PaperBriefCacheSnapshot }
+  | { status: 'not-backed-by-disk' }
+  | { status: 'capture-failed' }
+
+/**
+ * T07/T03 follow-up: return whether the paper-scoped five-minute failure
+ * cooldown is currently active. This only reads the existing in-memory
+ * cooldown state; it never arms, refreshes or extends the cooldown.
+ */
+export function paperBriefFailureCoolingDown(
+  vaultRoot: string,
+  id: string,
+  model: string,
+  contentKey?: string,
+): boolean {
+  const scopeKey = `${path.resolve(vaultRoot)}\u0000${id}\u0000${model}\u0000${contentKey ?? ''}`
+  return (failedBriefScopeUntil.get(scopeKey) ?? 0) > Date.now()
+}
+
+/**
+ * Capture the real content-addressed brief cache file for a successful
+ * preparation. The snapshot is only a small cache-file identity (size plus
+ * SHA-256 of the brief JSON), never the PDF or parsed full text.
+ */
+export function snapshotPaperBriefCache(
+  vaultRoot: string,
+  context: PaperBriefContext,
+  model: string,
+  contentKey: string,
+): PaperBriefCacheSnapshotResult {
+  const file = path.resolve(briefFile(vaultRoot, context.id, model, contentKey))
+  let stat: Stats
+  try {
+    stat = lstatSync(file)
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+      ? { status: 'not-backed-by-disk' }
+      : { status: 'capture-failed' }
+  }
+  if (
+    stat.isSymbolicLink() ||
+    !stat.isFile() ||
+    stat.size <= 0 ||
+    stat.size > MAX_PAPER_BRIEF_CACHE_BYTES
+  ) {
+    return { status: 'capture-failed' }
+  }
+  try {
+    const raw = readFileSync(file)
+    if (raw.length !== stat.size || raw.length > MAX_PAPER_BRIEF_CACHE_BYTES) {
+      return { status: 'capture-failed' }
+    }
+    return {
+      status: 'ok',
+      snapshot: { file, size: raw.length, sha256: createHash('sha256').update(raw).digest('hex') },
+    }
+  } catch {
+    return { status: 'capture-failed' }
+  }
+}
+
+/**
+ * Lightweight reuse check: the regular, non-symlink cache file must still
+ * exist within the size cap, have the same size and the same small-content
+ * digest. Content hashing avoids relying on filesystem mtime granularity
+ * (notably on Windows) while never re-reading or re-parsing the source PDF or
+ * full text. This treats the local cache as non-malicious data: it detects
+ * deletion/replacement/rewrites between the two adjacent requests, but is not
+ * an authenticity check against a party that rewrites the normal cache record
+ * and recomputes its stored digest.
+ */
+export function isPaperBriefCacheSnapshotCurrent(snapshot: PaperBriefCacheSnapshot): boolean {
+  if (snapshot.size <= 0 || snapshot.size > MAX_PAPER_BRIEF_CACHE_BYTES) return false
+  try {
+    const stat = lstatSync(snapshot.file)
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size !== snapshot.size) return false
+    const raw = readFileSync(snapshot.file)
+    if (raw.length !== snapshot.size || raw.length > MAX_PAPER_BRIEF_CACHE_BYTES) return false
+    return createHash('sha256').update(raw).digest('hex') === snapshot.sha256
+  } catch {
+    return false
+  }
 }
 
 function briefDir(vaultRoot: string): string {

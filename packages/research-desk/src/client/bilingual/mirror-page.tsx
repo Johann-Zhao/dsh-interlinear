@@ -116,6 +116,8 @@ export interface BilingualMirrorPageProps {
   extract: (input: { bytes: Uint8Array; pageNumber: number }) => Promise<BilingualPageModel>
   onHeight: (page: number, height: number) => void
   onStatus: (status: BilingualPageStatus) => void
+  /** Optional owner hook for the in-flow retry banner (captures the real click origin). */
+  onRetryRequested?: (page: number) => void
   /**
    * R06: Chinese highlight resolution report (matched/unmatched/ambiguous).
    * Undefined clears the page's notice (unmount or retranslation in progress).
@@ -379,6 +381,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     extract,
     onHeight,
     onStatus,
+    onRetryRequested,
     onZhHighlightReport,
     memoCache,
     diagnostics,
@@ -394,6 +397,8 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   }
   const memo = memoRef.current
   const rootRef = React.useRef<HTMLElement | null>(null)
+  const diagnosticsRef = React.useRef(diagnostics)
+  diagnosticsRef.current = diagnostics
   const [model, setModel] = React.useState<BilingualPageModel | undefined>(memo.model)
   const [extracting, setExtracting] = React.useState(memo.model === undefined)
   const [extractError, setExtractError] = React.useState<string>()
@@ -403,6 +408,9 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       memo.translation = new PageTranslationSession(paperId, page, {
         maxChars: 1600,
         maxUnits: 6,
+        // E01: while diagnostics are off the session never asks for a UUID;
+        // a later opt-in Host ping can still allocate ids for new runs.
+        diagnosticsEnabled: () => diagnosticsRef.current?.isEnabled === true,
       })
     }
     return memo.translation
@@ -456,8 +464,6 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     session.getSnapshot,
     session.getSnapshot,
   )
-  const diagnosticsRef = React.useRef(diagnostics)
-  diagnosticsRef.current = diagnostics
   const layoutReadyRef = React.useRef(false)
   const attemptRef = React.useRef<{
     id?: string
@@ -509,11 +515,12 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   }, [baseDisplayModel, bytes, documentKey, mediaPlan.mode, memoCache, page, paperId])
 
   const diagReport = React.useCallback(
-    (data: Record<string, unknown>): void => {
+    (data: Record<string, unknown>, expectedRequestId?: string): void => {
       const reporter = diagnosticsRef.current
       const attempt = attemptRef.current
       if (reporter === undefined || !reporter.isEnabled) return
-      if (attempt.id === undefined || attempt.startedAt === undefined) return
+      if (attempt.id === undefined || attempt.id === '' || attempt.startedAt === undefined) return
+      if (expectedRequestId !== undefined && attempt.id !== expectedRequestId) return
       reporter.report('page-attempt', {
         requestId: attempt.id,
         page,
@@ -528,6 +535,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     (nextId: string): void => {
       const reporter = diagnosticsRef.current
       if (reporter === undefined || !reporter.isEnabled) return
+      if (nextId.length === 0) return
       const attempt = attemptRef.current
       attempt.id = nextId
       attempt.startedAt = Date.now()
@@ -557,6 +565,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   // refresh/retry rotated the session's correlation id.
   React.useEffect(() => {
     if (!active) return
+    if (translation.attemptId === '') return
     if (attemptRef.current.id === translation.attemptId) return
     // A remount that already has its extracted model (and possibly cached
     // translation) has no fresh work yet. Do not open a synthetic attempt or
@@ -617,23 +626,36 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     layoutReadyRef.current = true
     session.configure(
       async (batch, options) => {
-        const attempt = attemptRef.current
-        if (attempt.id !== options.requestId || attempt.startedAt === undefined) {
-          beginAttempt(options.requestId)
+        // E01: a run that started while diagnostics were off keeps its empty
+        // requestId even if the Host ping turns diagnostics on mid-run. Never
+        // send '' to the Host, never begin an empty attempt, and wait for the
+        // next refresh/retry run to allocate a real correlation id.
+        const requestId =
+          diagnosticsRef.current?.isEnabled === true && options.requestId !== ''
+            ? options.requestId
+            : undefined
+        if (requestId !== undefined) {
+          const attempt = attemptRef.current
+          if (attempt.id !== requestId || attempt.startedAt === undefined) {
+            beginAttempt(requestId)
+          }
+          attempt.batchCount = (attempt.batchCount ?? 0) + 1
+          diagReport(
+            {
+              stage: 'queue-start',
+              batch: attempt.batchCount,
+              blocks: batch.length,
+              chars: batch.reduce((sum, unit) => sum + unit.text.length, 0),
+            },
+            requestId,
+          )
         }
-        attempt.batchCount = (attempt.batchCount ?? 0) + 1
-        diagReport({
-          stage: 'queue-start',
-          batch: attempt.batchCount,
-          blocks: batch.length,
-          chars: batch.reduce((sum, unit) => sum + unit.text.length, 0),
-        })
         const context = translationContextForBatch(unitsRef.current, batch)
         const payload: InlineTranslationRequest = {
           id: paperId,
           page,
           extractionVersion: BILINGUAL_MODEL_VERSION,
-          ...(diagnosticsRef.current?.isEnabled === true ? { requestId: options.requestId } : {}),
+          ...(requestId === undefined ? {} : { requestId }),
           includeReferences,
           force: options.force,
           // T07b: this client understands pendingIds and follows up only the
@@ -657,10 +679,16 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         return result
       },
       async (request: InlineTranslationRepairRequest, options) => {
-        diagReport({ stage: 'repair-sent' })
+        const requestId =
+          diagnosticsRef.current?.isEnabled === true && options.requestId !== ''
+            ? options.requestId
+            : undefined
+        if (requestId !== undefined) {
+          diagReport({ stage: 'repair-sent' }, requestId)
+        }
         const payload: InlineTranslationRepairRequest = {
           ...request,
-          ...(diagnosticsRef.current?.isEnabled === true ? { requestId: options.requestId } : {}),
+          ...(requestId === undefined ? {} : { requestId }),
         }
         const result = await rpc<InlineTranslationRepairResult>(
           'translate.repair',
@@ -673,13 +701,20 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     )
     if (active) {
       const attempt = attemptRef.current
-      if (attempt.id !== undefined && attempt.layoutLogged !== true) {
+      if (
+        translation.attemptId !== '' &&
+        attempt.id === translation.attemptId &&
+        attempt.layoutLogged !== true
+      ) {
         attempt.layoutLogged = true
-        diagReport({
-          stage: 'layout-ready',
-          blocks: units.length,
-          chars: units.reduce((sum, unit) => sum + unit.text.length, 0),
-        })
+        diagReport(
+          {
+            stage: 'layout-ready',
+            blocks: units.length,
+            chars: units.reduce((sum, unit) => sum + unit.text.length, 0),
+          },
+          translation.attemptId,
+        )
       }
     }
     const visibleIds = visibleTranslationIds(rootRef.current)
@@ -911,11 +946,13 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     if (reporter === undefined || !reporter.isEnabled) return
     if (
       attempt.id === undefined ||
+      attempt.id === '' ||
       attempt.startedAt === undefined ||
       attempt.firstPainted === true
     ) {
       return
     }
+    if (translation.attemptId !== attempt.id) return
     const root = rootRef.current
     if (root === null) return
     const painted = root.querySelectorAll('[data-rd-flow-item] [data-rd-zh="1"]')
@@ -1413,7 +1450,8 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
                 type: 'button',
                 className: 'rd-zh-retry',
                 'data-rd-retry-missing': page,
-                onClick: () => session.retry(),
+                onClick: () =>
+                  onRetryRequested === undefined ? session.retry() : onRetryRequested(page),
                 style: { flexShrink: 0 },
               },
               translation.refreshError === undefined

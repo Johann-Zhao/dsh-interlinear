@@ -59,6 +59,10 @@ interface RpcLogEntry {
 
 interface BilingualTestApi {
   setActive(active: boolean): void
+  /** E01 mid-run toggle: flip opt-in diagnostics after the initial render. */
+  setDiagnosticsEnabled(enabled: boolean): void
+  /** E01: rotate forceToken on the regular bilingual harness for a next run. */
+  forceRefresh(): void
   /** T01: supply or withhold recorded drawing bounds after mount. */
   setGraphics(
     graphics: Array<{ x: number; y: number; width: number; height: number }> | undefined,
@@ -158,6 +162,7 @@ let setGraphicsExternal:
   | ((graphics: Array<{ x: number; y: number; width: number; height: number }> | undefined) => void)
   | undefined
 let setMountedExternal: ((mounted: boolean) => void) | undefined
+let setForceTokenExternal: ((update: (current: number) => number) => void) | undefined
 let jumpContinuationExternal: ((page: number) => void) | undefined
 let switchContinuationExternal:
   | ((scope: {
@@ -610,9 +615,11 @@ function App(): React.ReactElement {
     () => state.graphics,
   )
   const [mounted, setMounted] = React.useState(true)
+  const [forceToken, setForceToken] = React.useState(0)
   setActiveExternal = setActive
   setGraphicsExternal = setGraphics
   setMountedExternal = setMounted
+  setForceTokenExternal = setForceToken
   if (memoCacheRef.current === undefined) memoCacheRef.current = new Map()
   const memoCache = memoCacheRef.current
   const source = fixtureMeta.pages[0] ?? { page: 1, width: 612, height: 792 }
@@ -652,7 +659,7 @@ function App(): React.ReactElement {
               ...(graphics === undefined ? {} : { graphics }),
               sourceRevision: 0,
               includeReferences: false,
-              forceToken: 0,
+              forceToken,
               rpc,
               extract: extractForMirror,
               onHeight,
@@ -669,6 +676,12 @@ function App(): React.ReactElement {
 const api: BilingualTestApi = {
   setActive(next: boolean): void {
     setActiveExternal?.(next)
+  },
+  setDiagnosticsEnabled(enabled: boolean): void {
+    diagnostics.setEnabled(enabled)
+  },
+  forceRefresh(): void {
+    setForceTokenExternal?.((current) => current + 1)
   },
   setGraphics(next): void {
     state.graphics = next

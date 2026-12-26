@@ -13765,11 +13765,22 @@ test('R02: T03 waiting, redo failure, retry and non-retryable auth stay operable
           scrollTop: document.querySelector('[data-rd-scroll-root="page"]')?.scrollTop ?? 0,
           currentPageText: document.querySelector('[data-rd-page-jump="1"]')?.textContent ?? '',
           zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          zhTexts: [...document.querySelectorAll('[data-rd-zh="1"]')].map(
+            (node) => node.textContent ?? '',
+          ),
         }
       })
     const insideViewportBar = (view, box) => {
       assert.ok(box !== null, `missing ${view.label} geometry`)
       assert.ok(view.bar !== null, 'sticky reader bar exists')
+      assert.ok(
+        view.bar.top >= 0 &&
+          view.bar.bottom > 0 &&
+          view.bar.bottom <= 1000 &&
+          view.bar.left >= 0 &&
+          view.bar.right <= 1440,
+        `sticky reader bar itself stays inside the viewport (${JSON.stringify(view.bar)})`,
+      )
       assert.ok(
         box.top >= view.bar.top - 1 && box.bottom <= Math.min(view.bar.bottom + 1, 1000),
         `${view.label} control stays inside sticky bar/viewport`,
@@ -13821,6 +13832,12 @@ test('R02: T03 waiting, redo failure, retry and non-retryable auth stay operable
     assert.ok(done.redo !== null, 'redo is available at depth')
     insideViewportBar(done, done.redo)
     assert.match(done.currentPageText, /第 2 \/ 2 页/)
+    const deepScrollTop = done.scrollTop
+    const zhBeforeRedo = done.zhTexts
+    assert.ok(
+      zhBeforeRedo.length > 0 && zhBeforeRedo.every((text) => text.trim().length > 0),
+      'completed translation has nonempty Chinese text before redo',
+    )
 
     await page.evaluate(() => {
       window.__RD_TEST__.queue('translate.attempt', null, [
@@ -13854,6 +13871,16 @@ test('R02: T03 waiting, redo failure, retry and non-retryable auth stay operable
     assert.ok(failed.retry !== null, 'retry is visible at depth after redo failure')
     insideViewportBar(failed, failed.retry)
     assert.match(failed.retryText, /重试重译/)
+    assert.ok(
+      Math.abs(failed.scrollTop - deepScrollTop) <= 2,
+      `redo click stays at the deep scroll position (${deepScrollTop} → ${failed.scrollTop})`,
+    )
+    assert.match(failed.currentPageText, /第 2 \/ 2 页/)
+    assert.deepEqual(
+      failed.zhTexts,
+      zhBeforeRedo,
+      'redo failure keeps the exact prior Chinese draft text visible',
+    )
     await page.locator('[data-rd-reader-topbar="reader"] [data-rd-inline-retry]').click()
     const recovered = await poll(
       page,
@@ -13867,6 +13894,20 @@ test('R02: T03 waiting, redo failure, retry and non-retryable auth stay operable
       { message: 'R02 deep retry recovers', timeout: 8000 },
     )
     assert.equal(recovered, true)
+    const recoveredView = await readStatus()
+    insideViewportBar(recoveredView, recoveredView.toolbar)
+    insideViewportBar(recoveredView, recoveredView.redo)
+    assert.ok(
+      Math.abs(recoveredView.scrollTop - deepScrollTop) <= 2,
+      `retry click stays at the deep scroll position (${deepScrollTop} → ${recoveredView.scrollTop})`,
+    )
+    assert.match(recoveredView.currentPageText, /第 2 \/ 2 页/)
+    assert.ok(
+      recoveredView.zhTexts.length > 0 &&
+        recoveredView.zhTexts.every((text) => text.trim().length > 0),
+      'retry recovery renders nonempty Chinese text',
+    )
+    const zhBeforeAuth = recoveredView.zhTexts
 
     await page.evaluate(() => {
       window.__RD_TEST__.queue('translate.attempt', null, [
@@ -13907,9 +13948,19 @@ test('R02: T03 waiting, redo failure, retry and non-retryable auth stay operable
       authView.zhCount > 0,
       'previous completion remains readable after non-retryable auth failure',
     )
+    assert.ok(
+      Math.abs(authView.scrollTop - deepScrollTop) <= 2,
+      `auth failure click stays at the deep scroll position (${deepScrollTop} → ${authView.scrollTop})`,
+    )
+    assert.match(authView.currentPageText, /第 2 \/ 2 页/)
+    assert.deepEqual(
+      authView.zhTexts,
+      zhBeforeAuth,
+      'non-retryable auth failure keeps the exact prior Chinese draft text visible',
+    )
     assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
     console.log(
-      `[R02-depth-status] scrollTop=${done.scrollTop.toFixed(0)} waiting=${waitingViews.map((view) => view.label).join('→')} redoRetry=ok authControlsHidden=ok`,
+      `[R02-depth-status] scrollTop=${deepScrollTop.toFixed(0)}→${failed.scrollTop.toFixed(0)}→${recoveredView.scrollTop.toFixed(0)}→${authView.scrollTop.toFixed(0)} waiting=${waitingViews.map((view) => view.label).join('→')} redoRetry=ok oldZhPreserved=1 authControlsHidden=ok`,
     )
   })
 })
@@ -13953,7 +14004,10 @@ test('R02: Escape closes menu then AI one layer at a time at depth; fixed menu s
         bottom: m.bottom,
         left: m.left,
         right: m.right,
+        barTop: b.top,
         barBottom: b.bottom,
+        barLeft: b.left,
+        barRight: b.right,
         style: getComputedStyle(menuNode).position,
         items: [...menuNode.querySelectorAll('[role="menuitem"]')].map(
           (item) => item.textContent ?? '',
@@ -13963,10 +14017,21 @@ test('R02: Escape closes menu then AI one layer at a time at depth; fixed menu s
     assert.ok(menuGeometry !== null)
     assert.equal(menuGeometry.style, 'fixed', 'R06 fixed menu remains fixed under R02')
     assert.ok(
+      menuGeometry.barTop >= 0 &&
+        menuGeometry.barBottom > 0 &&
+        menuGeometry.barBottom <= 1000 &&
+        menuGeometry.barLeft >= 0 &&
+        menuGeometry.barRight <= 1440,
+      `sticky bar itself stays inside the viewport (${JSON.stringify(menuGeometry)})`,
+    )
+    assert.ok(
       menuGeometry.top >= menuGeometry.barBottom - 2,
       'menu docks below sticky bar, not above the first screen',
     )
-    assert.ok(menuGeometry.bottom <= 1000, 'menu stays inside viewport')
+    assert.ok(
+      menuGeometry.top >= 0 && menuGeometry.bottom <= 1000,
+      'fixed menu top/bottom stay inside viewport',
+    )
     assert.ok(menuGeometry.left >= 0 && menuGeometry.right <= 1440)
     assert.ok(menuGeometry.items.some((item) => item.includes('展开笔记与摘要')))
 
@@ -14007,6 +14072,732 @@ test('R02: Escape closes menu then AI one layer at a time at depth; fixed menu s
     )
   })
 })
+test('E01: redo and retry button clicks start new diagnostic attempts at click time without fake first-visible', async () => {
+  await withPage('e01-redo-retry-click', async (page) => {
+    await openR01Reader(page, '?diag=1&delay=translate.attempt:120')
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '中英对照', exact: true })
+      .click()
+    const initial = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const events = snapshot.diagEvents ?? []
+        const firstVisible = [...events]
+          .reverse()
+          .find(
+            (event) =>
+              event.event === 'page-attempt' &&
+              event.page === 1 &&
+              event.stage === 'first-visible' &&
+              typeof event.requestId === 'string',
+          )
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        if (!firstVisible || !/^右页已译 \d+\/\d+ 段/.test(label)) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length === 0 || calls.some((call) => call.finishedAt === undefined)) return null
+        return { requestId: firstVisible.requestId, count: events.length, calls: calls.length }
+      },
+      undefined,
+      { message: 'E01 initial inline attempt first-visible before redo/retry', timeout: 20000 },
+    )
+    const initialStages = await page.evaluate(
+      (requestId) =>
+        (window.__RD_TEST__.snapshot().diagEvents ?? [])
+          .filter((event) => event.requestId === requestId)
+          .map((event) => event.stage),
+      initial.requestId,
+    )
+    for (const stage of ['click', 'request-start', 'first-visible']) {
+      assert.ok(
+        initialStages.includes(stage),
+        `initial attempt has ${stage}: ${initialStages.join('→')}`,
+      )
+    }
+    assert.equal(
+      initialStages.filter((stage) => stage === 'click').length,
+      1,
+      'initial attempt has exactly one click origin',
+    )
+
+    await page.evaluate(() => {
+      window.__E01_REDO_CLICKS__ = []
+      document.addEventListener(
+        'pointerdown',
+        (event) => {
+          const target =
+            event.target instanceof Element
+              ? event.target.closest(
+                  '[data-rd-inline-redo], [data-rd-inline-retry], [data-rd-retry-missing]',
+                )
+              : null
+          if (target === null) return
+          window.__E01_REDO_CLICKS__.push({
+            kind: target.hasAttribute('data-rd-inline-redo')
+              ? 'redo'
+              : target.hasAttribute('data-rd-retry-missing')
+                ? 'banner'
+                : 'retry',
+            at: Date.now(),
+          })
+        },
+        true,
+      )
+      window.__RD_TEST__.queue('translate.attempt', null, [
+        {
+          delay: 80,
+          value: {
+            __rdQueuedError: true,
+            error: { code: 'ERR_MODEL_RATE_LIMIT', message: '限流：重译失败保留旧稿' },
+          },
+        },
+        { delay: 150, value: { __rdDefault: true } },
+      ])
+    })
+    const baselineRedo = await page.evaluate(
+      () => (window.__RD_TEST__.snapshot().diagEvents ?? []).length,
+    )
+    await page.locator('[data-rd-inline-redo="1"]').click()
+    await poll(
+      page,
+      (minCalls) => {
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        const calls = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((log) => log.method === 'translate.attempt')
+        const labelFailed = label.startsWith('重译失败 · 已保留旧稿')
+        return labelFailed &&
+          calls !== undefined &&
+          calls.length >= minCalls &&
+          calls.every((call) => call.finishedAt !== undefined)
+          ? true
+          : null
+      },
+      initial.calls + 1,
+      { message: 'E01 redo failure settles', timeout: 8000 },
+    )
+    await page.waitForTimeout(180)
+    const afterRedo = await page.evaluate(
+      ({ baseline }) => {
+        const snapshot = window.__RD_TEST__.snapshot()
+        const events = (snapshot.diagEvents ?? []).slice(baseline)
+        const click = events.find((event) => event.stage === 'click')
+        return {
+          events,
+          requestId: click?.requestId,
+          rpcIds: snapshot.logs
+            .filter((log) => log.method === 'translate.attempt')
+            .map((log) => log.payload.requestId)
+            .filter((id) => typeof id === 'string'),
+          clicks: window.__E01_REDO_CLICKS__,
+          zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+        }
+      },
+      { baseline: baselineRedo },
+    )
+    const redoClick = afterRedo.events.find((event) => event.stage === 'click')
+    assert.ok(redoClick !== undefined, 'redo attempt reports a click stage')
+    assert.notEqual(afterRedo.requestId, initial.requestId, 'redo gets a new attempt requestId')
+    const redoBatch = afterRedo.events.filter((event) => event.requestId === afterRedo.requestId)
+    const redoStages = redoBatch.map((event) => event.stage)
+    assert.ok(
+      redoStages.includes('request-start'),
+      `redo has request-start: ${redoStages.join('→')}`,
+    )
+    assert.ok(
+      redoStages.indexOf('click') < redoStages.indexOf('request-start'),
+      `redo click precedes request-start: ${redoStages.join('→')}`,
+    )
+    assert.equal(
+      redoStages.filter((stage) => stage === 'click').length,
+      1,
+      'redo attempt emits exactly one click origin',
+    )
+    assert.equal(redoBatch.find((event) => event.stage === 'click')?.elapsedMs, 0)
+    assert.ok(
+      redoBatch.some((event) => event.stage === 'page-end' && event.status === 'failed'),
+      `redo failure closes its own attempt: ${redoStages.join('→')}`,
+    )
+    assert.ok(
+      !redoStages.includes('first-visible') && !redoStages.includes('first-paint'),
+      `redo failure must not report old draft as freshly painted/visible: ${redoStages.join('→')}`,
+    )
+    assert.ok(
+      afterRedo.rpcIds.includes(afterRedo.requestId),
+      'redo failed RPC carries the same redo requestId',
+    )
+    assert.equal(afterRedo.clicks.at(-1)?.kind, 'redo')
+    assert.ok(afterRedo.zhCount > 0, 'old Chinese draft stays rendered after redo failure')
+
+    const baselineRetry = await page.evaluate(
+      () => (window.__RD_TEST__.snapshot().diagEvents ?? []).length,
+    )
+    await page.locator('[data-rd-inline-retry="1"]').click()
+    await poll(
+      page,
+      (minCalls) => {
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        const calls = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((log) => log.method === 'translate.attempt')
+        return /^右页已译 \d+\/\d+ 段/.test(label) &&
+          calls !== undefined &&
+          calls.length >= minCalls &&
+          calls.every((call) => call.finishedAt !== undefined)
+          ? true
+          : null
+      },
+      initial.calls + 2,
+      { message: 'E01 retry click succeeds', timeout: 10000 },
+    )
+    await page.waitForTimeout(180)
+    const afterRetry = await page.evaluate(
+      ({ baseline }) => {
+        const snapshot = window.__RD_TEST__.snapshot()
+        const events = (snapshot.diagEvents ?? []).slice(baseline)
+        const click = events.find((event) => event.stage === 'click')
+        return {
+          events,
+          requestId: click?.requestId,
+          rpcIds: snapshot.logs
+            .filter((log) => log.method === 'translate.attempt')
+            .map((log) => log.payload.requestId)
+            .filter((id) => typeof id === 'string'),
+          clicks: window.__E01_REDO_CLICKS__,
+          errors: snapshot.errors,
+        }
+      },
+      { baseline: baselineRetry },
+    )
+    const retryClick = afterRetry.events.find((event) => event.stage === 'click')
+    assert.ok(retryClick !== undefined, 'retry attempt reports a click stage')
+    assert.notEqual(afterRetry.requestId, initial.requestId)
+    assert.notEqual(afterRetry.requestId, afterRedo.requestId)
+    const retryBatch = afterRetry.events.filter((event) => event.requestId === afterRetry.requestId)
+    const retryStages = retryBatch.map((event) => event.stage)
+    assert.ok(
+      retryStages.includes('request-start'),
+      `retry has request-start: ${retryStages.join('→')}`,
+    )
+    assert.ok(
+      retryStages.indexOf('click') < retryStages.indexOf('request-start'),
+      `retry click precedes request-start: ${retryStages.join('→')}`,
+    )
+    assert.equal(retryBatch.find((event) => event.stage === 'click')?.elapsedMs, 0)
+    assert.ok(
+      retryStages.some((stage) => stage === 'page-end'),
+      `retry closes its own attempt: ${retryStages.join('→')}`,
+    )
+    assert.ok(
+      !retryStages.includes('first-visible') && !retryStages.includes('first-paint'),
+      `retry with old draft visible must not fake first-visible: ${retryStages.join('→')}`,
+    )
+    assert.ok(
+      afterRetry.rpcIds.includes(afterRetry.requestId),
+      'retry RPC carries the same retry requestId',
+    )
+    assert.equal(afterRetry.clicks.at(-1)?.kind, 'retry')
+    assert.deepEqual(afterRetry.errors, [])
+
+    // The in-flow retry banner's real click goes through the same click-origin
+    // capture instead of a synthetic request-time timestamp.
+    await page.evaluate(() => {
+      window.__RD_TEST__.queue('translate.attempt', null, [
+        {
+          delay: 60,
+          value: {
+            __rdQueuedError: true,
+            error: { code: 'ERR_MODEL_RATE_LIMIT', message: '限流：页内重试入口' },
+          },
+        },
+        { delay: 140, value: { __rdDefault: true } },
+      ])
+    })
+    await page.locator('[data-rd-inline-redo="1"]').click()
+    await poll(
+      page,
+      (minCalls) => {
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        const calls = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((log) => log.method === 'translate.attempt')
+        return label.startsWith('重译失败 · 已保留旧稿') &&
+          calls !== undefined &&
+          calls.length >= minCalls &&
+          calls.every((call) => call.finishedAt !== undefined) &&
+          document.querySelector('[data-rd-retry-missing="1"]') !== null
+          ? true
+          : null
+      },
+      initial.calls + 3,
+      { message: 'E01 in-flow retry banner ready after redo failure', timeout: 8000 },
+    )
+    const baselineBanner = await page.evaluate(
+      () => (window.__RD_TEST__.snapshot().diagEvents ?? []).length,
+    )
+    await page.locator('[data-rd-retry-missing="1"]').click()
+    await poll(
+      page,
+      (minCalls) => {
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        const calls = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((log) => log.method === 'translate.attempt')
+        return /^右页已译 \d+\/\d+ 段/.test(label) &&
+          calls !== undefined &&
+          calls.length >= minCalls &&
+          calls.every((call) => call.finishedAt !== undefined)
+          ? true
+          : null
+      },
+      initial.calls + 4,
+      { message: 'E01 in-flow retry banner click completes', timeout: 10000 },
+    )
+    await page.waitForTimeout(180)
+    const afterBanner = await page.evaluate(
+      ({ baseline }) => {
+        const snapshot = window.__RD_TEST__.snapshot()
+        const events = (snapshot.diagEvents ?? []).slice(baseline)
+        const click = events.find((event) => event.stage === 'click')
+        return {
+          events,
+          requestId: click?.requestId,
+          rpcIds: snapshot.logs
+            .filter((log) => log.method === 'translate.attempt')
+            .map((log) => log.payload.requestId)
+            .filter((id) => typeof id === 'string'),
+          clicks: window.__E01_REDO_CLICKS__,
+          errors: snapshot.errors,
+        }
+      },
+      { baseline: baselineBanner },
+    )
+    assert.ok(afterBanner.events.some((event) => event.stage === 'click'))
+    assert.notEqual(afterBanner.requestId, afterRetry.requestId)
+    const bannerBatch = afterBanner.events.filter(
+      (event) => event.requestId === afterBanner.requestId,
+    )
+    const bannerStages = bannerBatch.map((event) => event.stage)
+    assert.ok(
+      bannerStages.includes('request-start') &&
+        bannerStages.indexOf('click') < bannerStages.indexOf('request-start'),
+      `in-flow retry click precedes request-start: ${bannerStages.join('→')}`,
+    )
+    assert.ok(
+      bannerStages.includes('page-end') &&
+        !bannerStages.includes('first-visible') &&
+        !bannerStages.includes('first-paint'),
+      `in-flow retry keeps old draft and closes without fake first-visible: ${bannerStages.join('→')}`,
+    )
+    assert.ok(afterBanner.rpcIds.includes(afterBanner.requestId))
+    assert.equal(afterBanner.clicks.at(-1)?.kind, 'banner')
+    assert.deepEqual(afterBanner.errors, [])
+    const redoLead = redoBatch.find((event) => event.stage === 'request-start')?.elapsedMs
+    const retryLead = retryBatch.find((event) => event.stage === 'request-start')?.elapsedMs
+    const bannerLead = bannerBatch.find((event) => event.stage === 'request-start')?.elapsedMs
+    console.log(
+      `[E01-redo-retry] initial=${initial.requestId} redo=${afterRedo.requestId} stages=${redoStages.join('→')} lead=${redoLead} retry=${afterRetry.requestId} stages=${retryStages.join('→')} lead=${retryLead} banner=${afterBanner.requestId} stages=${bannerStages.join('→')} lead=${bannerLead}`,
+    )
+  })
+})
+
+test('E01: diagnostics off inline translation, redo and retry allocate zero diagnostic UUIDs', async () => {
+  await withPage('e01-disabled-zero-uuid', async (page) => {
+    await openR01Reader(page)
+    await page.evaluate(() => {
+      window.__RD_UUID_SPY__ = { calls: 0 }
+      window.__RD_UUID_ORIGINAL__ = Crypto.prototype.randomUUID
+      Crypto.prototype.randomUUID = function randomUUIDSpy(...args) {
+        window.__RD_UUID_SPY__.calls += 1
+        return window.__RD_UUID_ORIGINAL__.apply(this, args)
+      }
+    })
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '中英对照', exact: true })
+      .click()
+    await poll(
+      page,
+      () => {
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        const calls = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((log) => log.method === 'translate.attempt')
+        return /^右页已译 \d+\/\d+ 段/.test(label) &&
+          calls !== undefined &&
+          calls.length >= 1 &&
+          calls.every((call) => call.finishedAt !== undefined)
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'diagnostics-off inline translation completes', timeout: 12000 },
+    )
+    const firstCalls = await page.evaluate(
+      () =>
+        window.__RD_TEST__.snapshot().logs.filter((log) => log.method === 'translate.attempt')
+          .length,
+    )
+    await page.locator('[data-rd-inline-redo="1"]').click()
+    await poll(
+      page,
+      (minCalls) => {
+        const calls = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((log) => log.method === 'translate.attempt')
+        return calls !== undefined &&
+          calls.length >= minCalls &&
+          calls.every((call) => call.finishedAt !== undefined)
+          ? true
+          : null
+      },
+      firstCalls + 1,
+      { message: 'diagnostics-off redo completes without diagnostic ids', timeout: 10000 },
+    )
+    const spy = await page.evaluate(() => {
+      const original = window.__RD_UUID_ORIGINAL__
+      if (original !== undefined) Crypto.prototype.randomUUID = original
+      return {
+        calls: window.__RD_UUID_SPY__.calls,
+        diagEvents: window.__RD_TEST__.snapshot().diagEvents ?? [],
+        requestIds: window.__RD_TEST__
+          .snapshot()
+          .logs.filter((log) => log.method === 'translate.attempt')
+          .map((log) => log.payload.requestId)
+          .filter((id) => id !== undefined),
+        errors: window.__RD_TEST__.snapshot().errors,
+      }
+    })
+    assert.equal(spy.calls, 0, 'diagnostics disabled never invokes crypto.randomUUID for attempts')
+    assert.deepEqual(spy.diagEvents, [], 'diagnostics disabled sends no page-attempt events')
+    assert.deepEqual(spy.requestIds, [], 'diagnostics disabled sends no requestId payload fields')
+    assert.deepEqual(spy.errors, [])
+    console.log(`[E01-disabled-zero-uuid] uuidCalls=${spy.calls} diagEvents=0 requestIds=0`)
+  })
+})
+
+test('L03 S4 R9: accepted server titles update rows/detail while dirty title draft and conflict/failed rows stay protected through failed reload', async () => {
+  await withPage('r9-server-title-draft', async (page) => {
+    await openD02Library(page)
+    await clickD02Row(page, 'p120')
+    await poll(page, () => document.getElementById('lib-tab-properties') !== null, undefined, {
+      message: 'R9 focused p120 detail ready',
+      timeout: 8000,
+    })
+    await page.locator('#lib-tab-properties').click()
+    await page.locator('#lib-prop-title').waitFor({ state: 'visible', timeout: 8000 })
+    await page.locator('#lib-prop-title').fill('R9 本地未保存标题草稿')
+    await clickD02Row(page, 'p119', ['Control'])
+    await clickD02Row(page, 'p118', ['Control'])
+    await clickD02Row(page, 'p117', ['Control'])
+    await poll(
+      page,
+      () => (document.body.innerText.includes('已选 4 篇') ? true : null),
+      undefined,
+      { message: 'R9 selected four papers with dirty title draft', timeout: 8000 },
+    )
+    await page.evaluate(() => {
+      const api = window.__RD_LIB_TEST__
+      api.setBatchDelay(20)
+      api.mutatePaper('p120', { title: 'R9 服务器已提交新标题' })
+      api.mutatePaper('p118', { title: 'R9 服务器未改动新标题', status: '已读', lastPage: 7 })
+      api.mutatePaper('p119', { title: 'R9 冲突标题不应落地' })
+      api.mutatePaper('p117', { title: 'R9 失败标题不应落地' })
+      api.conflictNextBatchItem('p119', {
+        code: 'ERR_VALIDATION',
+        message: 'R9 模拟基线冲突',
+      })
+      api.failNextBatchItem('p117', { code: 'ERR_WRITE', message: 'R9 模拟写入失败' })
+      api.failNextQuery(1)
+    })
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    const failed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot) return null
+        const batch = snapshot.batchCalls.at(-1)
+        if (!batch || !batch.finished) return null
+        if (!snapshot.bodyText.includes('读取论文库失败：模拟论文库读取失败')) return null
+        if (!snapshot.bodyText.includes('批量操作结果')) return null
+        const row = (id) => document.getElementById(`lib-row-${id}`)?.innerText ?? ''
+        if (!row('p120').includes('R9 服务器已提交新标题') || !row('p120').includes('已读')) {
+          return null
+        }
+        if (row('p120').includes('Fixture Paper 120')) return null
+        if (!row('p118').includes('R9 服务器未改动新标题') || !row('p118').includes('已读')) {
+          return null
+        }
+        if (!row('p119').includes('Fixture Paper 119') || row('p119').includes('R9 冲突标题')) {
+          return null
+        }
+        if (row('p119').includes('已读')) return null
+        if (!row('p117').includes('Fixture Paper 117') || row('p117').includes('R9 失败标题')) {
+          return null
+        }
+        if (row('p117').includes('已读')) return null
+        return { snapshot, row120: row('p120'), row119: row('p119') }
+      },
+      undefined,
+      {
+        message:
+          'R9 accepted server titles painted locally before failed reload while conflict/failed titles untouched',
+        timeout: 10000,
+      },
+    )
+    const reported = await page.evaluate(() => ({
+      result: window.__RD_LIB_TEST__.snapshot().lastBatchResult,
+      writes: window.__RD_LIB_TEST__.snapshot().itemWrites.map((entry) => entry.id),
+      state120: window.__RD_LIB_TEST__.snapshot().paperStates.p120,
+    }))
+    assert.deepEqual(
+      reported.result.items.map((item) => [item.id, item.status, item.title]),
+      [
+        ['p120', 'saved', 'R9 服务器已提交新标题'],
+        ['p119', 'conflict', 'R9 冲突标题不应落地'],
+        ['p118', 'unchanged', 'R9 服务器未改动新标题'],
+        ['p117', 'failed', 'R9 失败标题不应落地'],
+      ],
+    )
+    assert.deepEqual(reported.writes, ['p120'])
+    assert.equal(reported.state120.title, 'R9 服务器已提交新标题')
+
+    // Return to single-paper detail. The dirty form draft wins, while the
+    // accepted server detail/bases carry the new title.
+    await clickD02Row(page, 'p119', ['Control'])
+    await clickD02Row(page, 'p118', ['Control'])
+    await clickD02Row(page, 'p117', ['Control'])
+    const detail = await poll(
+      page,
+      () => {
+        const title = document.getElementById('lib-prop-title')
+        const heading = document.querySelector('#lib-detail-pane h3')?.textContent ?? ''
+        const focused = document.getElementById('lib-row-p120')?.getAttribute('data-focused')
+        if (!(title instanceof HTMLInputElement) || title.value !== 'R9 本地未保存标题草稿')
+          return null
+        if (heading !== 'R9 服务器已提交新标题') return null
+        if (focused !== 'true') return null
+        return { titleValue: title.value, heading }
+      },
+      undefined,
+      {
+        message:
+          'R9 dirty title draft preserved while accepted server title reached detail heading',
+        timeout: 8000,
+      },
+    )
+    assert.equal(detail.titleValue, 'R9 本地未保存标题草稿')
+    assert.equal(detail.heading, 'R9 服务器已提交新标题')
+    assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
+    assert.ok(failed.snapshot.rows === 50)
+  })
+})
+
+test('R9 extracted filter sidebar and active chips drive real query updates/removal', async () => {
+  await withPage('r9-filter-sidebar-chips', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows > 0 && snapshot.queryCalls.length >= 1 ? snapshot : null
+      },
+      undefined,
+      { message: 'R9 library ready for sidebar filters', timeout: 10000 },
+    )
+    const worklist = page.getByRole('group', { name: '工作清单', exact: true })
+    await worklist.getByRole('button', { name: /待读/ }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length < 2) return null
+        const active = [...document.querySelectorAll('[aria-label="工作清单"] button')].find(
+          (button) => (button.textContent ?? '').startsWith('待读'),
+        )
+        if (active?.getAttribute('aria-pressed') !== 'true') return null
+        const chips = document.querySelector('[aria-label="已选筛选条件"]')?.textContent ?? ''
+        return chips.includes('待读') ? true : null
+      },
+      undefined,
+      { message: 'R9 worklist pending filter and chip active', timeout: 8000 },
+    )
+    const tags = page.getByRole('group', { name: '标签', exact: true })
+    await tags.getByRole('button', { name: /#fixture/ }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length < 3) return null
+        const chips = document.querySelector('[aria-label="已选筛选条件"]')?.textContent ?? ''
+        return chips.includes('待读') && chips.includes('#fixture') ? true : null
+      },
+      undefined,
+      { message: 'R9 selected tag merged into active chips', timeout: 8000 },
+    )
+    const chips = page.getByRole('group', { name: '已选筛选条件', exact: true })
+    await chips.getByRole('button', { name: '移除筛选：待读', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length < 4) return null
+        const active = [...document.querySelectorAll('[aria-label="工作清单"] button')].find(
+          (button) => (button.textContent ?? '').startsWith('待读'),
+        )
+        if (active?.getAttribute('aria-pressed') !== 'false') return null
+        const current = document.querySelector('[aria-label="已选筛选条件"]')?.textContent ?? ''
+        return !current.includes('待读') && current.includes('#fixture') ? true : null
+      },
+      undefined,
+      { message: 'R9 chip removal toggled status filter off and kept tag', timeout: 8000 },
+    )
+    await chips.getByRole('button', { name: '清除条件', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length < 5) return null
+        const current = document.querySelector('[aria-label="已选筛选条件"]')
+        return current === null ? true : null
+      },
+      undefined,
+      { message: 'R9 clear chips resets all criteria', timeout: 8000 },
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
+  })
+})
+
+test('E01: diagnostics enabled mid-run keeps that run id-free and gives the next refresh run a valid id', async () => {
+  await withPage('e01-midrun-diagnostics-toggle', async (page) => {
+    await page.goto(`${origin}/bilingual.html?delay=translate.inline:420`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const first = snapshot.rpcLogs.find((log) => log.endpoint === 'translate.inline')
+        return first !== undefined &&
+          first.finishedAt === undefined &&
+          snapshot.diagEvents.length === 0
+          ? true
+          : null
+      },
+      undefined,
+      {
+        message: 'E01 first bilingual translation batch in flight with diagnostics off',
+        timeout: 15000,
+      },
+    )
+    // The run started while diagnostics were off. Flip the Host/opt-in flag on
+    // while its first batch is still waiting for the response.
+    await page.evaluate(() => window.__RD_TEST__.setDiagnosticsEnabled(true))
+    const firstRun = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const calls = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        if (calls.length < 2 || calls.some((log) => log.finishedAt === undefined)) return null
+        if (snapshot.statuses.at(-1)?.state !== 'complete') return null
+        return {
+          calls: calls.map((log) => ({ payload: log.payload, ok: log.ok })),
+          diagEvents: snapshot.diagEvents,
+          errors: snapshot.errors,
+          statuses: snapshot.statuses.length,
+        }
+      },
+      undefined,
+      { message: 'E01 id-free run completes after mid-run diagnostics enable', timeout: 15000 },
+    )
+    assert.ok(firstRun.calls.length >= 2, 'mid-run run has multiple batches')
+    assert.ok(
+      firstRun.calls.every(
+        (call) => !Object.prototype.hasOwnProperty.call(call.payload, 'requestId'),
+      ),
+      `old run never sends an empty requestId: ${JSON.stringify(firstRun.calls.map((call) => call.payload.requestId))}`,
+    )
+    assert.deepEqual(
+      firstRun.diagEvents,
+      [],
+      'old run emits no empty-id or late diagnostic events after mid-run enable',
+    )
+    assert.deepEqual(firstRun.errors, [])
+    const oldCallCount = firstRun.calls.length
+
+    // The next refresh run rotates in a real UUID for every batch and event.
+    await page.evaluate(() => window.__RD_TEST__.forceRefresh())
+    const nextRun = await poll(
+      page,
+      (previousCount) => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot) return null
+        const calls = snapshot.rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        if (calls.length <= previousCount || calls.some((log) => log.finishedAt === undefined)) {
+          return null
+        }
+        const fresh = calls.slice(previousCount)
+        const ids = fresh.map((log) => log.payload.requestId)
+        if (
+          ids.some(
+            (id) =>
+              typeof id !== 'string' ||
+              !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id),
+          ) ||
+          new Set(ids).size !== 1
+        ) {
+          return null
+        }
+        const requestId = ids[0]
+        const events = snapshot.diagEvents.filter((event) => event.requestId === requestId)
+        if (events.length === 0) return null
+        if (events.some((event) => event.stage === 'page-end')) {
+          return {
+            calls: fresh.map((log) => ({ payload: log.payload, ok: log.ok })),
+            requestId,
+            events,
+            allEvents: snapshot.diagEvents,
+            errors: snapshot.errors,
+          }
+        }
+        return null
+      },
+      oldCallCount,
+      {
+        message: 'E01 next refresh run allocates a valid requestId and closes its attempt',
+        timeout: 15000,
+      },
+    )
+    const stages = nextRun.events.map((event) => event.stage)
+    for (const stage of ['request-start', 'layout-ready', 'queue-start', 'page-end']) {
+      assert.ok(stages.includes(stage), `next run missing ${stage}: ${stages.join('→')}`)
+    }
+    assert.ok(
+      nextRun.calls.every((call) => call.payload.requestId === nextRun.requestId),
+      'every batch of the next run carries its new request id',
+    )
+    assert.ok(nextRun.calls.every((call) => call.ok === true))
+    assert.ok(
+      nextRun.allEvents.every(
+        (event) =>
+          typeof event.requestId === 'string' &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+            event.requestId,
+          ),
+      ),
+      'no empty requestId diagnostic event is ever recorded',
+    )
+    assert.deepEqual(nextRun.errors, [])
+    console.log(
+      `[E01-midrun-toggle] oldRun=${oldCallCount} calls no requestId; nextRun=${nextRun.requestId} calls=${nextRun.calls.length} stages=${stages.join('→')}`,
+    )
+  })
+})
+
 async function main() {
   // Deterministic fixture preflight: a pure function of our own source.
   const secondBuild = buildMiniPdf()

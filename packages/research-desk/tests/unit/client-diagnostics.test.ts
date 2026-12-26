@@ -161,6 +161,7 @@ describe('page session request correlation ids', () => {
     ]
     let next = 0
     const session = new PageTranslationSession('paper', 1, {
+      diagnosticsEnabled: true,
       createRequestId: () => ids[next++] ?? newDiagnosticRequestId(),
     })
     const requestIds: string[] = []
@@ -213,6 +214,127 @@ describe('page session request correlation ids', () => {
     session.retry()
     expect(session.getSnapshot().attemptId).toBe(ids[2])
     await session.idle()
+  })
+
+  it('never allocates ids while diagnostics are off, then allocates unique ids for each new run once enabled', async () => {
+    let enabled = false
+    let fail = true
+    const ids = [
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    ]
+    const createRequestId = vi.fn(
+      () => ids[createRequestId.mock.calls.length - 1] ?? newDiagnosticRequestId(),
+    )
+    const session = new PageTranslationSession('paper', 1, {
+      diagnosticsEnabled: () => enabled,
+      createRequestId,
+    })
+    const requestIds: string[] = []
+    session.configure(async (batch, options) => {
+      requestIds.push(options.requestId)
+      if (fail) throw Object.assign(new Error('timeout'), { code: 'ERR_MODEL_TIMEOUT' })
+      return resultFor(batch)
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    // Constructor, first run, refresh and retry all stay id-free while off.
+    expect(createRequestId).not.toHaveBeenCalled()
+    expect(session.getSnapshot().attemptId).toBe('')
+    expect(session.getSnapshot().errorCode).toBe('ERR_MODEL_TIMEOUT')
+    session.refresh()
+    await session.idle()
+    session.retry()
+    expect(session.getSnapshot().attemptId).toBe('')
+    await session.idle()
+    expect(createRequestId).not.toHaveBeenCalled()
+    expect(requestIds).toEqual(['', '', ''])
+
+    // A later opt-in Host ping enables ids for the next real run.
+    enabled = true
+    fail = false
+    session.refresh()
+    await session.idle()
+    expect(createRequestId).toHaveBeenCalledTimes(1)
+    expect(session.getSnapshot().attemptId).toBe(ids[0])
+    expect(requestIds.at(-1)).toBe(ids[0])
+
+    // Retry rotates to one fresh unique id and keeps it through that run.
+    fail = true
+    session.setUnits([unit('b')])
+    await session.idle()
+    fail = false
+    session.retry()
+    expect(session.getSnapshot().attemptId).toBe(ids[1])
+    expect(ids[0]).not.toBe(ids[1])
+    await session.idle()
+    expect(createRequestId).toHaveBeenCalledTimes(2)
+    expect(requestIds.at(-1)).toBe(ids[1])
+  })
+
+  it('uses the default UUID factory only when diagnostics are explicitly enabled', () => {
+    const randomUUID = vi.spyOn(globalThis.crypto, 'randomUUID')
+    const off = new PageTranslationSession('paper', 1, { diagnosticsEnabled: false })
+    expect(off.getSnapshot().attemptId).toBe('')
+    expect(randomUUID).not.toHaveBeenCalled()
+    const on = new PageTranslationSession('paper', 1, { diagnosticsEnabled: true })
+    expect(on.getSnapshot().attemptId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    )
+    expect(randomUUID).toHaveBeenCalledTimes(1)
+    randomUUID.mockRestore()
+  })
+
+  it('never re-ids an in-progress run when diagnostics flip on mid-run; the next refresh run gets an id', async () => {
+    let enabled = false
+    let nextId = 0
+    const ids = ['dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee']
+    const createRequestId = vi.fn(() => ids[nextId++] ?? newDiagnosticRequestId())
+    const session = new PageTranslationSession('paper', 1, {
+      maxUnits: 1,
+      diagnosticsEnabled: () => enabled,
+      createRequestId,
+    })
+    const requestIds: string[] = []
+    let releaseFirst!: (result: InlineTranslationResult) => void
+    const first = new Promise<InlineTranslationResult>((resolve) => {
+      releaseFirst = resolve
+    })
+    session.configure(async (batch, options) => {
+      requestIds.push(options.requestId)
+      if (requestIds.length === 1) return first
+      return resultFor(batch)
+    })
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await Promise.resolve()
+    expect(requestIds).toEqual([''])
+    // The first batch is in flight when the Host ping enables diagnostics.
+    enabled = true
+    session.setActive(false)
+    releaseFirst(resultFor([unit('a')]))
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({ phase: 'paused', translated: 1 })
+    expect(session.getSnapshot().attemptId).toBe('')
+
+    // Reactivating continues the SAME run; it remains id-free even though the
+    // getter is now true, and no UUID is allocated for it.
+    session.setActive(true)
+    await session.idle()
+    expect(requestIds).toEqual(['', ''])
+    expect(session.getSnapshot()).toMatchObject({ phase: 'complete', translated: 2 })
+    expect(session.getSnapshot().attemptId).toBe('')
+    expect(createRequestId).not.toHaveBeenCalled()
+
+    // Only the next explicit run rotates in a real id for all of its batches.
+    session.refresh()
+    expect(session.getSnapshot().attemptId).toBe(ids[0])
+    expect(createRequestId).toHaveBeenCalledTimes(1)
+    await session.idle()
+    expect(requestIds.slice(2).length).toBeGreaterThan(0)
+    expect(requestIds.slice(2).every((id) => id === ids[0])).toBe(true)
   })
 })
 

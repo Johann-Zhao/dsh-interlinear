@@ -44,7 +44,14 @@ import { collectCompleteStreamText } from './llm/stream-answer.js'
 import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
 import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
-import { loadCachedPaperBrief, preparePaperBrief } from './translate/brief.js'
+import {
+  isPaperBriefCacheSnapshotCurrent,
+  loadCachedPaperBrief,
+  type PaperBriefCacheSnapshot,
+  paperBriefFailureCoolingDown,
+  preparePaperBrief,
+  snapshotPaperBriefCache,
+} from './translate/brief.js'
 import {
   repairInlineTranslation,
   translateInlineAttempt,
@@ -668,6 +675,8 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   type InlineBriefOutcome = {
     brief: TranslationBrief | undefined
     briefStatus: TranslationBriefStatus
+    /** Present only for a ready outcome whose disk cache file was snapshotted. */
+    cacheSnapshot?: PaperBriefCacheSnapshot
   }
   const INLINE_BRIEF_OUTCOME_TTL_MS = 30_000
   const INLINE_BRIEF_OUTCOME_LIMIT = 8
@@ -681,11 +690,16 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       paper.title,
     ])
   /**
-   * T03 polish: ack `brief` resolved the recipe (or its explicit failure)
-   * already. The immediately following ack `first-batch` request must not
-   * reload the brief cache or run preparation/cooldown checks again. The
-   * outcome is one-shot and short-lived; a new cache/brief phase clears any
-   * stale entry, and aborted preparation is never stored.
+   * T03 polish: only remember an explicitly reusable ack-`brief` outcome:
+   * - ready brief: only when its real disk cache file was captured as a small
+   *   regular-file snapshot. Missing/unreadable/oversized/symlinked backing is
+   *   conservatively not remembered (the next first-batch reloads normally);
+   * - failed brief: only when the five-minute failure cooldown is active for
+   *   this scope. Transient reader/excerpt failures without cooldown and
+   *   `missing` (no active LLM) are never stored, so the next first-batch
+   *   falls back to normal cache/read/prepare checks and can recover.
+   * The outcome is one-shot and short-lived; a new cache/brief phase clears
+   * any stale entry, and aborted preparation is never stored.
    */
   const rememberInlineBriefOutcome = (
     paper: InlinePaperTarget,
@@ -713,7 +727,29 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     const entry = inlineBriefOutcomes.get(key)
     if (entry === undefined) return undefined
     inlineBriefOutcomes.delete(key)
-    return entry.expiresAt > Date.now() ? entry.outcome : undefined
+    if (entry.expiresAt <= Date.now()) return undefined
+    const outcome = entry.outcome
+    if (outcome.briefStatus === 'ready') {
+      if (outcome.brief === undefined || outcome.cacheSnapshot === undefined) {
+        return undefined
+      }
+      if (!isPaperBriefCacheSnapshotCurrent(outcome.cacheSnapshot)) {
+        return undefined
+      }
+      return outcome
+    }
+    if (outcome.briefStatus === 'failed') {
+      if (outcome.brief !== undefined) return undefined
+      // Never outlive the original failure cooldown: outcome TTL is shorter,
+      // but clock jumps / externally invalidated state must still fall back.
+      if (
+        !paperBriefFailureCoolingDown(paper.root, id, translationModel, paper.document.contentKey)
+      ) {
+        return undefined
+      }
+      return outcome
+    }
+    return undefined
   }
   const clearInlineBriefOutcome = (paper: InlinePaperTarget, id: string): void => {
     inlineBriefOutcomes.delete(inlineBriefOutcomeKey(paper, id))
@@ -1955,10 +1991,39 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           if (options.signal?.aborted === true) {
             throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消，已保留通过的段落')
           }
-          rememberInlineBriefOutcome(paper, id, {
-            brief: resolved.brief,
-            briefStatus: resolved.briefStatus,
-          })
+          if (resolved.briefStatus === 'ready' && resolved.brief !== undefined) {
+            const captured = snapshotPaperBriefCache(
+              paper.root,
+              { id, title: paper.title },
+              translationModel,
+              paper.document.contentKey,
+            )
+            // Only a real, safely captured regular cache file may back a
+            // short-lived ready outcome. `not-backed-by-disk` (in-memory/custom
+            // or disappeared file) and `capture-failed` fall through to normal
+            // disk reading/preparation on first-batch instead of reusing an
+            // unvalidated ready value.
+            if (captured.status === 'ok') {
+              rememberInlineBriefOutcome(paper, id, {
+                brief: resolved.brief,
+                briefStatus: 'ready',
+                cacheSnapshot: captured.snapshot,
+              })
+            }
+          } else if (
+            resolved.briefStatus === 'failed' &&
+            paperBriefFailureCoolingDown(
+              paper.root,
+              id,
+              translationModel,
+              paper.document.contentKey,
+            )
+          ) {
+            rememberInlineBriefOutcome(paper, id, {
+              brief: undefined,
+              briefStatus: 'failed',
+            })
+          }
           return waitingResult('first-batch')
         }
         const resolved =

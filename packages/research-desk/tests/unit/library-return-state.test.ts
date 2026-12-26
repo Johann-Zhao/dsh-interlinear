@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { detailAfterAcceptedDeltas } from '../../src/client/library/list-sync'
 import {
   type PropertyFormValues,
   propertyFormFromDetail,
@@ -222,6 +223,40 @@ describe('L03 property drafts', () => {
     expect(forced.state.form?.title).toBe('Server title')
     expect(forced.state.formEdited).toBe(false)
     expect(forced.state.formBase?.title).toBe('Server title')
+  })
+
+  it('protects a dirty title draft when an accepted batch changes the server title', () => {
+    const original = detail('p1', {
+      title: 'Original server title',
+      bases: { ...detail('p1').bases, title: 'Original server title' },
+    })
+    const base = propertyDetailFormState(original)
+    const dirty = {
+      ...base,
+      form: { ...(base.form as PropertyFormValues), title: '未保存的本地标题草稿' },
+      formEdited: true,
+    }
+    const accepted = detailAfterAcceptedDeltas(
+      original,
+      [{ op: 'add-tag', value: 'accepted-title' }],
+      [],
+      'Accepted server title',
+    )
+    const kept = reconcilePropertyForm({ detail: accepted, current: dirty })
+    expect(kept.source).toBe('current')
+    expect(kept.state.form?.title).toBe('未保存的本地标题草稿')
+    expect(kept.state.formBase?.title).toBe('Original server title')
+    expect(kept.state.formInitial?.title).toBe('Original server title')
+    expect(kept.state.form?.tags).toEqual(dirty.form?.tags)
+    expect(kept.state.formEdited).toBe(true)
+    const clean = reconcilePropertyForm({
+      detail: accepted,
+      current: propertyDetailFormState(original),
+    })
+    expect(clean.source).toBe('detail')
+    expect(clean.state.form?.title).toBe('Accepted server title')
+    expect(clean.state.formBase?.title).toBe('Accepted server title')
+    expect(clean.state.form?.tags).toContain('accepted-title')
   })
 
   it('never applies a draft for a different paper and ignores incomplete forms', () => {

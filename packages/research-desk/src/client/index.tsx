@@ -5895,6 +5895,47 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     return () => document.removeEventListener('selectionchange', onChange)
   }, [opened, showSelectionMenu])
 
+  /**
+   * E01: redo/retry are real user clicks too. Capture their origin in the event
+   * handler (before React effects move the token) so the next MirrorPage
+   * attempt reports click → request-start with the elapsed lead instead of a
+   * synthetic zero elapsed at request time. Off diagnostics: no clock, no id.
+   */
+  const requestInlineRetry = React.useCallback(
+    (pageNumber?: number) => {
+      const page = pageNumber ?? currentPageRef.current
+      if (diagnostics.isEnabled) {
+        mirrorDiagRef.current.pendingClick = {
+          at: Date.now(),
+          page,
+          epoch: openEpochRef.current,
+        }
+      }
+      setInlineRetryTokens((current) => ({
+        ...current,
+        [page]: (current[page] ?? 0) + 1,
+      }))
+    },
+    [diagnostics],
+  )
+  const requestInlineRedo = React.useCallback(
+    (pageNumber?: number) => {
+      const page = pageNumber ?? currentPageRef.current
+      if (diagnostics.isEnabled) {
+        mirrorDiagRef.current.pendingClick = {
+          at: Date.now(),
+          page,
+          epoch: openEpochRef.current,
+        }
+      }
+      setInlineForceTokens((current) => ({
+        ...current,
+        [page]: (current[page] ?? 0) + 1,
+      }))
+    },
+    [diagnostics],
+  )
+
   const renderInlineToolbar = (inFocus: boolean) => {
     if (!inlineMode) return null
     const status = inlineStatuses[currentPage]
@@ -5917,16 +5958,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           [currentPage]: (current[currentPage] ?? 0) + 1,
         })),
       onToggleReferences: () => setIncludeReferences((value) => !value),
-      onRetry: () =>
-        setInlineRetryTokens((current) => ({
-          ...current,
-          [currentPage]: (current[currentPage] ?? 0) + 1,
-        })),
-      onRedo: () =>
-        setInlineForceTokens((current) => ({
-          ...current,
-          [currentPage]: (current[currentPage] ?? 0) + 1,
-        })),
+      onRetry: () => requestInlineRetry(currentPage),
+      onRedo: () => requestInlineRedo(currentPage),
     })
   }
   const statusText =
@@ -7643,6 +7676,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                           : extractBilingual,
                         onHeight: reportInlineHeight,
                         onStatus: reportInlineStatus,
+                        onRetryRequested: requestInlineRetry,
                         onZhHighlightReport: reportZhHighlights,
                         memoCache: mirrorMemoCacheRef.current,
                         diagnostics: diagnostics.isEnabled ? mirrorDiagnostics : diagnostics,

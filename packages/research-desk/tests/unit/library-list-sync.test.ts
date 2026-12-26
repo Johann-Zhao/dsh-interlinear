@@ -518,4 +518,39 @@ describe('L03 S4 accepted batch local merge', () => {
     expect(noTitle.title).toBe('旧详情标题')
     expect(noTitle.bases.title).toBe('旧基线标题')
   })
+
+  it('handles direct title-only row/detail merges with empty deltas and preserves rejected rows', () => {
+    const loaded = paper('p1', { title: '旧行标题' })
+    const rejected = paper('p2', { title: '冲突旧标题' })
+    const merged = mergeAcceptedBatchRows(
+      [loaded, rejected],
+      [
+        { id: 'p1', status: 'saved', title: '仅服务器标题' },
+        { id: 'p2', status: 'conflict', title: '冲突拒绝标题' },
+        { id: 'hidden', status: 'unchanged', title: '隐藏项标题' },
+      ],
+      {},
+    )
+    expect(merged.items.map((entry) => entry.title)).toEqual(['仅服务器标题', '冲突旧标题'])
+    expect(merged.items[0]?.tags).toEqual(loaded.tags)
+    expect(merged.items[1]).toBe(rejected)
+    expect(merged.updates).toEqual([
+      { id: 'p1', deltas: [], title: '仅服务器标题', paper: merged.items[0] },
+      { id: 'hidden', deltas: [], title: '隐藏项标题' },
+    ])
+    expect(loaded.title).toBe('旧行标题')
+
+    const original = detail('p1', {
+      title: '旧详情标题',
+      bases: { title: '旧基线标题', status: '待读' },
+    })
+    const titleOnly = detailAfterAcceptedDeltas(original, [], catalog, '仅服务器标题')
+    expect(titleOnly.title).toBe('仅服务器标题')
+    expect(titleOnly.bases).toEqual({ title: '仅服务器标题', status: '待读' })
+    expect(titleOnly.status).toBe(original.status)
+    expect(titleOnly.tags).toEqual(original.tags)
+    expect(titleOnly.projects).toEqual(original.projects)
+    expect(titleOnly.summary).toBe(original.summary)
+    expect(original.title).toBe('旧详情标题')
+  })
 })
