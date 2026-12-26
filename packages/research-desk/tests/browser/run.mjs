@@ -8725,6 +8725,1473 @@ test('library: D02-9 a late rejection from a cancelled batch cannot clear the ne
   })
 })
 
+function latencyStats(values) {
+  const sorted = [...values].sort((a, b) => a - b)
+  const pick = (fraction) => {
+    if (sorted.length === 0) return 0
+    return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * fraction) - 1))]
+  }
+  return {
+    mean: Number(
+      (values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length)).toFixed(3),
+    ),
+    p50: Number(pick(0.5).toFixed(3)),
+    p95: Number(pick(0.95).toFixed(3)),
+    max: Number((sorted[sorted.length - 1] ?? 0).toFixed(3)),
+  }
+}
+
+const R04_TYPING = '性能输入二十字符用于测量记录性能输入二十'
+
+test('R04: chat draft is isolated in a memo composer; long Markdown and page slots are not re-rendered while typing', async () => {
+  await withPage('r04-chat-typing', async (page) => {
+    await openR01Reader(page, '?perf=1&perfStream=1&book=100')
+    await page.evaluate(() => {
+      window.__RD_CHAT_RENDER_PROBE__ = { renders: [] }
+    })
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    const dock = page.locator('[data-rd-chat]')
+    await dock.waitFor({ state: 'visible', timeout: 10000 })
+    const textarea = dock.locator('textarea')
+    await textarea.waitFor({ state: 'visible' })
+
+    const typeSync = (chars) =>
+      page.evaluate((inputChars) => {
+        const field = document.querySelector('[data-rd-chat] textarea')
+        if (!(field instanceof HTMLTextAreaElement)) throw new Error('missing chat textarea')
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+        if (setter === undefined) throw new Error('missing textarea value setter')
+        field.focus()
+        const times = []
+        for (const ch of inputChars) {
+          const started = performance.now()
+          setter.call(field, field.value + ch)
+          field.dispatchEvent(
+            new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }),
+          )
+          times.push(performance.now() - started)
+        }
+        return {
+          times,
+          value: field.value,
+          focused: document.activeElement === field,
+        }
+      }, chars)
+
+    // Short-conversation baseline for the same real Workbench instance.
+    const shortTyping = await typeSync(R04_TYPING)
+    assert.equal(shortTyping.value, R04_TYPING)
+    assert.equal(shortTyping.times.length, 20)
+    assert.equal(shortTyping.focused, true, 'native input dispatch keeps textarea focus')
+    await textarea.fill('')
+    const shortStats = latencyStats(shortTyping.times)
+
+    // Send one question; the mock streams a 24-section partial answer first,
+    // then the full 64-section Markdown answer on the next poll.
+    await page.evaluate(() => {
+      window.__RD_CHAT_RENDER_PROBE__.renders.length = 0
+    })
+    await textarea.fill('PERF_LONG 请详细讲解方法')
+    await dock.getByRole('button', { name: '发送', exact: true }).click()
+    const finalInfo = await poll(
+      page,
+      () => {
+        const chat = document.querySelector('[data-rd-chat]')
+        if (!(chat instanceof HTMLElement)) return null
+        const field = chat.querySelector('textarea')
+        const save = chat.querySelector('[data-rd-save-excerpt]')
+        const h3 = chat.querySelectorAll('.rd-chat-md h3').length
+        if (
+          h3 !== 64 ||
+          save === null ||
+          !(field instanceof HTMLTextAreaElement) ||
+          field.placeholder.includes('等待回答')
+        ) {
+          return null
+        }
+        return {
+          h3,
+          messageId: save.getAttribute('data-rd-save-excerpt') ?? '',
+          chatTextLength: chat.innerText.length,
+        }
+      },
+      undefined,
+      { message: 'R04 streamed 64-section answer complete', timeout: 20000 },
+    )
+    const streamProbe = await page.evaluate(() =>
+      window.__RD_CHAT_RENDER_PROBE__.renders.map((entry) => ({ ...entry })),
+    )
+    const markdownEvents = streamProbe.filter(
+      (entry) => entry.component === 'markdown' && entry.messageId === finalInfo.messageId,
+    )
+    assert.ok(
+      markdownEvents.length >= 2,
+      `streaming poll updates re-render this one message (markdown events=${markdownEvents.length})`,
+    )
+    assert.ok(
+      markdownEvents[0].chars < markdownEvents[markdownEvents.length - 1].chars,
+      'the same assistant message grows from the partial to the full answer',
+    )
+    assert.ok(
+      markdownEvents.some((entry) => entry.chars < 3000) &&
+        markdownEvents.some((entry) => entry.chars > 5000),
+      `partial/full content lengths observed: ${markdownEvents.map((entry) => entry.chars).join(',')}`,
+    )
+
+    const markers = await page.evaluate(() => {
+      const chat = document.querySelector('[data-rd-chat]')
+      const md = chat?.querySelector('.rd-chat-md')
+      if (!(md instanceof HTMLElement)) throw new Error('missing long answer markdown node')
+      const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT)
+      const textNode = walker.nextNode()
+      const pageWrappers = [...document.querySelectorAll('[data-rd-page]')]
+      window.__R04_MARKERS__ = {
+        md,
+        title: md.querySelector('h3'),
+        textNode,
+        textBefore: md.textContent,
+        pageWrappers,
+      }
+      window.__RD_CHAT_RENDER_PROBE__.renders.length = 0
+      return {
+        pageWrappers: pageWrappers.length,
+        h3: md.querySelectorAll('h3').length,
+        textLength: md.textContent?.length ?? 0,
+        textNodeConnected: textNode?.isConnected ?? false,
+      }
+    })
+    assert.ok(markers.pageWrappers >= 20, `many page slots exist (${markers.pageWrappers})`)
+    assert.equal(markers.h3, 64)
+    assert.equal(markers.textNodeConnected, true)
+
+    // Same 20-character real input dispatch while the long answer is on screen.
+    const longTyping = await typeSync(R04_TYPING)
+    const longStats = latencyStats(longTyping.times)
+    const afterTyping = await page.evaluate(() => {
+      const saved = window.__R04_MARKERS__
+      const chat = document.querySelector('[data-rd-chat]')
+      const md = chat?.querySelector('.rd-chat-md')
+      const field = chat?.querySelector('textarea')
+      const wrappers = [...document.querySelectorAll('[data-rd-page]')]
+      const counts = {}
+      for (const entry of window.__RD_CHAT_RENDER_PROBE__.renders) {
+        counts[entry.component] = (counts[entry.component] ?? 0) + 1
+      }
+      return {
+        value: field instanceof HTMLTextAreaElement ? field.value : '',
+        focused: document.activeElement === field,
+        mdSame: md === saved.md,
+        titleSame: saved.title instanceof Element && md?.querySelector('h3') === saved.title,
+        textNodeSame:
+          saved.textNode !== null &&
+          saved.textNode !== undefined &&
+          saved.textNode.isConnected === true &&
+          md?.contains(saved.textNode) === true,
+        textUnchanged: md?.textContent === saved.textBefore,
+        pagesSame:
+          wrappers.length === saved.pageWrappers.length &&
+          wrappers.every((wrapper, index) => wrapper === saved.pageWrappers[index]),
+        pageCount: wrappers.length,
+        renders: counts,
+        totalRenders: window.__RD_CHAT_RENDER_PROBE__.renders.length,
+      }
+    })
+    assert.equal(longTyping.value, R04_TYPING, 'all 20 keystrokes reached the draft')
+    assert.equal(longTyping.focused, true, 'typing keeps focus in the chat textarea')
+    assert.equal(afterTyping.value, R04_TYPING)
+    assert.equal(afterTyping.focused, true)
+    assert.equal(afterTyping.mdSame, true, 'long answer DOM node survives typing')
+    assert.equal(afterTyping.titleSame, true, 'its first heading element survives typing')
+    assert.equal(afterTyping.textNodeSame, true, 'its first text node is not rebuilt')
+    assert.equal(afterTyping.textUnchanged, true, 'long answer text is unchanged')
+    assert.equal(afterTyping.pagesSame, true, 'every page slot wrapper keeps its DOM identity')
+    assert.equal(afterTyping.pageCount, markers.pageWrappers)
+    assert.equal(
+      afterTyping.renders.message ?? 0,
+      0,
+      'no message item re-renders for draft keystrokes',
+    )
+    assert.equal(
+      afterTyping.renders.markdown ?? 0,
+      0,
+      'no Markdown parser/renderer runs for draft keystrokes',
+    )
+    assert.equal(
+      afterTyping.renders['chat-list'] ?? 0,
+      0,
+      'the conversation list is memoized away from draft state',
+    )
+    assert.ok(
+      (afterTyping.renders.composer ?? 0) >= 20,
+      `each keystroke re-renders only the memo composer (renders=${afterTyping.renders.composer ?? 0})`,
+    )
+    // Generous headless relative thresholds (not a desktop SLA). The archived
+    // pre-fix R04 baseline on this machine was 8.62-9.46 ms mean / 12.8-14.8 ms p95.
+    assert.ok(
+      longStats.mean < 4,
+      `long-answer typing mean ${longStats.mean} ms is under 4 ms (pre-fix baseline 8.62-9.46 ms)`,
+    )
+    assert.ok(
+      longStats.p95 < 8,
+      `long-answer typing p95 ${longStats.p95} ms is under 8 ms (pre-fix baseline 12.8-14.8 ms)`,
+    )
+    assert.ok(longStats.max < 25, `long-answer typing max ${longStats.max} ms is under 25 ms`)
+    assert.ok(
+      longStats.mean <= Math.max(2.5, shortStats.mean * 3),
+      `long-answer mean ${longStats.mean} ms stays comparable to short-conversation baseline ${shortStats.mean} ms`,
+    )
+
+    // The draft is not lost when the dock unmounts: reopening restores it.
+    await dock.getByRole('button', { name: '关闭 AI', exact: true }).click()
+    await dock.waitFor({ state: 'detached', timeout: 5000 })
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    await dock.waitFor({ state: 'visible', timeout: 10000 })
+    assert.equal(
+      await dock.locator('textarea').inputValue(),
+      R04_TYPING,
+      'closing and reopening the AI dock preserves the unsent draft',
+    )
+
+    // Real keyboard typing/rAF sampling after clearing the probe draft.
+    await textarea.fill('')
+    await page.evaluate(() => {
+      const sampler = { gaps: [], running: true, prev: 0 }
+      window.__R04_RAF__ = sampler
+      const tick = (now) => {
+        if (sampler.prev > 0) sampler.gaps.push(now - sampler.prev)
+        sampler.prev = now
+        if (sampler.running) requestAnimationFrame(tick)
+      }
+      requestAnimationFrame(tick)
+    })
+    await textarea.focus()
+    await page.keyboard.type('abcdefghijklmnopqrst', { delay: 18 })
+    const rafRaw = await page.evaluate(() => {
+      const sampler = window.__R04_RAF__
+      sampler.running = false
+      const gaps = [...sampler.gaps]
+      return {
+        value: document.querySelector('[data-rd-chat] textarea')?.value ?? '',
+        gaps: gaps.length,
+        gapValues: gaps,
+        over25: gaps.filter((gap) => gap > 25).length,
+        over50: gaps.filter((gap) => gap > 50).length,
+      }
+    })
+    const raf = { ...rafRaw, ...latencyStats(rafRaw.gapValues) }
+    assert.equal(raf.value, 'abcdefghijklmnopqrst', 'real keyboard typing fills the draft')
+    assert.equal(raf.over50, 0, `no rAF gap over 50 ms while typing (max=${raf.max})`)
+    assert.ok(raf.max < 45, `real typing rAF max gap ${raf.max} ms is under 45 ms`)
+
+    // Completed-answer action still works: saving an excerpt through the parent.
+    await dock.locator('[data-rd-save-excerpt]').click()
+    const saved = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const entry = snapshot?.logs.find((log) => log.method === 'aiExcerpt.save')
+        if (!entry || entry.finishedAt === undefined) return null
+        return {
+          question: String(entry.payload.question ?? ''),
+          answerLength: String(entry.payload.answer ?? '').length,
+          chatText: document.querySelector('[data-rd-chat]')?.innerText ?? '',
+        }
+      },
+      undefined,
+      { message: 'R04 excerpt saved', timeout: 5000 },
+    )
+    assert.ok(saved.question.includes('PERF_LONG'), 'save excerpt keeps the corresponding question')
+    assert.ok(saved.answerLength > 5000, `saved full answer (${saved.answerLength} chars)`)
+    assert.ok(saved.chatText.includes('已由你主动保存'), 'save excerpt status is visible')
+    const savedStats = {
+      short: shortStats,
+      long: longStats,
+      rendersWhileTyping: afterTyping.renders,
+      raf: {
+        gaps: raf.gaps,
+        mean: raf.mean,
+        p95: raf.p95,
+        max: raf.max,
+        over25: raf.over25,
+        over50: raf.over50,
+      },
+      pageSlots: markers.pageWrappers,
+      markdownTextLength: markers.textLength,
+      streamMarkdownChars: markdownEvents.map((entry) => entry.chars),
+      savedAnswerLength: saved.answerLength,
+    }
+    console.log(`[R04] ${JSON.stringify(savedStats)}`)
+  })
+})
+
+async function a03OpenCitationAnswer(page) {
+  await page
+    .locator('[data-rd-reader-topbar="reader"]')
+    .getByRole('button', { name: '问 AI', exact: true })
+    .click()
+  const dock = page.locator('[data-rd-chat]')
+  await dock.waitFor({ state: 'visible', timeout: 10000 })
+  await dock.getByRole('button', { name: '原文依据', exact: true }).click()
+  await dock.locator('textarea').fill('A03 请给出可定位原文的引文')
+  await dock.getByRole('button', { name: '发送', exact: true }).click()
+  await poll(
+    page,
+    () => {
+      const chat = document.querySelector('[data-rd-chat]')
+      const text = chat?.innerText ?? ''
+      const button = chat?.querySelector('[data-rd-citations="1"] button[title*="高亮原文"]')
+      return button !== null &&
+        button !== undefined &&
+        text.includes('已定位引文 1 条') &&
+        text.includes('A display equation stays as an image')
+        ? true
+        : null
+    },
+    undefined,
+    { message: 'A03 evidence answer with a verified citation', timeout: 10000 },
+  )
+}
+
+async function a03SearchState(page) {
+  await page.evaluate(() => {
+    if (typeof window.__A03_STATE__ === 'function') return
+    window.__A03_STATE__ = () => {
+      const input = document.querySelector('input[placeholder="全文搜索…"]')
+      const row = input instanceof HTMLInputElement ? input.parentElement : null
+      const spans = row ? [...row.querySelectorAll('span')] : []
+      const counterSpan = spans.find(
+        (span) => span.children.length === 0 && /^\d+\/\d+$/.test((span.textContent ?? '').trim()),
+      )
+      const statusSpan =
+        spans.find((span) => span.style.maxWidth === '360px') ??
+        spans.find((span) =>
+          ['搜索中', '处 ·', '没有找到', '搜索失败', '仍在渲染', '引文临时定位'].some((part) =>
+            (span.textContent ?? '').includes(part),
+          ),
+        )
+      const orangeCount = (pageNumber) => {
+        const wrapper = document.querySelector(`[data-rd-page="${pageNumber}"]`)
+        const layer = wrapper?.querySelector('[data-rd-highlights="1"]')
+        if (!layer) return -1
+        return [...layer.children].filter((child) =>
+          getComputedStyle(child).backgroundColor.includes('255, 140, 0'),
+        ).length
+      }
+      const returnButton = document.querySelector('[data-rd-return-from-citation="1"]')
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      const chat = document.querySelector('[data-rd-chat]')
+      return {
+        input: input instanceof HTMLInputElement ? input.value : null,
+        counter: counterSpan?.textContent?.trim() ?? '',
+        status: statusSpan?.textContent?.trim() ?? '',
+        returnVisible: returnButton !== null,
+        returnLabel: returnButton?.textContent?.trim() ?? '',
+        orange1: orangeCount(1),
+        orange2: orangeCount(2),
+        scrollTop:
+          scroller instanceof HTMLElement ? Math.round(scroller.scrollTop * 100) / 100 : null,
+        chatText: chat?.innerText ?? '',
+      }
+    }
+  })
+  return page.evaluate(() => window.__A03_STATE__())
+}
+
+async function a03ClickCitation(page) {
+  await page
+    .locator('[data-rd-chat] [data-rd-citations="1"] button[title*="高亮原文"]')
+    .first()
+    .click()
+}
+
+test('A03: search selection, citation mark, return viewport and next/re-search precedence replay', async () => {
+  await withPage('a03-search-citation-return', async (page) => {
+    await openR01Reader(page, '?a03=1')
+    await a03OpenCitationAnswer(page)
+    await a03SearchState(page)
+    const searchInput = page.locator('input[placeholder="全文搜索…"]')
+    await searchInput.fill('page')
+    await searchInput.press('Enter')
+    let state = await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          current.counter === '1/2' &&
+          current.status.startsWith('第 1/2 处 · 第 1 页：page') &&
+          current.orange1 > 0
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 first search match painted on page 1', timeout: 15000 },
+    )
+    assert.equal(state.input, 'page')
+    assert.equal(state.returnVisible, false)
+    const orangeBeforeCitation = state.orange1
+
+    // Leave a non-top viewport anchor on page 1: the citation jump scrolls to
+    // the page/highlight, and Return must restore this exact scroll position.
+    const anchorTop = await page.evaluate(() => {
+      const scroller = document.querySelector('[data-rd-scroll-root="page"]')
+      const wrapper = document.querySelector('[data-rd-page="1"]')
+      if (!(scroller instanceof HTMLElement) || !(wrapper instanceof HTMLElement)) {
+        throw new Error('missing reader scroller or page 1')
+      }
+      const base =
+        scroller.scrollTop +
+        wrapper.getBoundingClientRect().top -
+        scroller.getBoundingClientRect().top
+      scroller.scrollTop = Math.max(
+        0,
+        Math.min(scroller.scrollHeight - scroller.clientHeight, base + 140),
+      )
+      return scroller.scrollTop
+    })
+    await page.waitForTimeout(250)
+    const beforeCitation = await a03SearchState(page)
+    assert.ok(anchorTop >= 0)
+    assert.equal(beforeCitation.counter, '1/2')
+    assert.equal(beforeCitation.input, 'page')
+    assert.ok(
+      beforeCitation.scrollTop !== null && beforeCitation.scrollTop > 0,
+      `search viewport has a nonzero anchor (${beforeCitation.scrollTop})`,
+    )
+
+    await a03ClickCitation(page)
+    state = await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          current.returnVisible &&
+          current.status.startsWith('引文临时定位 · 第 1 页 · 用户搜索已保留') &&
+          current.orange1 > 0
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 citation jump highlights its quote on page 1', timeout: 10000 },
+    )
+    assert.equal(state.returnLabel, '返回搜索')
+    assert.equal(state.input, 'page', 'citation jump keeps the search query')
+    assert.equal(state.counter, '1/2', 'citation jump keeps search index/results')
+    assert.ok(
+      state.chatText.includes('已跳到第 1 页并高亮引文'),
+      'verified citation jump reports its located status',
+    )
+
+    await page.locator('[data-rd-return-from-citation="1"]').click()
+    state = await poll(
+      page,
+      (expected) => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          !current.returnVisible &&
+          current.status === expected.status &&
+          Math.abs((current.scrollTop ?? -1) - expected.scrollTop) <= 2 &&
+          current.orange1 > 0
+          ? current
+          : null
+      },
+      {
+        status: beforeCitation.status,
+        scrollTop: beforeCitation.scrollTop,
+      },
+      {
+        message: 'A03 return restores search status, viewport and search highlight',
+        timeout: 10000,
+      },
+    )
+    assert.equal(state.input, 'page', 'return restores original search text')
+    assert.equal(state.counter, '1/2', 'return restores original search ordinal')
+    assert.ok(
+      Math.abs(state.scrollTop - beforeCitation.scrollTop) <= 2,
+      `return restores viewport scrollTop ${beforeCitation.scrollTop} (got ${state.scrollTop})`,
+    )
+
+    // Citation is active; next search match is a new explicit user search
+    // action, so the temporary citation mark/return anchor must disappear.
+    await a03ClickCitation(page)
+    await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current && current.returnVisible && current.status.startsWith('引文临时定位')
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 second citation active before next-match click', timeout: 10000 },
+    )
+    await page.getByRole('button', { name: '▶', exact: true }).click()
+    state = await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          !current.returnVisible &&
+          current.counter === '2/2' &&
+          current.status.startsWith('第 2/2 处 · 第 2 页：page') &&
+          current.orange2 > 0 &&
+          current.orange1 === 0
+          ? current
+          : null
+      },
+      undefined,
+      {
+        message: 'A03 next match clears the citation mark and paints page 2 search',
+        timeout: 20000,
+      },
+    )
+    assert.equal(state.input, 'page')
+    assert.equal(state.returnVisible, false, 'temporary citation mode ended on next match')
+    assert.equal(state.orange1, 0, 'no temporary citation highlight remains on page 1')
+    assert.ok(state.orange2 > 0, 'orange search highlight is present on the next-match page')
+    assert.ok(
+      state.chatText.includes('已定位引文 1 条'),
+      'evidence citations remain available while search navigation wins',
+    )
+
+    // Re-running the search from citation mode also clears citation mode.
+    await a03ClickCitation(page)
+    await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current && current.returnVisible && current.status.startsWith('引文临时定位')
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 citation active before re-search', timeout: 10000 },
+    )
+    await page.getByRole('button', { name: '搜索', exact: true }).click()
+    state = await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          !current.returnVisible &&
+          current.counter === '1/2' &&
+          current.status.startsWith('第 1/2 处 · 第 1 页：page') &&
+          current.orange1 > 0 &&
+          current.orange2 === 0
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 re-search clears citation mode and repaints search match 1', timeout: 15000 },
+    )
+    assert.equal(state.input, 'page')
+    assert.equal(state.returnVisible, false)
+    assert.ok(state.orange1 > 0, 're-search paints its selected match on page 1')
+    assert.equal(state.orange2, 0, 'old page 2 highlight is cleared by re-search')
+    console.log(
+      `[A03] primary replay ok: beforeCitationOrange=${orangeBeforeCitation}, restoredScrollTop=${beforeCitation.scrollTop}, reSearchOrange=${state.orange1}`,
+    )
+  })
+})
+
+test('A03: a late old search result never overwrites a citation that won in the meantime', async () => {
+  await withPage('a03-slow-search-citation', async (page) => {
+    await openR01Reader(page, '?a03=1')
+    await a03OpenCitationAnswer(page)
+    await a03SearchState(page)
+    const contentKey = await page.evaluate(
+      () => window.__RD_TEST__?.snapshot().documents['fixture-paper']?.contentKey,
+    )
+    assert.ok(contentKey, 'fixture-paper document key is available to queued hits')
+    await page.evaluate((key) => {
+      const hit = (pageNumber, snippet) => ({
+        page: pageNumber,
+        count: 1,
+        snippet,
+        occurrences: [{ ordinal: 0, snippet }],
+        documentKey: key,
+      })
+      window.__RD_TEST__.queue('paper.search', 'fixture-paper', [
+        {
+          delay: 1400,
+          value: [hit(1, 'page (fixture page 1)'), hit(2, 'page (fixture page 2)')],
+        },
+        { delay: 20, value: [hit(1, 'A display equation stays as an image')] },
+      ])
+    }, contentKey)
+    const searchInput = page.locator('input[placeholder="全文搜索…"]')
+    await searchInput.fill('page')
+    await searchInput.press('Enter')
+    await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current?.status === '搜索中…' ? current : null
+      },
+      undefined,
+      { message: 'A03 slow old search is in flight', timeout: 3000 },
+    )
+    await a03ClickCitation(page)
+    let state = await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          current.returnVisible &&
+          current.status.startsWith('引文临时定位 · 第 1 页 · 用户搜索已保留') &&
+          current.orange1 > 0
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 citation settles while old search is still pending', timeout: 5000 },
+    )
+    assert.equal(state.input, 'page')
+    assert.equal(state.counter, '')
+    const snapshot = await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const slow = snap?.logs.find(
+          (log) => log.method === 'paper.search' && log.payload.query === 'page',
+        )
+        return slow && slow.finishedAt !== undefined ? snap : null
+      },
+      undefined,
+      { message: 'A03 delayed old search RPC eventually resolves', timeout: 6000 },
+    )
+    await page.waitForTimeout(150)
+    state = await a03SearchState(page)
+    assert.equal(
+      state.status.startsWith('引文临时定位 · 第 1 页 · 用户搜索已保留'),
+      true,
+      `late search cannot change citation status (got ${state.status})`,
+    )
+    assert.equal(state.returnVisible, true, 'citation return control remains active')
+    assert.equal(state.counter, '', 'late old search never populates results/counter')
+    assert.equal(state.input, 'page', 'the user query draft is preserved')
+    assert.ok(state.orange1 > 0, 'the citation highlight is not overwritten')
+    const searchLogs = snapshot.logs.filter((log) => log.method === 'paper.search')
+    const lateSearch = searchLogs.find((log) => log.payload.query === 'page')
+    const citationSearch = searchLogs.find(
+      (log) => log.payload.query === 'A display equation stays as an image',
+    )
+    assert.ok(lateSearch?.finishedAt !== undefined && citationSearch?.finishedAt !== undefined)
+    assert.ok(
+      lateSearch.finishedAt > citationSearch.finishedAt,
+      'the stale search response arrived after the citation settled',
+    )
+    console.log(
+      `[A03] late old search ignored: staleFinished=${lateSearch.finishedAt} citationFinished=${citationSearch.finishedAt}`,
+    )
+  })
+})
+
+test('A03: slow search A resolving after fast search B cannot overwrite B results or paint', async () => {
+  await withPage('a03-slow-a-fast-b', async (page) => {
+    await openR01Reader(page, '?a03=1')
+    await a03SearchState(page)
+    const contentKey = await page.evaluate(
+      () => window.__RD_TEST__?.snapshot().documents['fixture-paper']?.contentKey,
+    )
+    assert.ok(contentKey, 'fixture-paper document key is available')
+    await page.evaluate((key) => {
+      const hit = (pageNumber, snippet) => ({
+        page: pageNumber,
+        count: 1,
+        snippet,
+        occurrences: [{ ordinal: 0, snippet }],
+        documentKey: key,
+      })
+      window.__RD_TEST__.queue('paper.search', 'fixture-paper', [
+        {
+          delay: 1000,
+          value: [hit(1, 'page (fixture page 1)'), hit(2, 'page (fixture page 2)')],
+        },
+        { delay: 20, value: [hit(2, 'pagination (fixture page 2)')] },
+      ])
+    }, contentKey)
+    const searchInput = page.locator('input[placeholder="全文搜索…"]')
+    await searchInput.fill('page')
+    await searchInput.press('Enter')
+    await searchInput.fill('pagination')
+    await searchInput.press('Enter')
+    let state = await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          current.input === 'pagination' &&
+          current.counter === '1/1' &&
+          current.status.startsWith('第 1/1 处 · 第 2 页：pagination') &&
+          current.orange2 > 0 &&
+          current.orange1 === 0
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 fast search B settles on page 2', timeout: 20000 },
+    )
+    const snapshot = await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const slow = snap?.logs.find(
+          (log) => log.method === 'paper.search' && log.payload.query === 'page',
+        )
+        return slow && slow.finishedAt !== undefined ? snap : null
+      },
+      undefined,
+      { message: 'A03 slow search A eventually resolves', timeout: 6000 },
+    )
+    await page.waitForTimeout(150)
+    state = await a03SearchState(page)
+    assert.equal(state.input, 'pagination')
+    assert.equal(state.counter, '1/1', 'older slow search A does not replace B results')
+    assert.equal(
+      state.status.startsWith('第 1/1 处 · 第 2 页：pagination'),
+      true,
+      `newest search status survives (got ${state.status})`,
+    )
+    assert.equal(state.orange1, 0, 'stale search A never paints its page 1 match')
+    assert.ok(state.orange2 > 0, 'search B highlight remains on page 2')
+    const searchLogs = snapshot.logs.filter((log) => log.method === 'paper.search')
+    const slowA = searchLogs.find((log) => log.payload.query === 'page')
+    const fastB = searchLogs.find((log) => log.payload.query === 'pagination')
+    assert.ok(slowA?.finishedAt !== undefined && fastB?.finishedAt !== undefined)
+    assert.ok(slowA.finishedAt > fastB.finishedAt, 'A resolved after B was already painted')
+    console.log(
+      `[A03] slow A discarded after fast B: AFinished=${slowA.finishedAt} BFinished=${fastB.finishedAt}`,
+    )
+  })
+})
+
+test('A03: a late in-flight citation jump cannot mark or paint over a newer search step', async () => {
+  await withPage('a03-late-citation-next', async (page) => {
+    await openR01Reader(page, '?a03=1')
+    await a03OpenCitationAnswer(page)
+    await a03SearchState(page)
+    const searchInput = page.locator('input[placeholder="全文搜索…"]')
+    await searchInput.fill('page')
+    await searchInput.press('Enter')
+    await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          current.counter === '1/2' &&
+          current.status.startsWith('第 1/2 处 · 第 1 页：page') &&
+          current.orange1 > 0
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 baseline search result ready before citation race', timeout: 15000 },
+    )
+    const contentKey = await page.evaluate(
+      () => window.__RD_TEST__?.snapshot().documents['fixture-paper']?.contentKey,
+    )
+    assert.ok(contentKey, 'fixture-paper document key is available')
+    await page.evaluate((key) => {
+      const snippet = 'A display equation stays as an image'
+      window.__RD_TEST__.queue('paper.search', 'fixture-paper', [
+        {
+          delay: 1100,
+          value: [
+            {
+              page: 1,
+              count: 1,
+              snippet,
+              occurrences: [{ ordinal: 0, snippet }],
+              documentKey: key,
+            },
+          ],
+        },
+      ])
+    }, contentKey)
+    await a03ClickCitation(page)
+    await page.getByRole('button', { name: '▶', exact: true }).click()
+    let state = await poll(
+      page,
+      () => {
+        const current = window.__A03_STATE__?.()
+        return current &&
+          !current.returnVisible &&
+          current.counter === '2/2' &&
+          current.status.startsWith('第 2/2 处 · 第 2 页：page') &&
+          current.orange2 > 0 &&
+          current.orange1 === 0
+          ? current
+          : null
+      },
+      undefined,
+      { message: 'A03 next search match wins while citation RPC is pending', timeout: 20000 },
+    )
+    await poll(
+      page,
+      () => {
+        const snap = window.__RD_TEST__?.snapshot()
+        const late = snap?.logs.find(
+          (log) =>
+            log.method === 'paper.search' &&
+            log.payload.query === 'A display equation stays as an image',
+        )
+        return late && late.finishedAt !== undefined ? snap : null
+      },
+      undefined,
+      { message: 'A03 delayed citation search RPC eventually resolves', timeout: 6000 },
+    )
+    await page.waitForTimeout(150)
+    state = await a03SearchState(page)
+    assert.equal(
+      state.status.startsWith('第 2/2 处 · 第 2 页：page'),
+      true,
+      `late citation jump cannot overwrite newer search status (got ${state.status})`,
+    )
+    assert.equal(state.returnVisible, false, 'late citation never enters citation mode')
+    assert.equal(state.counter, '2/2')
+    assert.equal(state.input, 'page')
+    assert.ok(state.orange2 > 0, 'newer search highlight stays on page 2')
+    assert.equal(state.orange1, 0, 'late citation never paints its orange mark on page 1')
+    assert.equal(
+      state.chatText.includes('已跳到第 1 页并高亮引文'),
+      false,
+      'late citation cannot overwrite chat status either',
+    )
+    console.log('[A03] late citation jump discarded in favour of next search match')
+  })
+})
+
+async function t09PickSelectionPhrases(page) {
+  return await page.evaluate(() => {
+    const layer = document.querySelector('[data-rd-page] .textLayer')
+    if (layer === null) return null
+    const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT)
+    const phrases = []
+    for (;;) {
+      const node = walker.nextNode()
+      if (node === null) break
+      const value = (node.textContent ?? '').replace(/\s+/g, ' ').trim()
+      if (value.length >= 24 && !phrases.includes(value.slice(0, 24))) {
+        phrases.push(value.slice(0, 24))
+      }
+      if (phrases.length >= 2) break
+    }
+    return phrases.length >= 2 ? { a: phrases[0], b: phrases[1] } : null
+  })
+}
+
+async function t09SelectPhrase(page, phrase) {
+  return await page.evaluate((wanted) => {
+    const layer = document.querySelector('[data-rd-page] .textLayer')
+    if (layer === null) return null
+    const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT)
+    for (;;) {
+      const node = walker.nextNode()
+      if (node === null) break
+      const text = node.textContent ?? ''
+      const offset = text.indexOf(wanted)
+      if (offset < 0) continue
+      const range = document.createRange()
+      range.setStart(node, offset)
+      range.setEnd(node, offset + wanted.length)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      document.dispatchEvent(new Event('selectionchange'))
+      return selection?.toString().trim() ?? ''
+    }
+    return null
+  }, phrase)
+}
+
+async function t09OpenTranslatableWorkbench(page, slug) {
+  await page.goto(`${origin}/workbench.html`, { waitUntil: 'domcontentloaded' })
+  const openButton = page.locator('button[title="打开阅读器继续阅读"]').first()
+  await openButton.waitFor({ state: 'visible', timeout: 15000 })
+  await openButton.click()
+  const ready = await poll(
+    page,
+    () => {
+      const api = window.__RD_TEST__
+      const layer = document.querySelector('[data-rd-page] .textLayer')
+      if (!api || !layer) return null
+      const snapshot = api.snapshot()
+      const text = layer.textContent ?? ''
+      if (!snapshot.ready || snapshot.pdfStats.pageRenders < 1 || text.trim().length < 120)
+        return null
+      return text
+    },
+    undefined,
+    { message: `${slug}: paper PDF text layer is ready`, timeout: 15000 },
+  )
+  return ready
+}
+
+test('T09: slow selection A is superseded by fast B and its late success never overwrites B', async () => {
+  await withPage('t09-selection-ab-late-success', async (page) => {
+    await t09OpenTranslatableWorkbench(page, 't09-late-success')
+    // 从真实文本层的两个独立文本节点取整段短语，避免跨节点空白差异干扰比较。
+    const picked = await t09PickSelectionPhrases(page)
+    assert.ok(picked !== null, 'two distinct translatable text runs exist in the PDF layer')
+    const { a: aText, b: bText } = picked
+    assert.ok(aText.length >= 12 && bText.length >= 12 && aText !== bText)
+
+    // 第 1 个 translate.selection 是慢 A；第 2 个是快 B。
+    await page.evaluate(() => {
+      window.__RD_TEST__.queue('translate.selection', null, [
+        {
+          delay: 1000,
+          value: {
+            translation: '选段A的旧译文',
+            termsUsed: [],
+            glossaryViolations: [],
+            cached: false,
+          },
+        },
+        {
+          delay: 30,
+          value: {
+            translation: '选段B的新译文',
+            termsUsed: [],
+            glossaryViolations: [],
+            cached: false,
+          },
+        },
+      ])
+    })
+
+    assert.equal(await t09SelectPhrase(page, aText), aText)
+    await page.locator('[data-rd-selection-action="translate"]').click()
+    const aStarted = await poll(
+      page,
+      (wanted) => {
+        const log = window.__RD_TEST__
+          ?.snapshot()
+          .logs.find(
+            (entry) => entry.method === 'translate.selection' && entry.payload.text === wanted,
+          )
+        return log ?? null
+      },
+      aText,
+      { message: 'selection A request started', timeout: 5000 },
+    )
+    assert.equal(aStarted.finishedAt, undefined, 'A is still pending before B is selected')
+    assert.ok((await page.locator('[data-rd-popover="1"]').innerText()).includes('翻译中'))
+
+    // 新选择 B 先关闭 A 的弹层并 aborts A 的 AbortSignal；随后发出快请求 B。
+    assert.equal(await t09SelectPhrase(page, bText), bText)
+    await page.locator('[data-rd-selection-action="translate"]').click()
+    const bFinished = await poll(
+      page,
+      (wanted) => {
+        const logs = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((entry) => entry.method === 'translate.selection')
+        const b = logs?.find(
+          (entry) => entry.payload.text === wanted && entry.finishedAt !== undefined,
+        )
+        const popover = document.querySelector('[data-rd-popover="1"]')?.textContent ?? ''
+        if (!b || !popover.includes('选段B的新译文')) return null
+        return { seq: b.seq, finishedAt: b.finishedAt }
+      },
+      bText,
+      { message: 'fast selection B renders while A is still pending', timeout: 5000 },
+    )
+
+    // 等慢 A 真正返回；它必须带 aborted 标记，且绝不能把 B 的弹层覆盖成旧译文/失败提示。
+    const logsAfterA = await poll(
+      page,
+      (wanted) => {
+        const logs = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((entry) => entry.method === 'translate.selection')
+        if (!logs || logs.length !== 2) return null
+        const a = logs.find((entry) => entry.payload.text === wanted.aText)
+        const b = logs.find((entry) => entry.payload.text === wanted.bText)
+        if (!a || !b || a.finishedAt === undefined || b.finishedAt === undefined) return null
+        return { logs, a, b }
+      },
+      { aText, bText },
+      { message: 'slow selection A finishes after fast B', timeout: 5000 },
+    )
+    assert.equal(bFinished.seq > aStarted.seq, true)
+    assert.ok(logsAfterA.a.startedAt < logsAfterA.b.startedAt)
+    assert.ok(logsAfterA.b.finishedAt < logsAfterA.a.finishedAt, 'B completes before stale A')
+    assert.equal(logsAfterA.a.payload.text, aText)
+    assert.equal(logsAfterA.b.payload.text, bText)
+    assert.equal(logsAfterA.a.signalAbortedAtFinish, true, 'A transport signal is aborted')
+    const popoverText = await page.locator('[data-rd-popover="1"]').innerText()
+    assert.ok(popoverText.includes('选段B的新译文'), 'B translation stays visible after A returns')
+    assert.ok(!popoverText.includes('选段A的旧译文'), 'stale A must not repaint the popover')
+    assert.ok(!popoverText.includes('翻译失败'))
+    assert.equal(await page.locator('[data-rd-popover-retry="1"]').count(), 0)
+  })
+})
+
+test('T09: stale selection A failure after fast B success does not replace B or offer its retry', async () => {
+  await withPage('t09-selection-ab-late-failure', async (page) => {
+    await t09OpenTranslatableWorkbench(page, 't09-late-failure')
+    const picked = await t09PickSelectionPhrases(page)
+    assert.ok(picked !== null, 'two distinct translatable text runs exist in the PDF layer')
+    const { a: aText, b: bText } = picked
+    assert.ok(aText.length >= 12 && bText.length >= 12 && aText !== bText)
+    // 慢 A 的排队值是 undefined：客户端旧代码路径会生成“翻译失败：RPC 无响应”
+    // + 重试按钮；若它晚到且没有 requestSeq 守卫，就会覆盖已成功的 B。
+    await page.evaluate(() => {
+      window.__RD_TEST__.queue('translate.selection', null, [
+        { delay: 900, value: undefined },
+        {
+          delay: 30,
+          value: {
+            translation: '选段B的新译文',
+            termsUsed: [],
+            glossaryViolations: [],
+            cached: false,
+          },
+        },
+      ])
+    })
+    assert.equal(await t09SelectPhrase(page, aText), aText)
+    await page.locator('[data-rd-selection-action="translate"]').click()
+    await poll(
+      page,
+      (wanted) => {
+        const started = window.__RD_TEST__
+          ?.snapshot()
+          .logs.some(
+            (entry) => entry.method === 'translate.selection' && entry.payload.text === wanted,
+          )
+        return started ? true : null
+      },
+      aText,
+      { message: 'slow selection A started', timeout: 5000 },
+    )
+    assert.equal(await t09SelectPhrase(page, bText), bText)
+    await page.locator('[data-rd-selection-action="translate"]').click()
+    await poll(
+      page,
+      (wanted) => {
+        const popover = document.querySelector('[data-rd-popover="1"]')?.textContent ?? ''
+        const logs = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((entry) => entry.method === 'translate.selection')
+        const b = logs?.find(
+          (entry) => entry.payload.text === wanted && entry.finishedAt !== undefined,
+        )
+        return b && popover.includes('选段B的新译文') ? true : null
+      },
+      bText,
+      { message: 'fast selection B rendered', timeout: 5000 },
+    )
+    await poll(
+      page,
+      (wanted) => {
+        const logs = window.__RD_TEST__
+          ?.snapshot()
+          .logs.filter((entry) => entry.method === 'translate.selection')
+        const a = logs?.find((entry) => entry.payload.text === wanted)
+        return a && a.finishedAt !== undefined ? true : null
+      },
+      aText,
+      { message: 'stale selection A finished', timeout: 5000 },
+    )
+    const popover = await page.locator('[data-rd-popover="1"]').innerText()
+    assert.ok(popover.includes('选段B的新译文'))
+    assert.ok(!popover.includes('翻译失败'))
+    assert.ok(!popover.includes('RPC 无响应'))
+    assert.equal(await page.locator('[data-rd-popover-retry="1"]').count(), 0)
+  })
+})
+
+/** R04 helper: create a real DOM text selection inside the painted page-1 text layer. */
+async function r04SelectText(page) {
+  return await page.evaluate(() => {
+    const layer = document.querySelector('[data-rd-page="1"] .textLayer')
+    if (layer === null) return null
+    const wrapper = layer.closest('[data-rd-page]')
+    const pageNumber = Number(wrapper?.getAttribute('data-rd-page') ?? '1') || 1
+    const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT)
+    for (;;) {
+      const node = walker.nextNode()
+      if (node === null) break
+      const raw = node.textContent ?? ''
+      const trimmed = raw.replace(/\s+/g, ' ').trim()
+      if (trimmed.length < 24) continue
+      const offset = raw.indexOf(trimmed)
+      if (offset < 0) continue
+      const range = document.createRange()
+      range.setStart(node, offset)
+      range.setEnd(node, offset + Math.min(24, trimmed.length))
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      document.dispatchEvent(new Event('selectionchange'))
+      return {
+        phrase: selection?.toString().trim() ?? '',
+        pageNumber,
+      }
+    }
+    return null
+  })
+}
+
+test('R04: Shift+Enter and IME composition never submit early; draft edits leave memoized answers untouched', async () => {
+  await withPage('r04-keyboard-ime', async (page) => {
+    await openR01Reader(page, '?perf=1&book=100')
+    await page.evaluate(() => {
+      window.__RD_CHAT_RENDER_PROBE__ = { renders: [] }
+    })
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    const dock = page.locator('[data-rd-chat]')
+    await dock.waitFor({ state: 'visible', timeout: 10000 })
+    const textarea = dock.locator('textarea')
+    await textarea.waitFor({ state: 'visible', timeout: 10000 })
+    const waitIdle = () =>
+      poll(
+        page,
+        () => {
+          const chat = document.querySelector('[data-rd-chat]')
+          const button = [...(chat?.querySelectorAll('button') ?? [])].find(
+            (candidate) => candidate.textContent?.trim() === '发送',
+          )
+          return button !== undefined && !button.disabled ? true : null
+        },
+        undefined,
+        { message: 'R04 chat idle after submit', timeout: 8000 },
+      )
+    const chatStarts = () =>
+      page.evaluate(() =>
+        (window.__RD_TEST__?.snapshot().logs ?? [])
+          .filter((entry) => entry.method === 'chat.start')
+          .map((entry) => ({ question: String(entry.payload.question ?? '') })),
+      )
+    const draftProbe = () =>
+      page.evaluate(() => {
+        const saved = window.__R04_KEY_MARKERS__
+        const chat = document.querySelector('[data-rd-chat]')
+        const md = chat?.querySelector('.rd-chat-md')
+        const field = chat?.querySelector('textarea')
+        const wrappers = [...document.querySelectorAll('[data-rd-page]')]
+        const counts = {}
+        for (const entry of window.__RD_CHAT_RENDER_PROBE__.renders) {
+          counts[entry.component] = (counts[entry.component] ?? 0) + 1
+        }
+        return {
+          value: field instanceof HTMLTextAreaElement ? field.value : '',
+          focused: document.activeElement === field,
+          mdSame: md === saved.md,
+          titleSame: saved.title instanceof Element && md?.querySelector('h3') === saved.title,
+          textNodeSame:
+            saved.textNode !== null &&
+            saved.textNode !== undefined &&
+            saved.textNode.isConnected === true &&
+            md?.contains(saved.textNode) === true,
+          textUnchanged: md?.textContent === saved.textBefore,
+          pagesSame:
+            wrappers.length === saved.pageWrappers.length &&
+            wrappers.every((wrapper, index) => wrapper === saved.pageWrappers[index]),
+          renders: counts,
+        }
+      })
+
+    // Seed one long memoized answer so the draft-edit phase proves Markdown and
+    // message memoization, not just that the textarea is controlled.
+    await textarea.fill('PERF_LONG 键盘交互初稿')
+    await dock.getByRole('button', { name: '发送', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const chat = document.querySelector('[data-rd-chat]')
+        const field = chat?.querySelector('textarea')
+        const save = chat?.querySelector('[data-rd-save-excerpt]')
+        return chat !== null &&
+          chat.querySelectorAll('.rd-chat-md h3').length === 64 &&
+          save !== null &&
+          field instanceof HTMLTextAreaElement &&
+          !field.placeholder.includes('等待回答')
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'R04 long answer ready for keyboard replay', timeout: 20000 },
+    )
+    await waitIdle()
+    await page.evaluate(() => {
+      const chat = document.querySelector('[data-rd-chat]')
+      const md = chat?.querySelector('.rd-chat-md')
+      if (!(md instanceof HTMLElement)) throw new Error('missing long answer markdown node')
+      const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT)
+      const textNode = walker.nextNode()
+      window.__R04_KEY_MARKERS__ = {
+        md,
+        title: md.querySelector('h3'),
+        textNode,
+        textBefore: md.textContent,
+        pageWrappers: [...document.querySelectorAll('[data-rd-page]')],
+      }
+      window.__RD_CHAT_RENDER_PROBE__.renders.length = 0
+    })
+
+    // Shift+Enter inserts a newline, never submits. A plain Enter then submits
+    // the multiline draft exactly once and clears it.
+    await textarea.fill('第一行')
+    await textarea.press('Shift+Enter')
+    assert.equal(await textarea.inputValue(), '第一行\n', 'Shift+Enter inserts a newline')
+    await page.keyboard.insertText('第二行')
+    assert.equal(await textarea.inputValue(), '第一行\n第二行')
+    assert.deepEqual(await chatStarts(), [{ question: 'PERF_LONG 键盘交互初稿' }])
+    const shiftProbe = await draftProbe()
+    assert.equal(shiftProbe.value, '第一行\n第二行')
+    assert.equal(shiftProbe.focused, true, 'Shift+Enter keeps focus in the textarea')
+    assert.equal(shiftProbe.mdSame, true, 'long answer node survives Shift+Enter editing')
+    assert.equal(shiftProbe.titleSame, true)
+    assert.equal(shiftProbe.textNodeSame, true)
+    assert.equal(shiftProbe.textUnchanged, true)
+    assert.equal(shiftProbe.pagesSame, true, 'page wrappers are not remounted by draft keys')
+    assert.equal(shiftProbe.renders.message ?? 0, 0)
+    assert.equal(shiftProbe.renders.markdown ?? 0, 0)
+    assert.equal(shiftProbe.renders['chat-list'] ?? 0, 0)
+    assert.ok((shiftProbe.renders.composer ?? 0) > 0)
+
+    await textarea.press('Enter')
+    const multilineSent = await poll(
+      page,
+      () => {
+        const starts = (window.__RD_TEST__?.snapshot().logs ?? []).filter(
+          (entry) => entry.method === 'chat.start',
+        )
+        if (starts.length !== 2) return null
+        return {
+          question: String(starts[1].payload.question ?? ''),
+          value: document.querySelector('[data-rd-chat] textarea')?.value ?? '',
+        }
+      },
+      undefined,
+      { message: 'R04 plain Enter submits the multiline draft once', timeout: 5000 },
+    )
+    assert.equal(multilineSent.question, '第一行\n第二行')
+    assert.equal(multilineSent.value, '', 'accepted submit clears the draft')
+    await waitIdle()
+
+    // IME composition: Enter while composition owns the key must not submit.
+    // Composition events are DOM-dispatched (Playwright keyboard has no IME);
+    // the Enter itself is a real Playwright key press. A second check sends a
+    // synthetic keydown with native isComposing:true after compositionend.
+    await page.evaluate(() => {
+      window.__RD_CHAT_RENDER_PROBE__.renders.length = 0
+    })
+    await textarea.fill('ni')
+    await page.evaluate(() => {
+      const field = document.querySelector('[data-rd-chat] textarea')
+      if (!(field instanceof HTMLTextAreaElement)) throw new Error('missing chat textarea')
+      field.focus()
+      field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'ni' }))
+    })
+    await textarea.press('Enter')
+    const duringComposition = await textarea.inputValue()
+    assert.ok(
+      duringComposition.startsWith('ni') && duringComposition.includes('\n'),
+      `Enter during composition inserts a newline instead of submitting (value=${JSON.stringify(duringComposition)})`,
+    )
+    assert.equal((await chatStarts()).length, 2, 'Enter during composition must not create a job')
+    const composed = await page.evaluate(() => {
+      const field = document.querySelector('[data-rd-chat] textarea')
+      if (!(field instanceof HTMLTextAreaElement)) throw new Error('missing chat textarea')
+      field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你' }))
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      if (setter === undefined) throw new Error('missing textarea value setter')
+      setter.call(field, '你')
+      field.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', data: '你' }),
+      )
+      const event = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        bubbles: true,
+        cancelable: true,
+        isComposing: true,
+      })
+      if (!event.isComposing) {
+        Object.defineProperty(event, 'isComposing', { value: true })
+      }
+      const notCancelled = field.dispatchEvent(event)
+      return {
+        value: field.value,
+        isComposing: event.isComposing,
+        notCancelled,
+        defaultPrevented: event.defaultPrevented,
+      }
+    })
+    assert.equal(composed.value, '你')
+    assert.equal(composed.isComposing, true, 'synthetic keydown carries native isComposing:true')
+    assert.equal(composed.notCancelled, true)
+    assert.equal(composed.defaultPrevented, false, 'IME Enter is not treated as a submit shortcut')
+    assert.equal((await chatStarts()).length, 2, 'native isComposing Enter must not create a job')
+    const imeProbe = await draftProbe()
+    assert.equal(imeProbe.value, '你')
+    assert.equal(imeProbe.focused, true, 'composition draft keeps textarea focus')
+    assert.equal(imeProbe.mdSame, true, 'long answer node survives IME draft edits')
+    assert.equal(imeProbe.titleSame, true)
+    assert.equal(imeProbe.textNodeSame, true)
+    assert.equal(imeProbe.textUnchanged, true)
+    assert.equal(imeProbe.pagesSame, true)
+    assert.equal(imeProbe.renders.message ?? 0, 0)
+    assert.equal(imeProbe.renders.markdown ?? 0, 0)
+    assert.equal(imeProbe.renders['chat-list'] ?? 0, 0)
+    assert.ok((imeProbe.renders.composer ?? 0) > 0)
+
+    // Once composition has ended, a normal Enter commits the single draft.
+    await textarea.press('Enter')
+    const finalSubmit = await poll(
+      page,
+      () => {
+        const starts = (window.__RD_TEST__?.snapshot().logs ?? []).filter(
+          (entry) => entry.method === 'chat.start',
+        )
+        if (starts.length !== 3) return null
+        return {
+          question: String(starts[2].payload.question ?? ''),
+          value: document.querySelector('[data-rd-chat] textarea')?.value ?? '',
+        }
+      },
+      undefined,
+      { message: 'R04 Enter after composition submits once', timeout: 5000 },
+    )
+    assert.equal(finalSubmit.question, '你')
+    assert.equal(finalSubmit.value, '')
+    await waitIdle()
+    assert.deepEqual(
+      (await chatStarts()).map((entry) => entry.question),
+      ['PERF_LONG 键盘交互初稿', '第一行\n第二行', '你'],
+    )
+    console.log(
+      `[R04-interactions] shiftEnter=${JSON.stringify(shiftProbe.renders)} ime=${JSON.stringify(imeProbe.renders)} starts=3`,
+    )
+  })
+})
+
+test('R04: closing and reopening the dock keeps a non-pending draft and the quote chip still focuses its input', async () => {
+  await withPage('r04-quote-chip-focus', async (page) => {
+    await openR01Reader(page)
+    await poll(
+      page,
+      () => {
+        const layer = document.querySelector('[data-rd-page="1"] .textLayer')
+        return layer !== null && (layer.textContent ?? '').trim().length >= 24 ? true : null
+      },
+      undefined,
+      { message: 'R04 page-1 text layer ready for selection', timeout: 15000 },
+    )
+    const selection = await r04SelectText(page)
+    assert.ok(selection !== null && selection.phrase.length >= 12, 'selected real page text')
+    const askAi = page.locator('[data-rd-selection-action="ask-ai"]')
+    await askAi.waitFor({ state: 'visible', timeout: 5000 })
+    await askAi.click()
+    const dock = page.locator('[data-rd-chat]')
+    await dock.waitFor({ state: 'visible', timeout: 10000 })
+    const chipText = `引用 p.${selection.pageNumber}：${selection.phrase}`
+    const opened = await poll(
+      page,
+      (expected) => {
+        const chat = document.querySelector('[data-rd-chat]')
+        const field = chat?.querySelector('textarea')
+        if (!(field instanceof HTMLTextAreaElement)) return null
+        const focused = document.activeElement === field
+        const caretAtEnd =
+          field.selectionStart === field.value.length && field.selectionEnd === field.value.length
+        return focused && caretAtEnd && (chat?.innerText ?? '').includes(expected.chip)
+          ? { focused, caretAtEnd, value: field.value }
+          : null
+      },
+      { chip: chipText },
+      {
+        message: 'R04 ask-AI selection opens dock with quote chip and focused caret',
+        timeout: 8000,
+      },
+    )
+    assert.equal(opened.focused, true)
+    assert.equal(opened.caretAtEnd, true)
+    assert.equal(opened.value, '')
+    assert.equal(
+      (await page.evaluate(() => window.__RD_TEST__?.snapshot().logs ?? [])).filter(
+        (entry) => entry.method === 'chat.start',
+      ).length,
+      0,
+      'attaching a quote does not send a question',
+    )
+
+    const draft = '引文草稿保持_42'
+    const textarea = dock.locator('textarea')
+    await textarea.fill(draft)
+    assert.equal(await textarea.inputValue(), draft)
+    assert.equal(
+      (await page.evaluate(() => window.__RD_TEST__?.snapshot().logs ?? [])).filter(
+        (entry) => entry.method === 'chat.start',
+      ).length,
+      0,
+      'an unsent draft does not call chat.start',
+    )
+
+    await dock.getByRole('button', { name: '关闭 AI', exact: true }).click()
+    await dock.waitFor({ state: 'detached', timeout: 5000 })
+    await page
+      .locator('[data-rd-reader-topbar="reader"]')
+      .getByRole('button', { name: '问 AI', exact: true })
+      .click()
+    await dock.waitFor({ state: 'visible', timeout: 10000 })
+    const reopened = await poll(
+      page,
+      (expected) => {
+        const chat = document.querySelector('[data-rd-chat]')
+        const field = chat?.querySelector('textarea')
+        if (!(field instanceof HTMLTextAreaElement)) return null
+        const send = [...(chat?.querySelectorAll('button') ?? [])].find(
+          (button) => button.textContent?.trim() === '发送',
+        )
+        const focused = document.activeElement === field
+        const caretAtEnd =
+          field.selectionStart === field.value.length && field.selectionEnd === field.value.length
+        return field.value === expected.draft &&
+          focused &&
+          caretAtEnd &&
+          send !== undefined &&
+          !send.disabled &&
+          (chat?.innerText ?? '').includes(expected.chip)
+          ? { value: field.value, focused, caretAtEnd, sendEnabled: !send.disabled }
+          : null
+      },
+      { draft, chip: chipText },
+      {
+        message: 'R04 reopened dock restores non-pending draft, quote chip and focus',
+        timeout: 8000,
+      },
+    )
+    assert.equal(reopened.value, draft)
+    assert.equal(reopened.focused, true)
+    assert.equal(reopened.caretAtEnd, true)
+    assert.equal(reopened.sendEnabled, true)
+    assert.equal(
+      (await page.evaluate(() => window.__RD_TEST__?.snapshot().logs ?? [])).filter(
+        (entry) => entry.method === 'chat.start',
+      ).length,
+      0,
+      'close/reopen never sends the preserved draft',
+    )
+    console.log(
+      `[R04-interactions] quoteChip page=${selection.pageNumber} phraseLen=${selection.phrase.length} reopenedDraft=${reopened.value}`,
+    )
+  })
+})
+
 async function main() {
   // Deterministic fixture preflight: a pure function of our own source.
   const secondBuild = buildMiniPdf()

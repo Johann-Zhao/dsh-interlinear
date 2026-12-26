@@ -24,12 +24,17 @@ import { TRANSLATION_BRIEF_PROMPT_VERSION, TRANSLATION_BRIEF_SYSTEM } from '../l
 import type { DocumentRef } from '../vault/document-identity.js'
 import { createVaultReader, type VaultReader } from '../vault/reader.js'
 import { termOccurs } from './checks.js'
+import { runWithModelDeadline } from './service.js'
 
 const CACHE_VERSION = 1
 const MAX_TERMS = 24
 const BRIEF_SOURCE_CHARS = 24_000
 const DEFAULT_TIMEOUT_MS = 60_000
 const FAILED_BRIEF_COOLDOWN_MS = 5 * 60_000
+
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
+}
 
 interface StoredPaperBrief {
   version: typeof CACHE_VERSION
@@ -50,6 +55,8 @@ export interface PaperBriefDeps {
   llm?: LlmTextPort
   model?: string
   timeoutMs?: number
+  /** Parent cancellation (RPC/request signal, timer abort or connection close). */
+  signal?: AbortSignal
   /** Shared reader; when omitted a VaultReader bound to the same vault is used. */
   reader?: VaultReader
   /** Refuse to prepare a brief for a different PDF content identity (late reply guard). */
@@ -69,7 +76,13 @@ export interface PaperBriefReadDeps {
   expectedContentKey?: string
 }
 
-const briefRuns = new Map<string, Promise<TranslationBrief | undefined>>()
+interface BriefRun {
+  controller: AbortController
+  promise: Promise<TranslationBrief | undefined>
+  waiters: Set<symbol>
+}
+
+const briefRuns = new Map<string, BriefRun>()
 const failedBriefUntil = new Map<string, number>()
 const failedBriefScopeUntil = new Map<string, number>()
 
@@ -337,7 +350,8 @@ async function createBrief(
   sourceHash: string,
   contentKey: string | undefined,
   deps: PaperBriefDeps & { llm: LlmTextPort; model: string },
-): Promise<TranslationBrief | undefined> {
+): Promise<{ brief?: TranslationBrief; cancelled: boolean }> {
+  if (isSignalAborted(deps.signal)) return { cancelled: true }
   const expected = {
     model: deps.model,
     sourceHash,
@@ -348,21 +362,30 @@ async function createBrief(
     (contentKey === undefined && legacyFile !== undefined
       ? readCachedBrief(legacyFile, expected, fullText)
       : undefined)
-  if (cached !== undefined) return cached
+  if (cached !== undefined) return { brief: cached, cancelled: false }
   const timeoutMs = Math.max(20, deps.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   try {
-    const raw = await completeJson(
-      deps.llm,
-      {
-        system: TRANSLATION_BRIEF_SYSTEM,
-        user: `论文标题：${context.title}\n\n原文摘录：\n${excerpt}\n\n请只输出约定的 JSON 对象。`,
-        model: deps.model,
-        temperature: 0.1,
-      },
-      { signal: AbortSignal.timeout(timeoutMs), retries: 0 },
-    )
+    const raw = await runWithModelDeadline({
+      ...(deps.signal === undefined ? {} : { parent: deps.signal }),
+      timeoutMs,
+      timeoutMessage: `论文简报生成超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒，已停止等待`,
+      cancelMessage: '论文简报生成已取消',
+      run: (signal) =>
+        completeJson(
+          deps.llm,
+          {
+            system: TRANSLATION_BRIEF_SYSTEM,
+            user: `论文标题：${context.title}\n\n原文摘录：\n${excerpt}\n\n请只输出约定的 JSON 对象。`,
+            model: deps.model,
+            temperature: 0.1,
+          },
+          { signal, retries: 0 },
+        ),
+    })
+    if (isSignalAborted(deps.signal)) return { cancelled: true }
     const brief = sanitizeTranslationBrief(raw, fullText)
-    if (brief === undefined) return undefined
+    if (brief === undefined) return { cancelled: false }
+    if (isSignalAborted(deps.signal)) return { cancelled: true }
     writeBrief(file, {
       version: CACHE_VERSION,
       promptVersion: TRANSLATION_BRIEF_PROMPT_VERSION,
@@ -371,10 +394,10 @@ async function createBrief(
       ...(contentKey === undefined ? {} : { contentKey }),
       brief,
     })
-    return brief
+    return { brief, cancelled: false }
   } catch {
     // Missing/failed preparation must not block generic academic translation.
-    return undefined
+    return { cancelled: isSignalAborted(deps.signal) }
   }
 }
 
@@ -391,6 +414,8 @@ export async function preparePaperBrief(
 ): Promise<TranslationBrief | undefined> {
   const llm = deps.llm
   if (llm === undefined) return undefined
+  const parent = deps.signal
+  if (isSignalAborted(parent)) return undefined
   const model = deps.model ?? 'default'
   // T07: callers that already resolved the document identity can be turned
   // away during the failure cooldown without reading (or re-parsing) the
@@ -417,6 +442,7 @@ export async function preparePaperBrief(
   } catch {
     return undefined
   }
+  if (isSignalAborted(parent)) return undefined
   if (pages.length === 0) return undefined
   if (
     document !== undefined &&
@@ -429,53 +455,109 @@ export async function preparePaperBrief(
   const file = briefFile(vaultRoot, context.id, model, contentKey)
   const legacy = contentKey === undefined ? legacyBriefFile(vaultRoot, context.id) : undefined
   const runKey = `${file}\u0000${digest(context.title)}`
-  const existing = briefRuns.get(runKey)
-  if (existing !== undefined) return existing
   const scopeKey = `${path.resolve(vaultRoot)}\u0000${context.id}\u0000${model}\u0000${deps.expectedContentKey ?? contentKey ?? ''}`
-  if ((failedBriefScopeUntil.get(scopeKey) ?? 0) > Date.now()) return undefined
-  const run = (async (): Promise<TranslationBrief | undefined> => {
-    const fullText = pages.map((page) => page.text).join('\n')
-    const excerpt = buildBriefExcerpt(pages)
-    if (excerpt.trim().length === 0) return undefined
-    const sourceHash =
-      contentKey === undefined
-        ? digest(`${context.title}\u0000${fullText}`)
-        : digest(`${contentKey}\u0000${context.title}\u0000${fullText}`)
-    const failureKey = `${file}\u0000${model}\u0000${sourceHash}`
-    if ((failedBriefUntil.get(failureKey) ?? 0) > Date.now()) return undefined
-    try {
-      const brief = await createBrief(
-        file,
-        legacy,
-        context,
-        fullText,
-        excerpt,
-        sourceHash,
-        contentKey,
-        {
-          ...deps,
-          llm,
-          model,
-        },
-      )
-      if (brief === undefined) {
-        failedBriefUntil.set(failureKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
-        failedBriefScopeUntil.set(scopeKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
-      } else {
+  let run = briefRuns.get(runKey)
+  if (run === undefined) {
+    if ((failedBriefScopeUntil.get(scopeKey) ?? 0) > Date.now()) return undefined
+    const controller = new AbortController()
+    const created: BriefRun = {
+      controller,
+      promise: Promise.resolve(undefined),
+      waiters: new Set(),
+    }
+    created.promise = (async (): Promise<TranslationBrief | undefined> => {
+      const fullText = pages.map((page) => page.text).join('\n')
+      const excerpt = buildBriefExcerpt(pages)
+      if (excerpt.trim().length === 0) return undefined
+      const sourceHash =
+        contentKey === undefined
+          ? digest(`${context.title}\u0000${fullText}`)
+          : digest(`${contentKey}\u0000${context.title}\u0000${fullText}`)
+      const failureKey = `${file}\u0000${model}\u0000${sourceHash}`
+      if ((failedBriefUntil.get(failureKey) ?? 0) > Date.now()) return undefined
+      try {
+        const outcome = await createBrief(
+          file,
+          legacy,
+          context,
+          fullText,
+          excerpt,
+          sourceHash,
+          contentKey,
+          {
+            ...deps,
+            signal: controller.signal,
+            llm,
+            model,
+          },
+        )
+        if (outcome.brief === undefined) {
+          // A caller cancellation is not a model failure: do not poison the
+          // next retry with the five-minute failure cooldown.
+          if (!outcome.cancelled) {
+            failedBriefUntil.set(failureKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
+            failedBriefScopeUntil.set(scopeKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
+          }
+          return undefined
+        }
         failedBriefUntil.delete(failureKey)
         failedBriefScopeUntil.delete(scopeKey)
+        return outcome.brief
+      } catch {
+        if (!controller.signal.aborted) {
+          failedBriefUntil.set(failureKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
+          failedBriefScopeUntil.set(scopeKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
+        }
+        return undefined
       }
-      return brief
-    } catch {
-      failedBriefUntil.set(failureKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
-      failedBriefScopeUntil.set(scopeKey, Date.now() + FAILED_BRIEF_COOLDOWN_MS)
-      return undefined
+    })()
+    briefRuns.set(runKey, created)
+    const cleanup = (): void => {
+      if (briefRuns.get(runKey) === created) briefRuns.delete(runKey)
     }
-  })()
-  briefRuns.set(runKey, run)
-  try {
-    return await run
-  } finally {
-    if (briefRuns.get(runKey) === run) briefRuns.delete(runKey)
+    void created.promise.then(cleanup, cleanup)
+    run = created
   }
+  const activeRun = run
+  const waiter = Symbol(runKey)
+  activeRun.waiters.add(waiter)
+  const release = (): void => {
+    activeRun.waiters.delete(waiter)
+    if (activeRun.waiters.size === 0 && !activeRun.controller.signal.aborted) {
+      activeRun.controller.abort()
+    }
+  }
+  if (parent === undefined) {
+    try {
+      return await activeRun.promise
+    } finally {
+      activeRun.waiters.delete(waiter)
+    }
+  }
+  if (isSignalAborted(parent)) {
+    release()
+    return undefined
+  }
+  return new Promise<TranslationBrief | undefined>((resolve) => {
+    let settled = false
+    const complete = (value: TranslationBrief | undefined): void => {
+      if (settled) return
+      settled = true
+      parent.removeEventListener('abort', onAbort)
+      activeRun.waiters.delete(waiter)
+      resolve(value)
+    }
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      parent.removeEventListener('abort', onAbort)
+      release()
+      resolve(undefined)
+    }
+    parent.addEventListener('abort', onAbort, { once: true })
+    activeRun.promise.then(
+      (brief) => complete(brief),
+      () => complete(undefined),
+    )
+  })
 }

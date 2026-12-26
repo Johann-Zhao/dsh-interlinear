@@ -48,21 +48,16 @@ import {
   type ZhHighlightPaintReport,
   zhSelectionFromDom,
 } from './bilingual/zh-text.js'
+import { ChatComposer, type ChatComposerHandle } from './chat-composer.js'
 import {
-  buildCitationView,
   citationSearchQueries,
   collapseWhitespace,
-  flattenSearchHits,
   formatAnswerStatus,
-  formatCitationCounts,
   formatContextSummaryStatus,
   pickCitationMatch,
 } from './chat-evidence.js'
-import {
-  type AssistantMessageStatus,
-  canSaveAssistantMessage,
-  classifyChatPoll,
-} from './chat-session.js'
+import { type ChatMessage, ChatMessageList } from './chat-messages.js'
+import { type AssistantMessageStatus, classifyChatPoll } from './chat-session.js'
 import { createClientDiagnostics } from './client-diagnostics.js'
 import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
 import { shouldSubmitOnEnter } from './ime.js'
@@ -106,10 +101,22 @@ import {
   zoomFromWheel,
 } from './reader-zoom.js'
 import { RenderScheduler, shouldCancelActiveRender } from './render-scheduler.js'
+import {
+  beginCitation,
+  beginCitationReturn,
+  beginUserSearch,
+  citationGenerationCurrent,
+  createSearchNavigationState,
+  highlightForPage,
+  resetSearchNavigation,
+  searchGenerationCurrent,
+} from './search-navigation.js'
 import { type SummaryEditDraft, SummaryEditDraftStore } from './summary-edit-draft.js'
 import { ThumbnailScheduler } from './thumbnail-queue.js'
 
 const h = React.createElement
+/** R04: one stable plugin array so memoized Markdown renderers never re-parse for identity churn. */
+const REMARK_PLUGINS = [remarkGfm]
 
 /** Wait between chat polls, waking promptly when the conversation changes. */
 function waitForChatPoll(ms: number, signal: AbortSignal): Promise<void> {
@@ -730,25 +737,17 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const toolsPanelRef = React.useRef<HTMLDivElement | null>(null)
   const toolsFocusReturnRef = React.useRef(false)
   const [chatPending, setChatPending] = React.useState(false)
-  const [chatInput, setChatInput] = React.useState('')
+  /** R04: the draft lives in ChatComposer; the parent keeps it across dock close and resets it per paper. */
+  const chatDraftRef = React.useRef('')
+  const chatComposerRef = React.useRef<ChatComposerHandle | null>(null)
+  const [chatDraftResetToken, setChatDraftResetToken] = React.useState(0)
   const [chatMode, setChatMode] = React.useState<ChatRequestMode>('explain')
   const [chatStatus, setChatStatus] = React.useState('')
   const [contextSummary, setContextSummary] = React.useState<ContextSummary | undefined>(undefined)
   const [quoteChip, setQuoteChip] = React.useState<
     { text: string; page: number; quoteText?: string } | undefined
   >(undefined)
-  const [chatMessages, setChatMessages] = React.useState<
-    Array<{
-      role: 'user' | 'assistant'
-      content: string
-      citations?: EvidenceCitation[]
-      mode?: ChatMode
-      messageId?: string
-      status?: AssistantMessageStatus
-      error?: string
-      paperId?: string
-    }>
-  >([])
+  const [chatMessages, setChatMessages] = React.useState<ChatMessage[]>([])
   const chatGenerationRef = React.useRef(0)
   const chatAbortRef = React.useRef<AbortController | undefined>(undefined)
   const chatMessageSeqRef = React.useRef(0)
@@ -759,8 +758,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const contextPrepRef = React.useRef<
     { paperId: string; epoch: number; promise: Promise<void> } | undefined
   >(undefined)
-  /** Latest citation jump only: an older in-flight jump must not repaint. */
-  const citationJumpRef = React.useRef(0)
   const [globalError, setGlobalError] = React.useState('')
   const [debugLog, setDebugLog] = React.useState<string[]>([])
   const [selfTestRunning, setSelfTestRunning] = React.useState(false)
@@ -1084,7 +1081,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     scrollTop: number
     searchStatus: string
   } | null>(null)
-  const searchTicketRef = React.useRef(0)
+  /** A03: generation tickets for user search navigation and temporary citation jumps. */
+  const searchNavigationRef = React.useRef(createSearchNavigationState())
+  /** Latest committed search/citation highlight state for async page paints. */
+  const searchPaintRef = React.useRef({ citationMark, searchMatches, searchIndex, searchQuery })
+  searchPaintRef.current = { citationMark, searchMatches, searchIndex, searchQuery }
 
   const readerPaneRef = React.useRef<HTMLDivElement | null>(null)
   const readerSectionRef = React.useRef<HTMLElement | null>(null)
@@ -1148,7 +1149,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const pdfBytesRef = React.useRef<Uint8Array | undefined>(undefined)
   const translateTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const chatInputRef = React.useRef<HTMLTextAreaElement | null>(null)
-  const chatComposingRef = React.useRef(false)
   const chatSubmittingRef = React.useRef(false)
   const searchComposingRef = React.useRef(false)
   const [currentPage, setCurrentPage] = React.useState(1)
@@ -1603,12 +1603,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     const jobId = chatJobIdRef.current
     chatJobIdRef.current = undefined
     chatSubmittingRef.current = false
-    chatComposingRef.current = false
     chatConversationRef.current = false
     contextPrepRef.current = undefined
     setChatPending(false)
     setChatMessages([])
-    setChatInput('')
+    chatDraftRef.current = ''
+    setChatDraftResetToken((token) => token + 1)
     setChatMode('explain')
     setQuoteChip(undefined)
     setChatStatus('')
@@ -1618,8 +1618,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     closeSelectionPopover()
     setSelectionMenu(undefined)
     setNotePreview(undefined)
-    searchTicketRef.current += 1
-    citationJumpRef.current += 1
+    resetSearchNavigation(searchNavigationRef.current)
     citationReturnAnchorRef.current = null
     setCitationMark(undefined)
     setSearchQuery('')
@@ -2081,27 +2080,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         return { painted: 0, ambiguous: 0, missing: 0 }
       }
       const report = paintPageHighlights(overlay, page)
-      const match = searchMatches[searchIndex]
       const chunk = chunkRef.current
-      if (
-        citationMark !== undefined &&
-        citationMark.page === page.page &&
-        chunk?.paintSearchMatch !== undefined
-      ) {
-        chunk.paintSearchMatch(overlay, citationMark.query, citationMark.ordinal)
-        return report
-      }
-      if (
-        match !== undefined &&
-        match.page === page.page &&
-        chunk?.paintSearchMatch !== undefined &&
-        searchQuery.trim().length > 0
-      ) {
-        chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
+      const mark = highlightForPage(searchPaintRef.current, page.page)
+      if (mark.kind !== 'none' && chunk?.paintSearchMatch !== undefined) {
+        chunk.paintSearchMatch(overlay, mark.query, mark.ordinal)
       }
       return report
     },
-    [citationMark, paintPageHighlights, searchIndex, searchMatches, searchQuery],
+    [paintPageHighlights],
   )
 
   const refreshHighlights = React.useCallback(
@@ -3227,20 +3213,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 setHighlightStatus(`${unresolved} 条高亮未定位（引文重复或页面已变化）`)
               }
             }
-            const match = searchMatches[searchIndex]
-            if (
-              citationMark !== undefined &&
-              citationMark.page === pageNumber &&
-              chunk.paintSearchMatch !== undefined
-            ) {
-              chunk.paintSearchMatch(overlay, citationMark.query, citationMark.ordinal)
-            } else if (
-              match !== undefined &&
-              match.page === pageNumber &&
-              chunk.paintSearchMatch !== undefined &&
-              searchQuery.trim().length > 0
-            ) {
-              chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
+            // A03: the render task may resolve after a newer search or a
+            // citation jump. Paint from the latest committed highlight state
+            // (citation only on its own page, otherwise the selected search
+            // match) instead of this async closure's stale search snapshot.
+            const mark = highlightForPage(searchPaintRef.current, pageNumber)
+            if (mark.kind !== 'none' && chunk.paintSearchMatch !== undefined) {
+              chunk.paintSearchMatch(overlay, mark.query, mark.ordinal)
             }
             if (chunk.translationGraphics !== undefined) {
               const graphics = chunk.translationGraphics(overlay)
@@ -3286,16 +3265,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         return (await task) ?? 'cancelled'
       })
     },
-    [
-      opened,
-      loadPageData,
-      paintPageHighlights,
-      reportPagePaint,
-      searchIndex,
-      searchMatches,
-      searchQuery,
-      citationMark,
-    ],
+    [opened, loadPageData, paintPageHighlights, reportPagePaint],
   )
 
   /** Keep memory bounded: unload pages that are far from the viewport. */
@@ -3917,28 +3887,32 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     async (
       matches: Array<{ page: number; ordinal: number; snippet: string }>,
       index: number,
-      ticket?: number,
+      ticket: number,
     ) => {
       const match = matches[index]
       if (match === undefined) return
+      if (!searchGenerationCurrent(searchNavigationRef.current, ticket)) return
       setSearchIndex(index)
       setSearchStatus(
         `第 ${index + 1}/${matches.length} 处 · 第 ${match.page} 页：${match.snippet.slice(0, 60)}`,
       )
       scrollToPage(match.page)
       const outcome = await renderPageNow(match.page)
-      if (ticket !== undefined && ticket !== searchTicketRef.current) return
+      // A03: never let an older search jump paint or update status after a
+      // newer search, a step, a clear, a citation jump or a paper switch.
+      if (!searchGenerationCurrent(searchNavigationRef.current, ticket)) return
       if (outcome !== 'painted' || !renderedPagesRef.current.has(match.page)) {
         setSearchStatus(`第 ${match.page} 页仍在渲染或已切换页面，请再点一次跳转`)
         return
       }
       const overlay = pageOverlayRefs.current.get(match.page)
       const chunk = chunkRef.current
-      if (overlay !== undefined && chunk?.paintSearchMatch !== undefined) {
-        chunk.paintSearchMatch(overlay, searchQuery.trim(), match.ordinal)
+      const query = searchPaintRef.current.searchQuery.trim()
+      if (overlay !== undefined && chunk?.paintSearchMatch !== undefined && query.length > 0) {
+        chunk.paintSearchMatch(overlay, query, match.ordinal)
       }
     },
-    [renderPageNow, scrollToPage, searchQuery],
+    [renderPageNow, scrollToPage],
   )
 
   /**
@@ -3958,11 +3932,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setChatStatus(`无法跳转：第 ${String(page)} 页不在本文范围内`)
         return
       }
-      const ticket = citationJumpRef.current + 1
-      citationJumpRef.current = ticket
-      // A citation is a temporary annotation. Cancel an in-flight user search
-      // and keep the current search text/results/selection untouched.
-      searchTicketRef.current += 1
+      // A citation is a temporary annotation. It cancels any in-flight user
+      // search and older citation jump while keeping the current search
+      // text/results/selection untouched.
+      const ticket = beginCitation(searchNavigationRef.current)
       if (citationReturnAnchorRef.current === null) {
         const anchor = captureReadingAnchor()
         const pane = focusReading ? readerSectionRef.current : pageRootRef.current
@@ -3978,7 +3951,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       const queries = citationSearchQueries(citation)
       scrollToPage(page)
       const outcome = await renderPageNow(page)
-      if (ticket !== citationJumpRef.current || activePaperRef.current !== paperId) return
+      if (
+        !citationGenerationCurrent(searchNavigationRef.current, ticket) ||
+        activePaperRef.current !== paperId
+      ) {
+        return
+      }
       if (outcome !== 'painted' || !renderedPagesRef.current.has(page)) {
         setChatStatus(`已跳到第 ${page} 页，但该页尚未渲染完成；请稍候再点一次引用`)
         return
@@ -4002,6 +3980,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
           })
         } catch (error) {
+          if (
+            !citationGenerationCurrent(searchNavigationRef.current, ticket) ||
+            activePaperRef.current !== paperId
+          ) {
+            return
+          }
           if (isDocumentChangedError(error)) {
             if (activePaperRef.current === paperId) leaveAfterDocumentChange(error)
             return
@@ -4011,7 +3995,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           )
           continue
         }
-        if (ticket !== citationJumpRef.current || activePaperRef.current !== paperId) return
+        if (
+          !citationGenerationCurrent(searchNavigationRef.current, ticket) ||
+          activePaperRef.current !== paperId
+        ) {
+          return
+        }
         if (
           hits !== undefined &&
           hits.some(
@@ -4023,10 +4012,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         }
         const match = pickCitationMatch(hits, page)
         if (match === undefined) continue
-        // Paint immediately: React state updates are async and renderPageNow's
-        // closure still holds the previous search query. The state below makes
-        // later repaints (highlight edits, zoom, re-render) replay this same
-        // orange search highlight.
+        // Paint immediately: React state updates are async. The citation mark
+        // below lets later repaints (highlight edits, zoom, re-render) replay
+        // this same orange quote highlight.
         const painted = chunk.paintSearchMatch(overlay, query, match.ordinal)
         if (painted <= 0) {
           pushDebug(`citation.paint 0：page=${page} ordinal=${match.ordinal}`)
@@ -4042,7 +4030,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setChatStatus(`已跳到第 ${page} 页并高亮引文：${match.snippet.slice(0, 60)}`)
         return
       }
-      if (ticket !== citationJumpRef.current) return
+      if (!citationGenerationCurrent(searchNavigationRef.current, ticket)) return
       setChatStatus(`已跳到第 ${page} 页，但未能在该页定位到引文原文，未高亮`)
     },
     [
@@ -4060,7 +4048,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   )
 
   const returnFromCitation = React.useCallback(() => {
-    citationJumpRef.current += 1
+    beginCitationReturn(searchNavigationRef.current)
     setCitationMark(undefined)
     const saved = citationReturnAnchorRef.current
     citationReturnAnchorRef.current = null
@@ -4073,8 +4061,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   /** Clear both the search input state and any orange match painted on rendered pages. */
   const clearSearch = React.useCallback(() => {
-    citationJumpRef.current += 1
-    searchTicketRef.current += 1
+    beginUserSearch(searchNavigationRef.current)
     citationReturnAnchorRef.current = null
     setCitationMark(undefined)
     setSearchQuery('')
@@ -4098,8 +4085,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     const openEpoch = openEpochRef.current
     if (!isOpenActive(paperId, openEpoch)) return
     const expectedDocumentKey = expectedDocumentKeyFor(paperId, openEpoch)
-    const ticket = ++searchTicketRef.current
-    citationJumpRef.current += 1
+    // A user-initiated search supersedes temporary citation mode and any
+    // earlier search navigation; its ticket gates status, results and paint.
+    const ticket = beginUserSearch(searchNavigationRef.current)
     citationReturnAnchorRef.current = null
     setCitationMark(undefined)
     const query = searchQuery.trim()
@@ -4114,7 +4102,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         query,
         ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
       })
-      if (hits === undefined || ticket !== searchTicketRef.current) return
+      if (hits === undefined || !searchGenerationCurrent(searchNavigationRef.current, ticket))
+        return
       if (
         hits.some(
           (hit) => expectedDocumentKey !== undefined && hit.documentKey !== expectedDocumentKey,
@@ -4137,7 +4126,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }
       await jumpToSearchMatch(flat, 0, ticket)
     } catch (error) {
-      if (ticket !== searchTicketRef.current) return
+      if (!searchGenerationCurrent(searchNavigationRef.current, ticket)) return
       if (isDocumentChangedError(error)) {
         if (isOpenActive(paperId, openEpoch)) leaveAfterDocumentChange(error)
         return
@@ -4159,14 +4148,22 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     (delta: number) => {
       if (searchMatches.length === 0) return
       const next = (searchIndex + delta + searchMatches.length) % searchMatches.length
-      void jumpToSearchMatch(searchMatches, next)
+      // Prev/next is an explicit user search action. It leaves temporary
+      // citation mode (dropping its mark/return anchor and cancelling pending
+      // citation work) before jumping within the preserved search results.
+      const ticket = beginUserSearch(searchNavigationRef.current)
+      citationReturnAnchorRef.current = null
+      setCitationMark(undefined)
+      void jumpToSearchMatch(searchMatches, next, ticket)
     },
     [jumpToSearchMatch, searchMatches, searchIndex],
   )
 
   React.useEffect(() => {
     for (const pageNumber of renderedPagesRef.current) repaintHighlightsOnly(pageNumber)
-  }, [citationMark, repaintHighlightsOnly])
+    // A03: repaint when the temporary citation mark OR the selected user search
+    // match changes; the painter itself reads the latest state through the ref.
+  }, [citationMark, repaintHighlightsOnly, searchIndex, searchMatches, searchQuery])
 
   // Track the reader pane width so the page can be refitted after window resizes.
   // R01: a width change (window resize, outer sidebar, viewport) is a layout
@@ -4871,168 +4868,250 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [contextSummary, opened, prepareChatContext, selectionMenu, updateChatDock],
   )
 
-  const sendChatQuestion = React.useCallback(async () => {
-    if (opened === undefined) return
-    const question = chatInput.trim()
-    if (question.length === 0 || chatPending || chatSubmittingRef.current) return
-    const paperId = opened.record.id
-    if (activePaperRef.current !== paperId) return
-    const openEpoch = openEpochRef.current
-    if (!isOpenActive(paperId, openEpoch)) return
-    const expectedDocumentKey = expectedDocumentKeyFor(paperId, openEpoch)
-    chatSubmittingRef.current = true
-    chatConversationRef.current = true
-    const generation = chatGenerationRef.current
-    if (chatAbortRef.current === undefined || chatAbortRef.current.signal.aborted) {
-      chatAbortRef.current = new AbortController()
-    }
-    const controller = chatAbortRef.current
-    const isCurrent = (): boolean =>
-      generation === chatGenerationRef.current &&
-      openEpoch === openEpochRef.current &&
-      activePaperRef.current === paperId
-    const quote = quoteChip
-    const displayContent =
-      quote === undefined ? question : `引用 p.${quote.page}：${quote.text}\n\n${question}`
-    const assistantId = `assistant-${chatGenerationRef.current}-${++chatMessageSeqRef.current}`
-    const userId = `user-${chatGenerationRef.current}-${++chatMessageSeqRef.current}`
-    setChatMessages((current) => [
-      ...current,
-      { role: 'user', content: displayContent, messageId: userId, status: 'completed', paperId },
-      {
-        role: 'assistant',
-        content: '',
-        messageId: assistantId,
-        status: 'streaming',
-        paperId,
-      },
-    ])
-    setChatInput('')
-    setQuoteChip(undefined)
-    setChatPending(true)
-    setChatStatus('助教思考中…')
-    const updateAssistant = (patch: {
-      content: string
-      citations?: ChatAnswer['citations']
-      mode?: ChatMode
-      status?: AssistantMessageStatus
-      error?: string
-    }) => {
-      if (!isCurrent()) return
-      setChatMessages((current) =>
-        current.map((message, index) =>
-          message.messageId === assistantId ? { ...message, ...patch } : message,
-        ),
-      )
-    }
-    try {
-      const history = chatMessages
-        .filter((message) => message.role === 'user' || message.status === 'completed')
-        .slice(-6)
-        .map((message) => ({
-          role: message.role,
-          content: message.content,
-        }))
-      const job = await rpc<{ jobId: string }>('chat.start', {
-        id: paperId,
-        question,
-        mode: chatMode,
-        ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
-        ...(quote === undefined
-          ? {}
-          : { quoteText: quote.quoteText ?? quote.text, quotePage: quote.page }),
-        ...(history.length === 0 ? {} : { history }),
-      })
-      if (!isCurrent()) {
-        // The paper changed (or the user stopped) while chat.start was in
-        // flight. The Host job now exists but we never polled it; cancel it.
-        if (job !== undefined) cancelHostChatJob(job.jobId)
-        return
+  const sendChatQuestion = React.useCallback(
+    async (rawText?: string) => {
+      if (opened === undefined) return
+      const question = (rawText ?? chatDraftRef.current).trim()
+      if (question.length === 0 || chatPending || chatSubmittingRef.current) return
+      const paperId = opened.record.id
+      if (activePaperRef.current !== paperId) return
+      const openEpoch = openEpochRef.current
+      if (!isOpenActive(paperId, openEpoch)) return
+      const expectedDocumentKey = expectedDocumentKeyFor(paperId, openEpoch)
+      chatSubmittingRef.current = true
+      chatConversationRef.current = true
+      const generation = chatGenerationRef.current
+      if (chatAbortRef.current === undefined || chatAbortRef.current.signal.aborted) {
+        chatAbortRef.current = new AbortController()
       }
-      if (job === undefined) throw new Error('无法创建问答任务')
-      chatJobIdRef.current = job.jobId
-      let streamed = ''
-      let terminal = false
-      for (let attempt = 0; attempt < 900; attempt += 1) {
-        await waitForChatPoll(400, controller.signal)
-        if (!isCurrent() || controller.signal.aborted) return
-        const status = await rpc<ChatJobStatus>('chat.poll', { jobId: job.jobId })
-        if (!isCurrent() || controller.signal.aborted) return
-        if (status === undefined) {
+      const controller = chatAbortRef.current
+      const isCurrent = (): boolean =>
+        generation === chatGenerationRef.current &&
+        openEpoch === openEpochRef.current &&
+        activePaperRef.current === paperId
+      const quote = quoteChip
+      const displayContent =
+        quote === undefined ? question : `引用 p.${quote.page}：${quote.text}\n\n${question}`
+      const assistantId = `assistant-${chatGenerationRef.current}-${++chatMessageSeqRef.current}`
+      const userId = `user-${chatGenerationRef.current}-${++chatMessageSeqRef.current}`
+      setChatMessages((current) => [
+        ...current,
+        { role: 'user', content: displayContent, messageId: userId, status: 'completed', paperId },
+        {
+          role: 'assistant',
+          content: '',
+          messageId: assistantId,
+          status: 'streaming',
+          paperId,
+        },
+      ])
+      chatComposerRef.current?.clearDraft()
+      chatDraftRef.current = ''
+      setQuoteChip(undefined)
+      setChatPending(true)
+      setChatStatus('助教思考中…')
+      const updateAssistant = (patch: {
+        content: string
+        citations?: ChatAnswer['citations']
+        mode?: ChatMode
+        status?: AssistantMessageStatus
+        error?: string
+      }) => {
+        if (!isCurrent()) return
+        setChatMessages((current) =>
+          current.map((message, index) =>
+            message.messageId === assistantId ? { ...message, ...patch } : message,
+          ),
+        )
+      }
+      try {
+        const history = chatMessages
+          .filter((message) => message.role === 'user' || message.status === 'completed')
+          .slice(-6)
+          .map((message) => ({
+            role: message.role,
+            content: message.content,
+          }))
+        const job = await rpc<{ jobId: string }>('chat.start', {
+          id: paperId,
+          question,
+          mode: chatMode,
+          ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+          ...(quote === undefined
+            ? {}
+            : { quoteText: quote.quoteText ?? quote.text, quotePage: quote.page }),
+          ...(history.length === 0 ? {} : { history }),
+        })
+        if (!isCurrent()) {
+          // The paper changed (or the user stopped) while chat.start was in
+          // flight. The Host job now exists but we never polled it; cancel it.
+          if (job !== undefined) cancelHostChatJob(job.jobId)
+          return
+        }
+        if (job === undefined) throw new Error('无法创建问答任务')
+        chatJobIdRef.current = job.jobId
+        let streamed = ''
+        let terminal = false
+        for (let attempt = 0; attempt < 900; attempt += 1) {
+          await waitForChatPoll(400, controller.signal)
+          if (!isCurrent() || controller.signal.aborted) return
+          const status = await rpc<ChatJobStatus>('chat.poll', { jobId: job.jobId })
+          if (!isCurrent() || controller.signal.aborted) return
+          if (status === undefined) {
+            terminal = true
+            const message = '无法读取问答状态，请稍后重试。'
+            updateAssistant({ content: streamed, status: 'failed', error: message })
+            setChatStatus(message)
+            break
+          }
+          if (status.text !== streamed) {
+            streamed = status.text
+            updateAssistant({
+              content: streamed,
+              status: 'streaming',
+              ...(status.mode === undefined ? {} : { mode: status.mode }),
+            })
+            setChatStatus(
+              `${status.mode === 'explain' ? '正在讲解' : '正在生成'}…（${streamed.length} 字符）`,
+            )
+          }
+          const outcome = classifyChatPoll(status)
+          if (outcome.kind === 'stream') continue
           terminal = true
-          const message = '无法读取问答状态，请稍后重试。'
-          updateAssistant({ content: streamed, status: 'failed', error: message })
-          setChatStatus(message)
+          if (outcome.kind === 'failed') {
+            updateAssistant({ content: streamed, status: 'failed', error: outcome.message })
+            setChatStatus(outcome.message)
+            pushDebug(outcome.message)
+          } else {
+            const answer = outcome.answer
+            updateAssistant({
+              content: answer.answer,
+              citations: answer.citations,
+              status: 'completed',
+              ...(answer.mode === undefined ? {} : { mode: answer.mode }),
+            })
+            setChatStatus(formatAnswerStatus(answer))
+            pushDebug(`chat.stream ok：${answer.citations.length} cites`)
+          }
           break
         }
-        if (status.text !== streamed) {
-          streamed = status.text
-          updateAssistant({
-            content: streamed,
-            status: 'streaming',
-            ...(status.mode === undefined ? {} : { mode: status.mode }),
-          })
-          setChatStatus(
-            `${status.mode === 'explain' ? '正在讲解' : '正在生成'}…（${streamed.length} 字符）`,
-          )
+        if (!terminal && isCurrent()) {
+          const message = '等待回答超时，未完成的回答不能保存为 AI 摘录；可以重试。'
+          updateAssistant({ content: streamed, status: 'failed', error: message })
+          setChatStatus(message)
         }
-        const outcome = classifyChatPoll(status)
-        if (outcome.kind === 'stream') continue
-        terminal = true
-        if (outcome.kind === 'failed') {
-          updateAssistant({ content: streamed, status: 'failed', error: outcome.message })
-          setChatStatus(outcome.message)
-          pushDebug(outcome.message)
-        } else {
-          const answer = outcome.answer
-          updateAssistant({
-            content: answer.answer,
-            citations: answer.citations,
-            status: 'completed',
-            ...(answer.mode === undefined ? {} : { mode: answer.mode }),
-          })
-          setChatStatus(formatAnswerStatus(answer))
-          pushDebug(`chat.stream ok：${answer.citations.length} cites`)
+      } catch (error) {
+        if (!isCurrent()) return
+        if (isDocumentChangedError(error)) {
+          leaveAfterDocumentChange(error)
+          return
         }
-        break
-      }
-      if (!terminal && isCurrent()) {
-        const message = '等待回答超时，未完成的回答不能保存为 AI 摘录；可以重试。'
-        updateAssistant({ content: streamed, status: 'failed', error: message })
+        const message = `提问失败：${error instanceof Error ? error.message : String(error)}`
+        updateAssistant({ content: '', status: 'failed', error: message })
         setChatStatus(message)
+        pushDebug(message)
+      } finally {
+        if (generation === chatGenerationRef.current) {
+          chatSubmittingRef.current = false
+          setChatPending(false)
+          chatJobIdRef.current = undefined
+          if (chatAbortRef.current === controller) chatAbortRef.current = undefined
+        }
       }
-    } catch (error) {
-      if (!isCurrent()) return
-      if (isDocumentChangedError(error)) {
-        leaveAfterDocumentChange(error)
+    },
+    [
+      cancelHostChatJob,
+      chatMessages,
+      chatMode,
+      chatPending,
+      expectedDocumentKeyFor,
+      isOpenActive,
+      leaveAfterDocumentChange,
+      opened,
+      pushDebug,
+      quoteChip,
+      rpc,
+    ],
+  )
+
+  /** Stable bridge for the memoized composer: the latest sender stays behind a ref. */
+  const sendChatQuestionRef = React.useRef(sendChatQuestion)
+  sendChatQuestionRef.current = sendChatQuestion
+  const submitChatDraft = React.useCallback((text: string): void => {
+    void sendChatQuestionRef.current(text)
+  }, [])
+
+  /** R04: excerpt saving moved out of the message JSX so memoized items receive stable callbacks. */
+  const saveAssistantExcerpt = React.useCallback(
+    (message: ChatMessage, question: string): void => {
+      const paperId = opened?.record.id
+      if (
+        paperId === undefined ||
+        paperId !== message.paperId ||
+        activePaperRef.current !== paperId ||
+        message.status !== 'completed'
+      ) {
         return
       }
-      const message = `提问失败：${error instanceof Error ? error.message : String(error)}`
-      updateAssistant({ content: '', status: 'failed', error: message })
-      setChatStatus(message)
-      pushDebug(message)
-    } finally {
-      if (generation === chatGenerationRef.current) {
-        chatSubmittingRef.current = false
-        setChatPending(false)
-        chatJobIdRef.current = undefined
-        if (chatAbortRef.current === controller) chatAbortRef.current = undefined
+      const openEpoch = openEpochRef.current
+      if (!isOpenActive(paperId, openEpoch)) return
+      const expectedDocumentKey = expectedDocumentKeyFor(paperId, openEpoch)
+      if (question.trim() === '') {
+        setChatStatus('找不到对应的问题，未保存 AI 摘录。')
+        return
       }
-    }
-  }, [
-    cancelHostChatJob,
-    chatInput,
-    chatMessages,
-    chatMode,
-    chatPending,
-    expectedDocumentKeyFor,
-    isOpenActive,
-    leaveAfterDocumentChange,
-    opened,
-    pushDebug,
-    quoteChip,
-    rpc,
-  ])
+      void rpc('aiExcerpt.save', {
+        id: paperId,
+        question,
+        answer: message.content,
+        messageId: message.messageId,
+        mode: message.mode ?? 'explain',
+        citations: message.citations ?? [],
+        ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+      })
+        .then((saved) => {
+          if (!isOpenActive(paperId, openEpoch)) return
+          const result = saved as { created?: boolean } | undefined
+          setChatStatus(
+            result?.created === false
+              ? '这条回答已经保存过，没有重复追加。'
+              : '已由你主动保存到笔记的「AI 摘录」；不会混入论文原文或高亮。',
+          )
+        })
+        .catch((error) => {
+          if (!isOpenActive(paperId, openEpoch)) return
+          if (isDocumentChangedError(error)) {
+            leaveAfterDocumentChange(error)
+            return
+          }
+          setChatStatus(
+            `保存 AI 摘录失败：${error instanceof Error ? error.message : String(error)}`,
+          )
+        })
+    },
+    [expectedDocumentKeyFor, isOpenActive, leaveAfterDocumentChange, opened, rpc],
+  )
+  const saveAssistantExcerptRef = React.useRef(saveAssistantExcerpt)
+  saveAssistantExcerptRef.current = saveAssistantExcerpt
+  const handleSaveExcerpt = React.useCallback((message: ChatMessage, question: string): void => {
+    saveAssistantExcerptRef.current(message, question)
+  }, [])
+  const jumpToCitationRef = React.useRef(jumpToCitation)
+  jumpToCitationRef.current = jumpToCitation
+  const handleJumpCitation = React.useCallback((citation: EvidenceCitation): void => {
+    void jumpToCitationRef.current(citation)
+  }, [])
+  const jumpUnverifiedCitationPage = React.useCallback(
+    (pageNumber: number): void => {
+      if (opened === undefined) return
+      if (pageNumber > opened.pageCount) {
+        setChatStatus(`所标第 ${pageNumber} 页超出本文范围（共 ${opened.pageCount} 页）`)
+        return
+      }
+      scrollToPage(pageNumber, true)
+    },
+    [opened, scrollToPage],
+  )
 
   const stopChatGeneration = React.useCallback(() => {
     if (!chatPending) return
@@ -6692,7 +6771,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                           : h(
                               'div',
                               { className: 'rd-chat-md', style: { lineHeight: 1.8 } },
-                              h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, summary.markdown),
+                              h(ReactMarkdown, { remarkPlugins: REMARK_PLUGINS }, summary.markdown),
                             ),
                         summaryStatus.length > 0
                           ? h(
@@ -7853,320 +7932,20 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
               '关闭 AI',
             ),
           ),
-          h(
-            'div',
-            {
-              style: {
-                flex: 1,
-                minHeight: 0,
-                overflowY: 'auto',
-                padding: '12px 14px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-              },
-            },
-            chatMessages.length === 0
-              ? h(
-                  'div',
-                  { style: { color: colors.muted, lineHeight: 1.8 } },
-                  contextSummary === undefined
-                    ? '正在预读全文…'
-                    : '可以问你读不懂的术语、方法和技术，例如「什么是 X」「这篇论文用了哪些技术」「为什么这样做有效」。讲解会结合这篇论文帮你理解，不要求引文；需要逐字原句或核对页码时，请切到「原文依据」。',
-                )
-              : null,
-            ...chatMessages.map((message, index) => {
-              const isAssistant = message.role === 'assistant'
-              const canSaveExcerpt = canSaveAssistantMessage(
-                message,
-                activePaperRef.current ?? '',
-                message.paperId ?? activePaperRef.current ?? '',
-              )
-              const citations = message.citations ?? []
-              // Streaming placeholder (content === '') and error replies show no evidence area.
-              const showEvidence =
-                isAssistant &&
-                message.mode !== 'explain' &&
-                message.content.trim().length > 0 &&
-                citations.length > 0
-              const citationViews = showEvidence
-                ? citations.map((citation) => buildCitationView(citation))
-                : []
-              return h(
-                'div',
-                {
-                  key: `${index}-${message.role}`,
-                  style: {
-                    alignSelf: isAssistant ? 'flex-start' : 'flex-end',
-                    maxWidth: '92%',
-                    whiteSpace: isAssistant ? 'normal' : 'pre-wrap',
-                    lineHeight: 1.7,
-                    padding: '8px 10px',
-                    borderRadius: 10,
-                    background: isAssistant ? '#f5f5f5' : 'rgba(0,90,255,0.10)',
-                  },
-                },
-                isAssistant
-                  ? h(
-                      React.Fragment,
-                      null,
-                      message.mode === undefined
-                        ? null
-                        : h(
-                            'div',
-                            {
-                              'data-rd-answer-mode': message.mode,
-                              style: {
-                                fontSize: 11,
-                                color: colors.muted,
-                                marginBottom: 4,
-                                letterSpacing: '0.02em',
-                              },
-                            },
-                            message.mode === 'explain'
-                              ? '讲解 · 用自己的话帮你理解'
-                              : '原文依据 · 逐字定位',
-                          ),
-                      h(
-                        'div',
-                        { className: 'rd-chat-md' },
-                        h(ReactMarkdown, { remarkPlugins: [remarkGfm] }, message.content),
-                      ),
-                      message.error !== undefined
-                        ? h(
-                            'div',
-                            {
-                              role: 'alert',
-                              'data-rd-chat-error': message.status ?? 'failed',
-                              style: {
-                                marginTop: 4,
-                                color: '#b42318',
-                                fontSize: 12,
-                              },
-                            },
-                            message.error,
-                          )
-                        : null,
-                      canSaveExcerpt
-                        ? h(
-                            'button',
-                            {
-                              type: 'button',
-                              'data-rd-save-excerpt': message.messageId,
-                              onClick: () => {
-                                const paperId = opened?.record.id
-                                if (
-                                  paperId === undefined ||
-                                  paperId !== message.paperId ||
-                                  activePaperRef.current !== paperId ||
-                                  message.status !== 'completed'
-                                ) {
-                                  return
-                                }
-                                const openEpoch = openEpochRef.current
-                                if (!isOpenActive(paperId, openEpoch)) return
-                                const expectedDocumentKey = expectedDocumentKeyFor(
-                                  paperId,
-                                  openEpoch,
-                                )
-                                const question =
-                                  chatMessages
-                                    .slice(0, index)
-                                    .reverse()
-                                    .find((item) => item.role === 'user')?.content ?? ''
-                                if (question.trim() === '') {
-                                  setChatStatus('找不到对应的问题，未保存 AI 摘录。')
-                                  return
-                                }
-                                void rpc('aiExcerpt.save', {
-                                  id: paperId,
-                                  question,
-                                  answer: message.content,
-                                  messageId: message.messageId,
-                                  mode: message.mode ?? 'explain',
-                                  citations: message.citations ?? [],
-                                  ...(expectedDocumentKey === undefined
-                                    ? {}
-                                    : { expectedDocumentKey }),
-                                })
-                                  .then((saved) => {
-                                    if (!isOpenActive(paperId, openEpoch)) return
-                                    const result = saved as { created?: boolean } | undefined
-                                    setChatStatus(
-                                      result?.created === false
-                                        ? '这条回答已经保存过，没有重复追加。'
-                                        : '已由你主动保存到笔记的「AI 摘录」；不会混入论文原文或高亮。',
-                                    )
-                                  })
-                                  .catch((error) => {
-                                    if (!isOpenActive(paperId, openEpoch)) return
-                                    if (isDocumentChangedError(error)) {
-                                      leaveAfterDocumentChange(error)
-                                      return
-                                    }
-                                    setChatStatus(
-                                      `保存 AI 摘录失败：${error instanceof Error ? error.message : String(error)}`,
-                                    )
-                                  })
-                              },
-                              style: {
-                                marginTop: 6,
-                                padding: '2px 8px',
-                                borderRadius: 6,
-                                border: `1px solid ${colors.border}`,
-                                background: 'transparent',
-                                color: colors.muted,
-                                cursor: 'pointer',
-                                fontSize: 11,
-                              },
-                            },
-                            '保存这条回答到 AI 摘录',
-                          )
-                        : null,
-                    )
-                  : message.content,
-                showEvidence
-                  ? h(
-                      'div',
-                      {
-                        'data-rd-citations': '1',
-                        style: {
-                          marginTop: 8,
-                          display: 'flex',
-                          flexDirection: 'column',
-                          alignItems: 'flex-start',
-                          gap: 6,
-                          maxWidth: '100%',
-                        },
-                      },
-                      h(
-                        'div',
-                        { style: { fontSize: 11, color: colors.muted } },
-                        formatCitationCounts(citations),
-                      ),
-                      ...citationViews.map((view, citationIndex) => {
-                        const citation = view.citation
-                        const key = `${citation.id ?? 'cite'}-${citationIndex}`
-                        if (view.kind === 'verified') {
-                          return h(
-                            'button',
-                            {
-                              key,
-                              type: 'button',
-                              onClick: () => {
-                                void jumpToCitation(citation)
-                              },
-                              title: view.highlightable
-                                ? `跳到第 ${view.page} 页并高亮原文`
-                                : `跳到第 ${view.page} 页`,
-                              style: {
-                                display: 'flex',
-                                flexDirection: 'column',
-                                alignItems: 'flex-start',
-                                gap: 2,
-                                maxWidth: '100%',
-                                boxSizing: 'border-box',
-                                textAlign: 'left',
-                                whiteSpace: 'normal',
-                                wordBreak: 'break-word',
-                                padding: '4px 9px',
-                                borderRadius: 6,
-                                border: '1px solid rgba(26,127,55,0.35)',
-                                background: 'rgba(26,127,55,0.07)',
-                                color: '#1a7f37',
-                                cursor: 'pointer',
-                                fontSize: 11,
-                                fontFamily: 'inherit',
-                                lineHeight: 1.6,
-                              },
-                            },
-                            h('span', { style: { fontWeight: 600 } }, view.badgeText),
-                            view.relocatedNote === undefined
-                              ? null
-                              : h(
-                                  'span',
-                                  { style: { color: '#1a7f37', fontWeight: 400 } },
-                                  `模型标注为第 ${citation.claimedPage} 页，${view.relocatedNote}`,
-                                ),
-                            view.evidenceText.length === 0
-                              ? null
-                              : h(
-                                  'span',
-                                  { style: { color: colors.fg, fontWeight: 400 } },
-                                  `原文：“${view.evidenceText}”`,
-                                ),
-                          )
-                        }
-                        const claimedPage = view.page
-                        const pageLabel = view.pageLabel
-                        return h(
-                          'div',
-                          {
-                            key,
-                            style: {
-                              display: 'flex',
-                              flexDirection: 'column',
-                              alignItems: 'flex-start',
-                              gap: 2,
-                              maxWidth: '100%',
-                              boxSizing: 'border-box',
-                              whiteSpace: 'normal',
-                              wordBreak: 'break-word',
-                              padding: '4px 9px',
-                              borderRadius: 6,
-                              border: '1px solid rgba(180,83,9,0.40)',
-                              background: 'rgba(180,83,9,0.07)',
-                              color: '#9a4a00',
-                              fontSize: 11,
-                              lineHeight: 1.6,
-                            },
-                          },
-                          h('span', { style: { fontWeight: 600 } }, view.badgeText),
-                          h('span', null, view.reasonText),
-                          view.quoteText === undefined
-                            ? null
-                            : h(
-                                'span',
-                                { style: { color: colors.muted, fontWeight: 400 } },
-                                `模型声称的原文：“${view.quoteText}”`,
-                              ),
-                          claimedPage === undefined || pageLabel === undefined
-                            ? null
-                            : h(
-                                'button',
-                                {
-                                  type: 'button',
-                                  title: '仅按模型标注跳转，该引文未在原文定位',
-                                  onClick: () => {
-                                    if (opened === undefined || claimedPage === undefined) return
-                                    if (claimedPage > opened.pageCount) {
-                                      setChatStatus(
-                                        `所标第 ${claimedPage} 页超出本文范围（共 ${opened.pageCount} 页）`,
-                                      )
-                                      return
-                                    }
-                                    scrollToPage(claimedPage, true)
-                                  },
-                                  style: {
-                                    border: 'none',
-                                    background: 'transparent',
-                                    padding: 0,
-                                    color: '#9a4a00',
-                                    textDecoration: 'underline',
-                                    cursor: 'pointer',
-                                    fontSize: 11,
-                                    fontFamily: 'inherit',
-                                  },
-                                },
-                                pageLabel,
-                              ),
-                        )
-                      }),
-                    )
-                  : null,
-              )
-            }),
-          ),
+          h(ChatMessageList, {
+            messages: chatMessages,
+            emptyText:
+              chatMessages.length === 0
+                ? contextSummary === undefined
+                  ? '正在预读全文…'
+                  : '可以问你读不懂的术语、方法和技术，例如「什么是 X」「这篇论文用了哪些技术」「为什么这样做有效」。讲解会结合这篇论文帮你理解，不要求引文；需要逐字原句或核对页码时，请切到「原文依据」。'
+                : undefined,
+            activePaperId: activePaperRef.current ?? '',
+            colors,
+            onJumpCitation: handleJumpCitation,
+            onJumpUnverifiedPage: jumpUnverifiedCitationPage,
+            onSaveExcerpt: handleSaveExcerpt,
+          }),
           quoteChip !== undefined
             ? h(
                 'div',
@@ -8278,71 +8057,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   : '学习问题讲解，出处问题核对原文',
             ),
           ),
-          h(
-            'div',
-            {
-              style: {
-                padding: '8px 12px',
-                borderTop: `1px solid ${colors.border}`,
-                display: 'flex',
-                gap: 8,
-                alignItems: 'flex-end',
-              },
-            },
-            h('textarea', {
-              ref: chatInputRef,
-              value: chatInput,
-              onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) =>
-                setChatInput(event.target.value),
-              onCompositionStart: () => {
-                chatComposingRef.current = true
-              },
-              onCompositionEnd: () => {
-                chatComposingRef.current = false
-              },
-              onKeyDown: (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-                if (shouldSubmitOnEnter(event.nativeEvent, chatComposingRef.current)) {
-                  event.preventDefault()
-                  void sendChatQuestion()
-                }
-              },
-              placeholder: chatPending
-                ? '等待回答…'
-                : chatMode === 'evidence'
-                  ? '问论文的具体表述，例如：把提到对比学习的原句贴出来并注明页码'
-                  : '问你不懂的词、方法或技术，例如：什么是自注意力？这篇论文用了哪些技术？',
-              rows: 2,
-              style: {
-                flex: 1,
-                resize: 'none',
-                fontFamily: 'inherit',
-                fontSize: 13,
-                padding: 6,
-                borderRadius: 8,
-                border: `1px solid ${colors.border}`,
-              },
-            }),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  void sendChatQuestion()
-                },
-                disabled: chatPending,
-                style: {
-                  padding: '6px 14px',
-                  borderRadius: 8,
-                  border: 'none',
-                  background: colors.accent,
-                  color: '#fff',
-                  cursor: chatPending ? 'default' : 'pointer',
-                  opacity: chatPending ? 0.6 : 1,
-                },
-              },
-              chatPending ? '…' : '发送',
-            ),
-          ),
+          h(ChatComposer, {
+            key: chatDraftResetToken,
+            ref: chatComposerRef,
+            pending: chatPending,
+            mode: chatMode,
+            draftRef: chatDraftRef,
+            inputRef: chatInputRef,
+            onSubmit: submitChatDraft,
+            colors,
+          }),
         )
       : null,
     selectionMenu !== undefined

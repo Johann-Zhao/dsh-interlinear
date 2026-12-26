@@ -1,9 +1,10 @@
 /**
  * Obsidian-backed library workspace (three panes, React.createElement only).
  *
- * Presentation and request orchestration live here; query rules, selection,
- * property patches, formatting and the in-memory session store live in
- * ./library/* as React-free modules.
+ * Session state and request orchestration live here. Cohesive view sections
+ * live in ./library/batch-panel.tsx, import-panel.tsx and properties-tab.tsx;
+ * query rules, selection, property patches, formatting and the in-memory
+ * session store stay in ./library/* as React-free modules.
  */
 import * as React from 'react'
 import { type ClientConnection, ClientRpcError, RPC_CHANNEL } from '../shared/rpc.js'
@@ -29,6 +30,7 @@ import {
   mergeImportRetry,
   summarizeImportBatch,
 } from './import-feedback.js'
+import { BatchPanel, BatchReport, type BatchReportItem } from './library/batch-panel.js'
 import { copyTextToClipboard } from './library/clipboard.js'
 import {
   classifyListView,
@@ -57,6 +59,7 @@ import {
   STATUS_VALUES,
   sanitizeWikiAlias,
 } from './library/format.js'
+import { ImportPanel, ImportResult } from './library/import-panel.js'
 import {
   formatDetailEmptyHint,
   formatMatchCount,
@@ -73,24 +76,21 @@ import {
   buildDeltaRequest,
   buildPatchRequest,
   EDITABLE_FIELDS,
-  formatConflictValue,
   needsResetPagePrompt,
   normalizePropertyForm,
-  normalizeTag,
   type PropertyFormErrors,
   type PropertyFormValues,
   type PropertyResetContinuation,
   parseLineList,
   planPropertySave,
   planStatusChange,
-  propertyFormFromDetail,
   propertyValueForClipboard,
   quickStatusDelta,
   removeProjectDelta,
   type StatusBaseline,
-  sameFormValues,
   summarizeUpdateResult,
 } from './library/properties.js'
+import { PropertiesTab } from './library/properties-tab.js'
 import {
   createPropertyDraft,
   type PropertyDraft,
@@ -157,20 +157,16 @@ import {
   type LibrarySession,
   librarySessionStore,
 } from './library/store.js'
+import {
+  COLORS,
+  MUTED_SMALL,
+  NOTE_SECTION,
+  SECTION_ROW,
+  SECTION_TITLE,
+  SMALL_TEXT,
+} from './library/view-theme.js'
 
 const h = React.createElement
-
-const COLORS = {
-  fg: 'var(--dsw-alias-label-primary, #1f2328)',
-  muted: 'var(--dsw-alias-label-secondary, #57606a)',
-  border: 'var(--dsw-alias-border-default, rgba(31, 35, 40, 0.15))',
-  surface: 'var(--dsw-alias-bg-surface, rgba(127, 127, 127, 0.06))',
-  accent: 'var(--dsw-alias-brand-primary, #1f6feb)',
-  solid: 'var(--dsw-alias-bg-base, #fff)',
-  danger: 'var(--dsw-alias-label-danger, #cf222e)',
-  success: 'var(--dsw-alias-label-success, #1a7f37)',
-  hover: 'rgba(127,127,127,0.08)',
-} as const
 
 const TAG_PREVIEW_COUNT = 8
 const TAB_LABELS: Record<DetailTab, string> = {
@@ -218,26 +214,6 @@ const CSS = `
 .lib-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; overflow-wrap: anywhere; word-break: break-word; }
 `
 
-const MUTED_SMALL: React.CSSProperties = { fontSize: 11, color: COLORS.muted, lineHeight: 1.5 }
-const SMALL_TEXT: React.CSSProperties = { fontSize: 12, color: COLORS.muted, lineHeight: 1.6 }
-const SECTION_TITLE: React.CSSProperties = { margin: 0, fontSize: 13, fontWeight: 600 as const }
-const SECTION_ROW: React.CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'space-between',
-  gap: 8,
-  flexWrap: 'wrap',
-  minWidth: 0,
-}
-const NOTE_SECTION: React.CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: 6,
-  minWidth: 0,
-  paddingBottom: 12,
-  borderBottom: `1px solid ${COLORS.border}`,
-}
-
 export interface LibraryWorkspaceProps {
   connection?: ClientConnection
   onOpen: (id: string, target?: { page: number; highlightId?: string }) => void
@@ -259,12 +235,6 @@ interface RowMenuState {
   x: number
   y: number
   trigger: 'button' | 'context'
-}
-interface BatchReportItem {
-  id: string
-  title: string
-  outcome: 'saved' | 'unchanged' | 'conflict' | 'failed' | 'skipped'
-  message: string
 }
 interface PendingReset {
   paperId: string
@@ -2883,132 +2853,17 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function renderImportPanel(): React.ReactNode {
-    const inputRow = (
-      label: string,
-      id: string,
-      value: string,
-      placeholder: string,
-      onChange: (value: string) => void,
-      onSubmit: () => void,
-      buttonLabel: string,
-    ): React.ReactElement =>
-      h(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
-        h('label', { htmlFor: id, style: { fontSize: 12, fontWeight: 600 } }, label),
-        h(
-          'div',
-          { style: { display: 'flex', gap: 6, minWidth: 0, flexWrap: 'wrap' } },
-          h('input', {
-            id,
-            type: 'text',
-            className: 'lib-input',
-            value,
-            placeholder,
-            disabled: ui.importBusy,
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) => onChange(event.target.value),
-            onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
-              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                event.preventDefault()
-                onSubmit()
-              }
-            },
-            style: { flex: '1 1 180px', minWidth: 0 },
-          }),
-          h(
-            'button',
-            { type: 'button', className: 'lib-btn', disabled: ui.importBusy, onClick: onSubmit },
-            buttonLabel,
-          ),
-        ),
-      )
-    return h(
-      React.Fragment,
-      { key: 'import-layer' },
-      h('div', {
-        key: 'import-backdrop',
-        'aria-hidden': true,
-        style: { position: 'fixed', inset: 0, zIndex: 40 },
-        onClick: () => updateUi({ importOpen: false }),
-      }),
-      h(
-        'div',
-        {
-          key: 'import-panel',
-          id: 'lib-import-menu',
-          role: 'dialog',
-          'aria-label': '导入论文',
-          style: {
-            position: 'absolute',
-            right: 0,
-            top: 'calc(100% + 6px)',
-            zIndex: 41,
-            width: 'min(380px, calc(100vw - 24px))',
-            background: COLORS.solid,
-            border: `1px solid ${COLORS.border}`,
-            borderRadius: 10,
-            padding: '12px 14px',
-            boxShadow: '0 10px 28px rgba(0,0,0,0.18)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-            textAlign: 'left',
-          },
-        },
-        h(
-          'div',
-          { style: SECTION_ROW },
-          h('strong', { style: { fontSize: 13 } }, '导入论文'),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'lib-btn',
-              onClick: () => updateUi({ importOpen: false }),
-            },
-            '关闭',
-          ),
-        ),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'lib-btn lib-btn-primary',
-              disabled: ui.importBusy,
-              onClick: pickPdfFiles,
-            },
-            '选择 PDF 文件…',
-          ),
-          h('span', { style: MUTED_SMALL }, '可多选 PDF；也可以把 PDF 拖到工作区任意位置。'),
-        ),
-        inputRow(
-          '按 PDF 路径导入',
-          'lib-import-file-path',
-          ui.importFilePath,
-          '例如 C:\\Users\\…\\论文.pdf',
-          (value) => updateUi({ importFilePath: value, importError: null }),
-          submitImportFilePath,
-          '按路径导入',
-        ),
-        inputRow(
-          '按文件夹导入',
-          'lib-import-folder-path',
-          ui.importFolderPath,
-          '文件夹路径（导入其中的 PDF）',
-          (value) => updateUi({ importFolderPath: value, importError: null }),
-          submitImportFolderPath,
-          '导入文件夹',
-        ),
-        h(
-          'span',
-          { style: MUTED_SMALL },
-          '导入只读取你选择的 PDF 或目录；写入目标由工作台服务决定。',
-        ),
-      ),
-    )
+    return h(ImportPanel, {
+      importBusy: ui.importBusy,
+      importFilePath: ui.importFilePath,
+      importFolderPath: ui.importFolderPath,
+      onClose: () => updateUi({ importOpen: false }),
+      onPickFiles: pickPdfFiles,
+      onFilePathChange: (value) => updateUi({ importFilePath: value, importError: null }),
+      onSubmitFilePath: submitImportFilePath,
+      onFolderPathChange: (value) => updateUi({ importFolderPath: value, importError: null }),
+      onSubmitFolderPath: submitImportFolderPath,
+    })
   }
 
   function renderTopbar(): React.ReactElement {
@@ -3128,116 +2983,15 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function renderImportResult(): React.ReactNode {
-    const batch = ui.importBatch
-    const refreshError = ui.importRefreshError
-    if (batch === null && refreshError === null) return null
-    const summary = batch === null ? undefined : summarizeImportBatch(batch)
-    const failedCount = summary?.counts.failed ?? 0
-    return h(
-      'div',
-      {
-        key: 'import-result',
-        'data-rd-import-result': '1',
-        style: {
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 6,
-          padding: '8px 10px',
-          border: `1px solid ${COLORS.border}`,
-          borderRadius: 8,
-          background: COLORS.surface,
-          fontSize: 12,
-          lineHeight: 1.55,
-          minWidth: 0,
-        },
-      },
-      h(
-        'div',
-        {
-          style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', minWidth: 0 },
-        },
-        h(
-          'strong',
-          { style: { fontSize: 12, color: COLORS.fg } },
-          batch === null ? '论文库刷新' : '导入结果',
-        ),
-        summary === undefined
-          ? null
-          : h(
-              'span',
-              {
-                'data-rd-import-summary': '1',
-                role: 'status',
-                'aria-live': 'polite',
-                style: { color: COLORS.fg, overflowWrap: 'anywhere' },
-              },
-              summary.headline,
-            ),
-      ),
-      summary !== undefined && summary.problems.length > 0
-        ? h(
-            'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 } },
-            ...summary.problems.map((problem, index) =>
-              h(
-                'div',
-                {
-                  key: `${problem.name}-${index}`,
-                  'data-rd-import-problem': problem.state,
-                  style: {
-                    color: problem.state === 'failed' ? COLORS.danger : COLORS.muted,
-                    overflowWrap: 'anywhere',
-                  },
-                },
-                `${problem.state === 'failed' ? '失败' : '未处理'}：${problem.name}：${problem.reason}`,
-              ),
-            ),
-          )
-        : null,
-      refreshError !== null
-        ? h(
-            'div',
-            {
-              'data-rd-import-refresh-error': '1',
-              role: 'alert',
-              style: { color: COLORS.danger, overflowWrap: 'anywhere' },
-            },
-            `论文列表刷新失败：${refreshError}`,
-          )
-        : null,
-      failedCount > 0 || refreshError !== null
-        ? h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-            failedCount > 0
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    'data-rd-import-retry': '1',
-                    className: 'lib-btn lib-btn-primary',
-                    disabled: ui.importBusy || ui.queryLoading,
-                    onClick: () => void retryFailedImports(),
-                  },
-                  `仅重试失败项 ${failedCount} 个`,
-                )
-              : null,
-            refreshError !== null
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    'data-rd-import-refresh': '1',
-                    className: failedCount > 0 ? 'lib-btn' : 'lib-btn lib-btn-primary',
-                    disabled: ui.importBusy || ui.queryLoading,
-                    onClick: () => void retryImportRefresh(),
-                  },
-                  ui.queryLoading ? '正在刷新…' : '重新刷新',
-                )
-              : null,
-          )
-        : null,
-    )
+    return h(ImportResult, {
+      key: 'import-result',
+      batch: ui.importBatch,
+      refreshError: ui.importRefreshError,
+      importBusy: ui.importBusy,
+      queryLoading: ui.queryLoading,
+      onRetryFailed: () => void retryFailedImports(),
+      onRetryRefresh: () => void retryImportRefresh(),
+    })
   }
 
   function renderBanners(): React.ReactNode {
@@ -4070,321 +3824,37 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function renderBatchReport(): React.ReactElement | null {
-    const report = ui.batchReport
-    if (report === null) return null
-    return h(
-      'div',
-      {
-        role: 'status',
-        'aria-live': 'polite',
-        style: {
-          border: `1px solid ${COLORS.border}`,
-          borderRadius: 8,
-          padding: '8px 10px',
-          fontSize: 12,
-          background: COLORS.surface,
-          minWidth: 0,
-        },
-      },
-      h(
-        'div',
-        {
-          style: {
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 8,
-            marginBottom: 6,
-          },
-        },
-        h('strong', null, '批量操作结果'),
-        h(
-          'button',
-          { type: 'button', className: 'lib-link', onClick: () => updateUi({ batchReport: null }) },
-          '关闭结果',
-        ),
-      ),
-      h(
-        'ul',
-        {
-          style: {
-            margin: 0,
-            padding: 0,
-            listStyle: 'none',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 3,
-          },
-        },
-        ...report.map((item) =>
-          h(
-            'li',
-            {
-              key: item.id,
-              style: { display: 'flex', gap: 6, alignItems: 'flex-start', minWidth: 0 },
-            },
-            h(
-              'span',
-              {
-                style: {
-                  flexShrink: 0,
-                  fontWeight: 600,
-                  color:
-                    item.outcome === 'failed'
-                      ? COLORS.danger
-                      : item.outcome === 'conflict'
-                        ? COLORS.accent
-                        : item.outcome === 'unchanged' || item.outcome === 'skipped'
-                          ? COLORS.muted
-                          : COLORS.success,
-                },
-              },
-              item.outcome === 'saved'
-                ? '成功'
-                : item.outcome === 'unchanged'
-                  ? '未改动'
-                  : item.outcome === 'conflict'
-                    ? '冲突'
-                    : item.outcome === 'skipped'
-                      ? '跳过'
-                      : '失败',
-            ),
-            h(
-              'span',
-              { style: { minWidth: 0, overflowWrap: 'anywhere', lineHeight: 1.55 } },
-              `${item.title}：${item.message}`,
-            ),
-          ),
-        ),
-      ),
-    )
+    return h(BatchReport, {
+      report: ui.batchReport,
+      onClose: () => updateUi({ batchReport: null }),
+    })
   }
 
   function renderBatchPanel(showBack: boolean): React.ReactElement {
-    const selectedIds = session.selection.selectedIds
     const selectedRows = describeSelectedPapers(
       session.selection,
       session.items,
       d02State(session).selectionLabels,
     )
-    const projectOptions = session.result?.projects ?? []
-    const effectiveProjectKey = projectOptions.some((project) => project.key === ui.batchProjectKey)
-      ? ui.batchProjectKey
-      : (projectOptions[0]?.key ?? '')
-    return h(
-      'section',
-      {
-        'aria-label': '批量操作',
-        style: {
-          border: `1px solid ${COLORS.border}`,
-          borderRadius: 10,
-          padding: 12,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-          minWidth: 0,
-          maxWidth: '100%',
-          background: showBack ? 'transparent' : COLORS.surface,
-        },
-      },
-      showBack && layout.narrow
-        ? h(
-            'button',
-            {
-              type: 'button',
-              className: 'lib-btn',
-              onClick: () => updateUi({ narrowDetailOpen: false }),
-              style: { alignSelf: 'flex-start' },
-            },
-            '← 返回列表',
-          )
-        : null,
-      h(
-        'div',
-        {
-          style: {
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 8,
-            flexWrap: 'wrap',
-          },
-        },
-        h('strong', { style: { fontSize: 14 } }, `已选 ${selectedIds.length} 篇`),
-        h(
-          'button',
-          { type: 'button', className: 'lib-btn', disabled: ui.batchBusy, onClick: clearSelection },
-          '取消选择',
-        ),
-      ),
-      h(
-        'details',
-        {
-          'data-rd-batch-selection': '1',
-          style: { fontSize: 12, color: COLORS.muted },
-        },
-        h(
-          'summary',
-          { style: { cursor: 'pointer', width: 'fit-content' } },
-          `查看所选 ${selectedRows.length} 篇（含未加载页）`,
-        ),
-        h(
-          'ul',
-          {
-            style: {
-              margin: '6px 0 0',
-              paddingLeft: 18,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 3,
-              overflowWrap: 'anywhere',
-            },
-          },
-          ...selectedRows.map((row) =>
-            h(
-              'li',
-              { key: row.id, 'data-rd-batch-item': row.id },
-              h('span', null, row.title),
-              row.loaded ? null : h('span', { style: { color: COLORS.muted } }, '（尚未加载）'),
-              h('span', { style: { color: COLORS.muted, fontSize: 11 } }, `  ${row.id}`),
-            ),
-          ),
-        ),
-      ),
-      h(
-        'div',
-        { style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.6 } },
-        '对每篇论文单独提交增量修改，并逐项报告结果；不会改动其他笔记。',
-      ),
-      h(
-        'div',
-        {
-          role: 'group',
-          'aria-label': '追加课题',
-          style: { display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 },
-        },
-        h(
-          'label',
-          { htmlFor: 'lib-batch-project', style: { fontSize: 12, fontWeight: 600 } },
-          '追加课题',
-        ),
-        projectOptions.length === 0
-          ? h('div', { style: SMALL_TEXT }, '还没有课题。请先在单篇论文详情中新建课题。')
-          : h(
-              'div',
-              {
-                style: {
-                  display: 'flex',
-                  gap: 6,
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  minWidth: 0,
-                },
-              },
-              h(
-                'select',
-                {
-                  id: 'lib-batch-project',
-                  className: 'lib-input',
-                  'aria-label': '要追加的课题',
-                  value: effectiveProjectKey,
-                  disabled: ui.batchBusy,
-                  onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
-                    updateUi({ batchProjectKey: event.target.value, batchError: null }),
-                  style: { flex: '1 1 150px', minWidth: 0, maxWidth: '100%' },
-                },
-                ...projectOptions.map((project) =>
-                  h('option', { key: project.key, value: project.key }, projectLabel(project)),
-                ),
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'lib-btn',
-                  disabled: ui.batchBusy || effectiveProjectKey.length === 0,
-                  onClick: () =>
-                    void runBatch({ kind: 'add-project', project: effectiveProjectKey }),
-                },
-                '追加到所选',
-              ),
-            ),
-      ),
-      h(
-        'div',
-        {
-          role: 'group',
-          'aria-label': '追加标签',
-          style: { display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 },
-        },
-        h(
-          'label',
-          { htmlFor: 'lib-batch-tag', style: { fontSize: 12, fontWeight: 600 } },
-          '追加标签',
-        ),
-        h(
-          'div',
-          {
-            style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', minWidth: 0 },
-          },
-          h('input', {
-            id: 'lib-batch-tag',
-            type: 'text',
-            className: 'lib-input',
-            value: ui.batchTag,
-            placeholder: '输入标签，如 机器人智能体',
-            disabled: ui.batchBusy,
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-              updateUi({ batchTag: event.target.value, batchError: null }),
-            onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
-              if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                event.preventDefault()
-                void runBatch({ kind: 'add-tag', tag: uiRef.current.batchTag })
-              }
-            },
-            style: { flex: '1 1 150px', minWidth: 0 },
-          }),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'lib-btn',
-              disabled: ui.batchBusy || normalizeTag(ui.batchTag).length === 0,
-              onClick: () =>
-                void runBatch({ kind: 'add-tag', tag: normalizeTag(uiRef.current.batchTag) }),
-            },
-            '追加标签到所选',
-          ),
-        ),
-      ),
-      h(
-        'div',
-        {
-          role: 'group',
-          'aria-label': '标读',
-          style: { display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 },
-        },
-        h('span', { style: { fontSize: 12, fontWeight: 600 } }, '标读'),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'lib-btn',
-            disabled: ui.batchBusy,
-            onClick: () => void runBatch({ kind: 'mark-read' }),
-            style: { alignSelf: 'flex-start' },
-          },
-          '将所选全部标为已读',
-        ),
-      ),
-      ui.batchBusy
-        ? h('div', { role: 'status', style: SMALL_TEXT }, '正在逐篇提交，请稍候…')
-        : null,
-      ui.batchError !== null
-        ? h('div', { role: 'alert', style: { fontSize: 12, color: COLORS.danger } }, ui.batchError)
-        : null,
-      renderBatchReport(),
-    )
+    return h(BatchPanel, {
+      showBack,
+      narrow: layout.narrow,
+      selectedCount: session.selection.selectedIds.length,
+      selectedRows,
+      projectOptions: session.result?.projects ?? [],
+      batchProjectKey: ui.batchProjectKey,
+      batchTag: ui.batchTag,
+      batchBusy: ui.batchBusy,
+      batchError: ui.batchError,
+      batchReport: ui.batchReport,
+      getLatestBatchTag: () => uiRef.current.batchTag,
+      onBack: () => updateUi({ narrowDetailOpen: false }),
+      onClearSelection: clearSelection,
+      onProjectKeyChange: (value) => updateUi({ batchProjectKey: value, batchError: null }),
+      onTagChange: (value) => updateUi({ batchTag: value, batchError: null }),
+      onRunBatch: (operation) => void runBatch(operation),
+      onCloseReport: () => updateUi({ batchReport: null }),
+    })
   }
 
   function renderListEmpty(state: ListViewState): React.ReactNode {
@@ -5547,501 +5017,26 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function renderPropertiesTab(detail: WorkspaceDetail): React.ReactNode {
-    const formReady =
-      ui.formId === detail.id && ui.form !== null && ui.formBase !== null && ui.formInitial !== null
-    const form = formReady ? (ui.form as PropertyFormValues) : propertyFormFromDetail(detail)
-    const initial = formReady ? (ui.formInitial as PropertyFormValues) : form
-    const dirty = formReady && !sameFormValues(form, initial)
-    const incompatible = new Set<string>(detail.incompatibleFields)
-    const managedProjects = session.result?.projects ?? []
-    const managedKeys = new Set(managedProjects.map((project) => project.key))
-    const hasUnmanaged = detail.projects.some((project) => !managedKeys.has(project.key))
-    const projectsDisabled = incompatible.has('projects') || hasUnmanaged
-    const fieldId = (field: string): string => `lib-prop-${field}`
-    const projectChoices: Array<{ key: string; title: string; managed: boolean }> = [
-      ...managedProjects.map((project) => ({
-        key: project.key,
-        title: projectLabel(project),
-        managed: true,
-      })),
-      ...detail.projects
-        .filter((project) => !managedKeys.has(project.key))
-        .map((project) => ({ key: project.key, title: projectLabel(project), managed: false })),
-    ]
-    const describedBy = (field: EditableProperty, extraHint?: string): string | undefined => {
-      const ids: string[] = []
-      if (incompatible.has(field) || extraHint !== undefined) ids.push(`${fieldId(field)}-hint`)
-      if (ui.formErrors[field] !== undefined) ids.push(`${fieldId(field)}-error`)
-      return ids.length > 0 ? ids.join(' ') : undefined
-    }
-    const fieldShell = (
-      field: EditableProperty,
-      control: React.ReactNode,
-      hint?: string,
-    ): React.ReactElement => {
-      const bad = incompatible.has(field)
-      const error = ui.formErrors[field]
-      return h(
-        'div',
-        { key: field, style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
-        h(
-          'label',
-          { htmlFor: fieldId(field), style: { fontSize: 12, fontWeight: 600, color: COLORS.fg } },
-          PROPERTY_LABELS[field],
-        ),
-        control,
-        bad
-          ? h(
-              'div',
-              {
-                id: `${fieldId(field)}-hint`,
-                style: { fontSize: 12, color: COLORS.danger, lineHeight: 1.5 },
-              },
-              '现有类型不兼容，在 Obsidian 修复',
-            )
-          : hint !== undefined
-            ? h('div', { id: `${fieldId(field)}-hint`, style: MUTED_SMALL }, hint)
-            : null,
-        error !== undefined
-          ? h(
-              'div',
-              {
-                id: `${fieldId(field)}-error`,
-                role: 'alert',
-                style: { fontSize: 12, color: COLORS.danger, lineHeight: 1.5 },
-              },
-              error,
-            )
-          : null,
-      )
-    }
-    const textField = (
-      field: 'title' | 'aliases' | 'authors' | 'year' | 'venue' | 'doi' | 'tags',
-      options: {
-        multiline?: boolean
-        rows?: number
-        placeholder?: string
-        inputMode?: 'numeric' | 'text'
-        hint?: string
-      },
-    ): React.ReactElement => {
-      const shared = {
-        id: fieldId(field),
-        className: options.multiline === true ? 'lib-input lib-textarea' : 'lib-input',
-        value: form[field],
-        placeholder: options.placeholder,
-        disabled: incompatible.has(field) || ui.formBusy || !formReady,
-        'aria-invalid': ui.formErrors[field] !== undefined ? true : undefined,
-        'aria-describedby': describedBy(field, options.hint),
-        style: { width: '100%', minWidth: 0 },
-      }
-      const control =
-        options.multiline === true
-          ? h('textarea', {
-              ...shared,
-              rows: options.rows ?? 3,
-              onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) =>
-                updateFormField(field, event.target.value),
-            })
-          : h('input', {
-              ...shared,
-              type: 'text',
-              inputMode: options.inputMode === 'numeric' ? 'numeric' : undefined,
-              onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-                updateFormField(field, event.target.value),
-            })
-      return fieldShell(field, control, options.hint)
-    }
-
-    const conflictPanel =
-      ui.conflicts !== null && ui.conflicts.length > 0
-        ? h(
-            'div',
-            {
-              role: 'alert',
-              'aria-label': '保存冲突',
-              style: {
-                border: `1px solid ${COLORS.danger}`,
-                background: 'rgba(207,34,46,0.06)',
-                borderRadius: 8,
-                padding: '8px 10px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                minWidth: 0,
-              },
-            },
-            h(
-              'strong',
-              { style: { fontSize: 13, color: COLORS.danger } },
-              '保存时发现内容已被修改，未写入你的草稿',
-            ),
-            h(
-              'div',
-              { style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.6 } },
-              '以下字段的当前值与你的草稿不同。草稿已保留，不会自动覆盖；请复制你的值，或重新载入丢弃草稿。',
-            ),
-            ...ui.conflicts.map((conflict) =>
-              h(
-                'div',
-                {
-                  key: conflict.field,
-                  style: {
-                    borderTop: `1px solid ${COLORS.border}`,
-                    paddingTop: 6,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 3,
-                    minWidth: 0,
-                  },
-                },
-                h(
-                  'div',
-                  { style: { fontWeight: 600, fontSize: 12 } },
-                  PROPERTY_LABELS[conflict.field] ?? conflict.field,
-                ),
-                h(
-                  'div',
-                  {
-                    style: {
-                      fontSize: 12,
-                      overflowWrap: 'anywhere',
-                      whiteSpace: 'pre-wrap',
-                      lineHeight: 1.55,
-                    },
-                  },
-                  `当前值：${formatConflictValue(conflict.field, conflict.current)}`,
-                ),
-                h(
-                  'div',
-                  {
-                    style: {
-                      fontSize: 12,
-                      overflowWrap: 'anywhere',
-                      whiteSpace: 'pre-wrap',
-                      lineHeight: 1.55,
-                    },
-                  },
-                  `你的值：${formatConflictValue(conflict.field, conflict.draft)}`,
-                ),
-                h(
-                  'div',
-                  null,
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'lib-btn',
-                      disabled: ui.formBusy,
-                      onClick: () => void copyDraftValue(conflict.field, conflict.draft),
-                    },
-                    `复制我的值（${PROPERTY_LABELS[conflict.field] ?? conflict.field}）`,
-                  ),
-                ),
-              ),
-            ),
-            h(
-              'div',
-              { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'lib-btn',
-                  disabled: ui.formBusy,
-                  onClick: () => updateUi({ conflicts: null }),
-                },
-                '先保留草稿继续编辑',
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'lib-btn lib-btn-danger',
-                  disabled: ui.formBusy,
-                  onClick: () => void reloadFormFromServer(),
-                },
-                '重新载入（丢弃草稿）',
-              ),
-            ),
-          )
-        : null
-
-    const projectsBlock = h(
-      'div',
-      { key: 'projects', style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
-      h(
-        'div',
-        {
-          id: `${fieldId('projects')}-label`,
-          style: { fontSize: 12, fontWeight: 600, color: COLORS.fg },
-        },
-        PROPERTY_LABELS.projects,
-      ),
-      h(
-        'div',
-        {
-          id: fieldId('projects'),
-          role: 'group',
-          'aria-labelledby': `${fieldId('projects')}-label`,
-          'aria-describedby': describedBy('projects'),
-          style: { display: 'flex', gap: 6, flexWrap: 'wrap', minWidth: 0 },
-        },
-        projectChoices.length === 0
-          ? h(
-              'span',
-              { style: MUTED_SMALL },
-              '还没有可选的课题。可在右栏上方通过「关联课题」新建课题。',
-            )
-          : projectChoices.map((project) => {
-              const on = form.projects.includes(project.key)
-              return h(
-                'button',
-                {
-                  key: project.key,
-                  type: 'button',
-                  className: 'lib-chip',
-                  'aria-pressed': on,
-                  disabled: projectsDisabled || ui.formBusy || !formReady,
-                  title: project.key,
-                  onClick: () => toggleFormProject(project.key),
-                  style: { padding: '2px 9px', fontSize: 12, opacity: project.managed ? 1 : 0.7 },
-                },
-                `${on ? '✓' : '+'} ${project.title}`,
-              )
-            }),
-      ),
-      incompatible.has('projects')
-        ? h(
-            'div',
-            {
-              id: `${fieldId('projects')}-hint`,
-              style: { fontSize: 12, color: COLORS.danger, lineHeight: 1.5 },
-            },
-            '现有类型不兼容，在 Obsidian 修复',
-          )
-        : hasUnmanaged
-          ? h(
-              'div',
-              { style: { ...MUTED_SMALL, lineHeight: 1.55 } },
-              '存在未解析的外部课题链接，暂不能在表单中编辑课题；请先用右栏上方的课题控件移除，或在 Obsidian 中修复。',
-            )
-          : h('div', { style: MUTED_SMALL }, '点选或取消课题；也可用右栏上方控件增删。'),
-      ui.formErrors.projects !== undefined
-        ? h(
-            'div',
-            {
-              id: `${fieldId('projects')}-error`,
-              role: 'alert',
-              style: { fontSize: 12, color: COLORS.danger },
-            },
-            ui.formErrors.projects,
-          )
-        : null,
-    )
-
-    return h(
-      'div',
-      { style: { display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 } },
-      h(
-        'form',
-        {
-          noValidate: true,
-          onSubmit: (event: React.FormEvent<HTMLFormElement>) => {
-            event.preventDefault()
-            void saveProperties()
-          },
-          style: { display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 },
-        },
-        conflictPanel,
-        ui.formError !== null
-          ? h(
-              'div',
-              {
-                role: 'alert',
-                style: {
-                  border: `1px solid ${COLORS.danger}`,
-                  borderRadius: 6,
-                  padding: '6px 8px',
-                  fontSize: 12,
-                  color: COLORS.danger,
-                  lineHeight: 1.55,
-                  overflowWrap: 'anywhere',
-                },
-              },
-              ui.formError,
-            )
-          : null,
-        textField('title', { placeholder: '论文题名' }),
-        textField('aliases', {
-          multiline: true,
-          rows: 2,
-          placeholder: '一行一个别名',
-          hint: '一行一个；会用于搜索。',
-        }),
-        textField('authors', {
-          multiline: true,
-          rows: 3,
-          placeholder: '一行一位作者',
-          hint: '一行一位作者；留空表示作者待补。',
-        }),
-        textField('year', {
-          placeholder: '四位整数，留空表示未知',
-          inputMode: 'numeric',
-          hint: '留空表示年份未知（保存为 null）。',
-        }),
-        textField('venue', { placeholder: '期刊或会议名称，留空表示未知' }),
-        textField('doi', { placeholder: '例如 10.xxxx/xxxxx，留空表示未知' }),
-        textField('tags', {
-          multiline: true,
-          rows: 3,
-          placeholder: '一行一个标签，可省略 #',
-          hint: '一行一个标签，保存时会去掉开头的 #。',
-        }),
-        projectsBlock,
-        fieldShell(
-          'status',
-          h(
-            'select',
-            {
-              id: fieldId('status'),
-              className: 'lib-input',
-              value: form.status,
-              disabled: incompatible.has('status') || ui.formBusy || !formReady,
-              'aria-invalid': ui.formErrors.status !== undefined ? true : undefined,
-              'aria-describedby': describedBy(
-                'status',
-                '退回待读时，如果上次读到第 2 页及以后，会先询问是否同时重置上次页码。',
-              ),
-              onChange: (event: React.ChangeEvent<HTMLSelectElement>) =>
-                updateFormStatus(event.target.value as ReadingStatus),
-              style: { width: '100%', maxWidth: 200 },
-            },
-            ...STATUS_VALUES.map((status) => h('option', { key: status, value: status }, status)),
-          ),
-          '退回待读时，如果上次读到第 2 页及以后，会先询问是否同时重置上次页码。',
-        ),
-        h(
-          'div',
-          {
-            style: {
-              display: 'flex',
-              gap: 8,
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              paddingTop: 2,
-            },
-          },
-          h(
-            'button',
-            {
-              type: 'submit',
-              className: 'lib-btn lib-btn-primary',
-              disabled: !dirty || ui.formBusy || !formReady,
-            },
-            ui.formBusy ? '正在保存…' : '保存属性',
-          ),
-          dirty
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'lib-btn',
-                  disabled: ui.formBusy,
-                  onClick: resetFormToDetail,
-                },
-                '放弃修改',
-              )
-            : null,
-          !dirty && formReady ? h('span', { style: MUTED_SMALL }, '没有未保存的更改') : null,
-        ),
-        h(
-          'div',
-          { style: MUTED_SMALL },
-          '只提交有改动的字段，每个字段附带本次读取时的 base。修改题名只改 frontmatter 的 title，不会改动笔记 ID、文件路径或手写一级标题。',
-        ),
-      ),
-      h(
-        'section',
-        {
-          'aria-label': '文件与诊断',
-          style: {
-            marginTop: 2,
-            paddingTop: 10,
-            borderTop: `1px solid ${COLORS.border}`,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6,
-            minWidth: 0,
-          },
-        },
-        h(
-          'h4',
-          { style: { margin: 0, fontSize: 12, fontWeight: 600, color: COLORS.muted } },
-          '文件与诊断',
-        ),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 } },
-          h('span', { style: MUTED_SMALL }, '笔记相对路径'),
-          h('span', { className: 'lib-mono' }, detail.noteRelativePath),
-        ),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 } },
-          h('span', { style: MUTED_SMALL }, '笔记实际路径'),
-          h('span', { className: 'lib-mono' }, detail.notePath),
-        ),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 } },
-          h('span', { style: MUTED_SMALL }, 'PDF 相对路径'),
-          h('span', { className: 'lib-mono' }, detail.pdfRelativePath ?? '未找到可用 PDF'),
-        ),
-        detail.pdfPath !== undefined
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 } },
-              h('span', { style: MUTED_SMALL }, 'PDF 实际路径'),
-              h('span', { className: 'lib-mono' }, detail.pdfPath),
-            )
-          : null,
-        h(
-          'div',
-          { style: MUTED_SMALL },
-          `PDF 状态：${detail.pdfAvailable ? '可用' : '不可用（仍可查看笔记）'}`,
-        ),
-        detail.issues.length === 0
-          ? h('div', { style: MUTED_SMALL }, '未发现这篇笔记的诊断问题。')
-          : h(
-              'ul',
-              {
-                style: {
-                  margin: 0,
-                  paddingLeft: 16,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 4,
-                },
-              },
-              ...detail.issues.map((issue, index) =>
-                h(
-                  'li',
-                  {
-                    key: `${issue.code}-${index}`,
-                    style: {
-                      fontSize: 12,
-                      color: issue.severity === 'blocking' ? COLORS.danger : COLORS.muted,
-                      overflowWrap: 'anywhere',
-                      lineHeight: 1.55,
-                    },
-                  },
-                  `${issue.severity === 'blocking' ? '阻断' : '提醒'}：${issue.message}${issue.noteRelativePath !== undefined ? `（${issue.noteRelativePath}）` : ''}`,
-                ),
-              ),
-            ),
-      ),
-    )
+    return h(PropertiesTab, {
+      detail,
+      managedProjects: session.result?.projects ?? [],
+      formId: ui.formId,
+      formValue: ui.form,
+      formInitial: ui.formInitial,
+      formBase: ui.formBase,
+      formErrors: ui.formErrors,
+      formBusy: ui.formBusy,
+      formError: ui.formError,
+      conflicts: ui.conflicts,
+      onFieldChange: updateFormField,
+      onToggleProject: toggleFormProject,
+      onStatusChange: updateFormStatus,
+      onCopyDraft: copyDraftValue,
+      onReload: reloadFormFromServer,
+      onSave: saveProperties,
+      onReset: resetFormToDetail,
+      onDismissConflicts: () => updateUi({ conflicts: null }),
+    })
   }
 
   function renderDetailBody(detail: WorkspaceDetail): React.ReactNode {

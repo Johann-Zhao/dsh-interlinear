@@ -15,6 +15,7 @@
  * it only as visible draft/diagnostic state and must not save or finalize it.
  */
 import { appError, type ErrorCode } from '../../shared/errors.js'
+import { modelErrorFromFinish, modelErrorFromUnknown } from './dsh-adapter.js'
 
 export interface CollectCompleteStreamOptions {
   /** Called with the accumulated raw text after each text-delta. */
@@ -25,7 +26,7 @@ export interface CollectCompleteStreamOptions {
 
 interface FinishReasonShape {
   kind?: string
-  failure?: { message?: string }
+  failure?: unknown
 }
 
 const SAFE_FINISH_KIND = /^[A-Za-z0-9_.-]{1,40}$/
@@ -34,14 +35,9 @@ function readFinishReason(value: unknown): FinishReasonShape | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const record = value as { kind?: unknown; failure?: unknown }
   const kind = typeof record.kind === 'string' ? record.kind : undefined
-  let message: string | undefined
-  if (typeof record.failure === 'object' && record.failure !== null) {
-    const raw = (record.failure as { message?: unknown }).message
-    if (typeof raw === 'string' && raw.length > 0) message = raw
-  }
   return {
     ...(kind === undefined ? {} : { kind }),
-    ...(message === undefined ? {} : { failure: { message } }),
+    ...(record.failure === undefined ? {} : { failure: record.failure }),
   }
 }
 
@@ -51,10 +47,8 @@ function finishError(reason: FinishReasonShape | undefined): {
 } {
   const kind = reason?.kind
   if (kind === 'error' || kind === 'aborted') {
-    return {
-      code: 'ERR_MODEL_TIMEOUT',
-      message: `模型调用失败：${reason?.failure?.message ?? kind}`,
-    }
+    const mapped = modelErrorFromFinish(kind, reason)
+    return { code: mapped.code, message: mapped.message }
   }
   if (kind === 'max-tokens' || kind === 'length') {
     return {
@@ -95,26 +89,30 @@ export async function collectCompleteStreamText(
   let finishCount = 0
   let finishReason: FinishReasonShape | undefined
   let textAfterFinish = false
-  for await (const raw of stream) {
-    if (options.isCancelled?.() === true) {
-      throw appError('ERR_MODEL_TIMEOUT', '已取消生成')
-    }
-    if (typeof raw !== 'object' || raw === null) continue
-    const chunk = raw as { type?: unknown; text?: unknown; reason?: unknown }
-    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
-      if (finishCount > 0) {
-        textAfterFinish = true
+  try {
+    for await (const raw of stream) {
+      if (options.isCancelled?.() === true) {
+        throw appError('ERR_MODEL_TIMEOUT', '已取消生成')
+      }
+      if (typeof raw !== 'object' || raw === null) continue
+      const chunk = raw as { type?: unknown; text?: unknown; reason?: unknown }
+      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+        if (finishCount > 0) {
+          textAfterFinish = true
+          continue
+        }
+        text += chunk.text
+        options.onText?.(text)
         continue
       }
-      text += chunk.text
-      options.onText?.(text)
-      continue
+      if (chunk.type === 'finish') {
+        finishCount += 1
+        if (finishCount === 1) finishReason = readFinishReason(chunk.reason)
+        // Other chunk types (reasoning-delta, usage, block-*) never count as answer text.
+      }
     }
-    if (chunk.type === 'finish') {
-      finishCount += 1
-      if (finishCount === 1) finishReason = readFinishReason(chunk.reason)
-      // Other chunk types (reasoning-delta, usage, block-*) never count as answer text.
-    }
+  } catch (error) {
+    throw modelErrorFromUnknown(error)
   }
   if (options.isCancelled?.() === true) {
     throw appError('ERR_MODEL_TIMEOUT', '已取消生成')

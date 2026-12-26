@@ -37,7 +37,7 @@ import { DEFAULT_PHM_GLOSSARY } from './content/phm-glossary.js'
 import { configureDiagnostics, diag, diagnosticsEnabled } from './diagnostics.js'
 import type { HttpClient } from './ingest/metadata.js'
 import { PARSER_VERSION } from './ingest/parse.js'
-import { createDshLlmPort, type DshLlmService } from './llm/dsh-adapter.js'
+import { createDshLlmPort, type DshLlmService, modelErrorFromUnknown } from './llm/dsh-adapter.js'
 import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
 import { collectCompleteStreamText } from './llm/stream-answer.js'
 import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
@@ -437,6 +437,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
               model: translationModel,
               reader: docReader,
               expectedContentKey: document.contentKey,
+              ...(options?.signal === undefined ? {} : { signal: options.signal }),
             },
           )
           briefStatus = brief === undefined ? 'failed' : 'ready'
@@ -663,6 +664,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     paper: InlinePaperTarget,
     id: string,
     cached: TranslationBrief | undefined,
+    signal?: AbortSignal,
   ) => {
     if (cached !== undefined) return { brief: cached, briefStatus: 'ready' as const }
     if (paper.activeLlm === undefined) return { brief: undefined, briefStatus: 'missing' as const }
@@ -674,6 +676,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         model: translationModel,
         reader: paper.reader,
         expectedContentKey: paper.document.contentKey,
+        ...(signal === undefined ? {} : { signal }),
       },
     )
     return brief === undefined
@@ -700,6 +703,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     documentKey?: string
     answer?: ChatAnswer
     error?: string
+    errorCode?: string
     cancelled: boolean
     controller: AbortController
     createdAt: number
@@ -1167,13 +1171,12 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         } catch (error) {
           if (job.cancelled || job.controller.signal.aborted) {
             job.error = '已取消生成'
+            job.errorCode = 'ERR_MODEL_TIMEOUT'
           } else {
             job.answer = undefined
-            job.error = isAppError(error)
-              ? error.message
-              : error instanceof Error
-                ? error.message
-                : String(error)
+            const mapped = modelErrorFromUnknown(error)
+            job.error = mapped.message
+            job.errorCode = mapped.code
             diag('chat-stream-error', { id, message: job.error })
           }
         } finally {
@@ -1194,6 +1197,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         mode: job.mode,
         ...(job.answer === undefined ? {} : { answer: job.answer }),
         ...(job.error === undefined ? {} : { error: job.error }),
+        ...(job.errorCode === undefined ? {} : { errorCode: job.errorCode }),
       }
       return status
     },
@@ -1204,6 +1208,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (!job.done) {
         job.cancelled = true
         job.error = '已取消生成'
+        job.errorCode = 'ERR_MODEL_TIMEOUT'
         job.done = true
         job.finishedAt = Date.now()
         job.answer = undefined
@@ -1729,7 +1734,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           }
         }
         const prepareStartedAt = diagOn ? Date.now() : 0
-        const resolved = await resolveInlineBrief(paper, id, cachedBrief)
+        const resolved = await resolveInlineBrief(paper, id, cachedBrief, options.signal)
         if (diagOn && cachedBrief === undefined) {
           emit({
             stage: 'brief',
@@ -1812,7 +1817,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           }
         }
         const prepareStartedAt = diagOn ? Date.now() : 0
-        const resolved = await resolveInlineBrief(paper, id, cachedBrief)
+        const resolved = await resolveInlineBrief(paper, id, cachedBrief, options.signal)
         if (diagOn && cachedBrief === undefined) {
           emit({
             stage: 'brief',

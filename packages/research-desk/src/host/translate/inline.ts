@@ -592,6 +592,12 @@ function repairErrorSummary(
     if (error.code === 'ERR_MODEL_UNAVAILABLE') {
       return { code: error.code, message: '翻译模型尚不可用，已保留通过的段落。' }
     }
+    if (error.code === 'ERR_MODEL_AUTH') {
+      return { code: error.code, message: '翻译模型鉴权失败，已保留通过的段落。' }
+    }
+    if (error.code === 'ERR_MODEL_CONFIG') {
+      return { code: error.code, message: '翻译模型配置有误，已保留通过的段落。' }
+    }
   }
   return { code: 'ERR_INTERNAL', message: '返修调用失败，已保留通过的段落。' }
 }
@@ -629,6 +635,12 @@ function attemptErrorSummary(
     }
     if (error.code === 'ERR_MODEL_UNAVAILABLE') {
       return { code: error.code, message: '翻译模型尚不可用，已保留通过的段落。' }
+    }
+    if (error.code === 'ERR_MODEL_AUTH') {
+      return { code: error.code, message: '翻译模型鉴权失败，已保留通过的段落。' }
+    }
+    if (error.code === 'ERR_MODEL_CONFIG') {
+      return { code: error.code, message: '翻译模型配置有误，已保留通过的段落。' }
     }
     return { code: error.code, message: '翻译调用失败，已保留通过的段落。' }
   }
@@ -1189,7 +1201,10 @@ export async function translateInlineUnits(
       isAborted(options.signal) ||
       (typeof error === 'object' && error !== null && timeoutErrors.has(error)) ||
       (isAppError(error) &&
-        (error.message === abortError().message || error.code === 'ERR_MODEL_UNAVAILABLE'))
+        (error.message === abortError().message ||
+          error.code === 'ERR_MODEL_UNAVAILABLE' ||
+          error.code === 'ERR_MODEL_AUTH' ||
+          error.code === 'ERR_MODEL_CONFIG'))
     ) {
       throw error
     }

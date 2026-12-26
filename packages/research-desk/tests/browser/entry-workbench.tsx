@@ -110,6 +110,14 @@ const a04Mode = params.get('a04') === '1'
 const d04Mode = params.get('d04') === '1'
 const d01Mode = params.get('d01') === '1'
 const d03Mode = params.get('d03') === '1'
+// R04 performance fixture: long Markdown answer and optional virtual page count.
+const perfMode = params.get('perf') === '1'
+const perfStreamMode = perfMode && params.get('perfStream') === '1'
+const perfBook = Number(params.get('book') ?? 'NaN')
+const perfBookMode = perfMode && Number.isInteger(perfBook) && perfBook > 0
+// A03 replay fixture: deterministic search hits and a verified citation that
+// really exists in the fixture page text (so the highlight can be painted).
+const a03Mode = params.get('a03') === '1'
 const protectionMode = d01Mode || d03Mode
 const chunkLimitParam = Number(params.get('chunkLimit') ?? '0')
 const chunkTestLimit =
@@ -118,17 +126,19 @@ const chunkTestLimit =
 // while the thumbnail renderer is mocked in-page (no N-page PDF is generated).
 const thumbsPages = Number(params.get('thumbs') ?? 'NaN')
 const thumbsMode = Number.isInteger(thumbsPages) && thumbsPages > 0
-const bookMeta: FixtureMeta = thumbsMode
-  ? {
-      ...fixtureMeta,
-      pageCount: thumbsPages,
-      pages: Array.from({ length: thumbsPages }, (_, index) => ({
-        page: index + 1,
-        width: 612,
-        height: 792,
-      })),
-    }
-  : fixtureMeta
+const bookPageCount = thumbsMode ? thumbsPages : perfBookMode ? perfBook : fixtureMeta.pageCount
+const bookMeta: FixtureMeta =
+  thumbsMode || perfBookMode
+    ? {
+        ...fixtureMeta,
+        pageCount: bookPageCount,
+        pages: Array.from({ length: bookPageCount }, (_, index) => ({
+          page: index + 1,
+          width: 612,
+          height: 792,
+        })),
+      }
+    : fixtureMeta
 const resumePage = thumbsMode
   ? Math.min(
       bookMeta.pageCount,
@@ -241,6 +251,7 @@ const state = {
   logs: [] as RpcLogEntry[],
   errors: [] as string[],
   jobs: new Map<string, { paperId: string; question: string; mode: string }>(),
+  jobPolls: new Map<string, number>(),
   jobSeq: 0,
   documents: new Map<string, { suffix: string; contentKey: string; contentSha256: string }>(),
   chunkRotations: [] as Array<{ paperId: string; remaining: number; suffix: string }>,
@@ -507,6 +518,18 @@ const A04_B_TITLE = 'A04 Beta Paper — 快回包乙'
 const A04_A_ANSWER = 'A_ONLY_ANSWER_alpha_9f3'
 const A04_A_QUOTE = 'A_ONLY_CITATION_QUOTE_7c1'
 const A04_B_ANSWER = 'B_ONLY_ANSWER_beta_5a2'
+
+// R04: 64-section Markdown answer (same shape/size as the archived R04 probe).
+const PERF_SECTIONS = Array.from(
+  { length: 64 },
+  (_, index) =>
+    `### 测量段落 ${index + 1}\n\n这是长回答的第 ${index + 1} 段，用来观察聊天输入时 Markdown 重渲染的开销。**重点**：\`setChatInput\` 在 Workbench 顶层，每次按键都会重建页面与消息树。\n\n- 列表项 A：可读性检查 ${index + 1}\n- 列表项 B：引用与段落\n`,
+)
+const PERF_LONG_ANSWER = PERF_SECTIONS.join('\n')
+const PERF_PARTIAL_ANSWER = `${PERF_SECTIONS.slice(0, 24).join('\n')}\n\n正在继续生成…`
+
+const A03_CITATION_QUOTE = 'A display equation stays as an image'
+const A03_CITATION_ANSWER = 'A03_CITATION_ANSWER exact source verified'
 
 function a04Paper(id: string, title: string, index: number) {
   return {
@@ -788,6 +811,15 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
     }
     case 'translate.repair':
       return ok({ page: 1, units: [], missingIds: [], rejected: [], cached: false })
+    case 'translate.selection': {
+      const text = String(payload.text ?? '')
+      return ok({
+        translation: `〔测试划词译文〕${text}`,
+        termsUsed: [],
+        glossaryViolations: [],
+        cached: false,
+      })
+    }
     case 'paper.pdfChunk': {
       const offset = Number(payload.offset ?? 0)
       const length = Number(payload.length ?? 1024 * 1024)
@@ -1086,6 +1118,28 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       })
     }
     case 'paper.search': {
+      if (a03Mode) {
+        const paperId = String(payload.id ?? PAPER_ID)
+        const document = documentFor(paperId)
+        const query = String(payload.query ?? '')
+          .trim()
+          .toLowerCase()
+        const hit = (page: number, snippet: string, ordinal = 0) => ({
+          page,
+          count: 1,
+          snippet,
+          occurrences: [{ ordinal, snippet }],
+          documentKey: document.contentKey,
+        })
+        if (query === 'page') {
+          return ok([hit(1, 'page (fixture page 1)'), hit(2, 'page (fixture page 2)')])
+        }
+        if (query === 'pagination') return ok([hit(2, 'pagination (fixture page 2)')])
+        if (query === A03_CITATION_QUOTE.toLowerCase()) {
+          return ok([hit(1, A03_CITATION_QUOTE)])
+        }
+        return ok([])
+      }
       if (!d04Mode) return ok([])
       const paperId = String(payload.id ?? PAPER_ID)
       const document = documentFor(paperId)
@@ -1118,8 +1172,54 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       return ok({ jobId })
     }
     case 'chat.poll': {
-      const job = state.jobs.get(String(payload.jobId ?? ''))
+      const jobId = String(payload.jobId ?? '')
+      const job = state.jobs.get(jobId)
       if (job === undefined) return ok(undefined)
+      if (perfMode && job.paperId === PAPER_ID && job.question.includes('PERF_LONG')) {
+        const polls = (state.jobPolls.get(jobId) ?? 0) + 1
+        state.jobPolls.set(jobId, polls)
+        const mode = job.mode === 'evidence' ? 'evidence' : 'explain'
+        if (perfStreamMode && polls === 1) {
+          return ok({ done: false, text: PERF_PARTIAL_ANSWER, mode })
+        }
+        return ok({
+          done: true,
+          text: PERF_LONG_ANSWER,
+          mode,
+          answer: {
+            answer: PERF_LONG_ANSWER,
+            citations: [],
+            contextChars: 120,
+            keywords: ['perf'],
+            mode,
+          },
+        })
+      }
+      if (a03Mode && job.paperId === PAPER_ID && job.mode === 'evidence') {
+        return ok({
+          done: true,
+          text: A03_CITATION_ANSWER,
+          mode: 'evidence',
+          answer: {
+            answer: A03_CITATION_ANSWER,
+            citations: [
+              {
+                id: 'c-a03-1',
+                page: 1,
+                label: '第 1 页',
+                verified: true,
+                quote: A03_CITATION_QUOTE,
+                matchedText: A03_CITATION_QUOTE,
+                claim: 'A03 citation claim',
+                tier: 'exact',
+              },
+            ],
+            contextChars: 120,
+            keywords: ['a03'],
+            mode: 'evidence',
+          },
+        })
+      }
       if (job.paperId === A04_A_ID && job.mode === 'evidence') {
         return ok({
           done: true,

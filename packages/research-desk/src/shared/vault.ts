@@ -287,6 +287,8 @@ export interface ChatJobStatus {
   mode?: ChatMode
   answer?: ChatAnswer
   error?: string
+  /** Safe structured code for a failed chat job (e.g. ERR_MODEL_AUTH/CONFIG). */
+  errorCode?: string
 }
 
 /** One page-level full-text search hit. */

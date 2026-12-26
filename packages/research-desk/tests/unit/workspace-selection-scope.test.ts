@@ -60,8 +60,9 @@ function scopeFrom(page: ReturnType<ReturnType<typeof createWorkspace>['query']>
   token: string
   criteriaHash: string
 } {
-  expect(page.selectionScope).toBeDefined()
-  const scope = page.selectionScope!
+  const scope = page.selectionScope
+  expect(scope).toBeDefined()
+  if (scope === undefined) throw new Error('selectionScope missing')
   expect(scope.token.length).toBeGreaterThan(0)
   expect(scope.criteriaHash).toMatch(/^[0-9a-f]{32}$/)
   return { token: scope.token, criteriaHash: scope.criteriaHash }

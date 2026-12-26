@@ -2,6 +2,8 @@
  * Layered terminology lookup (FR-LOOK-05):
  * personal dictionary > paper glossary > PHM domain pack > model explanation.
  */
+
+import { isAppError } from '../../shared/errors.js'
 import type { LexiconEntry, LookupResult } from '../../shared/lexicon.js'
 
 export interface LookupPorts {
@@ -76,7 +78,13 @@ export async function lookupTerm(
       source: 'model',
     }
     return { term, layer: 'model', entry }
-  } catch {
+  } catch (error) {
+    if (
+      isAppError(error) &&
+      (error.code === 'ERR_MODEL_AUTH' || error.code === 'ERR_MODEL_CONFIG')
+    ) {
+      throw error
+    }
     return undefined
   }
 }

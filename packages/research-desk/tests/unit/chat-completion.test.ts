@@ -3,6 +3,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createGateway } from '../../src/host/index'
+import {
+  MODEL_CANCELLED_ERROR_MESSAGE,
+  MODEL_RETRYABLE_ERROR_MESSAGE,
+} from '../../src/host/llm/dsh-adapter'
 import { parseChatQuestion } from '../../src/host/rpc'
 import { collectStreamAnswer } from '../../src/host/vault/chat'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
@@ -178,12 +182,12 @@ describe('A02 chat job: only an explicit stop with non-blank text is completed',
     {
       label: 'error finish',
       reason: { kind: 'error', failure: { message: 'provider exploded' } },
-      expected: 'provider exploded',
+      expected: MODEL_RETRYABLE_ERROR_MESSAGE,
     },
     {
       label: 'aborted finish',
       reason: { kind: 'aborted', failure: { message: 'upstream aborted' } },
-      expected: 'upstream aborted',
+      expected: MODEL_CANCELLED_ERROR_MESSAGE,
     },
   ])('rejects $label after partial text and leaves the note unchanged', async (sample) => {
     const gateway = makeGateway(() =>
@@ -572,13 +576,13 @@ describe('A02 shared stream consumer: collectStreamAnswer applies the same compl
       label: 'error',
       items: [textDelta('半截'), finish({ kind: 'error', failure: { message: 'rate limited' } })],
       code: 'ERR_MODEL_TIMEOUT',
-      expected: 'rate limited',
+      expected: MODEL_RETRYABLE_ERROR_MESSAGE,
     },
     {
       label: 'aborted',
       items: [textDelta('半截'), finish({ kind: 'aborted', failure: { message: 'user stop' } })],
       code: 'ERR_MODEL_TIMEOUT',
-      expected: 'user stop',
+      expected: MODEL_CANCELLED_ERROR_MESSAGE,
     },
     {
       label: 'trailing text after finish',

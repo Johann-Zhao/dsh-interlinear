@@ -591,11 +591,11 @@ describe('E01 opt-in page timing diagnostics', () => {
     const failedEvents = eventsOf(lines, 'page-attempt', failedId)
     expect(failedEvents.find((event) => event.stage === 'model-complete')).toMatchObject({
       status: 'failed',
-      errorCode: 'ERR_INTERNAL',
+      errorCode: 'ERR_MODEL_TIMEOUT',
     })
     expect(failedEvents.find((event) => event.stage === 'complete')).toMatchObject({
       status: 'failed',
-      errorCode: 'ERR_INTERNAL',
+      errorCode: 'ERR_MODEL_TIMEOUT',
     })
     const serialized = JSON.stringify(lines)
     for (const sensitive of [
