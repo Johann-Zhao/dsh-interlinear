@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（99 项；2026-12-27 第七批续作后）
+## 已覆盖用例（102 项；2026-12-27 第八批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -154,6 +154,9 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 97 | `workbench T03: failed redo keeps the old draft, shows 重译失败, and retries explicitly` | workbench | 重译失败保留旧稿并显示“重译失败”，显式重试成功恢复 10/10；无自动循环 |
 | 98 | `T03: selection auth failure shows fixed notice without retry or raw provider text` | workbench（真实选区） | 选区 translate.selection 返回 ERR_MODEL_AUTH：popover 显示固定安全文案、无 raw/secret、无 retry 按钮、errors 空 |
 | 99 | `workbench T03: forced refresh consumes real waiting phases and finishes without looping` | workbench | 完成初译后点重译，真实 mock 返回 cache→brief→first-batch→passthrough：5 次 force 请求 ack 为 undefined/cache/brief/first-batch/undefined，工具栏回 10/10 完整、旧稿保留、redo 可点、无 stop/retry，500ms 后 RPC 数不再增长 |
+| 100 | `R01: focus, AI dock and exit keep the page-2 reading anchor without drift` | workbench | 末页页2真实按钮切换专注/AI/退出专注，页面 wrapper 比例 0.2048→0.2047→0.2048→0.2048、当前页保持2、errors空；采当前布局几何非固定值 |
+| 101 | `R02: T03 waiting, redo failure, retry and non-retryable auth stay operable on the last page at depth` | workbench | scrollTop=1093 深处真实三阶段等待、重译限流失败保留旧稿并可显式重试恢复；ERR_MODEL_AUTH 固定文案无raw、停止/补译/重译隐藏、旧译文保留；状态/按钮在 sticky bar 内 |
+| 102 | `R02: Escape closes menu then AI one layer at a time at depth; fixed menu stays inside the viewport` | workbench | 深处 AI+菜单：菜单 computed fixed、menuTop=70>barBottom66 且在1440×1000视口内；第一次 Esc 仅菜单消失 AI 仍在，第二次 Esc 关闭 AI，锚点0.205→0.205 |
 
 ## 边界
 

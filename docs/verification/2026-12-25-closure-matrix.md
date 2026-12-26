@@ -97,6 +97,17 @@
 > - **E06（仍部分完成）**：`9dbd272`。新 library/detail-tabs.tsx 516 行纯 props，library-workspace 5662→5269（−393；合计反而 +123 行）；DOM/aria/键盘/内容保持，新 9 条 unit、复核无 must-fix；index 8794 行/library 5269 仍大。
 > - **最终自动状态**：**25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
 
+## 第八批续作（2026-12-27；代码/测试 `3ec1bef`）
+
+> 详细证据见 [整改实施记录](2026-12-25-implementation.md) §18–§19、四份复核：[E02](2026-12-27-review-wave8-e02.md)、[T03/T07 打磨](2026-12-27-review-wave8-polish.md)、[R01/R02](2026-12-27-review-wave8-r01r02.md)、[E06/S4](2026-12-27-review-wave8-e06.md) 与 [E01/L01 旧败新成](2026-12-27-oldfail-newpass-e01-l01.md)。本批无新整项闭环，状态仍 **25/9/1**。
+>
+> - **R01/R02（仍部分；fixture 核心可验收）**：`3ec1bef` 仅新增 3 条真实浏览器回放（无产品代码改动；既有实现已覆盖核心）。R01 focus/AI/exit anchor 0.2048→0.2047→0.2048→0.2048、页 2 保持；R02 末页深度 1093 T03 三阶段/重译失败保旧稿/重试/非重试鉴权隐藏；R02 深层菜单 fixed top70/barBottom66、Esc 先菜单后 AI、锚点 0.205→0.205。复核动态断言真实、无旧测试削弱；盲区：缩放仍独立锚点事务，旧 35% 路径（已门控）仍在，2 页 fixture，无首页/中间页长文、真实桌面 DPI，搜索/抓手未折叠，sticky bar 在屏/点击后 scrollTop/Esc 焦点回放为 should-fix。整项仍部分。
+> - **E02（仍部分；机制/统计可验收）**：`3ec1bef` reader.ts 19 字段只读运行统计 seam + `e02-reader-cache-coverage` 5 条真实 PDF 测试；冷 open parse/read 1 次，翻页/重开/缩放几何命中、文本/身份/上下文/brief/lookup/inline/repair 热路径不重 parse/读 PDF；跨论文/模块重置仅读盘 cache JSON。E01 click→first-visible elapsed/duration + Host text-read/context-prepare 可观测；确定性时钟 1000→1205=205/35；独立复核无 must-fix（4 文件 36 条）。整项仍部分：真实用户首次时长未采集、Host 与客户端无共同 requestId、统计全局聚合尝试/成功口径应注释、resetModules 非真实 OS 冷缓存、真实桌面未验。
+> - **E06（仍部分）与 S4 title（L03 已闭环）**：`3ec1bef` 新 detail-header 371 行、list-rows 164 行纯 props；library-workspace 5269→4856（−413 / −7.84%），新文件 535、总 +122（2.32%），不是总 LOC 减少；unit 145 条、浏览器回归 15/15。S4 accepted 才合服务器 title（title-only 空 delta 支持），dirty 草稿不覆、hidden 仅更新 selectionLabels、conflict/failed/skipped 不写；独立复核无 must-fix；should-fix：title 浏览器路径、title-only 直接断言、canCreateProject 复用、交互点击 SSR 覆盖。E06 index 8794/library 4856 仍大，仍部分。
+> - **T03/T07 打磨**：`3ec1bef` ack brief one-shot outcome 缓存（30s TTL/上限8/root+id+documentKey+model+title；ack first-batch 复用不重 load/resolve/cooldown，cache/brief 清旧，abort 不存）；waiting diagnostic 改 stage waiting + status cache/brief/first-batch、无 duration；hot-cache 3 + diagnostics 1 测试；独立复核无 must-fix、126 条 + 3 探针；should-fix：瞬态未冷却失败/missing 不缓存、30s 磁盘 brief cache 不重验、legacy paper-service 确认未接线未删。
+> - **E04 E01/L01 旧败新成**：`98a14c3` 新 [证据](2026-12-27-oldfail-newpass-e01-l01.md)：旧 278b01c vs 新 9dbd272，E01|L01 旧 1/4 新 4/4；E01 旧无任何页阶段遥测（不是旧报错时间；canvas 已实际可见），L01 旧保存后 vault.get=1→新 0 且库行新鲜。P0 八项已有记录/完成对照但 E01 仅遥测缺口、D03 进度零写、R04/T09 非旧败等仍如实，E04 整项仍部分。
+> - **最终自动状态**：**25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |

@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -343,3 +343,42 @@
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **503.3 KB**、`lib/client.js` **1148.2 KB**、`lib/client.pdf.js` **2762.0 KB**。
 - `npm run verify:clean`：在 `9dbd272` 的干净克隆中 **exit 0**（`.tmp/audit/b7-clean-verify.log`）：克隆 **362 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（99/99）全部成功并清理临时检出。
 - **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收；DSH headless 官方 API 最小 smoke（§6）仅证明路由/模型/密钥可用。
+
+
+## 18. 第八批：R01/R02 证据、E02 缓存统计、E06/S4 与 T03/T07 打磨（代码/测试 `3ec1bef`）
+
+本轮：audit-reader 核查 R01/R02 现有实现并补 3 条深层回放；audit-safety 做 E02 reader 运行统计/测试；audit-library 再拆 detail-header/list-rows 并补 S4 title；audit-translation 打磨 T03/T07 ack brief/诊断；audit-release 补 E01/L01 旧败新成；四代理交叉复核 E02、T03/T07 打磨、R01/R02、E06/S4；主代理集成与最终验证。状态保持 25/9/1。
+
+### 18.1 落盘改动
+
+- **R01/R02**：`run.mjs` +415 行 3 新回放（无产品代码改动，既有实现已覆盖）：`R01 focus, AI dock and exit keep page-2 reading anchor without drift`（offset 0.2048→0.2047→0.2048→0.2048、页2）；`R02 T03 waiting/redo failure/retry/non-retry auth stay operable on last page depth`（scrollTop=1093、三阶段等待、旧稿保留、鉴权重试控件隐藏）；`R02 Escape closes menu then AI one layer at a time at depth; fixed menu inside viewport`（fixed menuTop70/barBottom66、先菜单后 AI、anchor0.205→0.205）。复核确认核心已由先前实现修复；残余缩放事务/旧35%路径/仅2页/真实桌面/搜索抓手折叠/键盘焦点回放等仍列。
+- **E02**：`host/vault/reader.ts` 新增 `VaultReaderRuntimeStats`/`vaultReaderRuntimeStats()`/`resetVaultReaderRuntimeStats()` 只读计数（parsePdf/pdfRead Bytes、parseCache read attempts/hits/writes、open/page、geometry hits/misses、snapshotHits、inflightJoins、readersCreated、pdfChunkCalls/Bytes）；`e02-reader-cache-coverage.test.ts` 5 条真实临时 vault/PDF：冷 open parse1/read1；5 次几何 hit；readText/fullText/identify/prepareContext 热不增；brief/lookup/inline/repair 不重 parse/read vault；跨论文/vi.resetModules 仅读盘 cache JSON。E01 计时/ Host text-read/context-prepare 可观测性记录，未造真实用户时长。
+- **E06/S4**：新 `library/detail-header.tsx`(371)、`library/list-rows.tsx`(164) 纯 props；`library-workspace.ts` 5269→4856（−413）；总 library 代码 4856+535=5391 vs 5269（+122）。`list-sync.ts` title 合并：accepted-only、title-only 空 delta、detail/bases/selectionLabels、不覆草稿；`library-list-sync` 15，新视图 8+3，library 145 tests，15 browser 回归。
+- **T03/T07 polish**：`host/index.ts` one-shot brief outcome 缓存（TTL30s/上限8/key含 root+id+documentKey+model+title；ack first-batch 复用不重 load/resolve/冷却，cache/brief 清旧，abort 不存）；waiting diagnostic stage waiting + status，无 duration；hot-cache 23、diagnostics-pipeline 11 等测试；legacy paper-service 确认死代码未接。
+- **E04**：`98a14c3` 新 [E01/L01 旧败新成](2026-12-27-oldfail-newpass-e01-l01.md)：旧 278b01c（产品 4965736）vs 新 9dbd272；E01 阅读旧超时且无阶段遥测（canvas 实际已可见、diagEvents 空，不是旧报错时间）；L01 旧保存后 vault.get=1 新 0 且库新状态；P0 八项有记录/完成对照，E04 仍部分。
+
+### 18.2 复核结论
+
+- [review-wave8-e02](2026-12-27-review-wave8-e02.md)：无 must-fix；统计/测试/限定口径如实；should-fix 计数尝试/成功口径注释、全局聚合说明、parse失败/并发/TTL等覆盖；E02 机制可自动验收、整项仍部分（真实首次阅读时长）。
+- [review-wave8-polish](2026-12-27-review-wave8-polish.md)：无 must-fix；独立探针跨 PDF/标题/TTL/上限/冷却通过（6 文件 126 条 +3 探针）；should-fix 瞬态未冷却失败/missing 不缓存、30s 磁盘缓存不重验、legacy 死代码未删。
+- [review-wave8-r01r02](2026-12-27-review-wave8-r01r02.md)：无 must-fix；10/10 R01/R02 过滤通过、动态断言真实；should-fix 深层 bar 在屏/点击后 scrollTop/旧稿 DOM/菜单 top>=0/焦点键盘；R01/R02 fixture 核心可验收、整项仍部分。
+- [review-wave8-e06](2026-12-27-review-wave8-e06.md)：无 must-fix；145 unit、17 browser 通过；行数口径纠正为 −413/+535/合计+122；should-fix title 浏览器路径/title-only 直接断言/组件复用 canCreateProject/交互点击覆盖。
+
+### 18.3 残余（第八批结束后，9 项部分 + T10）
+
+- **T05**：真实 K1/Fast-RUA/仅图形续表/真实 index PDF 第9页 E2E 样本缺。
+- **E01**：真实桌面/模型首段等待、redo/retry click 阶段、缓存短路省略阶段、PageTranslationSession 关闭仍构造 attemptId（引擎零 UUID 未达）；多页交错/延迟 extract 未独立确定性回放。**E02**：真实用户首次阅读时长未采集、Host 与客户端无共同 requestId、统计全局聚合与尝试/成功口径需注释、resetModules 非真实 OS 冷缓存；无真实桌面/大库内存测试。
+- **R01/R02**：缩放仍独立锚点事务未统一、旧35%路径冗余但门控、2页 fixture/无长文多页与首页中间页、真实桌面 DPI/sidebar 未测；搜索/抓手仍在非 sticky 行未折叠；焦点/方向键/深层 bar 在屏/点击后 scrollTop/Esc 菜单 top>=0/旧稿 DOM 断言 should-fix。
+- **L01**：旧 vault.get/library.page 路由/legacy 接口、断连/空库/热启动/连接恢复/PDF 打开计时未闭环。
+- **E06**：index 8794 行、library-workspace 4856 行 + detail-tabs516/detail-header371/list-rows164 仍大；S4 延迟 facets/筛选成员/future delta 字段/标题浏览器路径残余。
+- **T03/T07**：瞬态未冷却失败与 missing 不应缓存、30s 内磁盘 brief cache 不重验、legacy paper-service 未删；真实 provider/桌面等待未验；聊天单次 RPC 超时等沿用。
+- **E04**：P0 八项有记录/完成对照但 E01 仅缺遥测、D03 进度旧探针零写、T09/R04 非旧败等；真实桌面/Obsidian 并发/模型未验，E04 整项部分。
+- **A01** 真实桌面输入法、**T10** 同页并发实验需真实桌面/隔离授权，仍暂停；真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用未验收。
+
+## 19. 第八批最终自动验证（代码/测试 `3ec1bef`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **124 测试文件通过 / 3 skipped（127）**，**1254 条通过 / 10 skipped（1264）**；TypeScript 通过；Biome **251 files，0 error、165 warnings、138 infos**（`.tmp/audit/b8-check-final.log`）。
+- `npm run -w @local/research-desk test:browser`：**102/102 通过**（99 + R01/R02 3；`.tmp/reader/logs/round8-browser.log`）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **507.1 KB**、`lib/client.js` **1149.8 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `3ec1bef` 的干净克隆中 **exit 0**（`.tmp/audit/b8-clean-verify.log`）：克隆 **372 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（102/102）全部成功并清理临时检出。
+- **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。
