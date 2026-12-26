@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（107 项；2026-12-27 第十批续作后）
+## 已覆盖用例（115 项；2026-12-27 第十一批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -162,6 +162,14 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 105 | `L03 S4 R9: accepted server titles update rows/detail while dirty title draft and conflict/failed rows stay protected through failed reload` | library（mock） | saved/unchanged 服务器 title 本地行/详情标题即时更新，conflict/failed title 不变；失败刷新后本地标题/其它已保存字段保留，dirty 标题输入仍是用户草稿、detail h3 为 accepted title，itemWrites 仅 accepted |
 | 106 | `R9 extracted filter sidebar and active chips drive real query updates/removal` | library（真实抽取组件） | 点待读/标签 chip/移除待读/清除条件驱动真实 query 更新与 aria-pressed/chips 同步，空 chip 隐藏 |
 | 107 | `E01: diagnostics enabled mid-run keeps that run id-free and gives the next refresh run a valid id` | bilingual（?diag=1 动态开关） | 关闭诊断启动翻译在途开启：旧 run 两批 payload 均无 requestId、无空串、零 diag event；forceRefresh 下一 run 获合法 UUID 且每批共享、完整 request-start→layout-ready→queue-start×2→page-end |
+| 108 | `L01: empty vault shows the real empty state with one query and zero detail/PDF requests` | workbench（?empty=1） | 空态“论文库还是空的”可见；library.query=1、detail=0、vault.get=0、library.page=0、paper.open/page/pdfChunk=0、rows=0、errors=[] |
+| 109 | `L01: offline startup shows bridge and library failures, manual bridge retry recovers and reloads once` | workbench（?offline=1） | 离线：bridge+库错误可见、300ms 零 RPC；上线点真实“重新检查连接”→ping=1、library.query=1、detail=1、rows=1、vault.get=0、library.page=0，250ms 后 query 仍 1 无风暴 |
+| 110 | `L01: a transient library.query failure keeps cached rows and manual Retry restores without legacy scans` | workbench/library | 刷新 query 失败保留旧行/论文与错误 banner，300ms 不自动增 query；点重试恢复：query 1→失败1→重试1、vault.get=0、library.page=0、paper.open=0 |
+| 111 | `L01: delayed PDF module prewarm and reader open share one load and one chunk without scans` | workbench（?loaderDelay=450） | idle 预热进行中真实打开：canvas painted；pdfModuleLoads=1、paper.open=1、lastPage.get=1、pdfChunk=1、page=0、library.query=0、vault.get=0、无失败重试 |
+| 112 | `L01: warm library remount keeps cached rows with one validation query and no legacy scans` | workbench（同连接 session 重挂） | 懒挂载→首查1→unmount→mount：50 行保留、library.query 1→2、validationLimit=50、cursor undefined、legacyScans=0、errors=[] |
+| 113 | `R11 chrome: topbar IME composition Enter does not submit library search; composition end + Enter submits once` | library（真实键盘+合成 composition） | fill ni+compositionstart 后 Playwright Enter：query 仍 1、草稿 ni 保留（修 composing Enter preventDefault）；compositionend 后填机器学习+真实 Enter：query=2、payload.q 正确一次、errors=[] |
+| 114 | `R11 chrome: InfoPopover opens real nested Base status, recovers via 重新检查, installs via mock, closes notice/panel/backdrop` | library（Base hooks） | 真实打开 #lib-vault-info/aria-expanded；首次 Base status 失败显示错误→重新检查恢复 canInstall→安装成功 success notice/按钮消失→关 notice/panel、重开 installed、backdrop 点击关闭、aria 回落、errors=[] |
+| 115 | `R11 chrome Banners: query-error retry, focus notice dismiss, and notice error role/close work through real UI` | library（fail query/update） | 刷新失败保50行 alert→重试恢复；删聚焦行触发 focusNotice→知道了消失；quick status 写入失败 error notice role=alert→关闭清除且行状态未伪成功、errors=[] |
 
 ## 边界
 

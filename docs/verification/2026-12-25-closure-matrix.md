@@ -128,6 +128,15 @@
 > - **chat 清理稳定性**：`1b07d38` 根因测试 afterEach 的 `invalidateWorkspaceSnapshot(root)` 用外层 mkdtemp root，但 pending timer key 是 `vault=root/vault`；复核独立探针证明漏 drain。修为 `invalidateWorkspaceSnapshot(vault)` 后同步 flush/cancel 再 rm(maxRetries5/retryDelay20)；探针3/3（错误 key 仍写、正确 flush/cancel删除后180ms无重建、延迟>100ms删除无迟到 JSON/orphan）；单文件15轮15/15；复核独立 chat30+rpc23=53/53确认 resolved；仅改测试清理/注释，A02断言/时序/产品未改；产品 workspace/gateway 尚无 dispose，长期 should-fix（timer unref/仅 disposable cache 写，不数据丢失）。
 > - **最终自动状态**：**25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
 
+## 第十一批续作（2026-12-27；代码/测试 `c545bae`）
+
+> 详细证据见 [整改实施记录](2026-12-25-implementation.md) §24–§25 与三份复核：[L01 客户端](2026-12-27-review-wave11-l01client.md)、[L01 Host/整体](2026-12-27-review-wave11-l01host.md)、[E06 overlays/IME](2026-12-27-review-wave11-overlays.md)。本批 **L01 自动验收完成**，状态 **26/8/1**。
+>
+> - **L01（自动验收完成，限定 fixture/mock）**：旧 `vault.get/library.page` RPC/handler/backing 退役；本批删未暴露 `gateway.libraryPage/gateway.vault.get`、dead `host/vault/library.ts` 182 行、`vault-library.test.ts` 277 行、`shared/vault` 两类型；reading-progress 迁 `workspace.query({statuses:['在读']})` 等价断言、加正确 vault flush；Host 证据提升常驻 `l01-host-evidence`（无 backing、空库无 scan/parse、冷1/热parse0/scan0、公开 `vault.scan` 仍兼容）。客户端新 `connection-recovery.ts` 稳定连接适配器懒解析当前 DSH 服务、手动 bridge 重试 `data-rd-bridge-retry` ping1→ok 重挂库 query1、固定 defaultTranslate、query 瞬时失败手动 Retry 保旧行、无自动风暴；`paper.lastPage.get` open 去重 2→1（undefined 失败仍回退）；新增 empty/offline/query-retry/PDF prewarm share/warm remount 5 真实回放+3 unit；旧 L01 保存 `vault.get=0`、冷启单 query 保持。三份复核无 must-fix：客户端切片通过、Host 删除安全、**整体建议可自动验收完成**。明确残余/边界：保留公开兼容/迁移 RPC（`vault.scan/set/migrate`、`library.list/get/update`）非隐藏数据源；真实 DSH `connection` 服务生命周期/桌面/真实 PDF·模型毫秒 SLA 未测（全局环境残余）；客户端 should-fix null/rpc getter 抛错归一/locale 固定/bridge 并发双点 deferred/`knownLastPage` 时点/预热点击早于 idle/大 PDF 多 chunk。不宣称所有 legacy 删除或真实桌面。
+> - **E06（仍部分）**：`c545bae` 新 `detail-overlays.tsx` 466 行纯 props：RowMenu/ResetDialog/DetailPane；main 3993→3687（−306，含 IME 修 +6；本轮 +160；总新模块 5750 vs 5590）；新 overlay 单测 6、library 15 文件 162；**修复真实 IME 缺陷** composing Enter 未 `preventDefault` 隐式 form submit 触发库搜索，现 composing Enter 不提交保留草稿、compositionend 后 Enter 提交一次；主树合 3 条 chrome 真实回放（Topbar IME、InfoPopover/Base 失败→重新检查→安装→success notice/backdrop、Banners query failure retry/focus 知道了/error role close）总数 107→115，全过。复核无 must-fix，−306/+466/+160/总5750 核实；E06 仍部分（main 3687/index 8690 仍大；should-fix 原生 keyCode229/Process、RowMenu/ResetDialog 键盘端到端、projectPanel 嵌套点击）。
+> - **其他部分项（8）**：T05/E01/E02/A01/E04/R01/R02/E06 残余沿用 §18–§23；E01 真实桌面/替换稿 first-visible/自动新增 units 无 refresh/retry 沿用旧 attempt；E02 真实首次时长/跨端 requestId；R01/R02 缩放/长文多页/真实桌面/搜索抓手；E04 真实桌面/Obsidian/模型边界；T05 样本缺；A01/T10 授权暂停。真实桌面/模型全局未验收。
+> - **最终自动状态**：**26 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01） / 8 项部分完成（T05/E01/E02/A01/E04/R01/R02/E06） / 1 项未开始（T10）**。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |

@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）；第九批 E01 零 UUID/点击阶段、T03/T07 brief 快照收口、E06 filters-sidebar 与 E04 扩展旧败见第 20 节（代码/测试截至 `e6939d3`，最终干净复验见第 21 节）；第十批 E01 收尾、ReaderTopbar/library chrome、旧 RPC 退役与 chat 清理根因见第 22 节（代码/测试截至 `1b07d38`，最终干净复验见第 23 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）；第九批 E01 零 UUID/点击阶段、T03/T07 brief 快照收口、E06 filters-sidebar 与 E04 扩展旧败见第 20 节（代码/测试截至 `e6939d3`，最终干净复验见第 21 节）；第十批 E01 收尾、ReaderTopbar/library chrome、旧 RPC 退役与 chat 清理根因见第 22 节（代码/测试截至 `1b07d38`，最终干净复验见第 23 节）；第十一批 L01 自动验收完成、E06 detail-overlays/IME 修复与 chrome 回放见第 24 节（代码/测试截至 `c545bae`，最终干净复验见第 25 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -452,3 +452,35 @@
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **508.4 KB**、`lib/client.js` **1154.9 KB**、`lib/client.pdf.js` **2762.0 KB**。
 - `npm run verify:clean`：在 `1b07d38` 干净克隆中 **exit 0**（`.tmp/audit/b10-clean-verify.log`）：克隆 **386 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（107/107）全部成功并清理临时检出。
 - **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。
+
+
+## 24. 第十一批：L01 自动验收完成、E06 detail-overlays/IME 修复与 chrome 回放（代码/测试 `c545bae`）
+
+本轮：audit-reader 做 L01 客户端恢复/空库/热启/PDF 共享；audit-safety 清 L01 Host backing；audit-library 再拆 detail-overlays 并补 chrome 真实回放；audit-safety/audit-translation/audit-reader 交叉复核；主代理合回放、提升 Host 证据、验证。**L01 按矩阵自动验收口径完成（限定 fixture/mock）**，状态 **26/8/1**。
+
+### 24.1 L01 落盘改动
+
+- **客户端**：新 `client/connection-recovery.ts` 37 行（稳定对象、每次 rpc.call 懒解析当前 DSH connection、抛错/undefined 离线错误、参数/signal 透传、isLoopback 安全、无 timer/轮询）；index apply 注入稳定 adapter、`useBridge` 返回 retry、真实 `data-rd-bridge-retry` 按钮、固定 defaultTranslate、bridge error→manual retry loading→ok 以 libraryRecovery key 重挂一次；`paper.lastPage.get` open 去重 `refreshNoteMeta(...knownLastPage)` 数值/null 复用、undefined 回退；entry-workbench 新增 `?empty/?offline/?loaderDelay`、setConnectionOnline、pdfModuleLoads/connectionOnline 计数；run +5 回放（empty/offline/query transient retry/PDF preload-open share/warm remount）107→112；connection-recovery.test 3。
+- **Host**：删除未暴露 `gateway.vault.get`/`gateway.libraryPage` 与 unused imports、dead `host/vault/library.ts` 182 行、`vault-library.test.ts` 277 行、`shared/vault LibraryPageResult/LibraryQuery`；reading-progress-status 迁移至 `gateway.workspace.query({statuses:['在读']})` 等价断言并 invalidate vault；vault-safety 保留 scan/安全；Host 探针从 `.tmp/l01` 提升为常驻 `tests/unit/l01-host-evidence.test.ts`（1 passed）。
+- **整体验收**：复核确认旧公开 RPC 退役+内部 backing/dead 模块清理；保存/返回零 vault.get+fresh；手动恢复/空库/离线/热启/PDF 共享真实计数；Host 空/热不扫不解析证据。明确残余：公开兼容/迁移 RPC `vault.scan/set/migrate`、`library.list/get/update` 有意保留；真实 DSH 注入服务生命周期/桌面/真实 PDF·模型毫秒 SLA 未测（全局环境残余）；client should-fix null/rpc getter 抛错/locale 固定/并发快重点击 deferred/knownLastPage 时点/预热点击早于 idle/大 PDF 多 chunk。**不宣称 legacy 全删或真实桌面。**
+
+### 24.2 E06/overlays/IME
+
+- 新 `library/detail-overlays.tsx` 466 行纯 props：RowMenu/ResetDialog/DetailPane；main 3993→3687（−306，含 IME +6；新 466；本轮 +160；全部新模块 5750 vs 5590）；overlay 单测 6、library 15 文件 162 条。
+- IME 真实缺陷：composing Enter 未 preventDefault→form 隐式 submit 搜索；修 `handleSearchKeyDown` native isComposing||ref 时 preventDefault return；compositionend 后 Enter 提交一次。entry-library 加 test-only base status/update hooks，合 3 条 chrome browser 回放（Topbar IME、InfoPopover/Base 失败→重新检查→安装→success notice/backdrop、Banners retry/focus 知道了/error role close）；总 112→115；全量 115 过。
+- 复核无 must-fix；should-fix IME 原生 keyCode229/Process 键/仅 native isComposing、RowMenu/ResetDialog 键盘端到端、DetailPane projectPanel 嵌套点击。
+
+### 24.3 残余与状态
+
+- **自动验收完成 26**：T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/**L01**。
+- **部分完成 8**：T05/E01/E02/A01/E04/R01/R02/E06；**未开始 1**：T10。
+- **L01 后续可选**：提升 client should-fix 防回归、保留公开 legacy RPC 政策单独评审（不阻断本轮矩阵口径）；真实 DSH 服务/桌面需隔离授权。
+- 真实 DSH 桌面/Obsidian/模型继续暂停；E01/E02 真实时长、R01/R02/R04 真实桌面、E04 真实并发、T05 样本、A01/T10 授权均为剩余外部/长期残余。
+
+## 25. 第十一批最终自动验证（代码/测试 `c545bae`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **130 测试文件通过 / 3 skipped（133）**，**1283 条通过 / 10 skipped（1293）**；TypeScript 通过；Biome **260 files，0 error、174 warnings、128 infos**（`.tmp/audit/b11-check-final3.log`）。
+- `npm run -w @local/research-desk test:browser`：**115/115 通过**（`.tmp/audit/b11-browser-full-1.log`；R11 chrome 3 条 `.tmp/audit/b11-browser-library2.log`）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **503.6 KB**、`lib/client.js` **1158.7 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `c545bae` 干净克隆中 **exit 0**（`.tmp/audit/b11-clean-verify.log`）：克隆 **392 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（115/115）全部成功并清理临时检出。
+- **最终状态**：35 项 = **26 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01）、8 项部分完成（T05/E01/E02/A01/E04/R01/R02/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。

@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-27 · 第十一批：L01 自动验收完成；E06 detail-overlays/IME 真实缺陷与 chrome 回放（自动验收 26/35，部分 8）
+
+本批新增整项闭环：**L01 启动只取一套论文库数据**（限定 fixture/mock；公开兼容/迁移 RPC 与真实 DSH 服务生命周期/桌面/毫秒 SLA 明确列残余）。状态：**26 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01）/ 8 项部分完成（T05/E01/E02/A01/E04/R01/R02/E06）/ 1 项未开始（T10）**。三份交叉复核无 must-fix。
+
+- **L01 客户端恢复/空库/热启动/PDF 共享（`c545bae`）**：
+  - 新 `client/connection-recovery.ts`：`createRecoverableConnection(resolve, offlineMessage)` 保持稳定连接对象身份（库 session-store 不丢），每次 `rpc.call` 才懒解析当前 DSH 服务；resolver 抛错/undefined 归一离线错误、原参数/signal 透传、`isLoopback` 安全、无 timer/轮询/自动重试；3 条单测。
+  - `index.tsx` apply 注入该适配器，`ctx.get('connection')` 晚期可用/替换无需重注册；`useBridge` 返回 `retry`，错误区新增真实按钮 `[data-rd-bridge-retry="1"]` “重新检查连接”，固定 `defaultTranslate` 消除重复 ping；bridge error→手动重试 loading→ok 通过 `libraryRecovery` key 重挂 LibraryWorkspace 一次，保 session。
+  - `paper.lastPage.get` 打开去重：`refreshNoteMeta(paperId,epoch,knownLastPage?)` 复用 open 已取数值/null，仅 open 读取失败 undefined 时回退重取；旧调用/续读行为保持。
+  - `entry-workbench` 增 `?empty=1/?offline=1/?loaderDelay=ms` 与可控 `setConnectionOnline`，snapshot 计 `pdfModuleLoads/connectionOnline`；新增 **5 条真实浏览器回放**：空库（query1/detail0/旧扫描0）、离线→上线手动恢复（离线 300ms 零日志→ping1/query1/detail1/rows1/无风暴）、query 瞬时失败保留缓存行→手动 Retry（query 1→失败1→重试1，无 legacy scan）、PDF 预加载与打开共享（delay450、pdfModuleLoads1/open1/lastPage1/chunk1/page0）、热重挂（50 行保留、一次校验 query、legacyScans0）；旧 L01 保存零 `vault.get` 与冷启动保持。
+- **L01 Host 内部 legacy 清理与永久证据（`c545bae`）**：
+  - `host/index.ts` 删除未暴露 `gateway.vault.get`、`gateway.libraryPage` 与未用 imports；删除 dead `host/vault/library.ts` 182 行、其专属 `vault-library.test.ts` 277 行、`shared/vault.ts` `LibraryPageResult/LibraryQuery`；`vault-safety` 保留 scanVault/安全覆盖；`reading-progress-status.test` 改 `gateway.workspace.query({statuses:['在读']})`，保留仅与在读 status/facets/不改写字节/setLastPage 升降级断言，并加 `invalidateWorkspaceSnapshot(vault)`。
+  - Host 证据从 `.tmp/l01` 提升为常驻 `tests/unit/l01-host-evidence.test.ts`：gateway 无 libraryPage/vault.get、空 vault query 无 scan/parse、写笔记 cold1/hot parse0/scan0、公开 vault.scan 仍兼容；1 passed。
+  - 复核确认删除安全、无孤立类型、迁移测试强度不降；保留公开兼容/迁移 RPC（`vault.scan/set/migrate`、`library.list/get/update` stub/disabled）与 `client/library-view` 旧类型，不宣称 legacy 全删。
+- **E06 detail-overlays/IME 真实修复/浏览器回放（`c545bae`；E06 仍部分）**：
+  - 新 `library/detail-overlays.tsx` 466 行纯 props：RowMenu（状态禁用/ARIA/定位/三菜单项/separator/closeThen/ref/keydown）、ResetDialog（alertdialog/backdrop/quick+form 两套/页码 title fallback/busy/cancel ref）、DetailPane（空/loading/错误重试/窄屏返回/刷新失败/DetailHeader/DetailTabBar/projectPanel/renderBody 注入）；main 3993→3687（−306，含 IME 修复 +6；新 466；主+新本轮 +160；全部新模块总 5750 vs 5590），剩 RowMenu 等真实搬出；新 overlay 单测 6（library 15 文件 162 条）。
+  - 真实浏览器 IME 回放发现并修产品缺陷：搜索 input composing Enter 原未 `preventDefault`，隐式 form submit 触发 query；`handleSearchKeyDown` 现 `event.nativeEvent.isComposing || searchComposingRef.current` 时 preventDefault 返回，不 submit；compositionend 后真实 Enter 提交一次 `q=机器学习`；普通 Enter/Shift/其他键不变。
+  - 合入主树 3 条 chrome 真实回放（总数 107→115）：Topbar IME；InfoPopover 真实打开/Base status 失败→重新检查→安装→success notice/panel/backdrop/aria；Banners query 失败保 50 行+重试、focusNotice 知道了、quick-status error role/关闭不伪成功。`entry-library` 加 test-only base/update hooks，默认不改旧行为；全部 115 browser 通过。
+- **独立复核（三份）**：review-wave11-l01client 无 must-fix，客户端切片可验收，connection adapter this/透传/重试状态机/PDF 去重通过；should-fix null/rpc getter 抛错归一/locale 固定/bridge 并发双点 deferred 测试/knownLastPage 时点文档/多 chunk 无毫秒 SLA。review-wave11-l01host 无 must-fix，删除安全/迁移等价/探针真实；**建议 L01 按矩阵自动验收口径完成**（限定 fixture/mock；公开兼容 RPC 与真实 DSH 生命周期/桌面/真实 PDF·模型毫秒 SLA 列残余）。review-wave11-overlays 无 must-fix；RowMenu/ResetDialog/DetailPane 等价、IME 修复真实、3 回放有效、−306/+466/+160/总5750 核实；should-fix 原生 IME keyCode229/Process、菜单/重置键盘端到端、projectPanel 嵌套点击。
+- **最终验证（代码/测试 `c545bae`）**：`npm run check` **exit 0**（130 文件通过 /3 skipped（133）、1283 条通过 /10 skipped（1293）；TypeScript 通过；Biome 260 files 0 error /174 warnings /128 infos）；`npm run test:browser` **115/115**；`npm run build` Host **503.6 KB** / Client **1158.7 KB** / PDF **2762.0 KB**；`npm run verify:clean` 在 `c545bae` 干净克隆复验（实施记录 §25）。
+- **最终状态**：**26 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01）、8 项部分完成（T05/E01/E02/A01/E04/R01/R02/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收；`docs/30` 只读原件保持未修改、未提交。
+
 ## 2026-12-27 · 第十批：E01 收尾、ReaderTopbar/library chrome 拆分、旧 RPC 退役与 chat 清理根因（状态 25/35，部分 9）
 
 本批无新整项闭环，状态保持 **25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**；三份交叉复核发现 1 个 chat 清理 must-fix（wrong root）后修复并复验 resolved，其余无 must-fix。
