@@ -29,6 +29,11 @@ export interface UploadStoreOptions {
   now?: () => number
   /** Maximum age of an inactive upload temp file. Defaults to 24 hours. */
   staleAfterMs?: number
+  /**
+   * Observation seam for incremental write counters/tests. Invoked only after
+   * one decoded chunk has been appended to the temp file.
+   */
+  onChunkWritten?: (info: { bytes: number; received: number; size: number }) => void
 }
 
 export interface UploadSession {
@@ -68,7 +73,29 @@ function safeName(name: string): string {
  */
 const UPLOAD_TEMP_NAME =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-[\w.\u4e00-\u9fff-]*\.pdf$/i
-const BASE64_CHUNK = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+
+/** Iterative strict base64 check; avoids regex stack overflow on 4MiB chunks. */
+function isValidBase64Chunk(value: string): boolean {
+  if (value.length === 0 || value.length % 4 !== 0) return false
+  let padding = 0
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    const isData =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 43 ||
+      code === 47
+    if (isData) {
+      if (padding > 0) return false
+      continue
+    }
+    if (code !== 61) return false
+    padding += 1
+    if (padding > 2 || index < value.length - 2) return false
+  }
+  return true
+}
 
 function uploadIdFromTempName(name: string): string | undefined {
   const match = UPLOAD_TEMP_NAME.exec(name)
@@ -79,12 +106,14 @@ export class UploadStore {
   private readonly sessions = new Map<string, UploadSession>()
   private readonly now: () => number
   private readonly staleAfterMs: number
+  private readonly onChunkWritten: UploadStoreOptions['onChunkWritten']
 
   constructor(
     private readonly dir: string,
     options: UploadStoreOptions = {},
   ) {
     this.now = options.now ?? Date.now
+    this.onChunkWritten = options.onChunkWritten
     this.staleAfterMs =
       options.staleAfterMs !== undefined && Number.isFinite(options.staleAfterMs)
         ? Math.max(0, options.staleAfterMs)
@@ -163,7 +192,7 @@ export class UploadStore {
       throw appError('ERR_VALIDATION', `分块顺序错误：期望 offset=${session.received}`)
     }
     if (base64.length === 0) throw appError('ERR_VALIDATION', '空分块')
-    if (base64.length % 4 !== 0 || !BASE64_CHUNK.test(base64)) {
+    if (!isValidBase64Chunk(base64)) {
       throw appError('ERR_VALIDATION', 'base64 数据不合法')
     }
     const buffer = Buffer.from(base64, 'base64')
@@ -174,6 +203,11 @@ export class UploadStore {
     appendFileSync(session.file, buffer)
     session.received += buffer.length
     session.touchedAt = this.now()
+    this.onChunkWritten?.({
+      bytes: buffer.length,
+      received: session.received,
+      size: session.size,
+    })
     return { received: session.received, size: session.size }
   }
 

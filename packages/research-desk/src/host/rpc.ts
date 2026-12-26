@@ -743,6 +743,12 @@ function parseInlineTranslationRequest(params: Record<string, unknown>): InlineT
     ...(params.includeReferences === true ? { includeReferences: true } : {}),
     ...(params.force === true ? { force: true } : {}),
     ...(params.acceptDeferredPartial === true ? { acceptDeferredPartial: true } : {}),
+    ...(params.acceptWaitingPhases === true ? { acceptWaitingPhases: true } : {}),
+    ...(params.acknowledgedWaitingPhase === 'cache' ||
+    params.acknowledgedWaitingPhase === 'brief' ||
+    params.acknowledgedWaitingPhase === 'first-batch'
+      ? { acknowledgedWaitingPhase: params.acknowledgedWaitingPhase }
+      : {}),
     ...(context === undefined ? {} : { context }),
   }
 }

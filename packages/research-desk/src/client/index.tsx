@@ -28,7 +28,6 @@ import type {
   SummaryWriteConflict,
   SummaryWriteIntent,
   SummaryWriteResult,
-  VaultInfo,
 } from '../shared/vault.js'
 import type {
   LastPageUpdateResult,
@@ -43,7 +42,7 @@ import {
   prefetchTablePageAttachment,
 } from './bilingual/mirror-page.js'
 import { attachMedia, type BilingualPageModel } from './bilingual/model.js'
-import { inlineToolbarModel } from './bilingual/toolbar-status.js'
+import { fixedTranslationErrorNotice, inlineToolbarModel } from './bilingual/toolbar-status.js'
 import {
   type ZhHighlightIssueReason,
   type ZhHighlightPaintReport,
@@ -59,7 +58,12 @@ import {
 } from './chat-evidence.js'
 import { type ChatMessage, ChatMessageList } from './chat-messages.js'
 import { type AssistantMessageStatus, classifyChatPoll } from './chat-session.js'
-import { createClientDiagnostics } from './client-diagnostics.js'
+import {
+  type ClientDiagnostics,
+  createClientDiagnostics,
+  type PageAttemptHandle,
+  PageAttemptTracker,
+} from './client-diagnostics.js'
 import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
 import { shouldSubmitOnEnter } from './ime.js'
 import {
@@ -601,6 +605,20 @@ interface SelectionMenuState {
   toggleId?: string
 }
 
+interface MirrorTranslationDiagnosticAttempt {
+  requestId: string
+  page: number
+  paperId: string | undefined
+  epoch: number
+  clickAt: number
+  leadMs: number
+  extractStartedAt?: number
+  extractEndedAt?: number
+  canvasReadyReported?: boolean
+  firstPaintAt?: number
+  firstVisibleReported?: boolean
+}
+
 export function Workbench(props: WorkbenchProps): React.ReactElement {
   const t = props.t ?? ((key: string) => key)
   React.useEffect(() => {
@@ -621,14 +639,21 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [props.connection],
   )
   diagnostics.setEnabled(bridge.status === 'ok' && bridge.ping.diagnostics === true)
+  const pageDiagnostics = React.useMemo(() => new PageAttemptTracker(diagnostics), [diagnostics])
+  const pageAttemptRef = React.useRef<PageAttemptHandle | undefined>(undefined)
+  const pageAttemptTargetRef = React.useRef<number | undefined>(undefined)
+  const pageAttemptFrameRef = React.useRef<number | undefined>(undefined)
+  const mirrorDiagRef = React.useRef<{
+    pendingClick?: { at: number; page: number; epoch: number }
+    byPage: Map<number, MirrorTranslationDiagnosticAttempt>
+  }>({ byPage: new Map() })
+  const mirrorDiagFrameRef = React.useRef<number | undefined>(undefined)
   const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
   /** Shared one-shot PDF module load: reused by idle warm-up and the open path. */
   const pdfChunkPromiseRef = React.useRef<Promise<PdfChunk> | undefined>(undefined)
   const [libraryStatus, setLibraryStatus] = React.useState<string>('')
   // --- Library view (M7: Zotero-style three-pane) ------------------------
   const [importProgress, setImportProgress] = React.useState('')
-  const [vault, setVault] = React.useState<VaultInfo | undefined>(undefined)
-  const [vaultStatus, setVaultStatus] = React.useState('')
   const [opened, setOpened] = React.useState<OpenPaperResult | undefined>(undefined)
   const [readerStatus, setReaderStatus] = React.useState<string>('')
   const [popover, setPopover] = React.useState<SelectionPopover | undefined>(undefined)
@@ -689,6 +714,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     })
   }, [])
   const reportInlineStatus = React.useCallback((status: BilingualPageStatus) => {
+    const pending = mirrorDiagRef.current.pendingClick
+    if (
+      pending !== undefined &&
+      pending.page === status.page &&
+      !mirrorDiagRef.current.byPage.has(status.page)
+    ) {
+      // A cached remount can publish status without issuing any new request.
+      // Consume its stale toggle click here instead of attributing it later.
+      mirrorDiagRef.current.pendingClick = undefined
+    }
     setInlineStatuses((current) => {
       const previous = current[status.page]
       if (JSON.stringify(previous) === JSON.stringify(status)) return current
@@ -1241,6 +1276,367 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
   const panMovedRef = React.useRef(false)
   const [focusReading, setFocusReading] = React.useState(false)
   const pageRootRef = React.useRef<HTMLDivElement | null>(null)
+  const cancelPageAttempt = React.useCallback((): void => {
+    if (pageAttemptFrameRef.current !== undefined) {
+      window.cancelAnimationFrame(pageAttemptFrameRef.current)
+      pageAttemptFrameRef.current = undefined
+    }
+    pageAttemptRef.current = undefined
+    pageAttemptTargetRef.current = undefined
+    pageDiagnostics.cancel()
+  }, [pageDiagnostics])
+  /**
+   * E01: first-visible is only reported after a real rAF tick confirms the
+   * painted canvas intersects the reader's visible bounds. A DOM commit or a
+   * merely painted offscreen page never satisfies this check.
+   */
+  const schedulePageFirstVisible = React.useCallback(
+    (attempt: PageAttemptHandle, paperId: string, epoch: number, pageNumber: number): void => {
+      if (pageAttemptFrameRef.current !== undefined) {
+        window.cancelAnimationFrame(pageAttemptFrameRef.current)
+        pageAttemptFrameRef.current = undefined
+      }
+      const check = (frames: number): void => {
+        pageAttemptFrameRef.current = undefined
+        if (
+          pageAttemptRef.current !== attempt ||
+          openEpochRef.current !== epoch ||
+          activePaperRef.current !== paperId
+        ) {
+          return
+        }
+        const canvas = pageCanvasRefs.current.get(pageNumber)
+        const wrapper = pageWrapperRefs.current.get(pageNumber)
+        const container = focusReading ? readerSectionRef.current : pageRootRef.current
+        if (
+          canvas === undefined ||
+          canvas.dataset.painted !== '1' ||
+          wrapper === undefined ||
+          container === null
+        ) {
+          return
+        }
+        const containerRect = container.getBoundingClientRect()
+        const top = focusReading ? containerRect.top : Math.max(containerRect.top, 0)
+        const bottom = focusReading
+          ? containerRect.bottom
+          : Math.min(containerRect.bottom, window.innerHeight)
+        const rect = wrapper.getBoundingClientRect()
+        const canvasRect = canvas.getBoundingClientRect()
+        const wrapperStyle = getComputedStyle(wrapper)
+        const canvasStyle = getComputedStyle(canvas)
+        const visible =
+          top < bottom &&
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.bottom > top &&
+          rect.top < bottom &&
+          canvasRect.width > 0 &&
+          canvasRect.height > 0 &&
+          wrapperStyle.display !== 'none' &&
+          wrapperStyle.visibility !== 'hidden' &&
+          canvasStyle.display !== 'none' &&
+          canvasStyle.visibility !== 'hidden'
+        if (visible) {
+          attempt.firstVisible(pageNumber)
+          return
+        }
+        if (frames < 240) {
+          pageAttemptFrameRef.current = window.requestAnimationFrame(() => check(frames + 1))
+        }
+      }
+      pageAttemptFrameRef.current = window.requestAnimationFrame(() => check(0))
+    },
+    [focusReading],
+  )
+  const notePageExtractStart = React.useCallback(
+    (paperId: string, epoch: number, pageNumber: number, cacheHit: boolean): void => {
+      const attempt = pageAttemptRef.current
+      if (
+        attempt === undefined ||
+        openEpochRef.current !== epoch ||
+        activePaperRef.current !== paperId
+      ) {
+        return
+      }
+      attempt.extractStart(pageNumber, { cacheHit })
+    },
+    [],
+  )
+  const notePageExtractEnd = React.useCallback(
+    (paperId: string, epoch: number, pageNumber: number, ok: boolean): void => {
+      const attempt = pageAttemptRef.current
+      if (
+        attempt === undefined ||
+        openEpochRef.current !== epoch ||
+        activePaperRef.current !== paperId
+      ) {
+        return
+      }
+      attempt.extractEnd(pageNumber, { status: ok ? 'ok' : 'failed' })
+    },
+    [],
+  )
+  const notePageCanvasReady = React.useCallback(
+    (paperId: string, epoch: number, pageNumber: number): void => {
+      const attempt = pageAttemptRef.current
+      if (
+        attempt === undefined ||
+        pageAttemptTargetRef.current !== pageNumber ||
+        openEpochRef.current !== epoch ||
+        activePaperRef.current !== paperId
+      ) {
+        return
+      }
+      attempt.canvasReady(pageNumber)
+      schedulePageFirstVisible(attempt, paperId, epoch, pageNumber)
+    },
+    [schedulePageFirstVisible],
+  )
+  const cancelMirrorTranslationDiagnostics = React.useCallback((): void => {
+    if (mirrorDiagFrameRef.current !== undefined) {
+      window.cancelAnimationFrame(mirrorDiagFrameRef.current)
+      mirrorDiagFrameRef.current = undefined
+    }
+    mirrorDiagRef.current.pendingClick = undefined
+    mirrorDiagRef.current.byPage.clear()
+  }, [])
+  /**
+   * E01 translation path: MirrorPage already owns a random attempt id and
+   * reports DOM first-paint. Confirm that at least one actually rendered
+   * Chinese block intersects the visible reader bounds on a real rAF before
+   * reporting first-visible under the same request id.
+   */
+  const scheduleMirrorFirstVisible = React.useCallback(
+    (attempt: MirrorTranslationDiagnosticAttempt): void => {
+      if (mirrorDiagFrameRef.current !== undefined) {
+        window.cancelAnimationFrame(mirrorDiagFrameRef.current)
+        mirrorDiagFrameRef.current = undefined
+      }
+      const check = (frames: number): void => {
+        mirrorDiagFrameRef.current = undefined
+        if (
+          !diagnostics.isEnabled ||
+          attempt.firstVisibleReported === true ||
+          mirrorDiagRef.current.byPage.get(attempt.page) !== attempt ||
+          activePaperRef.current !== attempt.paperId ||
+          openEpochRef.current !== attempt.epoch
+        ) {
+          return
+        }
+        const sourceCanvas = pageCanvasRefs.current.get(attempt.page)
+        if (sourceCanvas?.dataset.painted !== '1') {
+          if (frames < 240) {
+            mirrorDiagFrameRef.current = window.requestAnimationFrame(() => check(frames + 1))
+          }
+          return
+        }
+        const wrapper = pageWrapperRefs.current.get(attempt.page)
+        const container = focusReading ? readerSectionRef.current : pageRootRef.current
+        if (wrapper === undefined || container === null) return
+        const containerRect = container.getBoundingClientRect()
+        const top = focusReading ? containerRect.top : Math.max(containerRect.top, 0)
+        const bottom = focusReading
+          ? containerRect.bottom
+          : Math.min(containerRect.bottom, window.innerHeight)
+        const left = containerRect.left
+        const right = containerRect.right
+        const blocks = wrapper.querySelectorAll('[data-rd-flow-item] [data-rd-zh="1"]')
+        let visible = sourceCanvas.dataset.painted === '1' && wrapper !== undefined
+        if (visible) {
+          visible = false
+          for (const block of blocks) {
+            const element = block instanceof HTMLElement ? block : null
+            if (element === null || (element.textContent ?? '').trim().length === 0) continue
+            const style = getComputedStyle(element)
+            if (style.display === 'none' || style.visibility === 'hidden') continue
+            const rect = element.getBoundingClientRect()
+            if (
+              rect.width > 0 &&
+              rect.height > 0 &&
+              rect.bottom > top &&
+              rect.top < bottom &&
+              rect.right > left &&
+              rect.left < right
+            ) {
+              visible = true
+              break
+            }
+          }
+        }
+        if (visible) {
+          const at = Date.now()
+          attempt.firstVisibleReported = true
+          diagnostics.report('page-attempt', {
+            requestId: attempt.requestId,
+            page: attempt.page,
+            stage: 'first-visible',
+            elapsedMs: Math.max(0, at - attempt.clickAt),
+            durationMs: Math.max(0, at - (attempt.firstPaintAt ?? attempt.clickAt)),
+          })
+          return
+        }
+        if (frames < 240) {
+          mirrorDiagFrameRef.current = window.requestAnimationFrame(() => check(frames + 1))
+        }
+      }
+      mirrorDiagFrameRef.current = window.requestAnimationFrame(() => check(0))
+    },
+    [diagnostics, focusReading],
+  )
+  const isCurrentMirrorAttempt = React.useCallback(
+    (attempt: MirrorTranslationDiagnosticAttempt): boolean =>
+      mirrorDiagRef.current.byPage.get(attempt.page) === attempt &&
+      activePaperRef.current === attempt.paperId &&
+      openEpochRef.current === attempt.epoch,
+    [],
+  )
+  const mirrorDiagnostics = React.useMemo<ClientDiagnostics>(() => {
+    const report = (event: string, data: Record<string, unknown>): boolean => {
+      if (!diagnostics.isEnabled) return false
+      if (event !== 'page-attempt') {
+        return diagnostics.report(event, data)
+      }
+      const requestId = typeof data.requestId === 'string' ? data.requestId : undefined
+      const page = typeof data.page === 'number' ? data.page : undefined
+      const stage = typeof data.stage === 'string' ? data.stage : undefined
+      if (requestId === undefined || page === undefined || stage === undefined) {
+        return diagnostics.report(event, data)
+      }
+      const state = mirrorDiagRef.current
+      let attempt = state.byPage.get(page)
+      if (attempt === undefined || attempt.requestId !== requestId) {
+        const now = Date.now()
+        if (
+          state.pendingClick !== undefined &&
+          (state.pendingClick.epoch !== openEpochRef.current || now - state.pendingClick.at > 5000)
+        ) {
+          state.pendingClick = undefined
+        }
+        const pending =
+          state.pendingClick !== undefined && state.pendingClick.page === page
+            ? state.pendingClick
+            : undefined
+        attempt = {
+          requestId,
+          page,
+          paperId: activePaperRef.current,
+          epoch: openEpochRef.current,
+          clickAt: pending?.at ?? now,
+          leadMs: pending === undefined ? 0 : Math.max(0, now - pending.at),
+        }
+        state.byPage.set(page, attempt)
+        if (pending !== undefined) {
+          state.pendingClick = undefined
+          diagnostics.report('page-attempt', {
+            requestId,
+            page,
+            stage: 'click',
+            elapsedMs: 0,
+          })
+        }
+      }
+      if (stage === 'layout-ready' && attempt.canvasReadyReported !== true) {
+        const at = Date.now()
+        attempt.canvasReadyReported = true
+        diagnostics.report('page-attempt', {
+          requestId,
+          page,
+          stage: 'canvas-ready',
+          elapsedMs: Math.max(0, at - attempt.clickAt),
+          durationMs:
+            attempt.extractEndedAt === undefined ? 0 : Math.max(0, at - attempt.extractEndedAt),
+        })
+      }
+      if (stage === 'first-paint') {
+        attempt.firstPaintAt = Date.now()
+        const forwarded = diagnostics.report(event, {
+          ...data,
+          ...(attempt.leadMs > 0 && typeof data.elapsedMs === 'number'
+            ? { elapsedMs: data.elapsedMs + attempt.leadMs }
+            : {}),
+        })
+        scheduleMirrorFirstVisible(attempt)
+        return forwarded
+      }
+      return diagnostics.report(event, {
+        ...data,
+        ...(attempt.leadMs > 0 && typeof data.elapsedMs === 'number'
+          ? { elapsedMs: data.elapsedMs + attempt.leadMs }
+          : {}),
+      })
+    }
+    return new Proxy(diagnostics, {
+      get(target, property) {
+        if (property === 'report') return report
+        if (property === 'isEnabled') return target.isEnabled
+        const value = Reflect.get(target, property, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+  }, [diagnostics, scheduleMirrorFirstVisible])
+  const extractMirrorWithDiagnostics = React.useCallback(
+    async (options: { bytes: Uint8Array; pageNumber: number }): Promise<BilingualPageModel> => {
+      const chunk = chunkRef.current
+      if (chunk?.extractBilingualPage === undefined) {
+        throw new Error('PDF 文本抽取尚不可用')
+      }
+      if (!diagnostics.isEnabled) return chunk.extractBilingualPage(options)
+      const attempt = mirrorDiagRef.current.byPage.get(options.pageNumber)
+      if (
+        attempt !== undefined &&
+        attempt.extractStartedAt === undefined &&
+        isCurrentMirrorAttempt(attempt)
+      ) {
+        attempt.extractStartedAt = Date.now()
+        diagnostics.report('page-attempt', {
+          requestId: attempt.requestId,
+          page: options.pageNumber,
+          stage: 'extract-start',
+          elapsedMs: Math.max(0, attempt.extractStartedAt - attempt.clickAt),
+        })
+      }
+      try {
+        const model = await chunk.extractBilingualPage(options)
+        if (
+          attempt !== undefined &&
+          attempt.extractStartedAt !== undefined &&
+          attempt.extractEndedAt === undefined &&
+          isCurrentMirrorAttempt(attempt)
+        ) {
+          attempt.extractEndedAt = Date.now()
+          diagnostics.report('page-attempt', {
+            requestId: attempt.requestId,
+            page: options.pageNumber,
+            stage: 'extract-end',
+            elapsedMs: Math.max(0, attempt.extractEndedAt - attempt.clickAt),
+            durationMs: Math.max(0, attempt.extractEndedAt - attempt.extractStartedAt),
+            status: 'ok',
+          })
+        }
+        return model
+      } catch (error) {
+        if (
+          attempt !== undefined &&
+          attempt.extractStartedAt !== undefined &&
+          attempt.extractEndedAt === undefined &&
+          isCurrentMirrorAttempt(attempt)
+        ) {
+          attempt.extractEndedAt = Date.now()
+          diagnostics.report('page-attempt', {
+            requestId: attempt.requestId,
+            page: options.pageNumber,
+            stage: 'extract-end',
+            elapsedMs: Math.max(0, attempt.extractEndedAt - attempt.clickAt),
+            durationMs: Math.max(0, attempt.extractEndedAt - attempt.extractStartedAt),
+            status: 'failed',
+          })
+        }
+        throw error
+      }
+    },
+    [diagnostics, isCurrentMirrorAttempt],
+  )
   /** The page + fractional offset at the pane top before a layout transition. */
   const captureReadingAnchor = React.useCallback((): { page: number; offset: number } | null => {
     const pane = focusReading ? readerSectionRef.current : pageRootRef.current
@@ -1382,10 +1778,28 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const toggleInlineMode = React.useCallback(() => {
     captureLayoutTransition()
-    setInlineMode((current) => !current)
+    if (inlineMode) {
+      cancelMirrorTranslationDiagnostics()
+      setInlineMode(false)
+    } else {
+      if (diagnostics.isEnabled) {
+        mirrorDiagRef.current.pendingClick = {
+          at: Date.now(),
+          page: currentPageRef.current,
+          epoch: openEpochRef.current,
+        }
+      }
+      setInlineMode(true)
+    }
     closeSelectionPopover()
     setSelectionMenu(undefined)
-  }, [captureLayoutTransition, closeSelectionPopover])
+  }, [
+    captureLayoutTransition,
+    cancelMirrorTranslationDiagnostics,
+    closeSelectionPopover,
+    diagnostics,
+    inlineMode,
+  ])
 
   const chooseInlineReadingSide = React.useCallback(
     (side: 'source' | 'zh') => {
@@ -1594,6 +2008,8 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
    * are rejected by openEpochRef in their own callbacks.
    */
   const resetPaperSessionUi = React.useCallback((): void => {
+    cancelPageAttempt()
+    cancelMirrorTranslationDiagnostics()
     pinnedDocumentRef.current = undefined
     if (lastPageTimerRef.current !== undefined) clearTimeout(lastPageTimerRef.current)
     lastPageTimerRef.current = undefined
@@ -1648,7 +2064,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     highlightsRef.current = []
     setHighlights([])
     setHighlightStatus('')
-  }, [cancelHostChatJob, closeSelectionPopover])
+  }, [
+    cancelHostChatJob,
+    cancelMirrorTranslationDiagnostics,
+    cancelPageAttempt,
+    closeSelectionPopover,
+  ])
 
   /**
    * D04: fail closed when the pinned PDF no longer matches. Return to the
@@ -1888,15 +2309,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     },
     [cancelSelectionTranslation],
   )
-
-  const refreshVault = React.useCallback(async () => {
-    try {
-      const info = await rpc<VaultInfo>('vault.get')
-      if (info !== undefined) setVault(info)
-    } catch (error) {
-      setVaultStatus(`读取 vault 失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  }, [rpc])
 
   /** Upload one PDF in 4MB chunks (renderer cannot read local paths on Electron 44). */
   const uploadPdfFile = React.useCallback(
@@ -2465,7 +2877,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }
       setMetaStatusDraft(undefined)
       setMetaStatus(result.status === 'saved' ? '已保存标签和状态' : '没有需要保存的改动')
-      if (result.status === 'saved') await refreshVault()
     } catch (error) {
       if (isDocumentChangedError(error)) {
         if (isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
@@ -2484,7 +2895,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     noteLastPage,
     noteMeta,
     opened,
-    refreshVault,
     rpc,
     scheduleProgressSave,
     tagsInput,
@@ -2784,6 +3194,10 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       const epoch = openEpochRef.current
       activePaperRef.current = undefined
       resetPaperSessionUi()
+      pageAttemptRef.current = pageDiagnostics.begin(
+        target?.page === undefined ? {} : { page: target.page },
+      )
+      pageAttemptTargetRef.current = target?.page
       resumePageRef.current = target?.page ?? null
       pushDebug(`openPaper(${id}) 开始`)
       setReaderStatus('正在打开 PDF…')
@@ -2794,10 +3208,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         if (!isCurrentOpen()) return
         pushDebug(`paper.open 返回：${result === undefined ? 'undefined' : 'ok'}`)
         if (result === undefined) {
+          cancelPageAttempt()
           setLibraryStatus(`打开失败：${id} 的 RPC 无响应`)
           return
         }
         if (result.record.id !== id) {
+          cancelPageAttempt()
           const message = `打开失败：返回的论文身份与请求不一致（${result.record.id}）`
           setReaderStatus(message)
           setLibraryStatus(message)
@@ -2816,12 +3232,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             contentSha256 !== undefined &&
             openedDocument.contentSha256 !== contentSha256)
         ) {
+          cancelPageAttempt()
           const message = '打开失败：无法确认原始 PDF 的文档身份，请重新从论文库打开该篇。'
           setReaderStatus(message)
           setLibraryStatus(message)
           pushDebug(message)
           return
         }
+        pageAttemptRef.current?.setPage(result.page.page, result.pageCount)
+        pageAttemptTargetRef.current = result.page.page
         pinnedDocumentRef.current = {
           paperId: result.record.id,
           contentKey,
@@ -2952,6 +3371,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           leaveAfterDocumentChange(error)
           return
         }
+        cancelPageAttempt()
         const message = `打开失败：${error instanceof Error ? error.message : String(error)}`
         setReaderStatus(message)
         setLibraryStatus(message)
@@ -2959,9 +3379,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       }
     },
     [
+      cancelPageAttempt,
       ensurePdfChunk,
       leaveAfterDocumentChange,
       loadPdfBytes,
+      pageDiagnostics,
       paintPageHighlights,
       prepareChatContext,
       pushDebug,
@@ -3099,6 +3521,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       if (scheduler === null) return Promise.resolve('skipped')
       const epoch = renderEpochRef.current
       const paperId = opened.record.id
+      const openEpoch = openEpochRef.current
       // Explicit jumps (search/citation) ask for a page before the scroll
       // event's viewport update runs; remember it as needed for that window.
       neededPagesRef.current.add(pageNumber)
@@ -3108,7 +3531,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         neededPagesRef.current.has(pageNumber) &&
         !renderedPagesRef.current.has(pageNumber)
 
+      const cachedPage =
+        pageDataRefs.current.has(pageNumber) ||
+        (opened.record.id === paperId && opened.page.page === pageNumber)
+      notePageExtractStart(paperId, openEpoch, pageNumber, cachedPage)
       return loadPageData(paperId, pageNumber).then(async (page) => {
+        notePageExtractEnd(paperId, openEpoch, pageNumber, page !== undefined)
         if (page === undefined || !stillWanted()) {
           return renderedPagesRef.current.has(pageNumber) ? 'painted' : 'skipped'
         }
@@ -3166,6 +3594,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                 canvas.style.height = '100%'
                 canvas.dataset.painted = '1'
                 reportPagePaint(pageNumber)
+                notePageCanvasReady(paperId, openEpoch, pageNumber)
               },
               onLinks: (links) => {
                 if (
@@ -3204,6 +3633,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             pageRenderScaleRef.current.set(pageNumber, targetScale)
             renderedPagesRef.current.add(pageNumber)
             reportPagePaint(pageNumber)
+            notePageCanvasReady(paperId, openEpoch, pageNumber)
             setPageLinksByPage((current) => ({ ...current, [pageNumber]: rendered.links ?? [] }))
             const report = paintPageHighlights(overlay, page)
             if (pageNumber === currentPageRef.current) {
@@ -3266,7 +3696,15 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         return (await task) ?? 'cancelled'
       })
     },
-    [opened, loadPageData, paintPageHighlights, reportPagePaint],
+    [
+      opened,
+      loadPageData,
+      notePageCanvasReady,
+      notePageExtractEnd,
+      notePageExtractStart,
+      paintPageHighlights,
+      reportPagePaint,
+    ],
   )
 
   /** Keep memory bounded: unload pages that are far from the viewport. */
@@ -4713,15 +5151,22 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             report({ stage: 'selection-end', status: 'cancelled' })
             return
           }
-          fail(
-            timedOut
-              ? '翻译超时'
-              : error instanceof ClientRpcError && error.code === 'ERR_MODEL_UNAVAILABLE'
-                ? '翻译模型暂不可用，请稍后重试'
-                : error instanceof Error
-                  ? error.message
-                  : String(error),
-          )
+          const code = error instanceof ClientRpcError ? error.code : undefined
+          const notice = fixedTranslationErrorNotice(code)
+          if (notice !== undefined) {
+            setPopover((current) =>
+              current === undefined
+                ? current
+                : {
+                    ...current,
+                    body: `${notice.label}\n${notice.detail}`,
+                    retry: undefined,
+                  },
+            )
+            report({ stage: 'selection-end', status: 'failed', errorCode: code })
+            return
+          }
+          fail(timedOut ? '翻译超时' : error instanceof Error ? error.message : String(error))
         }
       } finally {
         clearTimeout(timeoutId)
@@ -7193,12 +7638,14 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                           ? {}
                           : { graphics: translationGraphicsByPage[page] }),
                         rpc,
-                        extract: extractBilingual,
+                        extract: diagnostics.isEnabled
+                          ? extractMirrorWithDiagnostics
+                          : extractBilingual,
                         onHeight: reportInlineHeight,
                         onStatus: reportInlineStatus,
                         onZhHighlightReport: reportZhHighlights,
                         memoCache: mirrorMemoCacheRef.current,
-                        diagnostics,
+                        diagnostics: diagnostics.isEnabled ? mirrorDiagnostics : diagnostics,
                       }),
                     )
                   : null

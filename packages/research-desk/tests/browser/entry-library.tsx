@@ -443,7 +443,9 @@ const state: {
   failQueries: number
   itemWrites: MockItemWrite[]
   batchDelayMs: number
+  queryDelayMs: number
   failNextBatchItem: { id: string; code: string; message: string } | null
+  conflictNextBatchItem: { id: string; code: string; message: string } | null
   lastScope: { token: string; criteriaHash: string; totalMatched: number } | null
   lastBatchResult: unknown
   omitSelectionScope: boolean
@@ -461,7 +463,9 @@ const state: {
   failQueries: 0,
   itemWrites: [],
   batchDelayMs: 0,
+  queryDelayMs: 0,
   failNextBatchItem: null,
+  conflictNextBatchItem: null,
   lastScope: null,
   lastBatchResult: null,
   omitSelectionScope: false,
@@ -526,6 +530,9 @@ async function handleRpc(
 ): Promise<unknown> {
   if (method === 'library.query') {
     state.query += 1
+    if (state.queryDelayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, state.queryDelayMs))
+    }
     if (state.nextQueryError !== null) {
       const failure = state.nextQueryError
       state.nextQueryError = null
@@ -659,6 +666,18 @@ async function handleRpc(
           status: 'failed',
           errorCode: failure.code,
           message: failure.message,
+        })
+        continue
+      }
+      const conflict = state.conflictNextBatchItem
+      if (conflict !== null && conflict.id === id) {
+        state.conflictNextBatchItem = null
+        results.push({
+          id,
+          title: paper.title,
+          status: 'conflict',
+          errorCode: conflict.code,
+          message: conflict.message,
         })
         continue
       }
@@ -914,9 +933,11 @@ interface LibraryTestApi {
     lastPage: number
   } | null
   setBatchDelay(ms: number): void
+  setQueryDelay(ms: number): void
   setOmitSelectionScope(value: boolean): void
   rejectNextBatch(delayMs: number, message: string): void
   failNextBatchItem(id: string, failure: { code: string; message: string }): void
+  conflictNextBatchItem(id: string, conflict: { code: string; message: string }): void
   sendBatch(
     selection: { token: string; criteriaHash: string; ids: string[] },
     payload: { delta?: unknown[]; itemDeltas?: Array<{ id: string; delta: unknown[] }> },
@@ -989,6 +1010,9 @@ const api: LibraryTestApi = {
   setBatchDelay(ms) {
     if (Number.isFinite(ms) && ms >= 0) state.batchDelayMs = Math.trunc(ms)
   },
+  setQueryDelay(ms) {
+    if (Number.isFinite(ms) && ms >= 0) state.queryDelayMs = Math.trunc(ms)
+  },
   setOmitSelectionScope(value) {
     state.omitSelectionScope = value === true
   },
@@ -999,6 +1023,9 @@ const api: LibraryTestApi = {
   },
   failNextBatchItem(id, failure) {
     state.failNextBatchItem = { id, code: failure.code, message: failure.message }
+  },
+  conflictNextBatchItem(id, conflict) {
+    state.conflictNextBatchItem = { id, code: conflict.code, message: conflict.message }
   },
   async sendBatch(selection, payload) {
     return await connection.rpc.call('/research-desk', 'paper.properties.batch', {

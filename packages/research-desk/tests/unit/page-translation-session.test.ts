@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MISSING_TRANSLATION_MESSAGE,
   mergeAcceptedResponse,
   PageTranslationSession,
+  REPAIR_MISSING_TRANSLATION_MESSAGE,
+  WAITING_PROTOCOL_ERROR_MESSAGE,
 } from '../../src/client/bilingual/page-session'
 import { inlineToolbarModel } from '../../src/client/bilingual/toolbar-status'
 import type {
@@ -9,6 +12,7 @@ import type {
   InlineTranslationAttemptResult,
   InlineTranslationRepairResult,
   InlineTranslationResult,
+  InlineTranslationWaitingPhase,
 } from '../../src/shared/translate'
 
 function deferred<T>() {
@@ -545,19 +549,40 @@ describe('PageTranslationSession', () => {
       }
       expect(toolbar.label).not.toContain('已译')
 
-      session.retry()
-      await session.idle()
-      expect(healed).toBe(true)
-      expect(batches).toEqual([['a', 'b'], ['b']])
-      expect(session.getSnapshot()).toMatchObject({
-        phase: 'complete',
-        translated: 2,
-        failedCount: 0,
-        zh: { a: '已保留的译文 a', b: '补译 b' },
-      })
-      expect(session.getSnapshot().error).toBeUndefined()
-      expect(session.getSnapshot().errorCode).toBeUndefined()
-      expect(session.getSnapshot().refreshErrorCode).toBeUndefined()
+      if (hostError.code === 'ERR_MODEL_UNAVAILABLE') {
+        // T03/T09b: unavailable is non-retryable at both toolbar and page
+        // layer; retry/refresh must not issue a blind new RPC.
+        session.retry()
+        session.refresh()
+        await session.idle()
+        await turn()
+        expect(healed).toBe(false)
+        expect(batches).toEqual([['a', 'b']])
+        expect(session.getSnapshot()).toMatchObject({
+          phase: 'waitingRetry',
+          translated: 1,
+          failedCount: 1,
+          error: hostError.message,
+          errorCode: 'ERR_MODEL_UNAVAILABLE',
+          zh: { a: '已保留的译文 a' },
+          failed: { b: hostError.message },
+        })
+        expect(session.getSnapshot().refreshing).toBe(false)
+      } else {
+        session.retry()
+        await session.idle()
+        expect(healed).toBe(true)
+        expect(batches).toEqual([['a', 'b'], ['b']])
+        expect(session.getSnapshot()).toMatchObject({
+          phase: 'complete',
+          translated: 2,
+          failedCount: 0,
+          zh: { a: '已保留的译文 a', b: '补译 b' },
+        })
+        expect(session.getSnapshot().error).toBeUndefined()
+        expect(session.getSnapshot().errorCode).toBeUndefined()
+        expect(session.getSnapshot().refreshErrorCode).toBeUndefined()
+      }
     },
   )
 
@@ -962,5 +987,595 @@ describe('PageTranslationSession', () => {
       errorCode: 'ERR_MODEL_AUTH',
       failed: { b: '返修鉴权失败' },
     })
+  })
+
+  it('acknowledges opt-in waiting phases and clears them when the real result arrives', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const final = deferred<InlineTranslationResult>()
+    const acks: Array<InlineTranslationWaitingPhase | undefined> = []
+    const batches: string[][] = []
+    let calls = 0
+    const waiting = (phase: InlineTranslationWaitingPhase): InlineTranslationResult => ({
+      page: 1,
+      units: [],
+      missingIds: ['a'],
+      cached: false,
+      waitingPhase: phase,
+    })
+    session.configure(async (batch, options) => {
+      calls += 1
+      batches.push(batch.map((item) => item.id))
+      acks.push(options.acknowledgedWaitingPhase)
+      expect(options.acceptWaitingPhases).toBe(true)
+      if (calls === 1) return waiting('cache')
+      if (calls === 2) return waiting('brief')
+      if (calls === 3) return waiting('first-batch')
+      return final.promise
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    for (let index = 0; index < 20 && calls < 4; index += 1) await turn()
+
+    expect(acks).toEqual([undefined, 'cache', 'brief', 'first-batch'])
+    expect(batches).toEqual([['a'], ['a'], ['a'], ['a']])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'translating',
+      inFlight: 1,
+      translated: 0,
+      pending: 1,
+      waitingPhase: 'first-batch',
+    })
+    final.resolve(resultFor([unit('a')], '完成'))
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      pending: 0,
+      zh: { a: '完成 a' },
+    })
+    expect(session.getSnapshot().waitingPhase).toBeUndefined()
+  })
+
+  it('clears the waiting phase on cancel and does not send another handshake after stopping', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const calls: Array<InlineTranslationWaitingPhase | undefined> = []
+    session.configure(async (_batch, options) => {
+      calls.push(options.acknowledgedWaitingPhase)
+      if (calls.length === 1) {
+        return {
+          page: 1,
+          units: [],
+          missingIds: ['a'],
+          cached: false,
+          waitingPhase: 'cache',
+        }
+      }
+      return new Promise<InlineTranslationResult>((_resolve, reject) => {
+        options.signal.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+          { once: true },
+        )
+      })
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    for (let index = 0; index < 10 && calls.length < 2; index += 1) await turn()
+    expect(calls).toEqual([undefined, 'cache'])
+    expect(session.getSnapshot().waitingPhase).toBe('cache')
+
+    session.cancel()
+    await session.idle()
+    await turn()
+    expect(calls).toEqual([undefined, 'cache'])
+    expect(session.getSnapshot()).toMatchObject({ phase: 'cancelled', inFlight: 0 })
+    expect(session.getSnapshot().waitingPhase).toBeUndefined()
+  })
+
+  it('stops with a retryable error instead of resending forever when a waiting phase repeats', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    let calls = 0
+    session.configure(async (batch) => {
+      calls += 1
+      return {
+        page: 1,
+        units: [],
+        missingIds: batch.map((item) => item.id),
+        cached: false,
+        waitingPhase: 'cache',
+      }
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    expect(calls).toBe(2)
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      inFlight: 0,
+      translated: 0,
+      failedCount: 1,
+      failed: { a: WAITING_PROTOCOL_ERROR_MESSAGE },
+      error: WAITING_PROTOCOL_ERROR_MESSAGE,
+    })
+    expect(session.getSnapshot().waitingPhase).toBeUndefined()
+  })
+
+  it('clears waiting on a handshake error and restarts a clean handshake on retry', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const acks: Array<InlineTranslationWaitingPhase | undefined> = []
+    let failFirstRun = true
+    session.configure(async (batch, options) => {
+      acks.push(options.acknowledgedWaitingPhase)
+      if (options.acknowledgedWaitingPhase === undefined) {
+        return {
+          page: 1,
+          units: [],
+          missingIds: batch.map((item) => item.id),
+          cached: false,
+          waitingPhase: 'cache',
+        }
+      }
+      if (failFirstRun) {
+        failFirstRun = false
+        throw Object.assign(new Error('模型超时'), { code: 'ERR_MODEL_TIMEOUT' })
+      }
+      return resultFor(batch, '补译')
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      error: '模型超时',
+      errorCode: 'ERR_MODEL_TIMEOUT',
+    })
+    expect(session.getSnapshot().waitingPhase).toBeUndefined()
+    expect(session.getSnapshot().retrying).toBe(false)
+    expect(acks).toEqual([undefined, 'cache'])
+
+    session.retry()
+    expect(session.getSnapshot()).toMatchObject({ retrying: true })
+    await session.idle()
+    expect(acks).toEqual([undefined, 'cache', undefined, 'cache'])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      zh: { a: '补译 a' },
+    })
+    expect(session.getSnapshot().retrying).toBe(false)
+    expect(session.getSnapshot().waitingPhase).toBeUndefined()
+  })
+
+  it('keeps accepted blocks on a failed refill and reports it separately from an initial failure', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    let calls = 0
+    session.configure(async (_batch) => {
+      calls += 1
+      if (calls === 1) {
+        return {
+          page: 1,
+          units: [{ ...unit('a'), zh: '保留 a' }],
+          missingIds: ['b'],
+          rejected: [{ id: 'b', issues: [{ code: 'missing_output', message: '缺少 b' }] }],
+          cached: false,
+        }
+      }
+      throw Object.assign(new Error('限流'), { code: 'ERR_MODEL_RATE_LIMIT' })
+    })
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      failedCount: 1,
+      retrying: false,
+      zh: { a: '保留 a' },
+      error: '缺少 b',
+    })
+    const initialStatus = {
+      page: 1,
+      phase: 'error' as const,
+      state: session.getSnapshot().phase,
+      translated: 1,
+      pending: 0,
+      failed: 1,
+      total: 2,
+      hasReferences: false,
+      refreshing: false,
+      inFlight: 0,
+      error: '缺少 b',
+    }
+    expect(inlineToolbarModel(initialStatus).label).toBe('已保留 1 段 · 还有 1 段')
+
+    session.retry()
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      failedCount: 1,
+      retrying: true,
+      zh: { a: '保留 a' },
+      failed: { b: '限流' },
+      error: '限流',
+      errorCode: 'ERR_MODEL_RATE_LIMIT',
+    })
+    const failedStatus = {
+      ...initialStatus,
+      state: session.getSnapshot().phase,
+      retrying: true,
+      error: '限流',
+      errorCode: 'ERR_MODEL_RATE_LIMIT',
+    }
+    expect(inlineToolbarModel(failedStatus)).toMatchObject({
+      label: '补译失败 · 已保留 1 段 · 还有 1 段',
+      tone: 'error',
+      canRetry: true,
+      retryLabel: '补译剩余 1 段',
+      detail: '限流',
+    })
+    const runningStatus = { ...failedStatus, state: 'translating' as const, inFlight: 1 }
+    expect(inlineToolbarModel(runningStatus).label).toBe('正在补译 1 段 · 已完成 1/2 段')
+  })
+
+  it.each(['ERR_MODEL_AUTH', 'ERR_MODEL_CONFIG'] as const)(
+    'blocks blind page retry/refresh on non-retryable %s and keeps the fixed safe notice',
+    async (code) => {
+      const session = new PageTranslationSession('paper', 1)
+      let calls = 0
+      session.configure(async () => {
+        calls += 1
+        throw Object.assign(new Error('供应商原始鉴权细节：secret'), { code })
+      })
+      session.setUnits([unit('a')])
+      session.setActive(true)
+      await session.idle()
+      expect(session.getSnapshot()).toMatchObject({
+        phase: 'waitingRetry',
+        errorCode: code,
+      })
+      expect(calls).toBe(1)
+
+      session.retry()
+      session.refresh()
+      await session.idle()
+      await turn()
+      expect(calls).toBe(1)
+      expect(session.getSnapshot()).toMatchObject({
+        phase: 'waitingRetry',
+        errorCode: code,
+        inFlight: 0,
+      })
+      const toolbar = inlineToolbarModel({
+        page: 1,
+        phase: 'error',
+        state: session.getSnapshot().phase,
+        translated: 0,
+        pending: 0,
+        failed: 1,
+        total: 1,
+        hasReferences: false,
+        refreshing: false,
+        inFlight: 0,
+        error: session.getSnapshot().error,
+        errorCode: code,
+      })
+      expect(toolbar).toMatchObject({
+        tone: 'error',
+        busy: false,
+        canStop: false,
+        canRetry: false,
+        canRedo: false,
+      })
+      expect(toolbar.label).toContain('鉴权或配置有误')
+      expect(toolbar.detail).not.toContain('secret')
+      expect(toolbar.detail).not.toContain('供应商原始')
+    },
+  )
+
+  it('classifies a missing block without a repair token as missing output, never fabricating one', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    let calls = 0
+    let repairs = 0
+    session.configure(
+      async (batch) => {
+        calls += 1
+        const first = batch[0]
+        return {
+          page: 1,
+          units: [{ ...(first ?? unit('a')), zh: '保留 a' }],
+          missingIds: ['b'],
+          rejected: [],
+          cached: false,
+        }
+      },
+      async () => {
+        repairs += 1
+        return { ...resultFor([unit('b')], '不应调用'), rejected: [] }
+      },
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      failedCount: 1,
+      failed: { b: MISSING_TRANSLATION_MESSAGE },
+      error: MISSING_TRANSLATION_MESSAGE,
+      zh: { a: '保留 a' },
+    })
+    expect(session.getSnapshot().error).not.toBe('模型没有返回全部译文')
+    expect(session.getSnapshot().error).not.toContain('全部')
+    expect(calls).toBe(1)
+    expect(repairs).toBe(0)
+  })
+
+  it('uses a repair-missing reason rather than the legacy generic when repair omits a block', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    session.configure(
+      async () => ({
+        page: 1,
+        units: [{ ...unit('a'), zh: '保留 a' }],
+        missingIds: ['b'],
+        rejected: [{ id: 'b', issues: [{ code: 'missing_output', message: '首轮缺少 b' }] }],
+        repairToken: 'only-original-token',
+        cached: false,
+      }),
+      async () => ({
+        page: 1,
+        units: [],
+        missingIds: ['b'],
+        rejected: [],
+        cached: false,
+      }),
+    )
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      translated: 1,
+      failedCount: 1,
+      failed: { b: REPAIR_MISSING_TRANSLATION_MESSAGE },
+      error: REPAIR_MISSING_TRANSLATION_MESSAGE,
+      zh: { a: '保留 a' },
+    })
+    expect(session.getSnapshot().error).not.toContain('全部')
+  })
+
+  it('keeps T07 deferred partial follow-up working across the opt-in waiting handshake', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const acks: Array<InlineTranslationWaitingPhase | undefined> = []
+    const batches: string[][] = []
+    session.configure(async (batch, options) => {
+      acks.push(options.acknowledgedWaitingPhase)
+      batches.push(batch.map((item) => item.id))
+      const waitingResult: InlineTranslationResult = {
+        page: 1,
+        units: [],
+        missingIds: batch.map((item) => item.id),
+        cached: false,
+        waitingPhase: 'cache',
+      }
+      if (options.acknowledgedWaitingPhase === undefined) return waitingResult
+      if (batch.some((item) => item.id === 'a')) {
+        return {
+          page: 1,
+          units: [{ ...unit('a'), zh: '缓存 a' }],
+          missingIds: ['b'],
+          pendingIds: ['b'],
+          rejected: [],
+          cached: true,
+        }
+      }
+      return resultFor([unit('b')], '补译')
+    })
+    session.setUnits([unit('a'), unit('b')])
+    session.setActive(true)
+    await session.idle()
+    expect(batches).toEqual([['a', 'b'], ['a', 'b'], ['b'], ['b']])
+    expect(acks).toEqual([undefined, 'cache', undefined, 'cache'])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 2,
+      pending: 0,
+      failedCount: 0,
+      zh: { a: '缓存 a', b: '补译 b' },
+    })
+    expect(session.getSnapshot().waitingPhase).toBeUndefined()
+  })
+
+  it('blocks retry and refresh for ERR_MODEL_UNAVAILABLE with zero new RPCs', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    let calls = 0
+    session.configure(async (_batch) => {
+      calls += 1
+      throw Object.assign(new Error('翻译模型已下线'), { code: 'ERR_MODEL_UNAVAILABLE' })
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    expect(calls).toBe(1)
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      errorCode: 'ERR_MODEL_UNAVAILABLE',
+      error: '翻译模型已下线',
+    })
+    session.retry()
+    session.refresh()
+    await session.idle()
+    await turn()
+    expect(calls).toBe(1)
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'waitingRetry',
+      errorCode: 'ERR_MODEL_UNAVAILABLE',
+      error: '翻译模型已下线',
+      refreshing: false,
+    })
+  })
+
+  it('consumes cache → brief → first-batch waiting phases on a forced refresh of accepted units', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const waiting = (phase: InlineTranslationWaitingPhase): InlineTranslationResult => ({
+      page: 1,
+      units: [],
+      missingIds: ['a'],
+      cached: false,
+      waitingPhase: phase,
+    })
+    const acks: Array<InlineTranslationWaitingPhase | undefined> = []
+    const forces: boolean[] = []
+    const batches: string[][] = []
+    let initial = true
+    session.configure(async (batch, options) => {
+      forces.push(options.force)
+      if (initial) {
+        initial = false
+        return resultFor(batch, '旧稿')
+      }
+      acks.push(options.acknowledgedWaitingPhase)
+      batches.push(batch.map((item) => item.id))
+      if (options.acknowledgedWaitingPhase === undefined) return waiting('cache')
+      if (options.acknowledgedWaitingPhase === 'cache') return waiting('brief')
+      if (options.acknowledgedWaitingPhase === 'brief') return waiting('first-batch')
+      expect(options.force).toBe(true)
+      return resultFor(batch, '新稿')
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      zh: { a: '旧稿 a' },
+    })
+
+    session.refresh()
+    expect(session.getSnapshot().refreshing).toBe(true)
+    await session.idle()
+    expect(acks).toEqual([undefined, 'cache', 'brief', 'first-batch'])
+    expect(batches).toEqual([['a'], ['a'], ['a'], ['a']])
+    expect(forces).toEqual([false, true, true, true, true])
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      zh: { a: '新稿 a' },
+      refreshing: false,
+    })
+    expect(session.getSnapshot().waitingPhase).toBeUndefined()
+    expect(session.getSnapshot().error).toBeUndefined()
+    expect(session.getSnapshot().refreshError).toBeUndefined()
+  })
+
+  it('clears refresh state and recovers when forced-refresh waiting phases repeat', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const waiting = (phase: InlineTranslationWaitingPhase): InlineTranslationResult => ({
+      page: 1,
+      units: [],
+      missingIds: ['a'],
+      cached: false,
+      waitingPhase: phase,
+    })
+    const acks: Array<InlineTranslationWaitingPhase | undefined> = []
+    let initial = true
+    let repeat = true
+    session.configure(async (batch, options) => {
+      if (initial) {
+        initial = false
+        return resultFor(batch, '旧稿')
+      }
+      acks.push(options.acknowledgedWaitingPhase)
+      if (options.acknowledgedWaitingPhase === undefined) return waiting('cache')
+      if (repeat) return waiting('cache')
+      if (options.acknowledgedWaitingPhase === 'cache') return waiting('brief')
+      if (options.acknowledgedWaitingPhase === 'brief') return waiting('first-batch')
+      return resultFor(batch, '新稿')
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    session.refresh()
+    await session.idle()
+    expect(acks).toEqual([undefined, 'cache'])
+    let snapshot = session.getSnapshot()
+    expect(snapshot).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      zh: { a: '旧稿 a' },
+      refreshing: false,
+      retrying: false,
+      error: WAITING_PROTOCOL_ERROR_MESSAGE,
+      refreshError: WAITING_PROTOCOL_ERROR_MESSAGE,
+    })
+    expect(snapshot.errorCode).toBeUndefined()
+    expect(snapshot.refreshErrorCode).toBeUndefined()
+    expect(snapshot.waitingPhase).toBeUndefined()
+
+    repeat = false
+    session.retry()
+    expect(session.getSnapshot().refreshing).toBe(true)
+    await session.idle()
+    expect(acks).toEqual([undefined, 'cache', undefined, 'cache', 'brief', 'first-batch'])
+    snapshot = session.getSnapshot()
+    expect(snapshot).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      zh: { a: '新稿 a' },
+      refreshing: false,
+      retrying: false,
+    })
+    expect(snapshot.error).toBeUndefined()
+    expect(snapshot.errorCode).toBeUndefined()
+    expect(snapshot.refreshError).toBeUndefined()
+    expect(snapshot.refreshErrorCode).toBeUndefined()
+    expect(snapshot.waitingPhase).toBeUndefined()
+  })
+
+  it('clears waiting, refreshing and retrying when a refresh handshake is left passively', async () => {
+    const session = new PageTranslationSession('paper', 1)
+    const firstRefreshRequest = deferred<InlineTranslationResult>()
+    let calls = 0
+    let initial = true
+    session.configure(async (batch, options) => {
+      calls += 1
+      if (initial) {
+        initial = false
+        return resultFor(batch, '旧稿')
+      }
+      expect(options.force).toBe(true)
+      if (calls === 2) return firstRefreshRequest.promise
+      return resultFor(batch, '不应继续')
+    })
+    session.setUnits([unit('a')])
+    session.setActive(true)
+    await session.idle()
+    session.refresh()
+    expect(calls).toBe(2)
+    session.setActive(false)
+    firstRefreshRequest.resolve({
+      page: 1,
+      units: [],
+      missingIds: ['a'],
+      cached: false,
+      waitingPhase: 'cache',
+    })
+    await turn()
+    await session.idle()
+    expect(calls).toBe(2)
+    expect(session.getSnapshot()).toMatchObject({
+      phase: 'complete',
+      translated: 1,
+      zh: { a: '旧稿 a' },
+      refreshing: false,
+      retrying: false,
+    })
+    expect(session.getSnapshot().waitingPhase).toBeUndefined()
+    expect(session.getSnapshot().error).toBeUndefined()
+
+    session.setActive(true)
+    await turn()
+    await session.idle()
+    expect(calls).toBe(2)
   })
 })

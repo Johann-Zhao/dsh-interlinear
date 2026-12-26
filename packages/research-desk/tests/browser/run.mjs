@@ -12052,6 +12052,1546 @@ test('L03fix: an in-flight old-root import returning after switch cannot write i
   })
 })
 
+test('E01: Workbench page reading reports click→extract→canvas→first-visible only after a real rAF sees the painted page', async () => {
+  await withPage('e01-page-visible-stages', async (page) => {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.goto(`${origin}/workbench.html?diag=1`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true &&
+          document.getElementById('lib-row-fixture-paper') !== null &&
+          document.querySelector('button[title="打开阅读器继续阅读"]') !== null
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'E01 diagnostic Workbench library ready', timeout: 15000 },
+    )
+    const before = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__?.snapshot()
+      return {
+        diagEvents: snapshot?.diagEvents ?? [],
+        diagCalls: snapshot?.logs.filter((log) => log.method === 'diagnostics.record').length ?? 0,
+      }
+    })
+    assert.deepEqual(before.diagEvents, [], 'no diagnostic events before the user opens a page')
+    assert.equal(before.diagCalls, 0)
+
+    await page.evaluate(() => {
+      const trace = {
+        frames: 0,
+        paintedFrame: null,
+        firstVisibleFrame: null,
+        atPainted: null,
+        atFirstVisible: null,
+      }
+      window.__E01_TRACE__ = trace
+      const geometry = () => {
+        const canvas = document.querySelector('[data-rd-page="1"] canvas')
+        const pane = document.querySelector('[data-rd-scroll-root="page"]')
+        if (!(canvas instanceof HTMLCanvasElement)) {
+          return { intersects: false, rect: null, canvasWidth: 0, canvasHeight: 0 }
+        }
+        const rect = canvas.getBoundingClientRect()
+        const paneRect = pane instanceof HTMLElement ? pane.getBoundingClientRect() : null
+        const top = paneRect === null ? 0 : Math.max(paneRect.top, 0)
+        const bottom =
+          paneRect === null ? window.innerHeight : Math.min(paneRect.bottom, window.innerHeight)
+        return {
+          intersects:
+            rect.width > 0 &&
+            rect.height > 0 &&
+            rect.bottom > top &&
+            rect.top < bottom &&
+            getComputedStyle(canvas).display !== 'none' &&
+            getComputedStyle(canvas).visibility !== 'hidden',
+          rect: {
+            top: Math.round(rect.top * 10) / 10,
+            bottom: Math.round(rect.bottom * 10) / 10,
+            width: Math.round(rect.width * 10) / 10,
+            height: Math.round(rect.height * 10) / 10,
+          },
+          viewport: { top, bottom, innerHeight: window.innerHeight },
+          canvasWidth: canvas.width,
+          canvasHeight: canvas.height,
+        }
+      }
+      const step = () => {
+        if (trace.stop === true) return
+        trace.frames += 1
+        const canvas = document.querySelector('[data-rd-page="1"] canvas')
+        if (canvas instanceof HTMLCanvasElement && canvas.dataset.painted === '1') {
+          if (trace.paintedFrame === null) {
+            trace.paintedFrame = trace.frames
+            trace.atPainted = geometry()
+          }
+        }
+        const events = window.__RD_TEST__?.snapshot().diagEvents ?? []
+        if (
+          trace.firstVisibleFrame === null &&
+          events.some((event) => event.event === 'page-attempt' && event.stage === 'first-visible')
+        ) {
+          trace.firstVisibleFrame = trace.frames
+          trace.atFirstVisible = {
+            canvasPainted: canvas instanceof HTMLCanvasElement && canvas.dataset.painted === '1',
+            ...geometry(),
+          }
+        }
+        window.requestAnimationFrame(step)
+      }
+      window.requestAnimationFrame(step)
+    })
+
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    const observed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const trace = window.__E01_TRACE__
+        if (!snapshot || !trace || trace.firstVisibleFrame === null) return null
+        if (document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') === null)
+          return null
+        return {
+          events: snapshot.diagEvents,
+          trace: {
+            frames: trace.frames,
+            paintedFrame: trace.paintedFrame,
+            firstVisibleFrame: trace.firstVisibleFrame,
+            atPainted: trace.atPainted,
+            atFirstVisible: trace.atFirstVisible,
+          },
+          diagnosticCalls: snapshot.logs.filter((log) => log.method === 'diagnostics.record')
+            .length,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'E01 click/extract/canvas/first-visible diagnostics observed', timeout: 30000 },
+    )
+    await page.evaluate(() => {
+      if (window.__E01_TRACE__) window.__E01_TRACE__.stop = true
+    })
+
+    const events = observed.events.filter((event) => event.event === 'page-attempt')
+    const stages = events.map((event) => event.stage)
+    assert.deepEqual(stages, [
+      'click',
+      'extract-start',
+      'extract-end',
+      'canvas-ready',
+      'first-visible',
+    ])
+    const requestIds = new Set(events.map((event) => event.requestId))
+    assert.equal(requestIds.size, 1, 'all stages share one random requestId')
+    const requestId = events[0]?.requestId
+    assert.match(requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    assert.ok(!requestId.includes('fixture'), 'requestId is random, not derived from paper/content')
+    assert.equal(observed.diagnosticCalls, events.length, 'one diagnostics.record per opt-in stage')
+    for (const event of events.slice(1)) assert.equal(event.page, 1)
+    assert.equal(events[1].pageCount, 2)
+    assert.equal(events[1].cacheHit, true, 'opened parsed page is reported as a cached extraction')
+    assert.equal(events[0].elapsedMs, 0)
+    for (let index = 1; index < events.length; index += 1) {
+      assert.ok(
+        events[index].elapsedMs >= events[index - 1].elapsedMs,
+        `elapsedMs monotonic at ${stages[index]}`,
+      )
+    }
+    for (const stage of ['extract-end', 'canvas-ready', 'first-visible']) {
+      const event = events.find((entry) => entry.stage === stage)
+      assert.equal(typeof event.durationMs, 'number')
+      assert.ok(event.durationMs >= 0)
+    }
+    const allowedKeys = new Set([
+      'event',
+      'requestId',
+      'stage',
+      'elapsedMs',
+      'durationMs',
+      'page',
+      'pageCount',
+      'cacheHit',
+      'status',
+      'blocks',
+      'attempt',
+      'chars',
+    ])
+    for (const event of events) {
+      for (const key of Object.keys(event)) {
+        assert.ok(allowedKeys.has(key), `diagnostic event only has allow-listed field ${key}`)
+      }
+    }
+    const serialized = JSON.stringify(observed.events)
+    for (const sensitive of [
+      TITLE,
+      'fixture-paper',
+      '/isolated/',
+      'A Reproducible',
+      'research.pdf',
+    ]) {
+      assert.ok(!serialized.includes(sensitive), `diagnostic events do not contain ${sensitive}`)
+    }
+    assert.equal(
+      observed.trace.paintedFrame !== null,
+      true,
+      'page 1 canvas was observed painted in a real frame',
+    )
+    assert.ok(
+      observed.trace.firstVisibleFrame >= observed.trace.paintedFrame,
+      `first-visible was observed at frame ${observed.trace.firstVisibleFrame} after painted frame ${observed.trace.paintedFrame}`,
+    )
+    assert.equal(observed.trace.atFirstVisible?.canvasPainted, true)
+    assert.equal(
+      observed.trace.atFirstVisible?.intersects,
+      true,
+      'painted canvas is inside the visible reader/viewport at first-visible',
+    )
+    assert.ok(
+      observed.trace.atFirstVisible?.canvasWidth > 0 &&
+        observed.trace.atFirstVisible?.canvasHeight > 0,
+    )
+    assert.deepEqual(observed.errors, [])
+    console.log(
+      `[E01] stages=${stages.join('→')} id=${requestId} paintedFrame=${observed.trace.paintedFrame} firstVisibleFrame=${observed.trace.firstVisibleFrame} canvas=${observed.trace.atFirstVisible.canvasWidth}x${observed.trace.atFirstVisible.canvasHeight} intersects=${observed.trace.atFirstVisible.intersects}`,
+    )
+  })
+})
+
+test('E01: diagnostics off keeps page reading free of diagnostic RPCs and stage events', async () => {
+  await withPage('e01-page-off-silent', async (page) => {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.goto(`${origin}/workbench.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true &&
+          document.getElementById('lib-row-fixture-paper') !== null &&
+          document.querySelector('button[title="打开阅读器继续阅读"]') !== null
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'E01 non-diagnostic Workbench library ready', timeout: 15000 },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => {
+        const canvas = document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')
+        return canvas !== null ? true : null
+      },
+      undefined,
+      { message: 'E01 non-diagnostic page painted', timeout: 30000 },
+    )
+    await page.waitForTimeout(350)
+    const silent = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__?.snapshot()
+      return {
+        diagEvents: snapshot?.diagEvents ?? [],
+        diagnosticCalls:
+          snapshot?.logs.filter((log) => log.method === 'diagnostics.record').length ?? -1,
+        errors: snapshot?.errors ?? [],
+      }
+    })
+    assert.deepEqual(silent.diagEvents, [])
+    assert.equal(silent.diagnosticCalls, 0, 'no diagnostics.record RPC is sent while off')
+    assert.deepEqual(silent.errors, [])
+    console.log('[E01] diagnostics off: diagnostic calls=0 events=0')
+  })
+})
+
+test('L01: reader tag/status and progress saves stay vault.get-free and returning to library queries fresh state', async () => {
+  await withPage('l01-reader-save-vault-free', async (page) => {
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await page.goto(`${origin}/workbench.html?d03=1`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true &&
+          document.getElementById('lib-row-fixture-paper') !== null &&
+          document.querySelector('button[title="打开阅读器继续阅读"]') !== null
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'L01 Workbench library ready', timeout: 15000 },
+    )
+    const baseline = await page.evaluate(() => {
+      window.__RD_TEST__.setNoteMetaState('fixture-paper', {
+        tags: ['orig'],
+        status: '在读',
+        lastPage: 1,
+      })
+      const snapshot = window.__RD_TEST__.snapshot()
+      return {
+        vaultGets: snapshot.logs.filter((log) => log.method === 'vault.get').length,
+        libraryQueries: snapshot.logs.filter((log) => log.method === 'library.query').length,
+      }
+    })
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const metaLog = snapshot?.logs.find(
+          (log) => log.method === 'note.meta.get' && log.finishedAt !== undefined,
+        )
+        return document.querySelector('[data-rd-reader-back]') !== null &&
+          document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null &&
+          metaLog !== undefined
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'L01 reader loaded note metadata and painted page 1', timeout: 30000 },
+    )
+    await page.locator('button[title="笔记与摘要、只读笔记预览"]').click()
+    await page.getByRole('menuitem', { name: '展开笔记与摘要', exact: true }).click()
+    const panel = page.locator('[data-rd-tools-panel-body]')
+    await panel.waitFor({ state: 'visible', timeout: 5000 })
+    const tagsInput = panel.locator('input[placeholder="逗号分隔，最多 5 个"]')
+    await panel.locator('select').selectOption('已读')
+    await tagsInput.fill('orig, l01-saved')
+    await panel.getByRole('button', { name: '保存标签和状态', exact: true }).click()
+    const saved = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const update = snapshot?.logs
+          .filter((log) => log.method === 'paper.properties.update')
+          .at(-1)
+        if (update === undefined || update.finishedAt === undefined) return null
+        const meta = window.__RD_TEST__.noteMetaSnapshot('fixture-paper')
+        if (!meta.tags.includes('l01-saved') || meta.status !== '已读') return null
+        const body = document.querySelector('[data-rd-tools-panel-body]')
+        const text = body?.innerText ?? ''
+        if (!text.includes('已保存标签和状态')) return null
+        const input = body.querySelector('input[placeholder="逗号分隔，最多 5 个"]')
+        const select = body.querySelector('select')
+        return {
+          meta,
+          text,
+          tagsValue: input instanceof HTMLInputElement ? input.value : null,
+          statusValue: select instanceof HTMLSelectElement ? select.value : null,
+          updateOk: update.ok,
+          vaultGets: snapshot.logs.filter((log) => log.method === 'vault.get').length,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'L01 tag/status save succeeds visibly without vault.get', timeout: 8000 },
+    )
+    assert.deepEqual(saved.meta.tags, ['orig', 'l01-saved'])
+    assert.equal(saved.meta.status, '已读')
+    assert.equal(saved.updateOk, true)
+    assert.ok(saved.text.includes('已保存标签和状态'))
+    assert.ok(saved.tagsValue?.includes('l01-saved'), 'saved tag stays visible in the tags input')
+    assert.equal(saved.statusValue, '已读', 'saved reading status stays selected')
+    assert.equal(saved.vaultGets, baseline.vaultGets, 'metadata save never calls vault.get')
+    assert.equal(saved.vaultGets, 0)
+    assert.deepEqual(saved.errors, [])
+
+    // Scroll to page 2: the debounced progress save must not rescan the vault.
+    await scrollR01To(page, 2, 0)
+    const progressed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const lastPageLog = snapshot?.logs
+          .filter((log) => log.method === 'paper.lastPage.set')
+          .at(-1)
+        if (lastPageLog === undefined || lastPageLog.finishedAt === undefined) return null
+        const meta = window.__RD_TEST__.noteMetaSnapshot('fixture-paper')
+        if (meta.lastPage !== 2) return null
+        const body = document.querySelector('[data-rd-tools-panel-body]')
+        return {
+          meta,
+          text: body?.innerText ?? '',
+          statusValue: body?.querySelector('select')?.value ?? null,
+          lastPageOk: lastPageLog.ok,
+          vaultGets: snapshot.logs.filter((log) => log.method === 'vault.get').length,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'L01 progress save completes without vault.get', timeout: 8000 },
+    )
+    assert.equal(progressed.meta.lastPage, 2)
+    assert.equal(progressed.meta.status, '已读')
+    assert.ok(progressed.meta.tags.includes('l01-saved'))
+    assert.equal(progressed.statusValue, '已读')
+    assert.ok(progressed.text.includes('已保存标签和状态'))
+    assert.equal(progressed.lastPageOk, true)
+    assert.equal(progressed.vaultGets, 0, 'progress save never calls vault.get')
+    assert.deepEqual(progressed.errors, [])
+
+    await page.locator('[data-rd-tools-close]').click()
+    await page.locator('[data-rd-reader-back]').click()
+    const returned = await poll(
+      page,
+      (baselineQueries) => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (document.querySelector('[data-rd-view="library"]') === null) return null
+        if (document.getElementById('lib-row-fixture-paper') === null) return null
+        const libraryQueries = snapshot.logs.filter((log) => log.method === 'library.query').length
+        if (libraryQueries <= baselineQueries) return null
+        const row = document.getElementById('lib-row-fixture-paper')
+        const rowText = row?.innerText ?? ''
+        if (!rowText.includes('已读') || !rowText.includes('上次第 2 / 2 页')) return null
+        const sidebarText = Array.from(
+          document.querySelectorAll('aside[aria-label="筛选与工作清单"]'),
+        )
+          .map((node) => node.innerText)
+          .join('\n')
+        if (!sidebarText.includes('l01-saved')) return null
+        return {
+          libraryQueries,
+          vaultGets: snapshot.logs.filter((log) => log.method === 'vault.get').length,
+          view: document.querySelector('[data-rd-view]')?.getAttribute('data-rd-view') ?? null,
+          rowText,
+          sidebarText,
+          errors: snapshot.errors,
+        }
+      },
+      baseline.libraryQueries,
+      { message: 'L01 returned to library with fresh library.query', timeout: 10000 },
+    )
+    assert.equal(returned.view, 'library')
+    assert.ok(returned.libraryQueries > baseline.libraryQueries)
+    assert.equal(returned.vaultGets, 0, 'neither reader saves nor returning triggers vault.get')
+    assert.ok(returned.rowText.includes('已读'), 'returned row shows the saved reading status')
+    assert.ok(
+      returned.rowText.includes('上次第 2 / 2 页'),
+      'returned row shows the saved reading progress',
+    )
+    assert.ok(
+      returned.sidebarText.includes('l01-saved'),
+      'returned library tag facets reflect the saved tag, not static seed data',
+    )
+    assert.deepEqual(returned.errors, [])
+    console.log(
+      `[L01] tags/status/progress saved; vault.get=${returned.vaultGets} throughout; library.query ${baseline.libraryQueries}→${returned.libraryQueries}; row="${returned.rowText.replace(/\s+/g, ' ')}"; savedTagVisible=${returned.sidebarText.includes('l01-saved')}`,
+    )
+  })
+})
+test('E01: Workbench bilingual translation shares one requestId from click through extract/canvas to rAF-confirmed first-visible', async () => {
+  await withPage('e01-translation-visible-stages', async (page) => {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.goto(`${origin}/workbench.html?diag=1&delay=translate.attempt:350`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true &&
+          document.getElementById('lib-row-fixture-paper') !== null &&
+          document.querySelector('button[title="打开阅读器继续阅读"]') !== null
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'E01 translation diagnostic Workbench library ready', timeout: 15000 },
+    )
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const canvas = document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')
+        const readingDone = snapshot?.diagEvents.some(
+          (event) => event.event === 'page-attempt' && event.stage === 'first-visible',
+        )
+        return canvas !== null && readingDone === true ? true : null
+      },
+      undefined,
+      { message: 'E01 reading diagnostics finished before translation toggle', timeout: 30000 },
+    )
+    await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__?.snapshot()
+      const trace = {
+        frames: 0,
+        zhFrame: null,
+        firstVisibleFrame: null,
+        baseline: snapshot?.diagEvents.length ?? 0,
+        atFirstVisible: null,
+        stop: false,
+      }
+      window.__E01_TRANSLATION_TRACE__ = trace
+      const visibleZh = () => {
+        const pane = document.querySelector('[data-rd-scroll-root="page"]')
+        const paneRect = pane instanceof HTMLElement ? pane.getBoundingClientRect() : null
+        const top = paneRect === null ? 0 : Math.max(paneRect.top, 0)
+        const bottom =
+          paneRect === null ? window.innerHeight : Math.min(paneRect.bottom, window.innerHeight)
+        const left = paneRect === null ? 0 : paneRect.left
+        const right = paneRect === null ? window.innerWidth : paneRect.right
+        const blocks = [
+          ...document.querySelectorAll('[data-rd-page="1"] [data-rd-flow-item] [data-rd-zh="1"]'),
+        ]
+        let visibleCount = 0
+        let firstRect = null
+        for (const block of blocks) {
+          if (!(block instanceof HTMLElement)) continue
+          if ((block.textContent ?? '').trim().length === 0) continue
+          const style = getComputedStyle(block)
+          if (style.display === 'none' || style.visibility === 'hidden') continue
+          const rect = block.getBoundingClientRect()
+          if (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            rect.bottom > top &&
+            rect.top < bottom &&
+            rect.right > left &&
+            rect.left < right
+          ) {
+            visibleCount += 1
+            firstRect ??= {
+              top: Math.round(rect.top * 10) / 10,
+              bottom: Math.round(rect.bottom * 10) / 10,
+              width: Math.round(rect.width * 10) / 10,
+              height: Math.round(rect.height * 10) / 10,
+            }
+          }
+        }
+        const sourceCanvas = document.querySelector('[data-rd-page="1"] canvas')
+        return {
+          visibleZhBlocks: visibleCount,
+          firstRect,
+          sourceCanvasPainted:
+            sourceCanvas instanceof HTMLCanvasElement && sourceCanvas.dataset.painted === '1',
+          viewport: { top, bottom },
+        }
+      }
+      const step = () => {
+        if (trace.stop === true) return
+        trace.frames += 1
+        const zh = visibleZh()
+        if (trace.zhFrame === null && zh.visibleZhBlocks > 0) trace.zhFrame = trace.frames
+        const events = window.__RD_TEST__?.snapshot().diagEvents ?? []
+        const firstVisible = events
+          .slice(trace.baseline)
+          .find((event) => event.event === 'page-attempt' && event.stage === 'first-visible')
+        if (trace.firstVisibleFrame === null && firstVisible !== undefined) {
+          trace.firstVisibleFrame = trace.frames
+          trace.atFirstVisible = { ...zh, elapsedMs: firstVisible.elapsedMs }
+        }
+        window.requestAnimationFrame(step)
+      }
+      window.requestAnimationFrame(step)
+    })
+
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    const observed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const trace = window.__E01_TRANSLATION_TRACE__
+        if (!snapshot || !trace || trace.firstVisibleFrame === null) return null
+        const events = snapshot.diagEvents.slice(trace.baseline)
+        const firstVisible = events.find(
+          (event) => event.event === 'page-attempt' && event.stage === 'first-visible',
+        )
+        if (firstVisible?.requestId === undefined) return null
+        const rpcCalls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (rpcCalls.length === 0 || rpcCalls.some((log) => log.finishedAt === undefined))
+          return null
+        return {
+          batch: snapshot.diagEvents.filter((event) => event.requestId === firstVisible.requestId),
+          requestId: firstVisible.requestId,
+          trace: {
+            frames: trace.frames,
+            zhFrame: trace.zhFrame,
+            firstVisibleFrame: trace.firstVisibleFrame,
+            atFirstVisible: trace.atFirstVisible,
+          },
+          rpcCalls: rpcCalls.map((log) => ({ id: log.payload.requestId, ok: log.ok })),
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'E01 translation click/extract/canvas/first-visible observed', timeout: 30000 },
+    )
+    await page.evaluate(() => {
+      window.__E01_TRANSLATION_TRACE__.stop = true
+    })
+
+    const events = observed.batch
+    const stages = events.map((event) => event.stage)
+    const ordered = [
+      'click',
+      'request-start',
+      'extract-start',
+      'extract-end',
+      'canvas-ready',
+      'layout-ready',
+      'first-paint',
+      'first-visible',
+    ]
+    for (const stage of ordered) {
+      assert.ok(
+        stages.includes(stage),
+        `missing translation diagnostic stage ${stage}: ${stages.join('→')}`,
+      )
+    }
+    for (let index = 1; index < ordered.length; index += 1) {
+      assert.ok(
+        stages.indexOf(ordered[index - 1]) < stages.indexOf(ordered[index]),
+        `translation stage order ${ordered[index - 1]} before ${ordered[index]}: ${stages.join('→')}`,
+      )
+    }
+    assert.match(
+      observed.requestId,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
+    assert.ok(events.every((event) => event.requestId === observed.requestId))
+    assert.ok(observed.rpcCalls.length > 0)
+    assert.ok(
+      observed.rpcCalls.every((call) => call.id === observed.requestId && call.ok === true),
+      'translation RPCs carry the same random requestId as the client stages',
+    )
+    const byStage = Object.fromEntries(events.map((event) => [event.stage, event]))
+    assert.equal(byStage.click.elapsedMs, 0)
+    assert.equal(byStage['extract-start'].page, 1)
+    assert.equal(byStage['extract-end'].page, 1)
+    assert.equal(byStage['extract-end'].status, 'ok')
+    assert.ok(byStage['extract-start'].elapsedMs >= byStage['request-start'].elapsedMs)
+    assert.ok(byStage['extract-end'].elapsedMs >= byStage['extract-start'].elapsedMs)
+    assert.ok(byStage['canvas-ready'].elapsedMs >= byStage['extract-end'].elapsedMs)
+    assert.ok(byStage['first-paint'].elapsedMs >= byStage['layout-ready'].elapsedMs)
+    assert.ok(byStage['first-visible'].elapsedMs >= byStage['first-paint'].elapsedMs)
+    for (const stage of ['extract-end', 'canvas-ready', 'first-visible']) {
+      assert.equal(typeof byStage[stage].durationMs, 'number')
+      assert.ok(byStage[stage].durationMs >= 0)
+    }
+    const allowedKeys = new Set([
+      'event',
+      'requestId',
+      'stage',
+      'elapsedMs',
+      'durationMs',
+      'page',
+      'blocks',
+      'chars',
+      'batch',
+      'status',
+      'cacheHit',
+      'translatedBlocks',
+      'failedBlocks',
+      'missingBlocks',
+      'attempt',
+    ])
+    for (const event of events) {
+      for (const key of Object.keys(event)) {
+        assert.ok(allowedKeys.has(key), `translation diagnostic only has allow-listed field ${key}`)
+      }
+    }
+    const serialized = JSON.stringify(events)
+    for (const sensitive of [
+      TITLE,
+      'fixture-paper',
+      '/isolated/',
+      '测试占位译文',
+      'Reading reproducible',
+    ]) {
+      assert.ok(!serialized.includes(sensitive), `diagnostic events do not contain ${sensitive}`)
+    }
+    assert.equal(observed.trace.atFirstVisible?.sourceCanvasPainted, true)
+    assert.equal(observed.trace.atFirstVisible?.visibleZhBlocks > 0, true)
+    assert.ok(observed.trace.zhFrame !== null)
+    assert.ok(observed.trace.firstVisibleFrame >= observed.trace.zhFrame)
+    assert.deepEqual(observed.errors, [])
+    console.log(
+      `[E01-translation] stages=${stages.join('→')} id=${observed.requestId} zhFrame=${observed.trace.zhFrame} firstVisibleFrame=${observed.trace.firstVisibleFrame} visibleZh=${observed.trace.atFirstVisible.visibleZhBlocks} canvasPainted=${observed.trace.atFirstVisible.sourceCanvasPainted} rpc=${observed.rpcCalls.length}`,
+    )
+
+    // E01 hot remount: toggling the cached bilingual translation off/on has no
+    // fresh request or model work. Old zh must not masquerade as a new
+    // request-start/first-paint/first-visible or consume a toggle click.
+    const beforeRemount = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__.snapshot()
+      return {
+        diagEvents: snapshot.diagEvents.length,
+        translateCalls: snapshot.logs.filter((log) => log.method === 'translate.attempt').length,
+      }
+    })
+    await page.getByRole('button', { name: '退出对照', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-inline-view-mode="source"]') !== null &&
+        document.querySelectorAll('[data-rd-zh="1"]').length === 0
+          ? true
+          : null,
+      undefined,
+      { message: 'E01 bilingual toggled back to source', timeout: 5000 },
+    )
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-inline-view-mode="bilingual"]') !== null &&
+        document.querySelectorAll('[data-rd-zh="1"]').length > 0
+          ? true
+          : null,
+      undefined,
+      { message: 'E01 cached bilingual translation remounted', timeout: 5000 },
+    )
+    await page.waitForTimeout(300)
+    const afterRemount = await page.evaluate(() => {
+      const snapshot = window.__RD_TEST__.snapshot()
+      return {
+        diagEvents: snapshot.diagEvents.length,
+        translateCalls: snapshot.logs.filter((log) => log.method === 'translate.attempt').length,
+        newTransitions: snapshot.diagEvents
+          .slice(-20)
+          .filter(
+            (event) =>
+              event.stage === 'request-start' ||
+              event.stage === 'first-paint' ||
+              event.stage === 'first-visible' ||
+              event.stage === 'click',
+          ).length,
+        errors: snapshot.errors,
+      }
+    })
+    assert.equal(
+      afterRemount.translateCalls,
+      beforeRemount.translateCalls,
+      'hot cached remount sends no new translation RPC',
+    )
+    assert.equal(
+      afterRemount.diagEvents,
+      beforeRemount.diagEvents,
+      'hot cached remount emits no synthetic request-start/first-paint/first-visible',
+    )
+    assert.deepEqual(afterRemount.errors, [])
+    console.log(
+      `[E01-translation-remount] events=${beforeRemount.diagEvents}→${afterRemount.diagEvents} rpc=${beforeRemount.translateCalls}→${afterRemount.translateCalls}`,
+    )
+  })
+})
+
+// Round 7 / L03 S4 browser replay additions. Merge before `async function main() {`
+// in tests/browser/run.mjs. Requires the two small mock API hooks in
+// .tmp/l03s4/entry-library-additions.patch (conflict outcome + query delay).
+
+test('L03 S4: batch success paints only saved/unchanged rows before reload, keeps conflict/failed untouched, draft/report, and survives failed refresh', async () => {
+  await withPage('l03-s4-batch-reload-failure', async (page) => {
+    await openD02Library(page)
+    await clickD02Row(page, 'p120')
+    await poll(page, () => document.getElementById('lib-tab-properties') !== null, undefined, {
+      message: 'S4 focused p120 detail ready',
+      timeout: 8000,
+    })
+    await page.locator('#lib-tab-properties').click()
+    await page.locator('#lib-prop-title').waitFor({ state: 'visible', timeout: 8000 })
+    await page.locator('#lib-prop-title').fill('S4 未保存草稿标题')
+    await clickD02Row(page, 'p119', ['Control'])
+    await clickD02Row(page, 'p118', ['Control'])
+    await clickD02Row(page, 'p117', ['Control'])
+    await poll(
+      page,
+      () => (document.body.innerText.includes('已选 4 篇') ? true : null),
+      undefined,
+      { message: 'S4 selected four papers with focused draft', timeout: 8000 },
+    )
+    const scrollBefore = await l03ScrollList(page, 620)
+    await page.evaluate(() => {
+      const api = window.__RD_LIB_TEST__
+      api.setBatchDelay(20)
+      api.mutatePaper('p118', { status: '已读', lastPage: 7 })
+      api.conflictNextBatchItem('p119', {
+        code: 'ERR_VALIDATION',
+        message: '模拟基线冲突',
+      })
+      api.failNextBatchItem('p117', { code: 'ERR_WRITE', message: '模拟写入失败' })
+      api.failNextQuery(1)
+    })
+    const failedQueryBaseline = await page.evaluate(
+      () =>
+        window.__RD_LIB_TEST__.snapshot().logs.filter((entry) => entry.method === 'library.query')
+          .length,
+    )
+    await page.getByRole('button', { name: '将所选全部标为已读', exact: true }).click()
+    const failedState = await poll(
+      page,
+      ({ draft, scrollTop, queryBaseline }) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot) return null
+        const batch = snapshot.batchCalls.at(-1)
+        if (!batch || !batch.finished || batch.payload === null) return null
+        const queries = snapshot.logs.filter((entry) => entry.method === 'library.query')
+        const tail = queries.at(-1)
+        if (queries.length <= queryBaseline || !tail?.finished) return null
+        if (!snapshot.bodyText.includes('读取论文库失败：模拟论文库读取失败')) return null
+        if (!snapshot.bodyText.includes('批量操作结果')) return null
+        const row = (id) => document.getElementById(`lib-row-${id}`)?.innerText ?? ''
+        if (!row('p120').includes('已读') || !row('p118').includes('已读')) return null
+        if (row('p119').includes('已读') || row('p117').includes('已读')) return null
+        if (!row('p119').includes('待读') || !row('p117').includes('待读')) return null
+        const report = [...document.querySelectorAll('[role="status"]')]
+          .map((element) => element.textContent ?? '')
+          .filter((text) => text.includes('批量操作结果'))
+          .join('\n')
+        if (!report.includes('Fixture Paper 120：已标为已读')) return null
+        if (!report.includes('Fixture Paper 118：原本已是已读')) return null
+        if (!report.includes('Fixture Paper 119：模拟基线冲突')) return null
+        if (!report.includes('Fixture Paper 117：ERR_WRITE：模拟写入失败')) return null
+        if (snapshot.rows !== 50) return null
+        if (Math.abs(snapshot.scrollTop - scrollTop) > 2) return null
+        return {
+          snapshot,
+          report,
+          row120: row('p120'),
+          row119: row('p119'),
+          row118: row('p118'),
+          row117: row('p117'),
+          selectionText: document.body.innerText.includes('已选 4 篇'),
+        }
+      },
+      { scrollTop: scrollBefore, queryBaseline: failedQueryBaseline },
+      {
+        message:
+          'S4 accepted rows/detail updated locally amid visible report, conflict/failed untouched, draft kept, then failed reload preserved all',
+        timeout: 10000,
+      },
+    )
+    const expectedBatch = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot())
+    assert.deepEqual(
+      expectedBatch.batchCalls.at(-1).payload.itemDeltas.map((entry) => entry.id),
+      ['p120', 'p119', 'p118', 'p117'],
+    )
+    assert.equal(expectedBatch.batchCalls.at(-1).payload.delta, undefined)
+    assert.deepEqual(
+      expectedBatch.lastBatchResult.items.map((item) => item.status),
+      ['saved', 'conflict', 'unchanged', 'failed'],
+    )
+    assert.deepEqual(
+      expectedBatch.itemWrites.map((write) => write.id),
+      ['p120'],
+      'only the accepted changed p120 was written; conflict/failed/unchanged leave no writes',
+    )
+    assert.equal(expectedBatch.paperStates.p119.status, '待读')
+    assert.equal(expectedBatch.paperStates.p117.status, '待读')
+    assert.equal(failedState.snapshot.updateCalls, 0, 'batch does not use single-property updates')
+    assert.equal(failedState.selectionText, true)
+    assert.equal(failedState.snapshot.rows, 50)
+
+    // Multi-selection intentionally replaces the detail pane with BatchPanel.
+    // Returning to the single focused paper proves the accepted status reached
+    // detail/form while the unsaved title draft survived the whole batch.
+    await clickD02Row(page, 'p119', ['Control'])
+    await clickD02Row(page, 'p118', ['Control'])
+    await clickD02Row(page, 'p117', ['Control'])
+    const restored = await poll(
+      page,
+      ({ draft }) => {
+        const title = document.getElementById('lib-prop-title')
+        const status = document.getElementById('lib-prop-status')
+        const focused = document.getElementById('lib-row-p120')?.getAttribute('data-focused')
+        if (!(title instanceof HTMLInputElement) || title.value !== draft) return null
+        if (!(status instanceof HTMLSelectElement) || status.value !== '待读') return null
+        if (focused !== 'true') return null
+        if (!(document.getElementById('lib-row-p120')?.innerText ?? '').includes('已读'))
+          return null
+        return { title: title.value, statusSelect: status.value }
+      },
+      { draft: 'S4 未保存草稿标题' },
+      {
+        message:
+          'S4 single-paper detail restored: row saved status kept, dirty form draft/status untouched',
+        timeout: 8000,
+      },
+    )
+    assert.deepEqual(restored, { title: 'S4 未保存草稿标题', statusSelect: '待读' })
+
+    // A later successful refresh is authoritative again: it picks up an
+    // external row edit, keeps p120 written and p119 conflict untouched.
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.mutatePaper('p080', {
+        title: 'S4 后续刷新外部条目',
+        tags: ['external-after-failure'],
+      })
+      window.__RD_LIB_TEST__.setBatchDelay(0)
+    })
+    const retry = page.getByRole('button', { name: '重试', exact: true }).first()
+    await retry.click()
+    const recovered = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot) return null
+        if (snapshot.bodyText.includes('读取论文库失败')) return null
+        const row050 = document.getElementById('lib-row-p080')?.innerText ?? ''
+        if (!row050.includes('S4 后续刷新外部条目')) return null
+        if (!snapshot.paperStates.p080.tags.includes('external-after-failure')) return null
+        const row120 = document.getElementById('lib-row-p120')?.innerText ?? ''
+        const row119 = document.getElementById('lib-row-p119')?.innerText ?? ''
+        if (!row120.includes('已读') || row119.includes('已读')) return null
+        return { row050, row120, row119, queryCalls: snapshot.queryCalls.length }
+      },
+      undefined,
+      { message: 'S4 later successful refresh corrected external facets/row', timeout: 8000 },
+    )
+    assert.ok(recovered.queryCalls >= 2)
+    assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
+  })
+})
+
+test('L03 S4: shared tag batch locally updates accepted rows while delayed reload is pending, then authoritative refresh keeps report/tag', async () => {
+  await withPage('l03-s4-batch-delayed-shared-tag', async (page) => {
+    await openD02Library(page)
+    await clickD02Row(page, 'p120')
+    await poll(page, () => document.getElementById('lib-tab-properties') !== null, undefined, {
+      message: 'S4 tag batch focused p120 detail ready',
+      timeout: 8000,
+    })
+    await page.locator('#lib-tab-properties').click()
+    await page.locator('#lib-prop-tags').waitFor({ state: 'visible', timeout: 8000 })
+    await clickD02Row(page, 'p119', ['Control'])
+    await poll(
+      page,
+      () => (document.body.innerText.includes('已选 2 篇') ? true : null),
+      undefined,
+      { message: 'S4 tag batch selected two papers', timeout: 8000 },
+    )
+    await page.locator('#lib-batch-tag').fill('s4-shared-tag')
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.setQueryDelay(3000)
+    })
+    const queryCallsBefore = await page.evaluate(
+      () =>
+        window.__RD_LIB_TEST__.snapshot().logs.filter((entry) => entry.method === 'library.query')
+          .length,
+    )
+    await page.getByRole('button', { name: '追加标签到所选', exact: true }).click()
+    const pending = await poll(
+      page,
+      ({ queryBaseline }) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot) return null
+        const batch = snapshot.batchCalls.at(-1)
+        if (!batch || !batch.finished || batch.payload === null) return null
+        const queries = snapshot.logs.filter((entry) => entry.method === 'library.query')
+        const pendingQuery = queries.at(-1)
+        if (queries.length <= queryBaseline || pendingQuery?.finished !== false) return null
+        if (!snapshot.bodyText.includes('批量操作结果')) return null
+        const report = [...document.querySelectorAll('[role="status"]')]
+          .map((element) => element.textContent ?? '')
+          .filter((text) => text.includes('批量操作结果'))
+          .join('\n')
+        if (!report.includes('Fixture Paper 120：已追加标签')) return null
+        if (!report.includes('Fixture Paper 119：已追加标签')) return null
+        return {
+          rows: snapshot.rows,
+          queryCount: queries.length,
+          report,
+          pendingQueryFinished: pendingQuery.finished,
+        }
+      },
+      { queryBaseline: queryCallsBefore },
+      {
+        message:
+          'S4 shared add-tag report + accepted rows visible while reload query still pending',
+        timeout: 8000,
+      },
+    )
+    assert.equal(pending.rows, 50)
+    assert.equal(pending.queryCount, queryCallsBefore + 1)
+    assert.equal(pending.pendingQueryFinished, false)
+
+    // Multi-selection shows BatchPanel in place of detail; return to p120 while
+    // the delayed reload is still pending and inspect the accepted local state.
+    await clickD02Row(page, 'p119', ['Control'])
+    const localDetail = await poll(
+      page,
+      () => {
+        const value = document.getElementById('lib-prop-tags')
+        if (!(value instanceof HTMLTextAreaElement)) return null
+        if (!value.value.includes('s4-shared-tag')) return null
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        const queries = snapshot?.logs.filter((entry) => entry.method === 'library.query') ?? []
+        const tail = queries.at(-1)
+        if (tail?.finished !== false) return null
+        const focused = document.getElementById('lib-row-p120')?.getAttribute('data-focused')
+        if (focused !== 'true') return null
+        return { tags: value.value, pendingQueryFinished: tail.finished }
+      },
+      undefined,
+      {
+        message:
+          'S4 shared add-tag locally merged focused detail/form before delayed reload finished',
+        timeout: 8000,
+      },
+    )
+    assert.equal(localDetail.tags.includes('s4-shared-tag'), true)
+    assert.equal(localDetail.pendingQueryFinished, false)
+
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot) return null
+        const queries = snapshot.logs.filter((entry) => entry.method === 'library.query')
+        const tail = queries.at(-1)
+        if (!tail?.finished) return null
+        if (snapshot.bodyText.includes('读取论文库失败')) return null
+        if (snapshot.bodyText.includes('读取论文库失败')) return null
+        const row120 = document.getElementById('lib-row-p120')?.innerText ?? ''
+        const row119 = document.getElementById('lib-row-p119')?.innerText ?? ''
+        if (!row120.includes('Fixture Paper 120') || !row119.includes('Fixture Paper 119')) {
+          return null
+        }
+        const tags = document.getElementById('lib-prop-tags')
+        if (!(tags instanceof HTMLTextAreaElement)) return null
+        if (!tags.value.includes('s4-shared-tag')) return null
+        return snapshot
+      },
+      undefined,
+      { message: 'S4 delayed reload finished and kept accepted tags/detail', timeout: 8000 },
+    )
+    const done = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot())
+    assert.equal(done.queryCalls.length >= 2, true)
+    assert.equal(done.paperStates.p120.tags.includes('s4-shared-tag'), true)
+    assert.equal(done.paperStates.p119.tags.includes('s4-shared-tag'), true)
+    assert.equal(done.paperStates.p118.tags.includes('s4-shared-tag'), false)
+    assert.deepEqual(done.errors, [])
+  })
+})
+
+async function openWorkbenchInlineForT03(page, query = '') {
+  await page.goto(`${origin}/workbench.html${query}`, { waitUntil: 'domcontentloaded' })
+  await poll(
+    page,
+    (title) => {
+      const snapshot = window.__RD_TEST__?.snapshot()
+      return snapshot?.ready === true && document.body.innerText.includes(title)
+    },
+    TITLE,
+    { message: 'library loaded', timeout: 15000 },
+  )
+  await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+  await poll(
+    page,
+    () => Boolean(document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]')),
+    undefined,
+    { message: 'first page painted', timeout: 30000 },
+  )
+}
+
+async function toolbarView(page) {
+  return await page.evaluate(() => {
+    const status = document.querySelector('[data-rd-inline-status="1"]')
+    return {
+      label: status?.textContent ?? '',
+      title: status?.getAttribute('title') ?? '',
+      ariaBusy: status?.getAttribute('aria-busy') ?? null,
+      stop: Boolean(document.querySelector('[data-rd-inline-stop="1"]')),
+      retry: Boolean(document.querySelector('[data-rd-inline-retry="1"]')),
+      retryLabel: document.querySelector('[data-rd-inline-retry="1"]')?.textContent ?? '',
+      redo: Boolean(document.querySelector('[data-rd-inline-redo="1"]')),
+      banner: Boolean(document.querySelector('[data-rd-retry-banner="1"]')),
+      zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+      fullText: document.querySelector('[data-rd-inline-toolbar]')?.textContent ?? '',
+    }
+  })
+}
+
+test('workbench T03: opt-in Host waiting phases paint cache, brief and first-batch before the result', async () => {
+  await withPage('workbench-t03-waiting-phases', async (page) => {
+    // Keep the final real reply pending long enough to observe first-batch;
+    // queued phase entries below override this base delay with 300ms.
+    await openWorkbenchInlineForT03(page, '?delay=translate.attempt:400')
+    await page.evaluate(() => {
+      const waiting = (waitingPhase) => ({
+        delay: 300,
+        value: {
+          page: 1,
+          units: [],
+          missingIds: [],
+          cached: false,
+          rejected: [],
+          waitingPhase,
+        },
+      })
+      window.__RD_TEST__?.queue('translate.attempt', null, [
+        waiting('cache'),
+        waiting('brief'),
+        waiting('first-batch'),
+      ])
+    })
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+
+    for (const [label, timeout] of [
+      ['正在读取缓存…', 3000],
+      ['正在准备简报…', 3000],
+      ['正在生成首批译文…', 3000],
+    ]) {
+      const seen = await poll(
+        page,
+        (expected) => {
+          const status = document.querySelector('[data-rd-inline-status="1"]')
+          const text = status?.textContent ?? ''
+          if (text !== expected) return null
+          return {
+            text,
+            busy: status?.getAttribute('aria-busy'),
+            stop: Boolean(document.querySelector('[data-rd-inline-stop="1"]')),
+            retry: Boolean(document.querySelector('[data-rd-inline-retry="1"]')),
+            redo: Boolean(document.querySelector('[data-rd-inline-redo="1"]')),
+          }
+        },
+        label,
+        { message: `waiting phase label ${label}`, timeout },
+      )
+      assert.equal(seen.text, label)
+      assert.equal(seen.busy, 'true')
+      assert.equal(seen.stop, true, 'user may stop during a waiting handshake')
+      assert.equal(seen.retry, false)
+      assert.equal(seen.redo, false)
+    }
+
+    const finished = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!/^右页已译 (\d+)\/\1 段 · 可读中文版式$/.test(label)) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length < 4 || calls.some((call) => call.finishedAt === undefined)) return null
+        return {
+          label,
+          calls,
+          repairCalls: snapshot.logs.filter((log) => log.method === 'translate.repair').length,
+          zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'waiting handshake settles into real translation', timeout: 15000 },
+    )
+    assert.equal(finished.zhCount, 10)
+    assert.deepEqual(finished.errors, [])
+    assert.deepEqual(
+      finished.calls.slice(0, 4).map((call) => call.payload.acknowledgedWaitingPhase),
+      [undefined, 'cache', 'brief', 'first-batch'],
+    )
+    assert.ok(finished.calls.every((call) => call.payload.acceptWaitingPhases === true))
+    assert.ok(
+      finished.calls
+        .slice(0, 4)
+        .every(
+          (call) =>
+            JSON.stringify(call.payload.units) === JSON.stringify(finished.calls[0].payload.units),
+        ),
+      'synthetic phases never drop or change pending batch units',
+    )
+    assert.equal(finished.repairCalls, 0)
+  })
+})
+
+test('workbench T03: ERR_MODEL_AUTH shows fixed safe copy and removes all blind retry controls', async () => {
+  await withPage('workbench-t03-auth-fixed', async (page) => {
+    await openWorkbenchInlineForT03(page)
+    await page.evaluate(() => {
+      window.__RD_TEST__?.queue('translate.attempt', null, [
+        {
+          delay: 80,
+          value: {
+            __rdQueuedError: true,
+            error: {
+              code: 'ERR_MODEL_AUTH',
+              message: 'provider raw auth detail secret sk-live-never-show',
+            },
+          },
+        },
+      ])
+    })
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    const failed = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!label.includes('翻译模型鉴权或配置有误')) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length !== 1 || calls[0].finishedAt === undefined) return null
+        return {
+          view: {
+            label,
+            title: status.getAttribute('title') ?? '',
+            ariaBusy: status.getAttribute('aria-busy'),
+            stop: Boolean(document.querySelector('[data-rd-inline-stop="1"]')),
+            retry: Boolean(document.querySelector('[data-rd-inline-retry="1"]')),
+            redo: Boolean(document.querySelector('[data-rd-inline-redo="1"]')),
+            banner: Boolean(document.querySelector('[data-rd-retry-banner="1"]')),
+            fullText: document.querySelector('[data-rd-inline-toolbar]')?.textContent ?? '',
+            zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          },
+          calls,
+        }
+      },
+      undefined,
+      { message: 'fixed auth notice', timeout: 5000 },
+    )
+    assert.match(failed.view.label, /翻译模型鉴权或配置有误/)
+    assert.equal(failed.view.ariaBusy, null)
+    assert.equal(failed.view.stop, false)
+    assert.equal(failed.view.retry, false)
+    assert.equal(failed.view.redo, false)
+    assert.equal(failed.view.banner, false)
+    assert.equal(failed.view.zhCount, 0)
+    assert.ok(!failed.view.label.includes('secret'))
+    assert.ok(!failed.view.title.includes('secret'))
+    assert.ok(!failed.view.title.includes('provider raw'))
+    assert.ok(!failed.view.fullText.includes('正在'))
+    assert.equal(failed.calls[0].ok, false)
+    assert.equal(failed.calls[0].errorCode, 'ERR_MODEL_AUTH')
+
+    // No automatic retry after settling.
+    await page.waitForTimeout(500)
+    const callsAfter = await page.evaluate(
+      () =>
+        window.__RD_TEST__.snapshot().logs.filter((log) => log.method === 'translate.attempt')
+          .length,
+    )
+    assert.equal(callsAfter, 1)
+  })
+})
+
+test('workbench T03: a failed second batch keeps accepted blocks and refills only missing units', async () => {
+  await withPage('workbench-t03-partial-refill', async (page) => {
+    await openWorkbenchInlineForT03(page)
+    await page.evaluate(() => {
+      window.__RD_TEST__?.queue('translate.attempt', null, [
+        { delay: 80, value: { __rdDefault: true } },
+        {
+          delay: 80,
+          value: {
+            __rdQueuedError: true,
+            error: { code: 'ERR_MODEL_TIMEOUT', message: '模拟首批后续会话超时' },
+          },
+        },
+      ])
+    })
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    const partial = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        const match = /^已保留 (\d+) 段 · 还有 (\d+) 段$/.exec(label)
+        if (!match) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length !== 2 || calls.some((call) => call.finishedAt === undefined)) return null
+        return {
+          label,
+          kept: Number(match[1]),
+          remaining: Number(match[2]),
+          busy: status.getAttribute('aria-busy'),
+          retry: Boolean(document.querySelector('[data-rd-inline-retry="1"]')),
+          retryLabel: document.querySelector('[data-rd-inline-retry="1"]')?.textContent ?? '',
+          zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          firstUnits: calls[0].payload.units.map((unit) => unit.id),
+          calls,
+        }
+      },
+      undefined,
+      { message: 'partial failure keeps accepted blocks', timeout: 10000 },
+    )
+    assert.ok(partial.kept > 0)
+    assert.ok(partial.remaining > 0)
+    assert.equal(partial.kept + partial.remaining, 10)
+    assert.equal(partial.busy, null)
+    assert.equal(partial.retry, true)
+    assert.equal(partial.retryLabel, `补译剩余 ${partial.remaining} 段`)
+    assert.equal(partial.zhCount, partial.kept)
+    assert.equal(partial.calls[1].ok, false)
+    assert.equal(partial.calls[1].errorCode, 'ERR_MODEL_TIMEOUT')
+    assert.ok(
+      !partial.calls[0].payload.units.some((unit) =>
+        partial.calls[1].payload.units.some((other) => other.id === unit.id),
+      ),
+    )
+
+    await page.locator('[data-rd-inline-retry="1"]').click()
+    const recovered = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        if (!snapshot || !/^右页已译 (\d+)\/\1 段 · 可读中文版式$/.test(label)) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length !== 3 || calls.some((call) => call.finishedAt === undefined)) return null
+        return {
+          calls,
+          zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'refill completes only missing units', timeout: 10000 },
+    )
+    assert.equal(recovered.zhCount, 10)
+    assert.deepEqual(recovered.errors, [])
+    const refillUnits = recovered.calls[2].payload.units
+    assert.equal(refillUnits.length, partial.remaining)
+    assert.ok(refillUnits.every((unit) => !partial.firstUnits.includes(unit.id)))
+  })
+})
+
+test('workbench T03: failed redo keeps the old draft, shows 重译失败, and retries explicitly', async () => {
+  await withPage('workbench-t03-redo-failure', async (page) => {
+    await openWorkbenchInlineForT03(page)
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return (
+          /^右页已译 (\d+)\/\1 段 · 可读中文版式$/.test(label) &&
+          snapshot?.logs
+            .filter((log) => log.method === 'translate.attempt')
+            .every((call) => call.finishedAt !== undefined)
+        )
+      },
+      undefined,
+      { message: 'initial translation complete', timeout: 15000 },
+    )
+    const before = await page.evaluate(() => ({
+      texts: Array.from(document.querySelectorAll('[data-rd-zh="1"]')).map(
+        (node) => node.textContent ?? '',
+      ),
+      calls: window.__RD_TEST__.snapshot().logs.filter((log) => log.method === 'translate.attempt')
+        .length,
+    }))
+    assert.equal(before.texts.length, 10)
+
+    await page.evaluate(() => {
+      window.__RD_TEST__?.queue('translate.attempt', null, [
+        {
+          delay: 80,
+          value: {
+            __rdQueuedError: true,
+            error: { code: 'ERR_MODEL_RATE_LIMIT', message: '模拟限流：重译失败' },
+          },
+        },
+      ])
+    })
+    await page.locator('[data-rd-inline-redo="1"]').click()
+    const failed = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!label.startsWith('重译失败 · 已保留旧稿 10/10 段')) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls[calls.length - 1].finishedAt === undefined) return null
+        return {
+          label,
+          title: status.getAttribute('title') ?? '',
+          busy: status.getAttribute('aria-busy'),
+          stop: Boolean(document.querySelector('[data-rd-inline-stop="1"]')),
+          retry: Boolean(document.querySelector('[data-rd-inline-retry="1"]')),
+          retryLabel: document.querySelector('[data-rd-inline-retry="1"]')?.textContent ?? '',
+          redo: Boolean(document.querySelector('[data-rd-inline-redo="1"]')),
+          texts: Array.from(document.querySelectorAll('[data-rd-zh="1"]')).map(
+            (node) => node.textContent ?? '',
+          ),
+          calls,
+        }
+      },
+      undefined,
+      { message: 'failed redo preserves old draft', timeout: 5000 },
+    )
+    assert.equal(failed.busy, null)
+    assert.equal(failed.stop, false)
+    assert.equal(failed.redo, false)
+    assert.equal(failed.retry, true)
+    assert.equal(failed.retryLabel, '重试重译')
+    assert.deepEqual(failed.texts, before.texts)
+    assert.equal(failed.title, '模拟限流：重译失败')
+    assert.equal(failed.calls[failed.calls.length - 1].ok, false)
+    assert.equal(failed.calls[failed.calls.length - 1].errorCode, 'ERR_MODEL_RATE_LIMIT')
+
+    await page.locator('[data-rd-inline-retry="1"]').click()
+    const recovered = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        if (!snapshot || !/^右页已译 (\d+)\/\1 段 · 可读中文版式$/.test(label)) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.some((call) => call.finishedAt === undefined)) return null
+        return {
+          zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          retryButton: Boolean(document.querySelector('[data-rd-inline-retry="1"]')),
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'explicit retry of failed redo completes', timeout: 15000 },
+    )
+    assert.equal(recovered.zhCount, 10)
+    assert.equal(recovered.retryButton, false)
+    assert.deepEqual(recovered.errors, [])
+  })
+})
+
+test('T03: selection auth failure shows fixed notice without retry or raw provider text', async () => {
+  await withPage('t03-selection-auth-fixed', async (page) => {
+    await t09OpenTranslatableWorkbench(page, 't03-selection-auth')
+    const picked = await t09PickSelectionPhrases(page)
+    assert.ok(picked !== null, 'two translatable selection phrases exist')
+    await page.evaluate(() => {
+      window.__RD_TEST__?.queue('translate.selection', null, [
+        {
+          delay: 40,
+          value: {
+            __rdQueuedError: true,
+            error: {
+              code: 'ERR_MODEL_AUTH',
+              message: 'provider raw auth detail secret sk-live-never-show',
+            },
+          },
+        },
+      ])
+    })
+    assert.equal(await t09SelectPhrase(page, picked.a), picked.a)
+    await page.locator('[data-rd-selection-action="translate"]').click()
+    const result = await poll(
+      page,
+      () => {
+        const popover = document.querySelector('[data-rd-popover="1"]')
+        const text = popover?.textContent ?? ''
+        if (!text.includes('翻译模型鉴权或配置有误')) return null
+        const log = window.__RD_TEST__
+          ?.snapshot()
+          .logs.find(
+            (entry) => entry.method === 'translate.selection' && entry.finishedAt !== undefined,
+          )
+        if (!log || log.errorCode !== 'ERR_MODEL_AUTH') return null
+        return {
+          text,
+          retry: document.querySelectorAll('[data-rd-popover-retry="1"]').length,
+          errors: window.__RD_TEST__?.snapshot().errors ?? [],
+        }
+      },
+      undefined,
+      { message: 'T03 selection auth failure fixed notice', timeout: 5000 },
+    )
+    assert.ok(!result.text.includes('provider raw auth detail'))
+    assert.ok(!result.text.includes('sk-live-never-show'))
+    assert.equal(result.retry, 0, 'non-retryable auth error hides popover retry')
+    assert.deepEqual(result.errors, [])
+  })
+})
+
+test('workbench T03: forced refresh consumes real waiting phases and finishes without looping', async () => {
+  await withPage('workbench-t03-redo-waiting', async (page) => {
+    await openWorkbenchInlineForT03(page, '?delay=translate.attempt:180')
+    await page.getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot || !/^右页已译 (\d+)\/\1 段 · 可读中文版式$/.test(label)) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.length === 0 || calls.some((call) => call.finishedAt === undefined)) return null
+        return true
+      },
+      undefined,
+      { message: 'initial translation complete before refresh', timeout: 15000 },
+    )
+    const allIds = await page.evaluate(() =>
+      window.__RD_TEST__
+        .snapshot()
+        .logs.filter((log) => log.method === 'translate.attempt')
+        .flatMap((log) => log.payload.units.map((unit) => unit.id)),
+    )
+    await page.evaluate((ids) => {
+      const waiting = (waitingPhase) => ({
+        delay: 180,
+        value: {
+          page: 1,
+          units: [],
+          missingIds: ids,
+          cached: false,
+          rejected: [],
+          waitingPhase,
+        },
+      })
+      window.__RD_TEST__.queue('translate.attempt', null, [
+        waiting('cache'),
+        waiting('brief'),
+        waiting('first-batch'),
+        { delay: 180, value: { __rdDefault: true } },
+      ])
+    }, allIds)
+    await page.locator('[data-rd-inline-redo="1"]').click()
+    const observed = await poll(
+      page,
+      () => {
+        const status = document.querySelector('[data-rd-inline-status="1"]')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!status || !snapshot) return null
+        const label = status.textContent ?? ''
+        if (!/^右页已译 (\d+)\/\1 段 · 可读中文版式$/.test(label)) return null
+        const calls = snapshot.logs.filter((log) => log.method === 'translate.attempt')
+        if (calls.some((call) => call.finishedAt === undefined)) return null
+        return {
+          label,
+          calls,
+          busy: status.getAttribute('aria-busy'),
+          stop: Boolean(document.querySelector('[data-rd-inline-stop="1"]')),
+          retry: Boolean(document.querySelector('[data-rd-inline-retry="1"]')),
+          redo: Boolean(document.querySelector('[data-rd-inline-redo="1"]')),
+          zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'forced refresh with waiting phases completes', timeout: 15000 },
+    )
+    assert.match(observed.label, /^右页已译 10\/10 段/)
+    assert.equal(observed.busy, null)
+    assert.equal(observed.stop, false)
+    assert.equal(observed.retry, false)
+    assert.equal(observed.redo, true)
+    assert.equal(observed.zhCount, 10)
+    assert.deepEqual(observed.errors, [])
+    const acks = observed.calls.map((call) => call.payload.acknowledgedWaitingPhase)
+    assert.deepEqual(acks.slice(-5), [undefined, 'cache', 'brief', 'first-batch', undefined])
+    assert.ok(
+      observed.calls.slice(-5).every((call) => call.payload.force === true),
+      'all forced refresh calls carry force:true',
+    )
+    const total = observed.calls.length
+    await page.waitForTimeout(500)
+    const callsAfter = await page.evaluate(
+      () =>
+        window.__RD_TEST__.snapshot().logs.filter((log) => log.method === 'translate.attempt')
+          .length,
+    )
+    assert.equal(callsAfter, total, 'refresh does not keep resending after completion')
+  })
+})
+
 async function main() {
   // Deterministic fixture preflight: a pure function of our own source.
   const secondBuild = buildMiniPdf()

@@ -72,6 +72,15 @@ export interface TranslationBrief {
  */
 export type TranslationBriefStatus = 'ready' | 'missing' | 'failed'
 
+/**
+ * T03: opt-in progress phases before the first real model batch can answer.
+ * A Host may return a synthetic `waitingPhase` result while it waits for the
+ * cached recipe, paper brief, or first model batch. Clients must acknowledge
+ * the phase on the next request; legacy clients omit `acceptWaitingPhases`
+ * and keep the settled behavior without synthetic replies.
+ */
+export type InlineTranslationWaitingPhase = 'cache' | 'brief' | 'first-batch'
+
 /** Text-only neighbours sent alongside a bounded translation batch. */
 export interface InlineTranslationContext {
   section?: string
@@ -104,6 +113,18 @@ export interface InlineTranslationRequest {
    * never `pendingIds` (and never deferring a partial hit across requests).
    */
   acceptDeferredPartial?: boolean
+  /**
+   * T03 opt-in: the client understands synthetic `waitingPhase` replies and
+   * will retry the same batch with `acknowledgedWaitingPhase`. Omitted/false
+   * keeps the legacy single settled reply.
+   */
+  acceptWaitingPhases?: boolean
+  /**
+   * T03: the waiting phase the client has already shown; the next request may
+   * perform that stage's actual work (cache inspection, brief preparation or
+   * the first model batch) and either return the next phase or the real result.
+   */
+  acknowledgedWaitingPhase?: InlineTranslationWaitingPhase
   context?: InlineTranslationContext
   units: InlineSourceUnit[]
 }
@@ -126,6 +147,14 @@ export interface InlineTranslationResult {
   skipped?: 'references' | 'empty'
   /** Optional so older Hosts/clients remain wire-compatible (T07). */
   briefStatus?: TranslationBriefStatus
+  /**
+   * T03 synthetic progress reply: no units were attempted in this reply.
+   * Always paired with empty `units`, and only sent when the request opted in
+   * with `acceptWaitingPhases`. Clients show a fixed waiting label and resend
+   * the same batch with `acknowledgedWaitingPhase`; missingIds here are not
+   * failures and never receive a repair token.
+   */
+  waitingPhase?: InlineTranslationWaitingPhase
 }
 
 /**

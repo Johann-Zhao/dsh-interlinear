@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { BilingualPageStatus } from '../../src/client/bilingual/mirror-page'
 import {
   classifyInlineTranslationError,
+  fixedTranslationErrorNotice,
   inlineToolbarModel,
 } from '../../src/client/bilingual/toolbar-status'
 
@@ -554,5 +555,165 @@ describe('T03 inline toolbar model', () => {
     expect(repairing.canRetry).toBe(false)
     expect(repairing.canRedo).toBe(false)
     expect(repairing.canStop).toBe(true)
+  })
+
+  it.each([
+    ['cache', '正在读取缓存…'],
+    ['brief', '正在准备简报…'],
+    ['first-batch', '正在生成首批译文…'],
+  ] as const)(
+    'shows the fixed waiting label for %s while work is in flight',
+    (waitingPhase, label) => {
+      const waiting = inlineToolbarModel(
+        status({
+          state: 'translating',
+          translated: 0,
+          pending: 6,
+          failed: 0,
+          total: 6,
+          inFlight: 1,
+          waitingPhase,
+        }),
+      )
+      expect(waiting).toMatchObject({
+        label,
+        tone: 'busy',
+        busy: true,
+        canStop: true,
+        canRetry: false,
+        canRedo: false,
+      })
+      const stale = inlineToolbarModel(
+        status({
+          state: 'queued',
+          translated: 0,
+          pending: 6,
+          failed: 0,
+          total: 6,
+          inFlight: 0,
+          waitingPhase,
+        }),
+      )
+      expect(stale).toMatchObject({ label, busy: false, canStop: false })
+    },
+  )
+
+  it('gives stop/cancel and non-retryable errors priority over a stale waiting phase', () => {
+    const cancelled = inlineToolbarModel(
+      status({
+        state: 'cancelled',
+        translated: 0,
+        pending: 3,
+        total: 3,
+        waitingPhase: 'cache',
+      }),
+    )
+    expect(cancelled).toMatchObject({
+      label: '已停止 · 还有 3 段',
+      tone: 'muted',
+      busy: false,
+      canRetry: true,
+    })
+    for (const code of ['ERR_MODEL_AUTH', 'ERR_MODEL_CONFIG'] as const) {
+      const failed = inlineToolbarModel(
+        status({
+          state: 'waitingRetry',
+          phase: 'error',
+          translated: 0,
+          pending: 0,
+          failed: 3,
+          total: 3,
+          error: 'provider detail should not surface',
+          errorCode: code,
+          waitingPhase: 'brief',
+        }),
+      )
+      expect(failed).toMatchObject({
+        tone: 'error',
+        busy: false,
+        canStop: false,
+        canRetry: false,
+        canRedo: false,
+      })
+      expect(failed.label).not.toContain('正在准备简报')
+      expect(failed.detail).toBe(
+        '模型鉴权或配置有误，请检查账号权限、模型与接口配置后重开本页；也可稍后重试。',
+      )
+      expect(failed.detail).not.toContain('provider')
+    }
+  })
+
+  it('distinguishes refill progress and refill failure while retaining accepted blocks', () => {
+    const running = inlineToolbarModel(
+      status({
+        state: 'translating',
+        translated: 1,
+        pending: 1,
+        failed: 0,
+        total: 2,
+        inFlight: 1,
+        retrying: true,
+      }),
+    )
+    expect(running).toMatchObject({
+      label: '正在补译 1 段 · 已完成 1/2 段',
+      tone: 'busy',
+      busy: true,
+      canStop: true,
+    })
+    const partial = inlineToolbarModel(
+      status({
+        state: 'waitingRetry',
+        phase: 'error',
+        translated: 1,
+        pending: 0,
+        failed: 1,
+        total: 2,
+        error: '限流',
+        errorCode: 'ERR_MODEL_RATE_LIMIT',
+        retrying: true,
+      }),
+    )
+    expect(partial).toMatchObject({
+      label: '补译失败 · 已保留 1 段 · 还有 1 段',
+      tone: 'error',
+      busy: false,
+      canRetry: true,
+      retryLabel: '补译剩余 1 段',
+      canRedo: false,
+      detail: '限流',
+    })
+    const whole = inlineToolbarModel(
+      status({
+        state: 'waitingRetry',
+        phase: 'error',
+        translated: 0,
+        pending: 0,
+        failed: 2,
+        total: 2,
+        error: '限流',
+        retrying: true,
+      }),
+    )
+    expect(whole).toMatchObject({
+      label: '补译失败 · 还有 2 段',
+      tone: 'error',
+      canRetry: true,
+      canRedo: false,
+    })
+  })
+
+  it('exposes the same fixed safe notices for selection-level non-retryable failures', () => {
+    expect(fixedTranslationErrorNotice('ERR_MODEL_AUTH')).toEqual({
+      label: '翻译模型鉴权或配置有误 · 请检查账号与模型后重开',
+      detail: '模型鉴权或配置有误，请检查账号权限、模型与接口配置后重开本页；也可稍后重试。',
+    })
+    expect(fixedTranslationErrorNotice('ERR_MODEL_CONFIG')).toEqual(
+      fixedTranslationErrorNotice('ERR_MODEL_AUTH'),
+    )
+    expect(fixedTranslationErrorNotice('ERR_MODEL_UNAVAILABLE')).toMatchObject({
+      label: '翻译模型不可用 · 请检查账号或模型配置后重开',
+    })
+    expect(fixedTranslationErrorNotice('ERR_MODEL_TIMEOUT')).toBeUndefined()
   })
 })

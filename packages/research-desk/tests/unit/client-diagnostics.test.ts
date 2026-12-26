@@ -5,6 +5,7 @@ import {
   CLIENT_DIAGNOSTIC_REQUEST_LIMIT,
   type ClientDiagnosticEvent,
   createClientDiagnostics,
+  PageAttemptTracker,
 } from '../../src/client/client-diagnostics'
 import { newDiagnosticRequestId } from '../../src/shared/diagnostics'
 import type {
@@ -212,5 +213,207 @@ describe('page session request correlation ids', () => {
     session.retry()
     expect(session.getSnapshot().attemptId).toBe(ids[2])
     await session.idle()
+  })
+})
+
+describe('E01 page attempt stage tracker', () => {
+  it('creates no request id, clock read or send while diagnostics are off', () => {
+    const createRequestId = vi.fn(() => newDiagnosticRequestId())
+    const now = vi.fn(() => 100)
+    const send = vi.fn()
+    const diagnostics = createClientDiagnostics({ send })
+    const tracker = new PageAttemptTracker(diagnostics, { createRequestId, now })
+    expect(tracker.begin()).toBeUndefined()
+    expect(createRequestId).not.toHaveBeenCalled()
+    expect(now).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(diagnostics.reset).toBeTypeOf('function')
+  })
+
+  it('reports click → extract → canvas-ready → first-visible under one request id with elapsed/duration timing', () => {
+    const sent: ClientDiagnosticEvent[] = []
+    const diagnostics = createClientDiagnostics({
+      enabled: true,
+      send: (event) => {
+        sent.push(event)
+      },
+    })
+    let clock = 1000
+    const tracker = new PageAttemptTracker(diagnostics, {
+      now: () => clock,
+      createRequestId: () => '11111111-1111-4111-8111-111111111111',
+    })
+    const attempt = tracker.begin()
+    expect(attempt?.requestId).toBe('11111111-1111-4111-8111-111111111111')
+    expect(sent).toEqual([
+      {
+        event: 'page-attempt',
+        requestId: '11111111-1111-4111-8111-111111111111',
+        stage: 'click',
+        elapsedMs: 0,
+      },
+    ])
+    clock += 5
+    attempt?.setPage(2, 10)
+    expect(sent).toHaveLength(1)
+    // first-visible before canvas-ready is ignored, never fabricated.
+    attempt?.firstVisible(2, { blocks: 3 })
+    expect(sent).toHaveLength(1)
+    attempt?.extractStart(2, { cacheHit: false })
+    expect(sent.at(-1)).toEqual({
+      event: 'page-attempt',
+      requestId: attempt?.requestId,
+      stage: 'extract-start',
+      elapsedMs: 5,
+      page: 2,
+      pageCount: 10,
+      cacheHit: false,
+    })
+    clock += 30
+    attempt?.extractEnd(2, { status: 'ok' })
+    expect(sent.at(-1)).toEqual({
+      event: 'page-attempt',
+      requestId: attempt?.requestId,
+      stage: 'extract-end',
+      elapsedMs: 35,
+      durationMs: 30,
+      page: 2,
+      pageCount: 10,
+      status: 'ok',
+      cacheHit: false,
+    })
+    clock += 20
+    attempt?.canvasReady(2)
+    expect(sent.at(-1)).toEqual({
+      event: 'page-attempt',
+      requestId: attempt?.requestId,
+      stage: 'canvas-ready',
+      elapsedMs: 55,
+      durationMs: 20,
+      page: 2,
+      pageCount: 10,
+    })
+    // Repeated canvas/extract notifications do not duplicate milestones.
+    attempt?.canvasReady(2)
+    attempt?.extractStart(2)
+    expect(sent).toHaveLength(4)
+    clock += 25
+    attempt?.firstVisible(2, { blocks: 3 })
+    expect(sent.at(-1)).toEqual({
+      event: 'page-attempt',
+      requestId: attempt?.requestId,
+      stage: 'first-visible',
+      elapsedMs: 80,
+      durationMs: 25,
+      page: 2,
+      pageCount: 10,
+      blocks: 3,
+    })
+    attempt?.firstVisible(2, { blocks: 99 })
+    expect(sent).toHaveLength(5)
+    expect(sent.map((event) => event.stage)).toEqual([
+      'click',
+      'extract-start',
+      'extract-end',
+      'canvas-ready',
+      'first-visible',
+    ])
+  })
+
+  it('drops stale/superseded/cancelled/delayed attempt stages and stops after disable', () => {
+    const sent: ClientDiagnosticEvent[] = []
+    const diagnostics = createClientDiagnostics({
+      enabled: true,
+      send: (event) => {
+        sent.push(event)
+      },
+    })
+    let clock = 10
+    let next = 0
+    const ids = [
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+      '33333333-3333-4333-8333-333333333333',
+    ]
+    const tracker = new PageAttemptTracker(diagnostics, {
+      now: () => clock++,
+      createRequestId: () => ids[next++] ?? newDiagnosticRequestId(),
+    })
+    const first = tracker.begin({ page: 1, pageCount: 2 })
+    expect(first?.requestId).toBe(ids[0])
+    first?.extractStart(1)
+    // A different page can never satisfy this attempt.
+    first?.extractEnd(2)
+    first?.canvasReady(2)
+    expect(sent.filter((event) => event.requestId === ids[0])).toHaveLength(2)
+    const second = tracker.begin({ page: 1, pageCount: 2 })
+    expect(second?.requestId).toBe(ids[1])
+    // Superseded handle can no longer emit.
+    first?.extractEnd(1)
+    first?.canvasReady(1)
+    first?.firstVisible(1)
+    expect(sent.filter((event) => event.requestId === ids[0])).toHaveLength(2)
+    second?.extractStart(1)
+    second?.extractEnd(1)
+    second?.canvasReady(1)
+    diagnostics.setEnabled(false)
+    second?.firstVisible(1)
+    expect(sent.filter((event) => event.requestId === ids[1]).map((event) => event.stage)).toEqual([
+      'click',
+      'extract-start',
+      'extract-end',
+      'canvas-ready',
+    ])
+    diagnostics.setEnabled(true)
+    const third = tracker.begin({ page: 2, pageCount: 3 })
+    expect(third?.requestId).toBe(ids[2])
+    tracker.cancel()
+    third?.extractStart(2)
+    expect(sent.filter((event) => event.requestId === ids[2]).map((event) => event.stage)).toEqual([
+      'click',
+    ])
+    // Turning diagnostics off prevents even constructing a new request id.
+    diagnostics.setEnabled(false)
+    const before = next
+    const beforeNow = clock
+    expect(tracker.begin()).toBeUndefined()
+    expect(next).toBe(before)
+    expect(clock).toBe(beforeNow)
+  })
+
+  it('keeps only allow-listed stage/field data when wired to the shared sanitizer', () => {
+    const sent: ClientDiagnosticEvent[] = []
+    const diagnostics = createClientDiagnostics({
+      enabled: true,
+      send: (event) => {
+        sent.push(event)
+      },
+    })
+    const tracker = new PageAttemptTracker(diagnostics, {
+      now: () => 50,
+      createRequestId: () => newDiagnosticRequestId(),
+    })
+    const attempt = tracker.begin({ page: 2, pageCount: 9 })
+    attempt?.extractStart(2, { cacheHit: true })
+    attempt?.extractEnd(2, { status: 'ok', cacheHit: true })
+    attempt?.canvasReady(2)
+    attempt?.firstVisible(2, { blocks: 11 })
+    const serialized = JSON.stringify(sent)
+    expect(sent.every((event) => event.event === 'page-attempt')).toBe(true)
+    expect(sent.map((event) => event.stage)).toEqual([
+      'click',
+      'extract-start',
+      'extract-end',
+      'canvas-ready',
+      'first-visible',
+    ])
+    expect(sent.find((event) => event.stage === 'extract-end')).toMatchObject({
+      cacheHit: true,
+      status: 'ok',
+    })
+    expect(sent.find((event) => event.stage === 'first-visible')).toMatchObject({ blocks: 11 })
+    for (const forbidden of ['title', 'paperId', 'path', 'text', 'quote', 'message']) {
+      expect(serialized).not.toContain(`"${forbidden}"`)
+    }
   })
 })

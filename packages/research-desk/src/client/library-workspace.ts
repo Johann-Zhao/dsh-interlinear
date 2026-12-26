@@ -2,9 +2,9 @@
  * Obsidian-backed library workspace (three panes, React.createElement only).
  *
  * Session state and request orchestration live here. Cohesive view sections
- * live in ./library/batch-panel.tsx, import-panel.tsx and properties-tab.tsx;
- * query rules, selection, property patches, formatting and the in-memory
- * session store stay in ./library/* as React-free modules.
+ * live in ./library/batch-panel.tsx, import-panel.tsx, detail-tabs.tsx and
+ * properties-tab.tsx; query rules, selection, property patches, formatting
+ * and the in-memory session store stay in ./library/* as React-free modules.
  */
 import * as React from 'react'
 import { type ClientConnection, ClientRpcError, RPC_CHANNEL } from '../shared/rpc.js'
@@ -32,12 +32,8 @@ import {
 } from './import-feedback.js'
 import { BatchPanel, BatchReport, type BatchReportItem } from './library/batch-panel.js'
 import { copyTextToClipboard } from './library/clipboard.js'
-import {
-  classifyListView,
-  type ListViewState,
-  latestHighlight,
-  sortHighlightsByPage,
-} from './library/detail.js'
+import { classifyListView, type ListViewState } from './library/detail.js'
+import { DetailTabBar, HighlightsTab, NotesTab } from './library/detail-tabs.js'
 import {
   formatCheckedAt,
   formatFirstAuthor,
@@ -46,11 +42,9 @@ import {
   formatPaperWikiLink,
   formatPdfPageLink,
   formatReadingProgress,
-  formatSummaryProvenance,
   formatVaultSource,
   formatYear,
   libraryDisplayName,
-  normalizePageNumber,
   ORDER_LABELS,
   PROPERTY_LABELS,
   projectLabel,
@@ -69,9 +63,11 @@ import {
 } from './library/layout.js'
 import {
   type AuthoritativePaperMutation,
+  detailAfterAcceptedDeltas,
   didLibraryRootChange,
   droppedLoadedSelectedIds,
   isStaleCursorError,
+  mergeAcceptedBatchRows,
   mergeLoadedPaper,
   paperAfterMutation,
   paperFromDetail,
@@ -162,12 +158,7 @@ import {
   resolveInitialFocus,
   singleSelection,
 } from './library/selection.js'
-import {
-  DETAIL_TABS,
-  type DetailTab,
-  type LibrarySession,
-  librarySessionStore,
-} from './library/store.js'
+import { type DetailTab, type LibrarySession, librarySessionStore } from './library/store.js'
 import {
   COLORS,
   MUTED_SMALL,
@@ -180,11 +171,6 @@ import {
 const h = React.createElement
 
 const TAG_PREVIEW_COUNT = 8
-const TAB_LABELS: Record<DetailTab, string> = {
-  notes: '笔记',
-  highlights: '高亮',
-  properties: '属性',
-}
 const FLAG_LABELS: Record<WorkspaceFlag, string> = {
   'with-highlights': '有高亮',
   'with-summary': '有摘要',
@@ -957,6 +943,49 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const nextItems = mergeLoadedPaper(target.items, updated)
     if (nextItems !== target.items) target.items = nextItems
     rememberPaperLabels(d02State(target), [updated])
+  }
+
+  /**
+   * S4: merge only server-accepted batch items (saved/unchanged) before the
+   * range refresh. Conflicts/failures/skips never touch rows, detail, form or
+   * D03 baselines. Later refresh failures therefore cannot hide written items.
+   */
+  function mergeAcceptedBatchResult(
+    target: LibrarySession,
+    result: WorkspaceBatchUpdateResult,
+    request: {
+      delta?: PropertyDelta[]
+      itemDeltas?: Array<{ id: string; delta: PropertyDelta[] }>
+    },
+  ): void {
+    const catalog = target.result?.projects ?? []
+    const merged = mergeAcceptedBatchRows(target.items, result.items, request, catalog)
+    if (merged.items !== target.items) target.items = merged.items
+    const d02 = d02State(target)
+    for (const update of merged.updates) {
+      if (target.detail?.id === update.id && target.selection.focusedId === update.id) {
+        const detail = detailAfterAcceptedDeltas(target.detail, update.deltas, catalog)
+        applyDetailIfSelected(target, update.id, detail)
+        continue
+      }
+      if (update.paper !== undefined) {
+        rememberPaperLabels(d02, [update.paper])
+        continue
+      }
+      // An accepted hidden/unloaded selected row has no local row to replace;
+      // still advance its D03 status baseline so the next batch is not stale.
+      for (const delta of update.deltas) {
+        if (delta.op !== 'set-status') continue
+        const previous = d02.selectionBaselines.get(update.id)
+        d02.selectionBaselines.set(update.id, {
+          status: delta.status,
+          lastPage:
+            delta.status === '待读' && delta.resetLastPage === true
+              ? null
+              : (previous?.lastPage ?? null),
+        })
+      }
+    }
   }
 
   function applyDetailIfSelected(
@@ -1751,6 +1780,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       if (skippedCount > 0) parts.push(`跳过 ${skippedCount} 篇`)
       if (conflictCount > 0) parts.push(`冲突 ${conflictCount} 篇`)
       if (failCount > 0) parts.push(`失败 ${failCount} 篇`)
+      // S4: the per-item report and the written rows must agree even while
+      // the range refresh is still pending, slow, or fails afterwards.
+      mergeAcceptedBatchResult(target, result, payload)
       updateUi({ batchBusy: false, batchReport: report, batchError: null })
       if (result.aborted === 'scope-changed') {
         pushNotice('info', '筛选范围已变化，批量操作已停止。')
@@ -2258,28 +2290,6 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     if (target.tab === tab) return
     target.tab = tab
     bump()
-  }
-
-  function handleTabKeyDown(
-    event: React.KeyboardEvent<HTMLButtonElement>,
-    current: DetailTab,
-  ): void {
-    const index = DETAIL_TABS.indexOf(current)
-    let nextIndex = index
-    if (event.key === 'ArrowRight') nextIndex = (index + 1) % DETAIL_TABS.length
-    else if (event.key === 'ArrowLeft')
-      nextIndex = (index - 1 + DETAIL_TABS.length) % DETAIL_TABS.length
-    else if (event.key === 'Home') nextIndex = 0
-    else if (event.key === 'End') nextIndex = DETAIL_TABS.length - 1
-    else return
-    event.preventDefault()
-    const next = DETAIL_TABS[nextIndex]
-    if (next === undefined) return
-    setTab(next)
-    window.setTimeout(() => {
-      const element = document.getElementById(`lib-tab-${next}`)
-      element?.focus()
-    }, 0)
   }
 
   function selectPaperFromDetail(id: string): void {
@@ -4918,420 +4928,6 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     )
   }
 
-  function renderTabs(): React.ReactElement {
-    return h(
-      'div',
-      {
-        role: 'tablist',
-        'aria-label': '论文详情内容',
-        style: { display: 'flex', gap: 2, borderBottom: `1px solid ${COLORS.border}`, minWidth: 0 },
-      },
-      ...DETAIL_TABS.map((tab) =>
-        h(
-          'button',
-          {
-            key: tab,
-            id: `lib-tab-${tab}`,
-            type: 'button',
-            role: 'tab',
-            className: 'lib-tab',
-            'aria-selected': session.tab === tab,
-            'aria-controls': 'lib-detail-tabpanel',
-            tabIndex: session.tab === tab ? 0 : -1,
-            onClick: () => setTab(tab),
-            onKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>) =>
-              handleTabKeyDown(event, tab),
-          },
-          TAB_LABELS[tab],
-        ),
-      ),
-    )
-  }
-
-  function renderNotesTab(detail: WorkspaceDetail): React.ReactNode {
-    const mine = detail.note.mine?.trim()
-    const hasMine = mine !== undefined && mine.length > 0
-    const latest = latestHighlight(detail.highlights)
-    return h(
-      'div',
-      { style: { display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 } },
-      h(
-        'section',
-        { 'aria-label': '我的笔记', style: NOTE_SECTION },
-        h(
-          'div',
-          { style: SECTION_ROW },
-          h('h4', { style: SECTION_TITLE }, '我的笔记'),
-          h('span', { style: MUTED_SMALL }, '只读'),
-        ),
-        hasMine
-          ? h(
-              'div',
-              {
-                style: {
-                  whiteSpace: 'pre-wrap',
-                  overflowWrap: 'anywhere',
-                  lineHeight: 1.7,
-                  fontSize: 13,
-                  background: COLORS.surface,
-                  borderRadius: 8,
-                  padding: '8px 10px',
-                },
-              },
-              mine,
-            )
-          : h(
-              'div',
-              { style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.65 } },
-              detail.note.hasMyNotesSection
-                ? '还没有写下笔记。在 Obsidian 里补充「我的笔记」，回到工作台就能看到。'
-                : '这篇笔记沿用旧模板，还没有「我的笔记」小节。在 Obsidian 中添加「## 我的笔记」后，写下的内容会显示在这里。',
-            ),
-        h(
-          'div',
-          null,
-          h(
-            'button',
-            {
-              type: 'button',
-              className: hasMine ? 'lib-btn' : 'lib-btn lib-btn-primary',
-              onClick: () => propsRef.current.onOpenObsidian(detail.notePath),
-            },
-            hasMine ? '在 Obsidian 中编辑笔记' : '在 Obsidian 写笔记',
-          ),
-        ),
-      ),
-      h(
-        'section',
-        { 'aria-label': '摘要', style: NOTE_SECTION },
-        h(
-          'div',
-          { style: SECTION_ROW },
-          h('h4', { style: SECTION_TITLE }, '摘要'),
-          h(
-            'span',
-            { style: MUTED_SMALL },
-            formatSummaryProvenance(detail.summary.state, detail.summary.hasContent),
-          ),
-        ),
-        detail.summary.hasContent
-          ? h(
-              'div',
-              {
-                style: {
-                  whiteSpace: 'pre-wrap',
-                  overflowWrap: 'anywhere',
-                  lineHeight: 1.7,
-                  fontSize: 13,
-                },
-              },
-              detail.summary.markdown,
-            )
-          : h(
-              'div',
-              { style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.65 } },
-              '还没有摘要正文。工作台不会自动生成或补写摘要。',
-            ),
-      ),
-      h(
-        'section',
-        { 'aria-label': '最近一条高亮', style: NOTE_SECTION },
-        h('div', { style: SECTION_ROW }, h('h4', { style: SECTION_TITLE }, '最近一条高亮')),
-        latest === undefined
-          ? h(
-              'div',
-              { style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.65 } },
-              '还没有高亮。阅读时保存的高亮会集中显示在这里。',
-            )
-          : h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 } },
-              h('div', { style: MUTED_SMALL }, `第 ${latest.page} 页`),
-              h(
-                'blockquote',
-                {
-                  style: {
-                    margin: 0,
-                    padding: '2px 0 2px 10px',
-                    borderLeft: `3px solid ${COLORS.border}`,
-                    whiteSpace: 'pre-wrap',
-                    overflowWrap: 'anywhere',
-                    fontSize: 13,
-                    lineHeight: 1.65,
-                  },
-                },
-                latest.quote,
-              ),
-              latest.note !== undefined && latest.note.trim().length > 0
-                ? h(
-                    'div',
-                    {
-                      style: {
-                        fontSize: 12,
-                        color: COLORS.muted,
-                        lineHeight: 1.6,
-                        whiteSpace: 'pre-wrap',
-                        overflowWrap: 'anywhere',
-                      },
-                    },
-                    `我的想法：${latest.note}`,
-                  )
-                : null,
-              h(
-                'div',
-                { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-                h(
-                  'button',
-                  { type: 'button', className: 'lib-btn', onClick: () => setTab('highlights') },
-                  `查看全部高亮（${detail.highlights.length}）`,
-                ),
-                detail.pdfAvailable && normalizePageNumber(latest.page) !== undefined
-                  ? h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'lib-btn',
-                        onClick: () =>
-                          propsRef.current.onOpen(detail.id, {
-                            page: latest.page,
-                            ...(latest.id.length > 0 ? { highlightId: latest.id } : {}),
-                          }),
-                      },
-                      '回原文',
-                    )
-                  : null,
-              ),
-            ),
-      ),
-      h(
-        'section',
-        {
-          'aria-label': '同课题论文',
-          style: { ...NOTE_SECTION, borderBottom: 'none', paddingBottom: 0 },
-        },
-        h('div', { style: SECTION_ROW }, h('h4', { style: SECTION_TITLE }, '同课题论文')),
-        detail.related.length === 0
-          ? h(
-              'div',
-              { style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.65 } },
-              detail.projects.length === 0
-                ? '关联课题后，这里会显示同课题的其他论文。'
-                : '这个课题下暂时没有其他论文。',
-            )
-          : h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
-              ...detail.related.map((paper) =>
-                h(
-                  'button',
-                  {
-                    key: paper.id,
-                    type: 'button',
-                    className: 'lib-btn',
-                    title: paper.title,
-                    onClick: () => selectPaperFromDetail(paper.id),
-                    style: {
-                      textAlign: 'left',
-                      whiteSpace: 'normal',
-                      overflowWrap: 'anywhere',
-                      padding: '4px 8px',
-                      background: 'transparent',
-                      lineHeight: 1.5,
-                    },
-                  },
-                  paper.title,
-                ),
-              ),
-            ),
-      ),
-    )
-  }
-
-  function renderHighlightsTab(detail: WorkspaceDetail): React.ReactNode {
-    const sorted = sortHighlightsByPage(detail.highlights)
-    if (sorted.length === 0) {
-      return h(
-        'div',
-        { style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.7, padding: '6px 0' } },
-        '还没有高亮。阅读时选中原文并保存的高亮，会按页码显示在这里。',
-      )
-    }
-    return h(
-      'div',
-      { style: { display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 } },
-      sorted.some((highlight) => highlight.storage !== 'reference')
-        ? h(
-            'div',
-            { style: MUTED_SMALL },
-            '旧版「## 高亮」条目仍可按页预览并回原文；本版新保存的高亮写入独立的「## 高亮引用」区块，可复制块引用。',
-          )
-        : null,
-      ...sorted.map((highlight, index) => {
-        const pageNumber = normalizePageNumber(highlight.page)
-        const canBack = detail.pdfAvailable && pageNumber !== undefined
-        const pdfLink = formatPdfPageLink(detail.pdfRelativePath, highlight.page, detail.title)
-        return h(
-          'article',
-          {
-            key: highlight.id.length > 0 ? highlight.id : `hl-${index}`,
-            'aria-label': `第 ${highlight.page} 页高亮`,
-            style: {
-              border: `1px solid ${COLORS.border}`,
-              borderRadius: 8,
-              padding: '8px 10px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-              minWidth: 0,
-            },
-          },
-          h(
-            'div',
-            {
-              style: {
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 8,
-                flexWrap: 'wrap',
-              },
-            },
-            h(
-              'span',
-              { style: { fontSize: 11, fontWeight: 600, color: COLORS.accent } },
-              `第 ${highlight.page} 页`,
-            ),
-            h('span', { style: MUTED_SMALL }, highlight.id),
-          ),
-          h(
-            'blockquote',
-            {
-              style: {
-                margin: 0,
-                whiteSpace: 'pre-wrap',
-                overflowWrap: 'anywhere',
-                lineHeight: 1.7,
-                fontSize: 13,
-              },
-            },
-            highlight.quote,
-          ),
-          highlight.zhQuote !== undefined && highlight.zhQuote.trim().length > 0
-            ? h(
-                'div',
-                { style: { minWidth: 0 } },
-                h('div', { style: { ...MUTED_SMALL, marginBottom: 2 } }, '中文摘录'),
-                h(
-                  'div',
-                  {
-                    style: {
-                      whiteSpace: 'pre-wrap',
-                      overflowWrap: 'anywhere',
-                      lineHeight: 1.7,
-                      fontSize: 13,
-                    },
-                  },
-                  highlight.zhQuote,
-                ),
-              )
-            : null,
-          highlight.note !== undefined && highlight.note.trim().length > 0
-            ? h(
-                'div',
-                {
-                  style: {
-                    background: COLORS.surface,
-                    borderRadius: 6,
-                    padding: '6px 8px',
-                    minWidth: 0,
-                  },
-                },
-                h('div', { style: { ...MUTED_SMALL, marginBottom: 2 } }, '我的想法'),
-                h(
-                  'div',
-                  {
-                    style: {
-                      whiteSpace: 'pre-wrap',
-                      overflowWrap: 'anywhere',
-                      lineHeight: 1.65,
-                      fontSize: 12,
-                    },
-                  },
-                  highlight.note,
-                ),
-              )
-            : null,
-          h(
-            'div',
-            {
-              style: {
-                display: 'flex',
-                gap: 6,
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                minWidth: 0,
-              },
-            },
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'lib-btn',
-                disabled: !canBack,
-                title: canBack
-                  ? '在阅读器中打开这一页并尝试定位到高亮'
-                  : !detail.pdfAvailable
-                    ? 'PDF 不可用：请先重新关联 PDF；现在只能查看笔记。'
-                    : '页码不可用，无法回到原文。',
-                onClick: () => {
-                  if (canBack && pageNumber !== undefined)
-                    propsRef.current.onOpen(detail.id, {
-                      page: pageNumber,
-                      highlightId: highlight.id,
-                    })
-                },
-              },
-              '回原文',
-            ),
-            !canBack
-              ? h(
-                  'span',
-                  { style: MUTED_SMALL },
-                  detail.pdfAvailable
-                    ? '页码不可用，暂不能回到原文'
-                    : 'PDF 不可用：仅可查看笔记，请先重新关联 PDF',
-                )
-              : null,
-            pdfLink !== undefined
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'lib-btn',
-                    title: pdfLink,
-                    onClick: () => void copyPdfPageLink(detail, highlight),
-                  },
-                  '复制 PDF 页链接',
-                )
-              : null,
-            highlight.storage === 'reference'
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'lib-btn',
-                    title: '复制指向独立高亮区块的可嵌入块引用',
-                    onClick: () => void copyHighlightBlockRef(detail, highlight),
-                  },
-                  '复制块引用',
-                )
-              : null,
-          ),
-        )
-      }),
-    )
-  }
-
   function renderPropertiesTab(detail: WorkspaceDetail): React.ReactNode {
     return h(PropertiesTab, {
       detail,
@@ -5356,11 +4952,22 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function renderDetailBody(detail: WorkspaceDetail): React.ReactNode {
-    return session.tab === 'notes'
-      ? renderNotesTab(detail)
-      : session.tab === 'highlights'
-        ? renderHighlightsTab(detail)
-        : renderPropertiesTab(detail)
+    if (session.tab === 'properties') return renderPropertiesTab(detail)
+    if (session.tab === 'highlights') {
+      return h(HighlightsTab, {
+        detail,
+        onOpen: (id, target) => propsRef.current.onOpen(id, target),
+        onCopyPdfPageLink: copyPdfPageLink,
+        onCopyHighlightBlockRef: copyHighlightBlockRef,
+      })
+    }
+    return h(NotesTab, {
+      detail,
+      onOpenObsidian: (notePath) => propsRef.current.onOpenObsidian(notePath),
+      onOpen: (id, target) => propsRef.current.onOpen(id, target),
+      onShowHighlights: () => setTab('highlights'),
+      onSelectRelated: selectPaperFromDetail,
+    })
   }
 
   function renderDetailPane(): React.ReactElement {
@@ -5497,7 +5104,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           )
         : null,
       renderDetailHeader(detail),
-      renderTabs(),
+      h(DetailTabBar, { activeTab: session.tab, onSelectTab: setTab }),
       h(
         'div',
         {

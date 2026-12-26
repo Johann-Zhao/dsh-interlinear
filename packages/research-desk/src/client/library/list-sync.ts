@@ -5,6 +5,7 @@
 import type {
   PropertyDelta,
   PropertyPatch,
+  WorkspaceBatchItemResult,
   WorkspaceDetail,
   WorkspacePaper,
   WorkspaceProject,
@@ -98,16 +99,16 @@ export function paperAfterPatch(
 }
 
 /** Local fallback for delta responses that omit `detail`; mirrors accepted deltas only. */
-export function paperAfterDeltas(
-  paper: WorkspacePaper,
+export function paperAfterDeltas<T extends WorkspacePaper>(
+  paper: T,
   deltas: readonly PropertyDelta[],
   catalog: readonly WorkspaceProject[] = [],
-): WorkspacePaper {
-  const next: WorkspacePaper = {
+): T {
+  const next = {
     ...paper,
     tags: [...paper.tags],
     projects: paper.projects.map((project) => ({ ...project })),
-  }
+  } as T
   for (const delta of deltas) {
     if (delta.op === 'set-status') {
       next.status = delta.status
@@ -125,6 +126,79 @@ export function paperAfterDeltas(
     }
   }
   return next
+}
+
+/** Synthetic authoritative detail after accepted batch deltas, including D03 bases. */
+export function detailAfterAcceptedDeltas(
+  detail: WorkspaceDetail,
+  deltas: readonly PropertyDelta[],
+  catalog: readonly WorkspaceProject[] = [],
+): WorkspaceDetail {
+  const next = paperAfterDeltas(detail, deltas, catalog)
+  const bases = { ...detail.bases }
+  for (const delta of deltas) {
+    if (delta.op === 'set-status') bases.status = next.status
+    else if (delta.op === 'add-tag' || delta.op === 'remove-tag') bases.tags = [...next.tags]
+    else if (delta.op === 'add-project' || delta.op === 'remove-project') {
+      bases.projects = next.projects.map((project) => project.key)
+    }
+  }
+  return { ...next, bases }
+}
+
+export interface BatchDeltasRequest {
+  delta?: readonly PropertyDelta[]
+  itemDeltas?: ReadonlyArray<{ id: string; delta: readonly PropertyDelta[] }>
+}
+
+export interface AcceptedBatchDelta {
+  id: string
+  deltas: readonly PropertyDelta[]
+}
+
+/**
+ * S4: only server-accepted item statuses (saved/unchanged) may update local
+ * rows. Conflict/failed/skipped outcomes never contribute local deltas.
+ */
+export function acceptedBatchDeltas(
+  request: BatchDeltasRequest,
+  items: readonly Pick<WorkspaceBatchItemResult, 'id' | 'status'>[],
+): AcceptedBatchDelta[] {
+  const perItem =
+    request.itemDeltas === undefined
+      ? undefined
+      : new Map(request.itemDeltas.map((entry) => [entry.id, entry.delta]))
+  const accepted: AcceptedBatchDelta[] = []
+  for (const item of items) {
+    if (item.status !== 'saved' && item.status !== 'unchanged') continue
+    const deltas = perItem === undefined ? request.delta : perItem.get(item.id)
+    if (deltas === undefined || deltas.length === 0) continue
+    accepted.push({ id: item.id, deltas })
+  }
+  return accepted
+}
+
+export interface AcceptedBatchRowUpdate extends AcceptedBatchDelta {
+  paper?: WorkspacePaper
+}
+
+/** Apply only accepted batch items to already-loaded rows, preserving order. */
+export function mergeAcceptedBatchRows(
+  items: readonly WorkspacePaper[],
+  resultItems: readonly Pick<WorkspaceBatchItemResult, 'id' | 'status'>[],
+  request: BatchDeltasRequest,
+  catalog: readonly WorkspaceProject[] = [],
+): { items: WorkspacePaper[]; updates: AcceptedBatchRowUpdate[] } {
+  let nextItems = items as WorkspacePaper[]
+  const updates: AcceptedBatchRowUpdate[] = []
+  for (const accepted of acceptedBatchDeltas(request, resultItems)) {
+    const current = nextItems.find((paper) => paper.id === accepted.id)
+    const paper =
+      current === undefined ? undefined : paperAfterDeltas(current, accepted.deltas, catalog)
+    if (paper !== undefined) nextItems = mergeLoadedPaper(nextItems, paper)
+    updates.push({ ...accepted, ...(paper === undefined ? {} : { paper }) })
+  }
+  return { items: nextItems, updates }
 }
 
 export interface AuthoritativePaperMutation {

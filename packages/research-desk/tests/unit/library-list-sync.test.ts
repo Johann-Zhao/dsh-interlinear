@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  acceptedBatchDeltas,
+  detailAfterAcceptedDeltas,
   didLibraryRootChange,
   droppedLoadedSelectedIds,
   isStaleCursorError,
+  mergeAcceptedBatchRows,
   mergeLoadedPaper,
   paperAfterDeltas,
   paperAfterMutation,
@@ -336,5 +339,108 @@ describe('L03 loaded-range selection and recovery helpers', () => {
     await expect(callLibraryRpc(plain, 'library.query', {})).rejects.toMatchObject({
       message: '普通失败',
     })
+  })
+})
+
+describe('L03 S4 accepted batch local merge', () => {
+  const markRead = [
+    {
+      op: 'set-status' as const,
+      status: '已读' as const,
+      expectedStatus: '待读' as const,
+      expectedLastPage: 7,
+    },
+  ]
+
+  it('only returns saved/unchanged items and chooses shared vs per-item deltas', () => {
+    const shared = [{ op: 'add-tag' as const, value: 'accepted' }]
+    const resultItems = [
+      { id: 'p1', status: 'saved' as const },
+      { id: 'p2', status: 'conflict' as const },
+      { id: 'p3', status: 'failed' as const },
+      { id: 'p4', status: 'skipped' as const },
+      { id: 'p5', status: 'unchanged' as const },
+    ]
+    expect(acceptedBatchDeltas({ delta: shared }, resultItems)).toEqual([
+      { id: 'p1', deltas: shared },
+      { id: 'p5', deltas: shared },
+    ])
+    const perItem = [
+      { id: 'p1', delta: markRead },
+      { id: 'p2', delta: markRead },
+      { id: 'p4', delta: markRead },
+    ]
+    expect(acceptedBatchDeltas({ delta: shared, itemDeltas: perItem }, resultItems)).toEqual([
+      { id: 'p1', deltas: markRead },
+    ])
+    expect(
+      acceptedBatchDeltas({ delta: shared }, [
+        { id: 'p1', status: 'conflict' },
+        { id: 'p2', status: 'failed' },
+      ]),
+    ).toEqual([])
+    expect(acceptedBatchDeltas({ delta: [] }, [{ id: 'p1', status: 'saved' }])).toEqual([])
+  })
+
+  it('merges only server-accepted rows and never writes conflict/failed/skipped rows', () => {
+    const p1 = paper('p1')
+    const p2 = paper('p2')
+    const p3 = paper('p3')
+    const p4 = paper('p4')
+    const other = paper('p9', { title: 'Untouched other page' })
+    const items = [p1, p2, p3, p4, other]
+    const result = mergeAcceptedBatchRows(
+      items,
+      [
+        { id: 'p1', status: 'saved' },
+        { id: 'p2', status: 'conflict' },
+        { id: 'p3', status: 'failed' },
+        { id: 'p4', status: 'unchanged' },
+        { id: 'hidden', status: 'saved' },
+      ],
+      { delta: [{ op: 'add-tag', value: 'batch-ok' }] },
+    )
+    expect(result.items).not.toBe(items)
+    expect(result.items.map((entry) => entry.id)).toEqual(['p1', 'p2', 'p3', 'p4', 'p9'])
+    expect(result.items[0]?.tags).toEqual(['ml', 'fixture', 'batch-ok'])
+    expect(result.items[1]).toBe(p2)
+    expect(result.items[2]).toBe(p3)
+    expect(result.items[3]?.tags).toEqual(['ml', 'fixture', 'batch-ok'])
+    expect(result.items[4]).toBe(other)
+    expect(p1.tags).toEqual(['ml', 'fixture'])
+    expect(result.updates.map((update) => [update.id, update.paper !== undefined])).toEqual([
+      ['p1', true],
+      ['p4', true],
+      ['hidden', false],
+    ])
+  })
+
+  it('updates focused detail and D03 bases only for accepted delta fields', () => {
+    const original = detail('p1')
+    const before = structuredClone(original)
+    const next = detailAfterAcceptedDeltas(
+      original,
+      [
+        ...markRead,
+        { op: 'add-tag', value: 'accepted' },
+        { op: 'add-project', project: 'Research/Projects/robotics' },
+      ],
+      catalog,
+    )
+    expect(next.status).toBe('已读')
+    expect(next.tags).toEqual(['ml', 'fixture', 'accepted'])
+    expect(next.projects.map((project) => project.key)).toEqual([
+      'Research/Projects/agents',
+      'Research/Projects/robotics',
+    ])
+    expect(next.bases.status).toBe('已读')
+    expect(next.bases.tags).toEqual(['ml', 'fixture', 'accepted'])
+    expect(next.bases.projects).toEqual(['Research/Projects/agents', 'Research/Projects/robotics'])
+    expect(next.summary).toEqual(original.summary)
+    expect(next.highlights).toBe(original.highlights)
+    expect(next.note).toBe(original.note)
+    expect(next.related).toBe(original.related)
+    expect(next.bases.title).toBe(original.bases.title)
+    expect(original).toEqual(before)
   })
 })

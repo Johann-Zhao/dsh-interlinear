@@ -12,6 +12,7 @@ import {
   type InlineTranslationRepairResult,
   type InlineTranslationRequest,
   type InlineTranslationResult,
+  type InlineTranslationWaitingPhase,
   LOOKUP_MODEL_TIMEOUT_MS,
   type TranslationBrief,
   type TranslationBriefStatus,
@@ -72,7 +73,7 @@ import { createNativeImporter } from './vault/native-import.js'
 import { updateNoteRawFile } from './vault/note.js'
 import { createVaultReader } from './vault/reader.js'
 import { searchContext } from './vault/search.js'
-import { generateSummary, readStoredSummary, writeStoredSummary } from './vault/summary.js'
+import { generateSummary, type readStoredSummary, writeStoredSummary } from './vault/summary.js'
 import { replaceSummaryContent, summarySignature } from './vault/summary-workflow.js'
 import { UploadStore } from './vault/upload.js'
 import { createWorkspace, storedSummaryFromContent } from './vault/workspace.js'
@@ -226,6 +227,12 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     const runId = requestId
     try {
       const result = await run(runId, emit, startedAt)
+      const waitingPhase =
+        result.waitingPhase === 'cache' ||
+        result.waitingPhase === 'brief' ||
+        result.waitingPhase === 'first-batch'
+          ? result.waitingPhase
+          : undefined
       const needsRepair =
         'repairToken' in result &&
         typeof (result as { repairToken?: unknown }).repairToken === 'string'
@@ -233,11 +240,13 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         stage: 'complete',
         attempt: 1,
         status:
-          result.missingIds.length === 0
-            ? 'ok'
-            : result.units.length > 0 || needsRepair
-              ? 'partial'
-              : 'failed',
+          waitingPhase !== undefined
+            ? `waiting-${waitingPhase}`
+            : result.missingIds.length === 0
+              ? 'ok'
+              : result.units.length > 0 || needsRepair
+                ? 'partial'
+                : 'failed',
         blocks: input.units.length,
         translatedBlocks: result.units.length,
         missingBlocks: result.missingIds.length,
@@ -1771,6 +1780,28 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       options: { signal?: AbortSignal } = {},
     ): Promise<InlineTranslationAttemptResult> =>
       runPageAttempt(request, options.signal, async (requestId, emit, startedAt) => {
+        const waitingOptIn = request.acceptWaitingPhases === true
+        const waitingAck =
+          waitingOptIn &&
+          (request.acknowledgedWaitingPhase === 'cache' ||
+            request.acknowledgedWaitingPhase === 'brief' ||
+            request.acknowledgedWaitingPhase === 'first-batch')
+            ? request.acknowledgedWaitingPhase
+            : undefined
+        const waitingResult = (
+          phase: InlineTranslationWaitingPhase,
+        ): InlineTranslationAttemptResult => ({
+          page: request.page,
+          units: [],
+          missingIds: request.units.map((unit) => unit.id),
+          cached: false,
+          rejected: [],
+          waitingPhase: phase,
+        })
+        // T03 opt-in: let the client paint the cache phase before any paper
+        // resolution, brief lookup or model work starts. Legacy clients omit
+        // acceptWaitingPhases and never receive synthetic waiting replies.
+        if (waitingOptIn && waitingAck === undefined) return waitingResult('cache')
         const diagOn = diagnosticsEnabled()
         const extra = {
           ...(requestId === undefined ? {} : { requestId }),
@@ -1820,6 +1851,25 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           }
         }
         const prepareStartedAt = diagOn ? Date.now() : 0
+        if (waitingOptIn && waitingAck === 'cache' && paper.activeLlm !== undefined) {
+          return waitingResult(cachedBrief === undefined ? 'brief' : 'first-batch')
+        }
+        if (waitingOptIn && waitingAck === 'brief') {
+          const resolved = await resolveInlineBrief(paper, id, cachedBrief, options.signal)
+          if (diagOn && cachedBrief === undefined) {
+            emit({
+              stage: 'brief',
+              attempt: 1,
+              status: resolved.briefStatus,
+              cacheHit: false,
+              durationMs: Date.now() - prepareStartedAt,
+            })
+          }
+          if (options.signal?.aborted === true) {
+            throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消，已保留通过的段落')
+          }
+          return waitingResult('first-batch')
+        }
         const resolved = await resolveInlineBrief(paper, id, cachedBrief, options.signal)
         if (diagOn && cachedBrief === undefined) {
           emit({

@@ -14,14 +14,22 @@ import type {
   InlineTranslationRepairRequest,
   InlineTranslationRepairResult,
   InlineTranslationResult,
+  InlineTranslationWaitingPhase,
   TranslationBriefStatus,
 } from '../../shared/translate.js'
+import { classifyInlineTranslationError } from './toolbar-status.js'
 import {
   applyTranslationFailure,
   applyTranslationResult,
   errorMessageOf,
   type PageTranslationState,
 } from './translation.js'
+
+/** T03: fixed, text-free reasons for blocks that came back without output. */
+export const MISSING_TRANSLATION_MESSAGE = '该段缺少可用译文（返回内容缺失或格式无效）'
+export const REPAIR_MISSING_TRANSLATION_MESSAGE =
+  '返修未返回该段的可用译文（返回内容缺失或格式无效）'
+export const WAITING_PROTOCOL_ERROR_MESSAGE = '翻译服务未返回实际译文，已停止等待；请重试'
 
 export type PageTranslationPhase =
   | 'empty'
@@ -53,6 +61,10 @@ export interface PageTranslationSnapshot extends PageTranslationState {
   readonly refreshErrorCode?: string
   /** Optional Host brief status; absent for legacy responses (T07). */
   readonly briefStatus?: TranslationBriefStatus
+  /** T03 opt-in waiting phase while the Host resolves cache/brief/model. */
+  readonly waitingPhase?: InlineTranslationWaitingPhase
+  /** True after an explicit retry of missing blocks, until it settles. */
+  readonly retrying: boolean
   /** Random id correlating opt-in timing diagnostics for the current run. */
   readonly attemptId: string
   readonly revision: number
@@ -67,7 +79,13 @@ export interface PageTranslationSessionOptions {
 
 export type PageTranslationRequest = (
   units: readonly InlineSourceUnit[],
-  options: { force: boolean; requestId: string; signal: AbortSignal },
+  options: {
+    force: boolean
+    requestId: string
+    signal: AbortSignal
+    acceptWaitingPhases?: boolean
+    acknowledgedWaitingPhase?: InlineTranslationWaitingPhase
+  },
 ) => Promise<InlineTranslationAttemptResult | InlineTranslationResult>
 
 export type PageTranslationRepair = (
@@ -95,6 +113,20 @@ function errorCodeOf(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined
   const code = (error as { code?: unknown }).code
   return typeof code === 'string' && code.trim().length > 0 ? code.trim() : undefined
+}
+
+function waitingPhaseOf(
+  result: InlineTranslationResult,
+): InlineTranslationWaitingPhase | undefined {
+  if (!Array.isArray(result.units) || result.units.length > 0) return undefined
+  if (
+    result.waitingPhase === 'cache' ||
+    result.waitingPhase === 'brief' ||
+    result.waitingPhase === 'first-batch'
+  ) {
+    return result.waitingPhase
+  }
+  return undefined
 }
 
 /**
@@ -179,6 +211,8 @@ export class PageTranslationSession {
   private halted = false
   private cancelled = false
   private refreshing = false
+  private retrying = false
+  private waitingPhase: InlineTranslationWaitingPhase | undefined
   private refreshError: string | undefined
   private refreshErrorCode: string | undefined
   private briefStatus: TranslationBriefStatus | undefined
@@ -278,6 +312,9 @@ export class PageTranslationSession {
   /** One-shot redo: old accepted text stays visible until replacements pass checks. */
   refresh(requestId?: string): void {
     if (this.disposed) return
+    if (classifyInlineTranslationError(this.refreshErrorCode ?? this.errorCode) !== 'retryable') {
+      return
+    }
     this.abortActiveRun()
     this.attemptId = requestId ?? this.createRequestId()
     this.runSequence += 1
@@ -288,6 +325,8 @@ export class PageTranslationSession {
     this.error = undefined
     this.errorCode = undefined
     this.refreshing = true
+    this.retrying = false
+    this.waitingPhase = undefined
     this.refreshError = undefined
     this.refreshErrorCode = undefined
     this.runningIds = []
@@ -300,6 +339,9 @@ export class PageTranslationSession {
   /** Explicitly retry only blocks that do not have an accepted translation. */
   retry(requestId?: string): void {
     if (this.disposed) return
+    if (classifyInlineTranslationError(this.refreshErrorCode ?? this.errorCode) !== 'retryable') {
+      return
+    }
     this.abortActiveRun()
     this.attemptId = requestId ?? this.createRequestId()
     this.runSequence += 1
@@ -309,6 +351,7 @@ export class PageTranslationSession {
     this.error = undefined
     this.errorCode = undefined
     this.repairing = false
+    this.waitingPhase = undefined
     this.refreshErrorCode = undefined
     if (this.refreshError !== undefined) {
       this.refreshError = undefined
@@ -317,6 +360,7 @@ export class PageTranslationSession {
     for (const unit of this.units) {
       if (this.acceptedFor(unit) === undefined) delete this.failed[unit.id]
     }
+    this.retrying = this.units.some((unit) => this.acceptedFor(unit) === undefined)
     this.emit()
     this.pump()
   }
@@ -331,6 +375,8 @@ export class PageTranslationSession {
     this.cancelled = true
     this.errorCode = undefined
     this.refreshErrorCode = undefined
+    this.waitingPhase = undefined
+    this.retrying = false
     this.runningIds = []
     this.running = 0
     this.repairing = false
@@ -363,6 +409,8 @@ export class PageTranslationSession {
     this.cancelled = true
     this.errorCode = undefined
     this.refreshErrorCode = undefined
+    this.waitingPhase = undefined
+    this.retrying = false
     this.runningIds = []
     this.running = 0
     this.repairing = false
@@ -486,7 +534,9 @@ export class PageTranslationSession {
             )
             const repairedFailure = normalizedError(repaired.error)
             const message =
-              repairedFailure?.message ?? rejection?.issues[0]?.message ?? '模型没有返回全部译文'
+              repairedFailure?.message ??
+              rejection?.issues[0]?.message ??
+              REPAIR_MISSING_TRANSLATION_MESSAGE
             const code = repairedFailure !== undefined ? repairedFailure.code : undefined
             const failedState = applyTranslationFailure(
               this.currentState(),
@@ -527,10 +577,82 @@ export class PageTranslationSession {
       this.errorCode = undefined
       this.emit()
       let result: InlineTranslationResult
+      const seenWaiting = new Set<InlineTranslationWaitingPhase>()
+      let waitingAck: InlineTranslationWaitingPhase | undefined
       try {
-        result = await request(batch, { force, requestId: attemptId, signal })
+        for (;;) {
+          const response = await request(batch, {
+            force,
+            requestId: attemptId,
+            signal,
+            acceptWaitingPhases: true,
+            ...(waitingAck === undefined ? {} : { acknowledgedWaitingPhase: waitingAck }),
+          })
+          if (runId !== this.runSequence || this.disposed) return
+          const waiting = waitingPhaseOf(response)
+          if (waiting === undefined) {
+            this.waitingPhase = undefined
+            result = response
+            break
+          }
+          const stillCurrent = force
+            ? batch.some((unit) => this.isCurrentSource(unit))
+            : batch.some((unit) => this.isCurrentMissing(unit))
+          if (!this.active || !stillCurrent) {
+            // Passive leave/late media: do not send another handshake RPC or
+            // start model work off-page. A forced refresh intentionally keeps
+            // already-accepted old drafts in its batch, so it must test source
+            // currency instead of `isCurrentMissing` (which is false for all
+            // of those units and previously stopped the handshake after cache).
+            this.waitingPhase = undefined
+            this.running = 0
+            this.runningIds = []
+            this.repairing = false
+            if (!this.active) {
+              this.refreshing = false
+              this.retrying = false
+            }
+            this.emit()
+            return
+          }
+          if (seenWaiting.has(waiting) || seenWaiting.size >= 3) {
+            // A Host must advance cache -> brief? -> first-batch -> real result.
+            // Bound retries so a broken/legacy peer can never trap this run in
+            // an infinite waiting/resend loop.
+            this.waitingPhase = undefined
+            this.running = 0
+            this.runningIds = []
+            this.repairing = false
+            const failedNow = batch.filter((unit) => this.isCurrentSource(unit))
+            if (failedNow.length > 0) {
+              this.ingestState(
+                applyTranslationFailure(
+                  this.currentState(),
+                  failedNow.map((unit) => unit.id),
+                  WAITING_PROTOCOL_ERROR_MESSAGE,
+                ),
+              )
+              this.error = WAITING_PROTOCOL_ERROR_MESSAGE
+              this.errorCode = undefined
+              this.halted = true
+            }
+            if (this.refreshing) {
+              this.refreshError = WAITING_PROTOCOL_ERROR_MESSAGE
+              this.refreshErrorCode = undefined
+            }
+            this.refreshing = false
+            this.retrying = false
+            this.emit()
+            return
+          }
+          seenWaiting.add(waiting)
+          waitingAck = waiting
+          this.waitingPhase = waiting
+          this.emit()
+        }
       } catch (error) {
         if (runId !== this.runSequence || this.disposed || signal.aborted) return
+        this.waitingPhase = undefined
         this.running = 0
         this.runningIds = []
         // A failure belongs to this run only while at least one requested
@@ -683,7 +805,7 @@ export class PageTranslationSession {
               repairError = attemptError.message
               repairErrorCode = attemptError.code
             } else {
-              repairError = '模型没有返回全部译文'
+              repairError = REPAIR_MISSING_TRANSLATION_MESSAGE
             }
           } else {
             this.settleResolvedFailure()
@@ -721,7 +843,9 @@ export class PageTranslationSession {
           repairError = attemptError.message
           repairErrorCode = attemptError.code
         } else {
-          repairError = rejection?.[0]?.issues[0]?.message ?? '模型没有返回全部译文'
+          repairError =
+            rejection?.find((item) => missing.some((unit) => unit.id === item.id))?.issues[0]
+              ?.message ?? MISSING_TRANSLATION_MESSAGE
         }
       }
       this.running = 0
@@ -730,10 +854,10 @@ export class PageTranslationSession {
         const failedState = applyTranslationFailure(
           this.currentState(),
           missing.map((unit) => unit.id),
-          repairError ?? '模型没有返回全部译文',
+          repairError ?? MISSING_TRANSLATION_MESSAGE,
         )
         this.ingestState(failedState)
-        this.error = repairError ?? '模型没有返回全部译文'
+        this.error = repairError ?? MISSING_TRANSLATION_MESSAGE
         this.errorCode = repairErrorCode
         if (this.refreshing) {
           this.refreshError = this.error
@@ -830,6 +954,7 @@ export class PageTranslationSession {
     this.halted = false
     this.error = undefined
     this.errorCode = undefined
+    this.retrying = false
   }
 
   private currentState(): PageTranslationState {
@@ -911,6 +1036,8 @@ export class PageTranslationSession {
         ? {}
         : { refreshErrorCode: this.refreshErrorCode }),
       ...(this.briefStatus === undefined ? {} : { briefStatus: this.briefStatus }),
+      ...(this.waitingPhase === undefined ? {} : { waitingPhase: this.waitingPhase }),
+      retrying: this.retrying,
       attemptId: this.attemptId,
       revision: this.revision,
     }

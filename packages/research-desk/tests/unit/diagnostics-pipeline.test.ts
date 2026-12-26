@@ -824,6 +824,97 @@ describe('E01 diagnostics RPC gating', () => {
     if (!tooMany.ok) expect(tooMany.error.code).toBe('ERR_VALIDATION')
     expect(eventsOf(enabledLines, 'page-attempt', requestId)).toHaveLength(1)
   })
+
+  it('accepts the page-reading click/extract/canvas/visible stages and keeps private fields out of Host logs', async () => {
+    const lines: string[] = []
+    configureDiagnostics(path.join(root, 'data'), {
+      enabled: true,
+      sink: (line) => lines.push(line),
+    })
+    const rpc = rpcFor(gatewayWith(undefined))
+    const requestId = newDiagnosticRequestId()
+    const stages = [
+      { stage: 'click', elapsedMs: 0 },
+      { stage: 'extract-start', elapsedMs: 4, page: 2, pageCount: 7, cacheHit: false },
+      { stage: 'extract-end', elapsedMs: 19, durationMs: 15, page: 2, pageCount: 7, status: 'ok' },
+      { stage: 'canvas-ready', elapsedMs: 42, durationMs: 23, page: 2, pageCount: 7 },
+      {
+        stage: 'first-visible',
+        elapsedMs: 71,
+        durationMs: 29,
+        page: 2,
+        pageCount: 7,
+        blocks: 3,
+        title: 'Private Reading Title',
+        paperId: 'private-paper-reading',
+        path: 'C:/private/reading.pdf',
+        text: 'Private translated body',
+        quote: 'Private quoted sentence',
+        message: 'private failure text',
+      },
+    ]
+    const recorded = await rpc(
+      'diagnostics.record',
+      { events: stages.map((stage) => ({ event: 'page-attempt', requestId, ...stage })) },
+      signal,
+    )
+    expect(recorded).toEqual({ ok: true, value: { accepted: 5 } })
+    expect(eventsOf(lines, 'page-attempt', requestId)).toEqual([
+      expect.objectContaining({ stage: 'click', elapsedMs: 0 }),
+      expect.objectContaining({
+        stage: 'extract-start',
+        elapsedMs: 4,
+        page: 2,
+        pageCount: 7,
+        cacheHit: false,
+      }),
+      expect.objectContaining({
+        stage: 'extract-end',
+        elapsedMs: 19,
+        durationMs: 15,
+        page: 2,
+        status: 'ok',
+      }),
+      expect.objectContaining({
+        stage: 'canvas-ready',
+        elapsedMs: 42,
+        durationMs: 23,
+        page: 2,
+      }),
+      expect.objectContaining({
+        stage: 'first-visible',
+        elapsedMs: 71,
+        durationMs: 29,
+        page: 2,
+        blocks: 3,
+      }),
+    ])
+    const serialized = JSON.stringify(lines)
+    for (const sensitive of [
+      'Private Reading Title',
+      'private-paper-reading',
+      'C:/private/reading.pdf',
+      'Private translated body',
+      'Private quoted sentence',
+      'private failure text',
+    ]) {
+      expect(serialized).not.toContain(sensitive)
+    }
+    expectOnlyAllowListedRecords(lines)
+    // Non-random ids, unknown events and malformed stage names are refused.
+    const denied = await rpc(
+      'diagnostics.record',
+      {
+        events: [
+          { event: 'page-attempt', requestId: 'paper-id', stage: 'click' },
+          { event: 'vault-set', requestId: newDiagnosticRequestId(), stage: 'click' },
+          { event: 'page-attempt', requestId: newDiagnosticRequestId(), stage: 'BAD STAGE' },
+        ],
+      },
+      signal,
+    )
+    expect(denied).toEqual({ ok: true, value: { accepted: 0 } })
+  })
 })
 
 describe('E01 disabled diagnostics', () => {

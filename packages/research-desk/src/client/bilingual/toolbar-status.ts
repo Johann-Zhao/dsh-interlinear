@@ -4,6 +4,8 @@
  * actual in-flight work, never from counts alone, so a finished page with
  * missing blocks shows a retry action instead of an endless spinner.
  */
+
+import type { InlineTranslationWaitingPhase } from '../../shared/translate.js'
 import type { BilingualPageStatus } from './mirror-page.js'
 
 export type InlineToolbarTone = 'normal' | 'busy' | 'error' | 'muted'
@@ -52,6 +54,21 @@ const CONFIGURATION_NOTICE = {
   detail: '模型鉴权或配置有误，请检查账号权限、模型与接口配置后重开本页；也可稍后重试。',
 } as const
 
+/** Safe fixed copy for non-retryable model errors; also used by selection UI. */
+export function fixedTranslationErrorNotice(
+  code: string | undefined,
+): { label: string; detail: string } | undefined {
+  const errorClass = classifyInlineTranslationError(code)
+  if (errorClass === 'retryable') return undefined
+  return errorClass === 'unavailable' ? UNAVAILABLE_NOTICE : CONFIGURATION_NOTICE
+}
+
+const WAITING_PHASE_LABELS: Record<InlineTranslationWaitingPhase, string> = {
+  cache: '正在读取缓存…',
+  brief: '正在准备简报…',
+  'first-batch': '正在生成首批译文…',
+}
+
 export function inlineToolbarModel(status: BilingualPageStatus | undefined): InlineToolbarModel {
   if (status === undefined) {
     return {
@@ -95,6 +112,34 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
         : { canRedo: true }),
     }
   }
+  const errorClass = classifyInlineTranslationError(errorCode)
+  if (errorClass !== 'retryable') {
+    const notice = errorClass === 'unavailable' ? UNAVAILABLE_NOTICE : CONFIGURATION_NOTICE
+    return {
+      ...base,
+      label: `${notice.label}${mediaNote}`,
+      tone: 'error',
+      busy: false,
+      canStop: false,
+      canRetry: false,
+      canRedo: false,
+      detail: notice.detail,
+    }
+  }
+  if (status.waitingPhase !== undefined) {
+    const waitingLabel = WAITING_PHASE_LABELS[status.waitingPhase]
+    if (waitingLabel !== undefined) {
+      return {
+        ...base,
+        label: `${waitingLabel}${mediaNote}`,
+        tone: 'busy',
+        busy: working,
+        canStop: working,
+        canRetry: false,
+        canRedo: false,
+      }
+    }
+  }
   if (refreshing) {
     return {
       ...base,
@@ -116,7 +161,7 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   if (working) {
     return {
       ...base,
-      label: `正在翻译 ${inFlight} 段 · 已完成 ${translated}/${total} 段${mediaNote}`,
+      label: `${status.retrying === true ? '正在补译' : '正在翻译'} ${inFlight} 段 · 已完成 ${translated}/${total} 段${mediaNote}`,
       tone: 'busy',
       busy: true,
       canStop: true,
@@ -132,20 +177,6 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
       label: `正在准备翻译 · 共 ${total} 段${mediaNote}`,
       tone: 'busy',
       busy: false,
-    }
-  }
-  const errorClass = classifyInlineTranslationError(errorCode)
-  if (errorClass !== 'retryable') {
-    const notice = errorClass === 'unavailable' ? UNAVAILABLE_NOTICE : CONFIGURATION_NOTICE
-    return {
-      ...base,
-      label: `${notice.label}${mediaNote}`,
-      tone: 'error',
-      busy: false,
-      canStop: false,
-      canRetry: false,
-      canRedo: false,
-      detail: notice.detail,
     }
   }
   // A forced refresh can finish with every old block still displayed while
@@ -175,6 +206,16 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
   }
   if (remaining > 0) {
     if (translated === 0) {
+      if (error !== undefined && status.retrying === true) {
+        return {
+          ...base,
+          label: `补译失败 · 还有 ${remaining} 段${mediaNote}`,
+          tone: 'error',
+          busy: false,
+          canRetry: true,
+          retryLabel: `补译剩余 ${remaining} 段`,
+        }
+      }
       return {
         ...base,
         label: `翻译未完成 · 还有 ${remaining} 段${mediaNote}`,
@@ -190,6 +231,16 @@ export function inlineToolbarModel(status: BilingualPageStatus | undefined): Inl
         ...base,
         label: `已暂停 · 已保留 ${translated} 段 · 还有 ${remaining} 段${mediaNote}`,
         tone: 'muted',
+        busy: false,
+        canRetry: true,
+        retryLabel: `补译剩余 ${remaining} 段`,
+      }
+    }
+    if (error !== undefined && status.retrying === true) {
+      return {
+        ...base,
+        label: `补译失败 · 已保留 ${translated} 段 · 还有 ${remaining} 段${mediaNote}`,
+        tone: 'error',
         busy: false,
         canRetry: true,
         retryLabel: `补译剩余 ${remaining} 段`,

@@ -50,6 +50,7 @@ interface WorkbenchTestApi {
     pdfStats: { documentLoads: number; pageRenders: number }
     thumbs: { calls: ThumbCall[] }
     documents: Record<string, { contentKey: string; contentSha256: string }>
+    diagEvents: Array<Record<string, unknown>>
   }
   /** A04 browser replay controls: override one method/paper delay at runtime. */
   setDelay(method: string, paperId: string | null, ms: number): void
@@ -110,6 +111,7 @@ const a04Mode = params.get('a04') === '1'
 const d04Mode = params.get('d04') === '1'
 const d01Mode = params.get('d01') === '1'
 const d03Mode = params.get('d03') === '1'
+const diagMode = params.get('diag') === '1'
 // R04 performance fixture: long Markdown answer and optional virtual page count.
 const perfMode = params.get('perf') === '1'
 const perfStreamMode = perfMode && params.get('perfStream') === '1'
@@ -265,6 +267,7 @@ const state = {
     string,
     { tags: string[]; status: '待读' | '在读' | '已读'; lastPage: number | null }
   >(),
+  diagEvents: [] as Array<Record<string, unknown>>,
 }
 
 function documentFor(paperId: string) {
@@ -511,6 +514,37 @@ const workspaceDetail = {
   bases: {},
 }
 
+function workspacePaperWithNoteMeta() {
+  const meta = noteMetaFor(PAPER_ID)
+  return {
+    ...workspacePaper,
+    tags: [...meta.tags],
+    status: meta.status,
+    lastPage: meta.lastPage ?? workspacePaper.lastPage,
+  }
+}
+
+function workspacePageResultWithNoteMeta() {
+  const paper = workspacePaperWithNoteMeta()
+  return {
+    ...workspacePageResult,
+    items: [paper],
+    facets: {
+      ...workspacePageResult.facets,
+      status: {
+        待读: paper.status === '待读' ? 1 : 0,
+        在读: paper.status === '在读' ? 1 : 0,
+        已读: paper.status === '已读' ? 1 : 0,
+      },
+      tags: paper.tags.map((tag) => ({ tag, count: 1 })),
+    },
+  }
+}
+
+function workspaceDetailWithNoteMeta() {
+  return { ...workspaceDetail, ...workspacePaperWithNoteMeta() }
+}
+
 const A04_A_ID = 'paper-a'
 const A04_B_ID = 'paper-b'
 const A04_A_TITLE = 'A04 Alpha Paper — 慢回包甲'
@@ -685,7 +719,18 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
         version: 'browser-fixture',
         dataRoot: '/isolated/fixture-vault',
         time: '2026-01-01T00:00:00.000Z',
+        ...(diagMode ? { diagnostics: true } : {}),
       })
+    case 'diagnostics.record': {
+      if (!diagMode) return ok({ accepted: 0 })
+      const events = Array.isArray(payload.events) ? payload.events : []
+      for (const event of events) {
+        if (typeof event === 'object' && event !== null && !Array.isArray(event)) {
+          state.diagEvents.push(JSON.parse(JSON.stringify(event)) as Record<string, unknown>)
+        }
+      }
+      return ok({ accepted: events.length })
+    }
     case 'library.page': {
       const collection = String(payload.collection ?? 'all')
       const visible = collection === 'all' || collection === 'pending'
@@ -696,9 +741,17 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       })
     }
     case 'library.query':
-      return ok(a04Mode ? a04PageResult : workspacePageResult)
+      return ok(
+        a04Mode
+          ? a04PageResult
+          : state.noteMeta.has(PAPER_ID)
+            ? workspacePageResultWithNoteMeta()
+            : workspacePageResult,
+      )
     case 'library.detail': {
-      if (!a04Mode) return ok(workspaceDetail)
+      if (!a04Mode) {
+        return ok(state.noteMeta.has(PAPER_ID) ? workspaceDetailWithNoteMeta() : workspaceDetail)
+      }
       const paper = a04PaperById(String(payload.id ?? ''))
       return paper === undefined
         ? { ok: false, error: { message: `missing paper ${String(payload.id ?? '')}` } }
@@ -1321,7 +1374,22 @@ async function callRpc(
   try {
     const delay = queued?.delay ?? baseDelay(method, payload)
     if (delay > 0) await sleep(delay)
-    const response = queued === undefined ? handleRpc(method, payload) : ok(queued.value)
+    const queuedMarker = queued?.value as
+      | {
+          __rdQueuedError?: boolean
+          __rdDefault?: boolean
+          error?: { code?: string; message: string }
+        }
+      | undefined
+    const response =
+      queued === undefined || queuedMarker?.__rdDefault === true
+        ? handleRpc(method, payload)
+        : queuedMarker?.__rdQueuedError === true
+          ? {
+              ok: false as const,
+              error: queuedMarker.error ?? { message: '模拟 RPC 失败' },
+            }
+          : ok(queued.value)
     log.finishedAt = performance.now()
     log.durationMs = log.finishedAt - log.startedAt
     log.ok = response.ok
@@ -1409,6 +1477,7 @@ const api: WorkbenchTestApi = {
         { contentKey: document.contentKey, contentSha256: document.contentSha256 },
       ]),
     ),
+    diagEvents: JSON.parse(JSON.stringify(state.diagEvents)) as Array<Record<string, unknown>>,
   }),
   setDelay: (method, paperId, ms) => {
     if (!Number.isFinite(ms) || ms < 0) return

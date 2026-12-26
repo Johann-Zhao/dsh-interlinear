@@ -5,6 +5,7 @@ import {
   type InlineTranslationRepairRequest,
   type InlineTranslationRepairResult,
   type InlineTranslationRequest,
+  type InlineTranslationWaitingPhase,
   selectTranslationStatusError,
   type TranslationBriefStatus,
 } from '../../shared/translate.js'
@@ -31,6 +32,7 @@ import {
   linkedTablePageModel,
   registerTablePageAttachment,
 } from './table-continuation-store.js'
+import { classifyInlineTranslationError } from './toolbar-status.js'
 import { errorMessageOf, translationContextForBatch } from './translation.js'
 import { paintZhHighlights, type ZhHighlightPaintReport } from './zh-text.js'
 
@@ -64,6 +66,10 @@ export interface BilingualPageStatus {
   mediaFallback?: boolean
   /** T07: ready/missing/failed paper-brief state; absent on legacy replies. */
   briefStatus?: TranslationBriefStatus
+  /** T03: opt-in Host waiting phase before the first real batch replies. */
+  waitingPhase?: InlineTranslationWaitingPhase
+  /** T03: this run is an explicit retry of missing blocks. */
+  retrying?: boolean
 }
 
 /** Per-paper work retained across zoom and temporary page unmounts. */
@@ -520,6 +526,8 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
 
   const beginAttempt = React.useCallback(
     (nextId: string): void => {
+      const reporter = diagnosticsRef.current
+      if (reporter === undefined || !reporter.isEnabled) return
       const attempt = attemptRef.current
       attempt.id = nextId
       attempt.startedAt = Date.now()
@@ -550,8 +558,13 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   React.useEffect(() => {
     if (!active) return
     if (attemptRef.current.id === translation.attemptId) return
+    // A remount that already has its extracted model (and possibly cached
+    // translation) has no fresh work yet. Do not open a synthetic attempt or
+    // let old zh DOM masquerade as a new first paint; real request work will
+    // start the attempt from the request handler below when it happens.
+    if (model !== undefined || translation.inFlight > 0) return
     beginAttempt(translation.attemptId)
-  }, [active, beginAttempt, translation.attemptId])
+  }, [active, beginAttempt, model, translation.attemptId, translation.inFlight])
 
   React.useEffect(() => {
     if (memo.model !== undefined) {
@@ -626,6 +639,12 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
           // T07b: this client understands pendingIds and follows up only the
           // deferred ids; older cached clients omit the opt-in and stay settled.
           acceptDeferredPartial: true,
+          // T03: opt in to synthetic waiting phases and acknowledge the phase
+          // the session has already painted before advancing that Host stage.
+          ...(options.acceptWaitingPhases === true ? { acceptWaitingPhases: true } : {}),
+          ...(options.acknowledgedWaitingPhase === undefined
+            ? {}
+            : { acknowledgedWaitingPhase: options.acknowledgedWaitingPhase }),
           ...(context === undefined ? {} : { context }),
           units: [...batch],
         }
@@ -701,9 +720,8 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       session.refresh()
       return
     }
-    beginAttempt(nextId)
     session.refresh(nextId)
-  }, [beginAttempt, forceToken, model, session])
+  }, [forceToken, model, session])
 
   React.useEffect(() => {
     if (model === undefined || retryToken === lastRetryToken.current) return
@@ -713,9 +731,8 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       session.retry()
       return
     }
-    beginAttempt(nextId)
     session.retry(nextId)
-  }, [beginAttempt, model, retryToken, session])
+  }, [model, retryToken, session])
 
   React.useEffect(() => {
     if (cancelToken === undefined || cancelToken === lastCancelToken.current) return
@@ -740,6 +757,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   })
   const error = statusError.error
   const errorCode = statusError.errorCode
+  const retryableError = classifyInlineTranslationError(errorCode) === 'retryable'
   const translating = translation.inFlight > 0 || (active && translation.phase === 'queued')
   const showSkeleton =
     active &&
@@ -860,6 +878,8 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       ...(errorCode === undefined ? {} : { errorCode }),
       ...(mediaFallback ? { mediaFallback: true } : {}),
       ...(translation.briefStatus === undefined ? {} : { briefStatus: translation.briefStatus }),
+      ...(translation.waitingPhase === undefined ? {} : { waitingPhase: translation.waitingPhase }),
+      ...(translation.retrying ? { retrying: true } : {}),
     }
     onStatus(status)
   }, [
@@ -879,6 +899,8 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     translation.refreshing,
     translation.inFlight,
     translation.briefStatus,
+    translation.waitingPhase,
+    translation.retrying,
   ])
 
   // Client-side milestones for opt-in timing only. When diagnostics are off
@@ -1354,6 +1376,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       active &&
       translation.inFlight === 0 &&
       units.length > 0 &&
+      retryableError &&
       (pendingCount > 0 || failedCount > 0 || translation.refreshError !== undefined)
         ? h(
             'div',

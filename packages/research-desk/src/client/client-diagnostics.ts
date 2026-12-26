@@ -9,6 +9,7 @@
 import {
   isClientDiagnosticEvent,
   isDiagnosticRequestId,
+  newDiagnosticRequestId,
   sanitizeDiagnosticEvent,
   sanitizeDiagnosticFields,
 } from '../shared/diagnostics.js'
@@ -95,4 +96,196 @@ export class ClientDiagnostics {
 
 export function createClientDiagnostics(options: ClientDiagnosticsOptions = {}): ClientDiagnostics {
   return new ClientDiagnostics(options)
+}
+
+export interface PageAttemptTimingOptions {
+  /** Monotonic-enough clock for elapsed/duration fields; injectable in tests. */
+  now?: () => number
+  /** Random id factory; called only after diagnostics are known enabled. */
+  createRequestId?: () => string
+}
+
+/**
+ * Correlation handle for one page-reading attempt. Every method is a no-op
+ * once the tracker is disabled, superseded by a newer attempt, or cancelled.
+ */
+export interface PageAttemptHandle {
+  readonly requestId: string
+  setPage(page: number, pageCount?: number): void
+  extractStart(page: number, details?: { cacheHit?: boolean }): void
+  extractEnd(page: number, details?: { status?: string; cacheHit?: boolean }): void
+  canvasReady(page: number): void
+  firstVisible(page: number, details?: { blocks?: number }): void
+}
+
+interface PageAttemptState {
+  requestId: string
+  startedAt: number
+  page?: number
+  pageCount?: number
+  extractStartedAt?: number
+  extractEndedAt?: number
+  canvasReadyAt?: number
+  cacheHit?: boolean
+  stages: Set<string>
+}
+
+/**
+ * Opt-in reading-page lifecycle reporter. A single random request id is
+ * created at click and reused for extract/canvas/visible milestones. When
+ * diagnostics are off no id, clock read, timer or RPC is created, and the
+ * caller receives `undefined`.
+ */
+export class PageAttemptTracker {
+  private state: PageAttemptState | undefined
+  private readonly now: () => number
+  private readonly createRequestId: () => string
+
+  constructor(
+    private readonly diagnostics: ClientDiagnostics,
+    options: PageAttemptTimingOptions = {},
+  ) {
+    this.now = options.now ?? (() => Date.now())
+    this.createRequestId = options.createRequestId ?? newDiagnosticRequestId
+  }
+
+  /** Replace any previous attempt with a fresh click-origin correlation id. */
+  begin(initial: { page?: number; pageCount?: number } = {}): PageAttemptHandle | undefined {
+    if (!this.diagnostics.isEnabled) {
+      this.state = undefined
+      return undefined
+    }
+    const startedAt = this.now()
+    const state: PageAttemptState = {
+      requestId: this.createRequestId(),
+      startedAt,
+      ...(initial.page === undefined ? {} : { page: initial.page }),
+      ...(initial.pageCount === undefined ? {} : { pageCount: initial.pageCount }),
+      stages: new Set(),
+    }
+    this.state = state
+    state.stages.add('click')
+    this.emit(state, 'click', {}, startedAt, 0)
+    return {
+      requestId: state.requestId,
+      setPage: (page, pageCount) => this.setPage(state, page, pageCount),
+      extractStart: (page, details) => this.extractStart(state, page, details),
+      extractEnd: (page, details) => this.extractEnd(state, page, details),
+      canvasReady: (page) => this.canvasReady(state, page),
+      firstVisible: (page, details) => this.firstVisible(state, page, details),
+    }
+  }
+
+  cancel(): void {
+    this.state = undefined
+  }
+
+  private active(state: PageAttemptState): boolean {
+    return this.state === state && this.diagnostics.isEnabled
+  }
+
+  private emit(
+    state: PageAttemptState,
+    stage: string,
+    data: Record<string, string | number | boolean>,
+    at: number,
+    elapsedOverride?: number,
+  ): void {
+    const elapsedMs =
+      elapsedOverride === undefined
+        ? Math.max(0, Math.round(at - state.startedAt))
+        : elapsedOverride
+    this.diagnostics.report('page-attempt', {
+      requestId: state.requestId,
+      stage,
+      elapsedMs,
+      ...(state.page === undefined ? {} : { page: state.page }),
+      ...(state.pageCount === undefined ? {} : { pageCount: state.pageCount }),
+      ...data,
+    })
+  }
+
+  private setPage(state: PageAttemptState, page: number, pageCount?: number): void {
+    if (this.state !== state || !Number.isInteger(page) || page < 1) return
+    state.page = page
+    if (pageCount !== undefined && Number.isInteger(pageCount) && pageCount >= page) {
+      state.pageCount = pageCount
+    }
+  }
+
+  private extractStart(
+    state: PageAttemptState,
+    page: number,
+    details: { cacheHit?: boolean } | undefined,
+  ): void {
+    if (!this.active(state) || state.page !== page) return
+    if (state.extractStartedAt !== undefined) return
+    const at = this.now()
+    state.extractStartedAt = at
+    if (typeof details?.cacheHit === 'boolean') state.cacheHit = details.cacheHit
+    state.stages.add('extract-start')
+    this.emit(
+      state,
+      'extract-start',
+      {
+        ...(state.cacheHit === undefined ? {} : { cacheHit: state.cacheHit }),
+      },
+      at,
+    )
+  }
+
+  private extractEnd(
+    state: PageAttemptState,
+    page: number,
+    details: { status?: string; cacheHit?: boolean } | undefined,
+  ): void {
+    if (!this.active(state) || state.page !== page) return
+    if (state.extractStartedAt === undefined || state.extractEndedAt !== undefined) return
+    const at = this.now()
+    if (typeof details?.cacheHit === 'boolean') state.cacheHit = details.cacheHit
+    state.extractEndedAt = at
+    state.stages.add('extract-end')
+    this.emit(
+      state,
+      'extract-end',
+      {
+        durationMs: Math.max(0, Math.round(at - state.extractStartedAt)),
+        status: details?.status ?? 'ok',
+        ...(state.cacheHit === undefined ? {} : { cacheHit: state.cacheHit }),
+      },
+      at,
+    )
+  }
+
+  private canvasReady(state: PageAttemptState, page: number): void {
+    if (!this.active(state) || state.page !== page) return
+    if (state.extractStartedAt === undefined || state.canvasReadyAt !== undefined) return
+    const at = this.now()
+    state.canvasReadyAt = at
+    state.stages.add('canvas-ready')
+    const paintedAfter = state.extractEndedAt ?? state.extractStartedAt
+    this.emit(state, 'canvas-ready', { durationMs: Math.max(0, Math.round(at - paintedAfter)) }, at)
+  }
+
+  private firstVisible(
+    state: PageAttemptState,
+    page: number,
+    details: { blocks?: number } | undefined,
+  ): void {
+    if (!this.active(state) || state.page !== page) return
+    if (state.canvasReadyAt === undefined || state.stages.has('first-visible')) return
+    const at = this.now()
+    state.stages.add('first-visible')
+    this.emit(
+      state,
+      'first-visible',
+      {
+        durationMs: Math.max(0, Math.round(at - state.canvasReadyAt)),
+        ...(details?.blocks !== undefined && details.blocks >= 0
+          ? { blocks: Math.round(details.blocks) }
+          : {}),
+      },
+      at,
+    )
+  }
 }
