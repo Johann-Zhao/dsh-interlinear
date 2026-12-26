@@ -108,6 +108,16 @@
 > - **E04 E01/L01 旧败新成**：`98a14c3` 新 [证据](2026-12-27-oldfail-newpass-e01-l01.md)：旧 278b01c vs 新 9dbd272，E01|L01 旧 1/4 新 4/4；E01 旧无任何页阶段遥测（不是旧报错时间；canvas 已实际可见），L01 旧保存后 vault.get=1→新 0 且库行新鲜。P0 八项已有记录/完成对照但 E01 仅遥测缺口、D03 进度零写、R04/T09 非旧败等仍如实，E04 整项仍部分。
 > - **最终自动状态**：**25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
 
+## 第九批续作（2026-12-27；代码/测试 `e6939d3`）
+
+> 详细证据见 [整改实施记录](2026-12-25-implementation.md) §20–§21、三份复核：[E01/R02](2026-12-27-review-wave9-e01r02.md)、[T03/T07 brief](2026-12-27-review-wave9-brief.md)、[E06/S4](2026-12-27-review-wave9-library.md) 与 [E03/T07/L03-S4 旧败新成](2026-12-27-oldfail-newpass-e03-t07.md)。本批无新整项闭环，状态仍 **25/9/1**。
+>
+> - **E01/R02（整项仍部分；本轮证据/加固可验收）**：`e6939d3` 诊断关闭 PageTranslationSession 零 UUID/engine 零计时，enabled 每 run 新 UUID 贯穿；运行中 off→on 同 run 保持无 id/不发空 requestId（复核 M1 must-fix 修并复验 resolved），下一次 refresh/retry 才生成完整新 UUID；redo/retry/banner 真实点击时起新 attempt（lead 0–3ms、click→request-start→…→page-end、旧稿不伪报 first-paint/first-visible）；R02 深层 bar/menu rect 在视口、scrollTop1093 保持、旧稿文本逐项保持。残余：真实桌面/模型时序、重译替换稿无 first-visible、lead 数值上下界/零UUID实际 retry/banner/pendingClick 取消清理/getter 异常/无 refresh 后续 run 沿用旧 id 等 should-fix。
+> - **T03/T07 收口（T03/T07 已闭环基础上）**：ready outcome 必须磁盘快照 ok；failed 仅原 5min 冷却中且复用时重验；瞬态未冷却失败/missing 不缓存并可恢复；snapshot `lstat`+≤1MiB+SHA-256（拒 symlink/目录/空/超限/读错、覆盖同大小同mtime改写/删除）；捕获不可用/无 disk backing 不复用 ready；不重读 PDF/不泄漏路径 hash；`paper-service.ts` 242 行死代码删除安全。独立复核初查无 must-fix、should-fix 1/2 加固后复验 resolved；残余威胁模型：非恶意本地缓存、合法重算 digest 仍被正常 loader 接受、不宣称防篡改/认证、lstat→read TOCTOU 极短窗口、真实 provider 未验。
+> - **E06/S4（E06 仍部分；L03 已闭环）**：新 filters-sidebar 469 行纯 props（FilterSidebar/FilterDrawer/ActiveFilterChips）；main 4856→4446（−410）；本轮合计 +59（4446+469 vs 4856），非净减；全部 library unit 13 文件 151 条，2 新真实浏览器回放主树通过（S4 R9 accepted title/草稿保护/失败刷新、filter sidebar/chips 真实 query）。独立复核无 must-fix（58 定向/17 browser filter/151 total），矩形/闭包/等价通过；残余：drawer 窄屏焦点/展开收起/hidden title/skipped 分支 browser、props.query 极端同步连点、main 4446 与 index 8828 仍大。
+> - **E04 旧败新成扩展**：`c359f70` [E03/T07/L03-S4 证据](2026-12-27-oldfail-newpass-e03-t07.md)：旧/新干净归档、npm ci/build 均过。E03 陈旧 B 外部并发两版均过（未形成旧败，如实记录），热保存 I/O 上界（旧 stat5025/readdir10035/indexWrites5 vs 新 60/5/索引合并 1 写）与项目 patch（旧 parse1004/stat2007/readdir2513 vs 新 6/13/2）两条直接旧败新成；T07 相同 attempt 并发两版均 1 次 provider（不计旧败），不同 LlmTextPort 旧错共享/取消一个 waiter 旧提前 abort/最后取消+重试旧额外调用、brief 热命中旧 reads2 新 0，直接旧败新成；L03-S4 旧 1/2 新 2/2（批量+刷新失败旧报告成功但四行仍旧待读），共享标签旧也过仅护栏。E04 仍部分（真实桌面/Obsidian/模型/多进程；P0 八项有记录/对照仍含仅缺口/部分子场景）。
+> - **最终自动状态**：**25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |

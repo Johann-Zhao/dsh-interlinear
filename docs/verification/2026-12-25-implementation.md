@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）；第九批 E01 零 UUID/点击阶段、T03/T07 brief 快照收口、E06 filters-sidebar 与 E04 扩展旧败见第 20 节（代码/测试截至 `e6939d3`，最终干净复验见第 21 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -381,4 +381,39 @@
 - `npm run -w @local/research-desk test:browser`：**102/102 通过**（99 + R01/R02 3；`.tmp/reader/logs/round8-browser.log`）。
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **507.1 KB**、`lib/client.js` **1149.8 KB**、`lib/client.pdf.js` **2762.0 KB**。
 - `npm run verify:clean`：在 `3ec1bef` 的干净克隆中 **exit 0**（`.tmp/audit/b8-clean-verify.log`）：克隆 **372 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（102/102）全部成功并清理临时检出。
+- **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。
+
+
+## 20. 第九批：E01 引擎零 UUID/点击阶段、brief 快照收口、filters-sidebar 与 E04 扩展旧败（代码/测试 `e6939d3`）
+
+本轮：audit-reader 做 E01 零 UUID/redo·retry click/R02 断言；audit-translation 收口 brief outcome/快照/死代码；audit-library 拆 filters-sidebar/补齐 S4 title；audit-release 做 E03/T07/L03-S4 旧败新成；audit-translation、audit-safety、audit-reader 交叉复核并复验 must-fix；主代理合并回放与最终验证。状态保持 25/9/1。
+
+### 20.1 落盘改动
+
+- **E01/R02**：`PageTranslationSessionOptions.diagnosticsEnabled` 默认关闭，关闭时构造/run/refresh/retry 零 UUID 工厂、attemptId 空哨兵；enabled 每新 run 新 UUID 且同 run 贯穿；`attemptIdLocked` 阻止中途启用在旧 run 补造 UUID。`MirrorPage` diagReport/beginAttempt 拒绝空 id，translate.attempt/repair 仅 enabled 且 requestId 非空才 begin/报事件/带 id，旧 run 省略字段不发空串；layout-ready/first-paint 仅当前非空。`index/mirror` `requestInlineRetry/requestInlineRedo` 在真实点击事件当刻记 pendingClick，工具栏两按钮与 banner 共用，新 attempt click→request-start→…→page-end（lead 0–3ms；失败/旧稿不伪报 first-visible）。R02 两条深层回放加固 bar/menu rect 在视口、scrollTop 保持、旧稿 zh 文本逐项相等。新增 2 回放（redo/retry/banner click；关闭零 UUID）+ mid-run 回放（总数 102→104→107）；client-diagnostics +?，unit 定向 93/165。
+- **T03/T07**：`brief.ts` 新增 `PaperBriefCacheSnapshot`、`snapshotPaperBriefCache`（lstat 拒 symlink/非普通/空/>1MiB，SHA-256+size，判别 ok/not-backed-by-disk/capture-failed）、`isPaperBriefCacheSnapshotCurrent`、只读 `paperBriefFailureCoolingDown`；`host/index` outcome 仅 ready+snapshot ok 或冷却中 failed，take 重验快照/冷却，否则 fallback；瞬态/missing 不记并可恢复；删除 `host/services/paper-service.ts` 242 行死代码。hot-cache 23→30，新 snapshot 6；定向 68/68。
+- **E06/S4**：新 `library/filters-sidebar.tsx` 469 行纯 props（FilterSidebar/FilterDrawer/ActiveFilterChips）；main `library-workspace.ts` 4856→4446（−410），本轮总 +59；`detail-header.tsx` disabled 复用 canCreateProject；list-sync 16 / return-state 21 / 新 filters 4 / 全 library 151；主树合 2 条真实 browser（S4 R9 title/draft/reload；filters sidebar/chips）通过，总数 104→106。
+- **E04**：`c359f70` 新 [E03/T07/L03-S4 旧败新成](2026-12-27-oldfail-newpass-e03-t07.md)：旧/新归档实际运行；E03 陈旧 B 两版过（未成旧败），热保存 I/O 与项目 patch 旧败新成；T07 相同 attempt 合并不计旧败，跨端口共享错误/提前 abort/热读重复旧败新成；S4 旧 1/2 新 2/2。
+
+### 20.2 复核结论
+
+- [review-wave9-e01r02](2026-12-27-review-wave9-e01r02.md)：初查 E01 M1（运行中 off→on 空 requestId 断链）must-fix；修复后复验 resolved，无新增 must-fix。R02 加固真实无削弱。残余：lead 数值断言、零 UUID 回放未实际 retry/banner、pendingClick cancel/关闭诊断未主动清、getter 抛错、无 refresh 后续 run 沿用旧/空 id、重译替换稿无 first-visible、真实桌面/provider 未验。
+- [review-wave9-brief](2026-12-27-review-wave9-brief.md)：初查无 must-fix（路径/哈希/无泄漏/冷却/删除安全），should-fix：symlink/无大小上限、snapshot 不可用混为 undefined、篡改检测 fallback 接受改后缓存、snapshot 与旧 brief 极短并发窗口。加固 lstat/1MiB/discriminated status/保守 fallback + 6 snapshot/2 hot-cache 测试后复验 should-fix 1/2 resolved，无新 must-fix。保留残余：本地缓存非恶意、snapshot 不防重算 digest 的自洽篡改、lstat→read TOCTOU、custom reader 无磁盘 backing；测试/注释明确非防篡改。
+- [review-wave9-library](2026-12-27-review-wave9-library.md)：无 must-fix；filters 等价/无 hooks/query 提交归父级、S4 title/canCreateProject 通过；主树新 2 回放真实 2/2、106 total，定向 unit 58/151、browser 17 filter；行数 −410/+469/+59 核实；should-fix：props.query 闭包 vs sessionRef 极端同步连点差异、drawer 窄屏焦点/展开收起/hidden/skipped browser 覆盖。
+
+### 20.3 残余（第九批结束后）
+
+- **E01**：详见复核残余；已把引擎关闭零 UUID、运行中不补造、redo/retry/banner 点击阶段 residual 代码修完；真实桌面/模型时序和更换稿 first-visible 仍缺；E01 整项仍部分；E02 仍部分（真实时长/跨端 requestId，见 §18）。
+- **T03/T07**：brief 本地缓存非恶意威胁模型；snapshot 非防篡改/认证、lstat→read TOCTOU 极小窗口；无磁盘 backing custom reader 保守走正常路径；真实 provider/桌面等待未验。
+- **E06/S4**：main 仍 4446（index 8828 仍大），本轮总 +59；drawer 窄屏焦点/展开收起/hidden title/skipped browser、props.query 极端同步连点未覆盖；L03 S4 原延迟 facets/未加载成员/future delta 残余。
+- **E04**：新增 P1 E03/T07/S4 旧败证据；陈旧 B 未成旧败、T07 同 attempt 旧也合并不计旧败、S4 共享标签旧也过仅护栏；真实桌面/Obsidian/模型/多进程、D03 进度边界、E01 仅缺口等仍在，E04 部分。
+- **R01/R02、L01、T05、A01/T10** 沿用：R02 本轮断言 should-fix 已补一部分；真实桌面/长文多页/缩放统一/搜索抓手折叠、L01 旧路由/断连/空库/热启动、T05 真实样本、A01/T10 授权暂停等未闭环。
+- **测试观察**：一次全量 `npm run check` 在 `tests/unit/chat-completion.test.ts` “keeps RPC-clipped 12,000-unit…” 用例 afterEach Windows `rm` 报 `ENOTEMPTY`；该文件单独复跑 30/30、完整全量复跑 exit0。未改该测试/产品；记为需继续观察的清理时序 flake，不宣称已根治。
+
+## 21. 第九批最终自动验证（代码/测试 `e6939d3`）
+
+- `npm run -w @local/research-desk check`：最终 **exit 0**；Vitest **126 测试文件通过 / 3 skipped（129）**，**1276 条通过 / 10 skipped（1286）**；TypeScript 通过；Biome **253 files，0 error、169 warnings、138 infos**（`.tmp/audit/b9-check-final3.log`）。此前一次全量 check 见 §20.3 的 `chat-completion` 清理瞬态，单文件与全量复跑均通过。
+- `npm run -w @local/research-desk test:browser`：**107/107 通过**（`.tmp/audit/b9-browser-full-1.log` 为 106，mid-run 修复后新增 107；clean verify 复跑 107/107）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **510.0 KB**、`lib/client.js` **1152.2 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `e6939d3` 干净克隆中 **exit 0**（`.tmp/audit/b9-clean-verify.log`）：克隆 **379 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（107/107）全部成功并清理临时检出。
 - **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。

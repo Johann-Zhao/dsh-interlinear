@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-12-27 · 第九批：E01 引擎零 UUID/点击阶段、T03/T07 快照收口、E06 过滤侧栏拆分与 E04 扩展旧败（状态 25/35，部分 9）
+
+本批无新整项闭环，状态保持 **25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**；三份交叉复核发现的 must-fix 均已修复并二次复核 resolved。
+
+- **E01/R02（`e6939d3`；E01/R02 整项仍部分）**：
+  - `PageTranslationSession` 新增 `diagnosticsEnabled?: boolean | (()=>boolean)`，默认关闭；关闭时构造/refresh/retry/后续批次不创建 attempt UUID，`attemptId` 空串哨兵；开启时每个新 run 唯一 UUID 并贯穿 requestId/repair。`MirrorPage` 仅在 enabled 且 `options.requestId` 非空才 `beginAttempt`/上报/附带 id，旧 run 省略字段而不发空 requestId；`attemptIdLocked` 保证 run 启动后中途开启不补造 UUID。
+  - 复核发现 **must-fix**：运行中 off→on 时旧 run 发送空 requestId/空 id 事件被 Host/sanitizer 丢弃造成断链；修复为空 id 不发、锁 run、下一次 refresh/retry 新 UUID；新增 mid-run pending→暂停→恢复单测与浏览器回放（旧 run 两批无 requestId/零事件，新 run 共享合法 UUID 全链）。
+  - `index/mirror` 新增 `requestInlineRetry/requestInlineRedo`：工具栏重译/重试与页内 banner 在真实点击事件当下记录 pendingClick，新 attempt `click→request-start→…→page-end`、lead `0–3ms` 实测；旧稿重译/失败不伪报 `first-paint/first-visible`、新真实请求首绘仍测；诊断关闭零 crypto UUID/事件。
+  - R02 加固：sticky bar 自身 rect 在视口、深层重译失败/重试/鉴权点击后 `scrollTop=1093` 保持/页 2、失败前后中文块文本逐项相同且非空、fixed 菜单 rect 在视口且位于 bar 下。
+  - 复核已修 must-fix resolved；残余 should-fix：lead 未数值断言上下界、零 UUID 回放未点 retry/banner、pendingClick cancel/关闭诊断无新请求时不主动清（仅重叠/切篇/关闭内联/5s 过期）、getter 抛错未捕获、无 refresh 的后续 run 沿用旧/空 attemptId、重译替换稿无独立 first-visible、真实桌面/模型首段等待未验。
+- **T03/T07 should-fix 收口（`e6939d3`；已闭环下残余清理）**：
+  - outcome 只记住 ready（要求 `snapshotPaperBriefCache` 返回 `ok`）或仍在原 5 分钟冷却内的明确 failed；瞬态/未冷却 failed 与 missing 不缓存，后续 first-batch 正常重试/挂载 LLM 后恢复；failed 复用前重查原冷却，不绕过/不延长。
+  - brief 磁盘快照 `PaperBriefCacheSnapshot`：`lstat` 拒 symlink/非普通/空/>1MiB，记录路径/大小/SHA-256，first-batch 复用前重验存在/大小/内容（覆盖同大小同 mtime 改写、tar/删除/读异常），不重读/解析 PDF；快照不可用/捕获失败不复用走正常 load/prepare；不返回/记录路径/hash。`paperBriefFailureCoolingDown` 只读。
+  - 删除未接线 `src/host/services/paper-service.ts`（242 行，无 import/动态/barrel/export/测试/构建引用；legacy-exit 文本测试继续通过）。
+  - hot-cache 23→30（+7：瞬态恢复/missing 恢复/冷却到期/同 size+mtime 改写/删除/`not-backed-by-disk`/`capture-failed`）、新 `translation-brief-snapshot.test.ts` 6（缺失/正常/删除/symlink/超限/读 EIO/目录模拟）；独立复核初查无 must-fix + should-fix 1/2 后加固并复核 resolved；保留威胁模型：本地缓存非恶意，snapshot 不是防篡改/认证，合法重算 digest 仍由正常 loader 接受；lstat→read 极小 TOCTOU；无磁盘快照的 custom reader 保守走正常路径。
+- **E06 再拆 + S4 title（`e6939d3`；E06 仍部分，L03 已闭环）**：
+  - 新 `library/filters-sidebar.tsx` 469 行纯 props：FilterSidebar（原 renderSidebar 主体）、FilterDrawer、ActiveFilterChips；原 id/role/aria-pressed/expanded/title/style/DOM 顺序/空态/展开收起/selected extras/chips/fallback key 保留，query helper 后交 `onCommitQuery`；drawer focus/body lock 留主组件。主文件 4856→4446（−410），本轮合计 +59（4446+469 vs 4856），不是净减；总 index 8828/library 4446 仍大。
+  - detail-header 新建按钮 disabled 复用 `canCreateProject`；list-sync 16（title-only 空 delta/conflict 不改引用/hidden）、return-state 21（dirty title+tag 保留/clean 采用）、新 filters 4；全 library 13 文件 151 条通过；主树合入 2 条真实浏览器回放（L03 S4 R9 accepted title/dirty draft/conflict-failed/failed reload；R9 filter sidebar/chips 真实 query/aria）“主树106时2/2通过”；独立复核无 must-fix、定向 58/151 条通过。残余：drawer 窄屏焦点/展开收起交互 browser、hidden title、skipped 分支浏览器、props.query 闭包 vs sessionRef 极端同步连点差异、should-fix title/filters 测试补充（已于 main 合回放覆盖主路径）。
+- **E04 旧败新成扩展（`c359f70`）**：[E03/T07/L03-S4 旧败新成](docs/verification/2026-12-27-oldfail-newpass-e03-t07.md)：旧/新归档均 npm ci/build 成功，实际运行。
+  - **E03**（旧 `38c1741` vs 新 `4965736`）：陈旧 B 外部并发探针两版均过（`p002` 保留、非旧败，不包装）；a03 性能测试原样旧 **2 pass/2 fail** 新 4 pass：500 篇 5 次热保存旧 stat5025/readdir10035/indexWrites5/parse15 vs 新 stat60/readdir5/合并 1 写/parse20；项目链接 patch 旧 parse1004/stat2007/readdir2513 vs 新 parse6/stat13/readdir2。两条直接旧败新成归因 I/O 上界/索引写放大/范围。
+  - **T07**（旧 `ac5af3c`/产品 `38c1741` vs 新 `4965736`）：相同 inline attempt 并发两版均只调 1 次 provider（旧第二 cached:true 新两者 cached:false），不计旧败；不同 LlmTextPort 旧错误共享（firstCalls1/second0，两调用均“甲译文”）新 1/1 分别甲乙；取消一个 waiter 旧共享 signal 立即 aborted、新仅 detach 当前 waiter 第二正常；最后 waiter取消/重试旧提前 abort 产生额外调用，新仅最后取消；brief 热命中旧 reads2 新 reads0/identifies0。
+  - **L03-S4**（旧 `4965736` vs 新 `3ec1bef`）：旧 **1 pass/1 fail** 新 2 pass；批量+刷新失败旧超时且报告已成功 1/未改1/冲突1/失败1但四行仍“待读”，新本地落账；共享标签批量两版均过仅护栏。
+  - E04 P0 仍为八项有记录/完成对照，P1 新增证据；真实桌面/Obsidian/模型/多进程与 D03/E01 仅缺口等边界不变，E04 仍部分。
+- **最终验证（代码/测试 `e6939d3`）**：`npm run check` 最终 **exit 0**（126 文件通过 /3 skipped（129）、1276 条通过 /10 skipped（1286）；TypeScript 通过；Biome 253 files 0 error /169 warnings /138 infos）。观察：一次全量 check 中 `chat-completion.test.ts` 的 12,000-unit 用例在 afterEach Windows `rm` 报 `ENOTEMPTY`；该文件单独复跑 30/30 通过、全量复跑 exit0，未改该测试/产品，记录为需继续观察的清理时序 flake（非本轮改动恢复）。`npm run test:browser` **107/107**；`npm run build` Host **510.0 KB** / Client **1152.2 KB** / PDF **2762.0 KB**；`npm run verify:clean` 在 `e6939d3` 干净克隆复验（实施记录 §21）。
+- **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收；`docs/30` 只读原件保持未修改、未提交。
+
 ## 2026-12-27 · 第八批：R01/R02 深层回放、E02 缓存统计、E06 拆分与 T03/T07 打磨（状态 25/35，部分 9）
 
 本批无新整项闭环，状态保持 **25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**；四份交叉复核均无 must-fix，补齐证据/边界/残余表述。

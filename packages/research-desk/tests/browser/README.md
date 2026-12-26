@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（102 项；2026-12-27 第八批续作后）
+## 已覆盖用例（107 项；2026-12-27 第九批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -157,6 +157,11 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 100 | `R01: focus, AI dock and exit keep the page-2 reading anchor without drift` | workbench | 末页页2真实按钮切换专注/AI/退出专注，页面 wrapper 比例 0.2048→0.2047→0.2048→0.2048、当前页保持2、errors空；采当前布局几何非固定值 |
 | 101 | `R02: T03 waiting, redo failure, retry and non-retryable auth stay operable on the last page at depth` | workbench | scrollTop=1093 深处真实三阶段等待、重译限流失败保留旧稿并可显式重试恢复；ERR_MODEL_AUTH 固定文案无raw、停止/补译/重译隐藏、旧译文保留；状态/按钮在 sticky bar 内 |
 | 102 | `R02: Escape closes menu then AI one layer at a time at depth; fixed menu stays inside the viewport` | workbench | 深处 AI+菜单：菜单 computed fixed、menuTop=70>barBottom66 且在1440×1000视口内；第一次 Esc 仅菜单消失 AI 仍在，第二次 Esc 关闭 AI，锚点0.205→0.205 |
+| 103 | `E01: redo and retry button clicks start new diagnostic attempts at click time without fake first-visible` | workbench（?diag=1） | 工具栏重译、工具栏重试、banner 重试三次真实点击各生成新唯一 requestId，同 attempt click→request-start→…→page-end，RPC payload requestId 一致，lead 0–3ms；旧稿失败/重试不伪报 first-paint/first-visible |
+| 104 | `E01: diagnostics off inline translation, redo and retry allocate zero diagnostic UUIDs` | workbench | spy Crypto.randomUUID 后关闭诊断执行中英对照/重译：uuidCalls=0、diagEvents=0、requestIds=0，errors=[] |
+| 105 | `L03 S4 R9: accepted server titles update rows/detail while dirty title draft and conflict/failed rows stay protected through failed reload` | library（mock） | saved/unchanged 服务器 title 本地行/详情标题即时更新，conflict/failed title 不变；失败刷新后本地标题/其它已保存字段保留，dirty 标题输入仍是用户草稿、detail h3 为 accepted title，itemWrites 仅 accepted |
+| 106 | `R9 extracted filter sidebar and active chips drive real query updates/removal` | library（真实抽取组件） | 点待读/标签 chip/移除待读/清除条件驱动真实 query 更新与 aria-pressed/chips 同步，空 chip 隐藏 |
+| 107 | `E01: diagnostics enabled mid-run keeps that run id-free and gives the next refresh run a valid id` | bilingual（?diag=1 动态开关） | 关闭诊断启动翻译在途开启：旧 run 两批 payload 均无 requestId、无空串、零 diag event；forceRefresh 下一 run 获合法 UUID 且每批共享、完整 request-start→layout-ready→queue-start×2→page-end |
 
 ## 边界
 
