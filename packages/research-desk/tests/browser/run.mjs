@@ -416,12 +416,28 @@ test('workbench: delayed library.query keeps the shell empty then renders the se
         const snapshot = api.snapshot()
         const entry = snapshot.logs.find((log) => log.method === 'library.query')
         if (!snapshot.ready || !entry || entry.finishedAt !== undefined) return null
-        return { text: document.body.innerText, snapshot }
+        return {
+          text: document.body.innerText,
+          snapshot,
+          view: document.querySelector('[data-rd-view]')?.getAttribute('data-rd-view') ?? null,
+          h1Count: document.querySelectorAll('h1').length,
+        }
       },
       undefined,
       { message: 'library.query RPC in flight', timeout: 5000 },
     )
-    assert.match(early.text, /科研工作台/, 'Workbench shell renders before the library reply')
+    assert.equal(
+      early.view,
+      'library',
+      'L05b: Workbench library view marker renders before the reply',
+    )
+    assert.equal(early.h1Count, 0, 'L05b: library has no duplicate global h1 page title')
+    assert.ok(!early.text.includes('科研工作台'), 'L05b: old global 科研工作台 page header is gone')
+    assert.ok(
+      !early.text.includes('把一篇论文真正读懂'),
+      'L05b: old global subtitle is gone from the library view',
+    )
+    assert.match(early.text, /论文库/, 'LibraryWorkspace renders its own library name')
     assert.ok(
       !early.text.includes(TITLE),
       'paper must not appear while the delayed library.query reply is pending',
@@ -6184,6 +6200,429 @@ test('T05: real MirrorPage links the cached page-8 table to the page-9 continuat
   })
 })
 
+test('T05: direct jump mounts only page 9 and prefetches page 8 for the continuation badge; jumping back to page 8 shows no badge or contamination', async () => {
+  await withPage('t05-jump-page9-only', async (page) => {
+    await page.goto(`${origin}/bilingual.html?fixture=continuation-jump&delayPrev=1800`, {
+      waitUntil: 'domcontentloaded',
+    })
+    // The delayed previous-page prefetch must not block page 9's own body.
+    const early = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        if (snapshot.errors.length > 0) return null
+        const page9 = document.querySelector('[data-rd-mirror-page="9"]')
+        const table = document.querySelector('[data-rd-block="p9-table-1"]')
+        const status9 = snapshot.statuses.filter((status) => status.page === 9).at(-1)
+        if (!page9 || !table || !status9 || status9.state !== 'complete') return null
+        if (document.querySelector('[data-rd-mirror-page="8"]') !== null) return null
+        return {
+          translated: status9.translated,
+          ownBlocks: page9.querySelectorAll('[data-rd-block]').length,
+          tableContinuedNow: table.getAttribute('data-rd-table-continued'),
+          badgesNow: document.querySelectorAll('[data-rd-continuation-badge]').length,
+          prefetchedNow: snapshot.continuation.prefetchedPages,
+          extracts: snapshot.extracts.map((entry) => ({ ...entry })),
+          rpcCalls: snapshot.rpcLogs
+            .filter((log) => log.endpoint === 'translate.inline')
+            .map((log) => ({ page: log.payload.page, id: log.payload.id })),
+        }
+      },
+      undefined,
+      {
+        message: 'T05 page 9 completes translation before delayed page-8 prefetch arrives',
+        timeout: 10000,
+      },
+    )
+    assert.ok(early.translated > 0)
+    assert.ok(early.ownBlocks > 0, 'page 9 body/blocks rendered without waiting for page 8')
+    assert.equal(early.badgesNow, 0, 'no continuation badge until the previous model arrives')
+    assert.equal(early.tableContinuedNow, '0')
+    assert.deepEqual(early.prefetchedNow, [])
+    assert.ok(
+      early.rpcCalls.length > 0 && early.rpcCalls.every((call) => call.page === 9),
+      'prefetch does not start translation RPCs for page 8',
+    )
+    assert.ok(
+      early.extracts.some(
+        (entry) => entry.page === 8 && entry.source === 'prefetch' && entry.paperId === 'paper-a',
+      ),
+      'parent prefetch for page 8 is in flight while page 9 is already readable',
+    )
+
+    const linked = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        if (snapshot.errors.length > 0) return null
+        const page9 = document.querySelector('[data-rd-mirror-page="9"]')
+        const table = document.querySelector('[data-rd-block="p9-table-1"]')
+        if (!page9 || !table) return null
+        if (table.getAttribute('data-rd-table-continued') !== '1') return null
+        const badges = [...document.querySelectorAll('[data-rd-continuation-badge]')].map(
+          (badge) => ({
+            text: badge.textContent ?? '',
+            owner: badge.closest('[data-rd-block]')?.getAttribute('data-rd-block') ?? null,
+          }),
+        )
+        if (badges.length !== 1) return null
+        return {
+          badges,
+          tables: document.querySelectorAll('[data-rd-kind="table"]').length,
+          mounted: [...document.querySelectorAll('[data-rd-mirror-page]')].map((element) =>
+            element.getAttribute('data-rd-mirror-page'),
+          ),
+          tableContinued: table.getAttribute('data-rd-table-continued'),
+          tableContinuationOf: table.getAttribute('data-rd-table-continuation-of'),
+          tableContinuedTo: table.getAttribute('data-rd-table-continued-to'),
+          continuation: snapshot.continuation,
+          extracts: snapshot.extracts.map((entry) => ({ ...entry })),
+          rpcPages: snapshot.rpcLogs
+            .filter((log) => log.endpoint === 'translate.inline')
+            .map((log) => log.payload.page),
+        }
+      },
+      undefined,
+      {
+        message: 'T05 direct page-9 mount gains its continuation badge when page-8 prefetch lands',
+        timeout: 10000,
+      },
+    )
+    assert.deepEqual(linked.mounted, ['9'], 'page 8 was never mounted as a MirrorPage')
+    assert.deepEqual(linked.badges, [{ text: '续表', owner: 'p9-table-1' }])
+    assert.equal(linked.tables, 1)
+    assert.equal(linked.tableContinued, '1')
+    assert.equal(linked.tableContinuationOf, 'p8-table-1')
+    assert.equal(linked.tableContinuedTo, null)
+    assert.equal(
+      linked.extracts.filter((entry) => entry.source === 'mirror' && entry.page === 9).length,
+      1,
+      'the mounted page 9 extracted its own model once',
+    )
+    assert.equal(
+      linked.extracts.filter((entry) => entry.source === 'mirror' && entry.page === 8).length,
+      0,
+      'no MirrorPage extraction for unmounted page 8',
+    )
+    assert.equal(
+      linked.extracts.filter((entry) => entry.source === 'prefetch' && entry.page === 8).length,
+      1,
+      'the parent prefetched page 8 once for link metadata',
+    )
+    assert.ok(
+      linked.rpcPages.length > 0 && linked.rpcPages.every((rpcPage) => rpcPage === 9),
+      'only the mounted page 9 requested translation',
+    )
+    assert.ok(linked.continuation.prefetchedPages.includes(8))
+
+    // Jump back to the first table's page: page 8 mounts alone and must not
+    // inherit page 9's "continued" badge or incoming link.
+    await page.evaluate(() => window.__RD_TEST__.jumpTo(8))
+    const previous = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        if (snapshot.errors.length > 0) return null
+        const page8 = document.querySelector('[data-rd-mirror-page="8"]')
+        const page9 = document.querySelector('[data-rd-mirror-page="9"]')
+        const table = document.querySelector('[data-rd-block="p8-table-1"]')
+        if (!page8 || page9 !== null || !table) return null
+        const status8 = snapshot.statuses.filter((status) => status.page === 8).at(-1)
+        if (!status8 || status8.state !== 'complete') return null
+        return {
+          mounted: [...document.querySelectorAll('[data-rd-mirror-page]')].map((element) =>
+            element.getAttribute('data-rd-mirror-page'),
+          ),
+          badges: document.querySelectorAll('[data-rd-continuation-badge]').length,
+          firstTable: {
+            continued: table.getAttribute('data-rd-table-continued'),
+            continuationOf: table.getAttribute('data-rd-table-continuation-of'),
+            continuedTo: table.getAttribute('data-rd-table-continued-to'),
+          },
+          extracts: snapshot.extracts.map((entry) => ({ ...entry })),
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      {
+        message: 'T05 jump to page 8 mounts first table without continuation badge',
+        timeout: 15000,
+      },
+    )
+    assert.deepEqual(previous.mounted, ['8'])
+    assert.equal(previous.badges, 0)
+    assert.equal(previous.firstTable.continued, '0')
+    assert.equal(previous.firstTable.continuationOf, null)
+    assert.equal(previous.firstTable.continuedTo, 'p9-table-1')
+    assert.equal(
+      previous.extracts.filter((entry) => entry.source === 'mirror' && entry.page === 8).length,
+      1,
+      'mounting page 8 runs its own real MirrorPage extraction path once',
+    )
+    assert.equal(
+      previous.extracts.filter((entry) => entry.source === 'prefetch' && entry.page === 8).length,
+      1,
+      'the prefetched page-8 table model is reused by the link store, not prefetched twice',
+    )
+
+    // Returning to page 9 must still show exactly one continuation badge and
+    // reuse its memoized model rather than re-extracting.
+    await page.evaluate(() => window.__RD_TEST__.jumpTo(9))
+    const remounted = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        if (snapshot.errors.length > 0) return null
+        const page9 = document.querySelector('[data-rd-mirror-page="9"]')
+        const table = document.querySelector('[data-rd-block="p9-table-1"]')
+        if (!page9 || !table) return null
+        if (table.getAttribute('data-rd-table-continued') !== '1') return null
+        const badges = [...document.querySelectorAll('[data-rd-continuation-badge]')].map(
+          (badge) => ({
+            text: badge.textContent ?? '',
+            owner: badge.closest('[data-rd-block]')?.getAttribute('data-rd-block') ?? null,
+          }),
+        )
+        if (badges.length !== 1) return null
+        return {
+          mounted: [...document.querySelectorAll('[data-rd-mirror-page]')].map((element) =>
+            element.getAttribute('data-rd-mirror-page'),
+          ),
+          badges,
+          extracts: snapshot.extracts.map((entry) => ({ ...entry })),
+        }
+      },
+      undefined,
+      {
+        message: 'T05 returning to page 9 restores only page 9 continuation badge',
+        timeout: 10000,
+      },
+    )
+    assert.deepEqual(remounted.mounted, ['9'])
+    assert.deepEqual(remounted.badges, [{ text: '续表', owner: 'p9-table-1' }])
+    assert.equal(
+      remounted.extracts.filter((entry) => entry.source === 'mirror' && entry.page === 9).length,
+      1,
+      'page 9 memoized model reused on remount',
+    )
+    assert.equal(
+      remounted.extracts.filter((entry) => entry.source === 'mirror' && entry.page === 8).length,
+      1,
+      'mounting page 8 extracted its real MirrorPage model exactly once',
+    )
+    console.log(
+      `[T05] jump replay ok: page9BeforeBadge=${early.badgesNow} page8OnlyBadges=${previous.badges} remountBadges=${remounted.badges.length}`,
+    )
+  })
+})
+
+test('T05: continuation prefetch is isolated across paper/document identity, fails safe to no badge, and stays bounded on remount', async () => {
+  await withPage('t05-prefetch-isolation', async (page) => {
+    await page.goto(`${origin}/bilingual.html?fixture=continuation-jump`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const table = document.querySelector('[data-rd-block="p9-table-1"]')
+        return snapshot &&
+          snapshot.errors.length === 0 &&
+          table?.getAttribute('data-rd-table-continued') === '1' &&
+          snapshot.continuation.prefetchedPages.includes(8)
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'T05 initial paper-A continuation ready before isolation replay', timeout: 15000 },
+    )
+
+    // Opening another paper/document clears the per-paper memo. A failed
+    // previous-page extraction must leave page 9 readable with no stale badge.
+    await page.evaluate(() =>
+      window.__RD_TEST__.switchContinuationScope({
+        paperId: 'paper-b',
+        documentKey: 'doc-b1',
+        bytesKey: 'b',
+        failPrev: true,
+      }),
+    )
+    const failed = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        if (snapshot.errors.length > 0) return null
+        const page9 = document.querySelector('[data-rd-mirror-page="9"]')
+        const table = document.querySelector('[data-rd-block="p9-table-1"]')
+        if (!page9 || !table) return null
+        const bFinished = snapshot.rpcLogs.some(
+          (log) =>
+            log.endpoint === 'translate.inline' &&
+            log.payload.id === 'paper-b' &&
+            log.payload.page === 9 &&
+            log.finishedAt !== undefined &&
+            log.ok === true,
+        )
+        const bPrefetchAttempted = snapshot.extracts.some(
+          (entry) => entry.paperId === 'paper-b' && entry.source === 'prefetch' && entry.page === 8,
+        )
+        if (!bFinished || !bPrefetchAttempted || snapshot.continuation.inFlight !== 0) return null
+        return {
+          tableContinued: table.getAttribute('data-rd-table-continued'),
+          tableContinuationOf: table.getAttribute('data-rd-table-continuation-of'),
+          badges: document.querySelectorAll('[data-rd-continuation-badge]').length,
+          mounted: [...document.querySelectorAll('[data-rd-mirror-page]')].map((element) =>
+            element.getAttribute('data-rd-mirror-page'),
+          ),
+          continuation: snapshot.continuation,
+          extracts: snapshot.extracts.map((entry) => ({ ...entry })),
+          rpcCalls: snapshot.rpcLogs
+            .filter((log) => log.endpoint === 'translate.inline')
+            .map((log) => ({ id: log.payload.id, page: log.payload.page })),
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      {
+        message: 'T05 paper-B page 9 readable while failed page-8 prefetch leaves no badge',
+        timeout: 10000,
+      },
+    )
+    assert.deepEqual(failed.mounted, ['9'])
+    assert.equal(failed.tableContinued, '0')
+    assert.equal(failed.tableContinuationOf, null)
+    assert.equal(failed.badges, 0, 'failed prefetch safely falls back to no continuation badge')
+    assert.deepEqual(failed.continuation.prefetchedPages, [])
+    assert.equal(failed.continuation.inFlight, 0)
+    assert.deepEqual(failed.errors, [])
+    assert.ok(
+      failed.rpcCalls.filter((call) => call.id === 'paper-b').every((call) => call.page === 9),
+      'paper B only translated its mounted page 9',
+    )
+    assert.ok(
+      failed.extracts.some(
+        (entry) =>
+          entry.paperId === 'paper-b' &&
+          entry.documentKey === 'doc-b1' &&
+          entry.page === 9 &&
+          entry.source === 'mirror',
+      ),
+    )
+
+    // A fresh paper/document scope establishes its own prefetched predecessor.
+    await page.evaluate(() =>
+      window.__RD_TEST__.switchContinuationScope({
+        paperId: 'paper-c',
+        documentKey: 'doc-c1',
+        bytesKey: 'c',
+      }),
+    )
+    const recovered = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const snapshot = api.snapshot()
+        if (snapshot.errors.length > 0) return null
+        const page9 = document.querySelector('[data-rd-mirror-page="9"]')
+        const table = document.querySelector('[data-rd-block="p9-table-1"]')
+        if (!page9 || !table) return null
+        if (table.getAttribute('data-rd-table-continued') !== '1') return null
+        const badges = [...document.querySelectorAll('[data-rd-continuation-badge]')].map(
+          (badge) => ({
+            text: badge.textContent ?? '',
+            owner: badge.closest('[data-rd-block]')?.getAttribute('data-rd-block') ?? null,
+          }),
+        )
+        const cFinished = snapshot.rpcLogs.some(
+          (log) =>
+            log.endpoint === 'translate.inline' &&
+            log.payload.id === 'paper-c' &&
+            log.payload.page === 9 &&
+            log.finishedAt !== undefined,
+        )
+        if (badges.length !== 1 || !cFinished) return null
+        return {
+          mounted: [...document.querySelectorAll('[data-rd-mirror-page]')].map((element) =>
+            element.getAttribute('data-rd-mirror-page'),
+          ),
+          badges,
+          continuation: snapshot.continuation,
+          extracts: snapshot.extracts.map((entry) => ({ ...entry })),
+          rpcCalls: snapshot.rpcLogs
+            .filter((log) => log.endpoint === 'translate.inline')
+            .map((log) => ({ id: log.payload.id, page: log.payload.page })),
+        }
+      },
+      undefined,
+      { message: 'T05 paper-C own prefetch restores its continuation badge', timeout: 10000 },
+    )
+    assert.deepEqual(recovered.mounted, ['9'])
+    assert.deepEqual(recovered.badges, [{ text: '续表', owner: 'p9-table-1' }])
+    assert.deepEqual(recovered.continuation.prefetchedPages, [8])
+    assert.equal(recovered.continuation.prefetchedCount, 1)
+    assert.ok(recovered.continuation.prefetchedCount <= 2)
+    assert.ok(
+      recovered.rpcCalls.filter((call) => call.id === 'paper-c').every((call) => call.page === 9),
+      'only mounted paper-C page 9 was translated',
+    )
+    const paperCExtracts = recovered.extracts.filter((entry) => entry.paperId === 'paper-c')
+    assert.equal(
+      paperCExtracts.filter((entry) => entry.source === 'prefetch' && entry.page === 8).length,
+      1,
+    )
+    assert.equal(
+      paperCExtracts.filter((entry) => entry.source === 'mirror' && entry.page === 9).length,
+      1,
+    )
+
+    // Remounting page 9 reuses its own memo model and cached prefetch: no
+    // duplicate parse and no growth of retained previous-page models.
+    await page.evaluate(() => window.__RD_TEST__.remountContinuationPage())
+    const afterRemount = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const table = document.querySelector('[data-rd-block="p9-table-1"]')
+        return snapshot &&
+          snapshot.errors.length === 0 &&
+          table?.getAttribute('data-rd-table-continued') === '1' &&
+          snapshot.continuation.prefetchedPages.includes(8)
+          ? snapshot
+          : null
+      },
+      undefined,
+      { message: 'T05 remount keeps continuation with bounded cached prefetch', timeout: 10000 },
+    )
+    const remountExtracts = afterRemount.extracts.filter((entry) => entry.paperId === 'paper-c')
+    assert.equal(
+      remountExtracts.filter((entry) => entry.source === 'prefetch' && entry.page === 8).length,
+      1,
+      'cached prefetch was reused instead of parsed again on remount',
+    )
+    assert.equal(
+      remountExtracts.filter((entry) => entry.source === 'mirror' && entry.page === 9).length,
+      1,
+      'memoized page-9 model was reused on remount',
+    )
+    assert.ok(afterRemount.continuation.prefetchedCount <= 2)
+    assert.deepEqual(afterRemount.errors, [])
+    console.log(
+      `[T05] isolation replay ok: paper-b badges=${failed.badges} prefetched=${JSON.stringify(failed.continuation.prefetchedPages)}; paper-c prefetched=${JSON.stringify(afterRemount.continuation.prefetchedPages)} extracted=${remountExtracts.length}`,
+    )
+  })
+})
+
 // ---------------------------------------------------------------------------
 // R03/R06 fourth-batch replay helpers: unified width planning, reachable docks,
 // modal notes dialog focus, selection anchoring and Chinese-highlight notices.
@@ -10189,6 +10628,1427 @@ test('R04: closing and reopening the dock keeps a non-pending draft and the quot
     console.log(
       `[R04-interactions] quoteChip page=${selection.pageNumber} phraseLen=${selection.phrase.length} reopenedDraft=${reopened.value}`,
     )
+  })
+})
+
+async function l05bInstallSnapshot(page) {
+  await page.evaluate(() => {
+    if (typeof window.__L05B_SNAPSHOT__ === 'function') return
+    window.__L05B_SNAPSHOT__ = () => {
+      const root = document.querySelector('.lib-root')
+      if (!(root instanceof HTMLElement)) return null
+      const wb = document.getElementById('wb-root')
+      const scroll = document.querySelector('[data-rd-scroll-root="page"]')
+      const grid =
+        [...root.children].find(
+          (child) => child instanceof HTMLElement && getComputedStyle(child).display === 'grid',
+        ) ?? null
+      const tracks = grid
+        ? getComputedStyle(grid).gridTemplateColumns.split(/\s+/).filter(Boolean).length
+        : 0
+      const wbSnapshot = window.__RD_TEST__?.snapshot()
+      const libSnapshot = window.__RD_LIB_TEST__?.snapshot()
+      const buttons = [...root.querySelectorAll('button')]
+      const sidebar = document.getElementById('host-sidebar')
+      const sidebarRect = sidebar instanceof HTMLElement ? sidebar.getBoundingClientRect() : null
+      return {
+        view: document.querySelector('[data-rd-view]')?.getAttribute('data-rd-view') ?? null,
+        mode: root.getAttribute('data-layout-mode'),
+        compact: root.getAttribute('data-layout-compact'),
+        rootWidth: Math.round(root.getBoundingClientRect().width * 100) / 100,
+        wbWidth: wb ? Math.round(wb.getBoundingClientRect().width * 100) / 100 : null,
+        hostPanelWidth:
+          document.getElementById('host-panel')?.getBoundingClientRect().width ?? null,
+        hostSidebarVisible:
+          sidebarRect === null
+            ? null
+            : sidebarRect.width > 0 &&
+              sidebarRect.height > 0 &&
+              getComputedStyle(sidebar).display !== 'none',
+        docClientWidth: document.documentElement.clientWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        rootClientWidth: root.clientWidth,
+        rootScrollWidth: root.scrollWidth,
+        scrollClientWidth: scroll instanceof HTMLElement ? scroll.clientWidth : null,
+        scrollScrollWidth: scroll instanceof HTMLElement ? scroll.scrollWidth : null,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        trackCount: tracks,
+        inlineSidebar: root.querySelector('aside[aria-label="筛选与工作清单"]') !== null,
+        filterButton: buttons.some(
+          (button) => button.getAttribute('aria-controls') === 'lib-filter-drawer',
+        ),
+        drawerOpen: document.getElementById('lib-filter-drawer') !== null,
+        detailPane: document.getElementById('lib-detail-pane') !== null,
+        backToList: buttons.some((button) => (button.textContent ?? '').trim() === '← 返回列表'),
+        rows: root.querySelectorAll('[id^="lib-row-"]').length,
+        h1Count: document.querySelectorAll('h1').length,
+        queryCalls: wbSnapshot
+          ? wbSnapshot.logs.filter((log) => log.method === 'library.query').length
+          : libSnapshot
+            ? libSnapshot.queryCalls.length
+            : null,
+        errors: wbSnapshot ? [...wbSnapshot.errors] : libSnapshot ? [...libSnapshot.errors] : null,
+      }
+    }
+  })
+}
+
+async function l05bSnapshot(page) {
+  await l05bInstallSnapshot(page)
+  return page.evaluate(() => window.__L05B_SNAPSHOT__())
+}
+
+function l05bExpectedMode(rootWidth) {
+  const width = Math.floor(rootWidth)
+  return width >= 1000 ? 'three' : width >= 760 ? 'two' : 'one'
+}
+
+function assertL05bLayout(snapshot, expected = {}) {
+  assert.ok(snapshot !== null, 'layout snapshot exists')
+  const expectedMode = l05bExpectedMode(snapshot.rootWidth)
+  assert.equal(
+    snapshot.mode,
+    expectedMode,
+    `data-layout-mode follows measured .lib-root width ${snapshot.rootWidth}`,
+  )
+  if (expected.mode !== undefined) {
+    assert.equal(
+      snapshot.mode,
+      expected.mode,
+      `expected ${expected.mode} at ${snapshot.rootWidth}px`,
+    )
+  }
+  assert.equal(snapshot.compact, snapshot.mode === 'one' ? 'true' : 'false')
+  assert.equal(snapshot.inlineSidebar, snapshot.mode === 'three', 'inline worklist only in three')
+  assert.equal(snapshot.filterButton, snapshot.mode !== 'three', 'filter trigger in two/one')
+  assert.equal(snapshot.trackCount, snapshot.mode === 'three' ? 3 : snapshot.mode === 'two' ? 2 : 1)
+  assert.ok(
+    snapshot.docScrollWidth <= snapshot.docClientWidth + 1,
+    `document has no horizontal overflow (${snapshot.docScrollWidth} <= ${snapshot.docClientWidth + 1})`,
+  )
+  assert.ok(
+    snapshot.rootScrollWidth <= snapshot.rootClientWidth + 1,
+    `.lib-root has no horizontal overflow (${snapshot.rootScrollWidth} <= ${snapshot.rootClientWidth + 1})`,
+  )
+  if (expected.rootWidth !== undefined) {
+    assert.ok(
+      Math.abs(snapshot.rootWidth - expected.rootWidth) <= 1.5,
+      `lib-root width ${snapshot.rootWidth} is near expected ${expected.rootWidth}`,
+    )
+  }
+  if (expected.rows !== undefined) assert.equal(snapshot.rows, expected.rows)
+}
+
+test('workbench: L05b library hides duplicate page title/subtitle and reader keeps its reading title', async () => {
+  await withPage('l05b-workbench-title', async (page) => {
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await page.goto(`${origin}/workbench.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true &&
+          document.querySelector('.lib-root') !== null &&
+          document.getElementById('lib-row-fixture-paper') !== null
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'L05b Workbench library loaded', timeout: 15000 },
+    )
+    await page.waitForTimeout(120)
+    const library = await l05bSnapshot(page)
+    assert.equal(library.view, 'library')
+    assert.equal(library.h1Count, 0, 'library view renders no h1 page title')
+    const libraryText = await page.locator('body').innerText()
+    for (const removed of ['科研工作台', '把一篇论文真正读懂', '而不是囤五十篇']) {
+      assert.ok(!libraryText.includes(removed), `library no longer renders "${removed}"`)
+    }
+    assert.ok(libraryText.includes(TITLE), 'library still shows the paper fixture')
+    assert.ok(
+      libraryText.includes('工作清单'),
+      'library worklist label remains in three-column view',
+    )
+    const info = await page.evaluate(() => {
+      const buttons = [
+        ...document.querySelectorAll('.lib-root header button[aria-controls="lib-vault-info"]'),
+      ]
+      const button = buttons[0]
+      return {
+        count: buttons.length,
+        text: button ? (button.textContent ?? '').trim() : '',
+        rect: button instanceof HTMLElement ? button.getBoundingClientRect().width : 0,
+      }
+    })
+    assert.equal(info.count, 1, 'LibraryWorkspace own library name button appears once')
+    assert.ok(
+      info.text.length > 0 && info.rect > 0,
+      'library name remains visible in its own topbar',
+    )
+    assert.equal(await page.locator('input[placeholder^="搜标题"]').count(), 1)
+    assert.ok((await page.getByRole('button', { name: /刷新/ }).count()) >= 1)
+    assert.ok((await page.getByRole('button', { name: /导入/ }).count()) >= 1)
+    assert.ok((await page.getByRole('button', { name: /继续阅读/ }).count()) >= 1)
+    assert.equal(library.queryCalls, 1, 'initial library loads once')
+
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-view="reader"]') !== null &&
+        document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null
+          ? true
+          : null,
+      undefined,
+      { message: 'L05b reader opened and painted', timeout: 30000 },
+    )
+    const reader = await page.evaluate(() => {
+      const headings = [...document.querySelectorAll('h2')].map((heading) => {
+        const rect = heading.getBoundingClientRect()
+        const style = getComputedStyle(heading)
+        return {
+          text: (heading.textContent ?? '').trim(),
+          width: rect.width,
+          height: rect.height,
+          display: style.display,
+          visible:
+            style.display !== 'none' &&
+            style.visibility !== 'hidden' &&
+            rect.width > 0 &&
+            rect.height > 0,
+        }
+      })
+      const back = document.querySelector('[data-rd-reader-back]')
+      const backRect = back instanceof HTMLElement ? back.getBoundingClientRect() : null
+      return {
+        view: document.querySelector('[data-rd-view]')?.getAttribute('data-rd-view') ?? null,
+        h1Count: document.querySelectorAll('h1').length,
+        headings,
+        backText: (back?.textContent ?? '').trim(),
+        backVisible:
+          backRect !== null &&
+          backRect.width > 0 &&
+          backRect.height > 0 &&
+          getComputedStyle(back).display !== 'none',
+      }
+    })
+    assert.equal(reader.view, 'reader')
+    assert.equal(reader.h1Count, 0, 'reader also has no global h1')
+    const readingTitle = reader.headings.find((heading) => heading.text.startsWith('阅读：'))
+    assert.ok(readingTitle, 'reader owns its own reading title h2')
+    assert.ok(
+      readingTitle.text.includes(TITLE),
+      `reader title shows paper title (${readingTitle.text})`,
+    )
+    assert.ok(
+      readingTitle.visible,
+      `reader title visible at 1440 wide (${JSON.stringify(readingTitle)})`,
+    )
+    assert.equal(reader.backVisible, true)
+    assert.ok(reader.backText.includes('论文库'), `back label remains (${reader.backText})`)
+
+    await page.locator('[data-rd-reader-back]').click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-view="library"]') !== null &&
+        document.getElementById('lib-row-fixture-paper') !== null &&
+        document.querySelector('[data-rd-view="reader"]') === null
+          ? true
+          : null,
+      undefined,
+      { message: 'L05b returned to library after reading', timeout: 10000 },
+    )
+    const returned = await l05bSnapshot(page)
+    assert.equal(returned.view, 'library')
+    assert.equal(returned.h1Count, 0)
+    assert.ok(returned.rows > 0, 'returning from reader shows the library rows again')
+    const returnedText = await page.locator('body').innerText()
+    assert.ok(!returnedText.includes('科研工作台'))
+    assert.ok(!returnedText.includes('把一篇论文真正读懂'))
+    console.log(
+      `[L05b-workbench-title] libraryH1=${library.h1Count} readerH1=${reader.h1Count} reading="${readingTitle.text}" back="${reader.backText}"`,
+    )
+  })
+})
+
+test('workbench: L05b container width follows outer width without window resize across three/two/one modes', async () => {
+  await withPage('l05b-workbench-container-width', async (page) => {
+    await page.setViewportSize({ width: 1366, height: 1000 })
+    await page.goto(`${origin}/workbench.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const root = document.querySelector('.lib-root')
+        const snapshot = window.__RD_TEST__?.snapshot()
+        return snapshot?.ready === true &&
+          root instanceof HTMLElement &&
+          root.dataset.layoutMode !== undefined
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'L05b Workbench layout ready', timeout: 15000 },
+    )
+    await l05bInstallSnapshot(page)
+    const initial = await poll(
+      page,
+      () => {
+        const snapshot = window.__L05B_SNAPSHOT__?.()
+        return snapshot && snapshot.rows > 0 && snapshot.rootWidth > 0 ? snapshot : null
+      },
+      undefined,
+      { message: 'L05b Workbench library rows ready', timeout: 10000 },
+    )
+    console.log(
+      `[L05b-workbench-width] initial ${JSON.stringify({ rootWidth: initial.rootWidth, wbWidth: initial.wbWidth, mode: initial.mode, innerWidth: initial.innerWidth, scrollClient: initial.scrollClientWidth })}`,
+    )
+    await page.evaluate(() => {
+      window.__L05B_RESIZE_EVENTS__ = 0
+      window.addEventListener('resize', () => {
+        window.__L05B_RESIZE_EVENTS__ += 1
+      })
+    })
+    const initialQueries = initial.queryCalls
+    assert.equal(initial.innerWidth, 1366)
+    assert.equal(initial.innerHeight, 1000)
+    assertL05bLayout(initial, { mode: 'three', rows: 1 })
+    assert.equal(initial.queryCalls, 1)
+
+    const setOuterWidth = async (width, mode, expectedRootWidth) => {
+      await page.evaluate((nextWidth) => {
+        const root = document.getElementById('wb-root')
+        if (root !== null) root.style.width = nextWidth === null ? '' : `${nextWidth}px`
+      }, width)
+      const snapshot = await poll(
+        page,
+        (expected) => {
+          const current = window.__L05B_SNAPSHOT__?.()
+          if (!current || current.mode !== expected.mode) return null
+          if (current.rows === 0) return null
+          if (expected.width !== null && Math.abs(current.rootWidth - expected.width) > 1.75)
+            return null
+          if (current.queryCalls !== expected.queries) return null
+          if (current.errors?.length > 0) return null
+          return current
+        },
+        { mode, width: expectedRootWidth, queries: initialQueries },
+        { message: `L05b Workbench expected ${mode} at outer ${width ?? '100%'}`, timeout: 5000 },
+      )
+      assertL05bLayout(snapshot, {
+        mode,
+        ...(expectedRootWidth === null ? {} : { rootWidth: expectedRootWidth }),
+      })
+      assert.equal(snapshot.innerWidth, 1366, 'window resize never fired for outer width change')
+      assert.equal(snapshot.innerHeight, 1000)
+      assert.equal(snapshot.queryCalls, initialQueries, 'layout resize does not re-query')
+      return snapshot
+    }
+
+    const threeBoundary = await setOuterWidth(1056, 'three', 1000)
+    const twoBoundary = await setOuterWidth(1055, 'two', 999)
+    await page.locator('.lib-root button[aria-controls="lib-filter-drawer"]').first().click()
+    await poll(
+      page,
+      () => (document.getElementById('lib-filter-drawer') !== null ? true : null),
+      undefined,
+      {
+        message: 'L05b Workbench two-column filter drawer opens',
+        timeout: 3000,
+      },
+    )
+    await page.mouse.click(1350, 500)
+    await poll(
+      page,
+      () => (document.getElementById('lib-filter-drawer') === null ? true : null),
+      undefined,
+      {
+        message: 'L05b Workbench filter drawer closes by backdrop',
+        timeout: 3000,
+      },
+    )
+    const twoAt760 = await setOuterWidth(816, 'two', 760)
+    const one = await setOuterWidth(815, 'one', 759)
+    assert.equal(one.compact, 'true')
+    assert.equal(one.filterButton, true)
+    await page.locator('#lib-row-fixture-paper').click()
+    await poll(
+      page,
+      () =>
+        document.getElementById('lib-detail-pane') !== null &&
+        [...document.querySelectorAll('button')].some(
+          (button) => (button.textContent ?? '').trim() === '← 返回列表',
+        )
+          ? true
+          : null,
+      undefined,
+      { message: 'L05b Workbench one-column detail opens with back control', timeout: 5000 },
+    )
+    await page.getByRole('button', { name: '← 返回列表', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.getElementById('lib-row-fixture-paper') !== null &&
+        document.getElementById('lib-detail-pane') === null
+          ? true
+          : null,
+      undefined,
+      { message: 'L05b Workbench back returns to list in one-column mode', timeout: 5000 },
+    )
+    await setOuterWidth(840, 'two', 784)
+    await setOuterWidth(null, 'three', null)
+    const restored = await l05bSnapshot(page)
+    assert.equal(restored.innerWidth, 1366)
+    assert.ok(
+      restored.rootWidth >= 1300,
+      `restored full-width library root ${restored.rootWidth}px`,
+    )
+    const resizeEvents = await page.evaluate(() => window.__L05B_RESIZE_EVENTS__)
+    assert.equal(resizeEvents, 0, 'no window resize event occurred during container-width replay')
+    assert.equal(restored.queryCalls, initialQueries, 'outer width changes never re-query library')
+    assert.deepEqual(restored.errors, [])
+    console.log(
+      `[L05b-workbench-width] ok: initial=${initial.rootWidth}px/${initial.mode}; 1056→${threeBoundary.rootWidth}px/${threeBoundary.mode}; 1055→${twoBoundary.rootWidth}px/${twoBoundary.mode}; 816→${twoAt760.rootWidth}px/${twoAt760.mode}; 815→${one.rootWidth}px/${one.mode} compact=${one.compact}; restored=${restored.rootWidth}px/${restored.mode}; windowResize=${resizeEvents}`,
+    )
+  })
+})
+
+test('library: L05b container ResizeObserver switches three/two/one at exact boundaries and under outer host sidebar changes', async () => {
+  await withPage('l05b-library-container', async (page) => {
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows === 50 && document.querySelector('.lib-root') !== null
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'L05b standalone library rows ready', timeout: 10000 },
+    )
+    await l05bInstallSnapshot(page)
+    const initial = await l05bSnapshot(page)
+    console.log(
+      `[L05b-library] initial ${JSON.stringify({ rootWidth: initial.rootWidth, mode: initial.mode, rows: initial.rows })}`,
+    )
+    assert.equal(initial.rows, 50)
+    assert.equal(initial.h1Count, 0)
+    assertL05bLayout(initial)
+    assert.equal(initial.mode, 'three')
+    const standaloneQueries = initial.queryCalls
+
+    const resizeStandalone = async (width, mode, compact, expectedRootWidth) => {
+      await page.evaluate((nextWidth) => {
+        const root = document.getElementById('root')
+        if (root !== null) root.style.width = `${nextWidth}px`
+      }, width)
+      const snapshot = await poll(
+        page,
+        (expected) => {
+          const current = window.__L05B_SNAPSHOT__?.()
+          return current &&
+            current.mode === expected.mode &&
+            current.compact === expected.compact &&
+            current.rows > 0 &&
+            current.errors.length === 0 &&
+            current.queryCalls === expected.queries &&
+            Math.abs(current.rootWidth - expected.width) <= 1.25
+            ? current
+            : null
+        },
+        {
+          mode,
+          compact: compact ? 'true' : 'false',
+          queries: standaloneQueries,
+          width: expectedRootWidth,
+        },
+        {
+          message: `L05b standalone ${width}px → ${mode}${compact ? ' compact' : ''}`,
+          timeout: 5000,
+        },
+      )
+      assertL05bLayout(snapshot, { mode, rootWidth: expectedRootWidth })
+      assert.equal(snapshot.h1Count, 0)
+      assert.equal(snapshot.queryCalls, standaloneQueries, 'pure container resize never re-queries')
+      return snapshot
+    }
+
+    await resizeStandalone(1000, 'three', false, 1000)
+    const two = await resizeStandalone(999, 'two', false, 999)
+    assert.equal(two.filterButton, true)
+    await page.locator('.lib-root button[aria-controls="lib-filter-drawer"]').first().click()
+    await poll(
+      page,
+      () => (document.getElementById('lib-filter-drawer') !== null ? true : null),
+      undefined,
+      {
+        message: 'L05b standalone filter drawer opens at 999px',
+        timeout: 3000,
+      },
+    )
+    await page.mouse.click(1400, 500)
+    await poll(
+      page,
+      () => (document.getElementById('lib-filter-drawer') === null ? true : null),
+      undefined,
+      {
+        message: 'L05b standalone filter drawer closes by backdrop',
+        timeout: 3000,
+      },
+    )
+    await resizeStandalone(760, 'two', false, 760)
+    const one = await resizeStandalone(759, 'one', true, 759)
+    assert.equal(one.filterButton, true)
+    await page.locator('#lib-row-p120').click()
+    await poll(
+      page,
+      () =>
+        document.getElementById('lib-detail-pane') !== null &&
+        [...document.querySelectorAll('button')].some(
+          (button) => (button.textContent ?? '').trim() === '← 返回列表',
+        )
+          ? true
+          : null,
+      undefined,
+      { message: 'L05b standalone one-column row opens detail', timeout: 5000 },
+    )
+    await page.getByRole('button', { name: '← 返回列表', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.getElementById('lib-row-p120') !== null &&
+        document.getElementById('lib-detail-pane') === null
+          ? true
+          : null,
+      undefined,
+      { message: 'L05b standalone one-column back restores list', timeout: 5000 },
+    )
+    await resizeStandalone(1000, 'three', false, 1000)
+    await resizeStandalone(1440, 'three', false, 1440)
+
+    // Outer host-padding/sidebar fixture: workspace width is driven by the real
+    // sibling sidebar and host padding, not by window.innerWidth alone.
+    await page.setViewportSize({ width: 1366, height: 768 })
+    await page.goto(`${origin}/library.html?host=1&sidebar=320&pad=28`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.rows === 50 &&
+          document.getElementById('host-sidebar') !== null &&
+          document.getElementById('host-panel') !== null
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'L05b host-padding library fixture ready', timeout: 10000 },
+    )
+    await page.evaluate(() => {
+      window.__L05B_HOST_RESIZE_EVENTS__ = 0
+      window.addEventListener('resize', () => {
+        window.__L05B_HOST_RESIZE_EVENTS__ += 1
+      })
+    })
+    await l05bInstallSnapshot(page)
+    const hostBase = await l05bSnapshot(page)
+    console.log(
+      `[L05b-host] base ${JSON.stringify({ innerWidth: hostBase.innerWidth, sidebar: hostBase.hostSidebarVisible, rootWidth: hostBase.rootWidth, mode: hostBase.mode })}`,
+    )
+    assert.equal(hostBase.innerWidth, 1366)
+    assert.equal(hostBase.hostSidebarVisible, true)
+    assertL05bLayout(hostBase, { mode: 'two', rootWidth: 990 })
+    const hostQueries = hostBase.queryCalls
+    assert.equal(hostQueries, 1)
+
+    await page.evaluate(() => {
+      const sidebar = document.getElementById('host-sidebar')
+      if (sidebar instanceof HTMLElement) sidebar.style.display = 'none'
+    })
+    let host = await poll(
+      page,
+      (expected) => {
+        const current = window.__L05B_SNAPSHOT__?.()
+        return current &&
+          current.mode === expected.mode &&
+          current.rows > 0 &&
+          current.errors.length === 0 &&
+          current.queryCalls === expected.queries &&
+          current.hostSidebarVisible === false &&
+          Math.abs(current.rootWidth - expected.width) <= 1.5
+          ? current
+          : null
+      },
+      { mode: 'three', queries: hostQueries, width: 1310 },
+      { message: 'L05b hidden outer sidebar expands library to three columns', timeout: 5000 },
+    )
+    assertL05bLayout(host, { mode: 'three', rootWidth: 1310 })
+    assert.equal(host.innerWidth, 1366, 'window stays the same while outer sidebar collapses')
+
+    await page.evaluate(() => {
+      const sidebar = document.getElementById('host-sidebar')
+      if (sidebar instanceof HTMLElement) {
+        sidebar.style.display = ''
+        sidebar.style.flexBasis = '320px'
+        sidebar.style.width = '320px'
+      }
+    })
+    host = await poll(
+      page,
+      (expected) => {
+        const current = window.__L05B_SNAPSHOT__?.()
+        return current &&
+          current.mode === expected.mode &&
+          current.hostSidebarVisible === true &&
+          Math.abs(current.rootWidth - expected.width) <= 1.5
+          ? current
+          : null
+      },
+      { mode: 'two', width: 990 },
+      { message: 'L05b restored outer sidebar narrows library back to two columns', timeout: 5000 },
+    )
+    assertL05bLayout(host, { mode: 'two', rootWidth: 990 })
+
+    await page.evaluate(() => {
+      const sidebar = document.getElementById('host-sidebar')
+      if (sidebar instanceof HTMLElement) {
+        sidebar.style.flexBasis = '620px'
+        sidebar.style.width = '620px'
+      }
+    })
+    host = await poll(
+      page,
+      (expected) => {
+        const current = window.__L05B_SNAPSHOT__?.()
+        return current &&
+          current.mode === expected.mode &&
+          current.compact === 'true' &&
+          Math.abs(current.rootWidth - expected.width) <= 1.5
+          ? current
+          : null
+      },
+      { mode: 'one', width: 690 },
+      { message: 'L05b wide outer sidebar narrows library to one compact column', timeout: 5000 },
+    )
+    assertL05bLayout(host, { mode: 'one', rootWidth: 690 })
+
+    await page.evaluate(() => {
+      const sidebar = document.getElementById('host-sidebar')
+      if (sidebar instanceof HTMLElement) {
+        sidebar.style.flexBasis = '320px'
+        sidebar.style.width = '320px'
+      }
+    })
+    host = await poll(
+      page,
+      (expected) => {
+        const current = window.__L05B_SNAPSHOT__?.()
+        return current &&
+          current.mode === expected.mode &&
+          current.errors.length === 0 &&
+          Math.abs(current.rootWidth - expected.width) <= 1.5
+          ? current
+          : null
+      },
+      { mode: 'two', width: 990 },
+      { message: 'L05b restoring outer sidebar returns to two columns', timeout: 5000 },
+    )
+    assertL05bLayout(host, { mode: 'two', rootWidth: 990 })
+    const hostResizeEvents = await page.evaluate(() => window.__L05B_HOST_RESIZE_EVENTS__)
+    assert.equal(hostResizeEvents, 0, 'real outer sidebar/padding changes fired no window resize')
+    assert.equal(host.innerWidth, 1366)
+    assert.equal(host.queryCalls, hostQueries, 'outer host changes never re-query library')
+    assert.deepEqual(host.errors, [])
+    console.log(
+      `[L05b-library] ok: standalone 1000/999/760/759→three/two/two/one; host 990→1310→990→690→990 px; windowResize=${hostResizeEvents}`,
+    )
+  })
+})
+
+// L03 residual browser replay additions.
+// Merge before `async function main() {` in tests/browser/run.mjs.
+// Requires the small tests/browser/entry-library.tsx test-API additions recorded in
+// .tmp/l03/entry-library-api.diff (failNextQueryError/deletePaper/setVaultRoot + cloned vault).
+
+async function l03OpenHundred(page) {
+  await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+  await poll(
+    page,
+    () => {
+      const snapshot = window.__RD_LIB_TEST__?.snapshot()
+      return snapshot && snapshot.rows === 50 && snapshot.queryCalls.length >= 1 ? snapshot : null
+    },
+    undefined,
+    { message: 'L03 initial 50-row library loaded', timeout: 10000 },
+  )
+  await page.getByRole('button', { name: '加载更多', exact: true }).click()
+  await poll(
+    page,
+    () => (window.__RD_LIB_TEST__?.snapshot().rows === 100 ? true : null),
+    undefined,
+    { message: 'L03 loaded second page (100 rows)', timeout: 10000 },
+  )
+}
+
+async function l03SelectWithDraft(page, id, draft) {
+  const row = page.locator(`#lib-row-${id}`)
+  await row.scrollIntoViewIfNeeded()
+  await row.click()
+  await poll(
+    page,
+    (wantedId) => {
+      const focused = document.querySelector(`#lib-row-${wantedId}`)?.getAttribute('data-focused')
+      return focused === 'true' && document.getElementById('lib-tab-properties') !== null
+        ? true
+        : null
+    },
+    id,
+    { message: `L03 focused ${id} with detail`, timeout: 10000 },
+  )
+  await page.locator('#lib-tab-properties').click()
+  await page.locator('#lib-prop-title').waitFor({ state: 'visible', timeout: 10000 })
+  await poll(
+    page,
+    () => {
+      const input = document.getElementById('lib-prop-title')
+      return input instanceof HTMLInputElement && !input.disabled && input.value ? true : null
+    },
+    undefined,
+    { message: 'L03 property form ready', timeout: 10000 },
+  )
+  await page.locator('#lib-prop-title').fill(draft)
+  await poll(
+    page,
+    (value) => (window.__RD_LIB_TEST__.snapshot().titleValue === value ? true : null),
+    draft,
+    { message: 'L03 draft entered', timeout: 5000 },
+  )
+}
+
+async function l03ScrollList(page, desired = 700) {
+  return await page.evaluate((wanted) => {
+    const list = document.getElementById('lib-paper-list')
+    if (!(list instanceof HTMLElement)) throw new Error('missing library list')
+    const maximum = Math.max(0, list.scrollHeight - list.clientHeight)
+    list.scrollTop = Math.min(wanted, maximum)
+    list.dispatchEvent(new Event('scroll'))
+    return Math.round(list.scrollTop)
+  }, desired)
+}
+
+test('L03: saving a property keeps 100 rows, scroll, focus and saved title while refreshing a changed second-page row', async () => {
+  await withPage('l03-save-property-range', async (page) => {
+    await l03OpenHundred(page)
+    await l03SelectWithDraft(page, 'p051', 'L03 已保存标题')
+    const scrollBefore = await l03ScrollList(page, 700)
+    assert.ok(scrollBefore > 100, `L03 list is scrolled before save (${scrollBefore})`)
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.mutatePaper('p101', {
+        title: '外部第二页 p101 新标题',
+        status: '已读',
+      })
+    })
+    const queriesBefore = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.getByRole('button', { name: '保存属性', exact: true }).click()
+    const saved = await poll(
+      page,
+      ({ queries, scrollTop }) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.updateCalls < 1 || snapshot.rows !== 100) return null
+        if (snapshot.queryCalls.length <= queries) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (snapshot.queryCalls.at(-1)?.payload.limit !== 100) return null
+        if (snapshot.titleValue !== 'L03 已保存标题') return null
+        if (!document.getElementById('lib-row-p051')?.innerText.includes('L03 已保存标题'))
+          return null
+        const row101 = document.getElementById('lib-row-p101')?.innerText ?? ''
+        if (!row101.includes('外部第二页 p101 新标题') || !row101.includes('已读')) return null
+        if (document.querySelector('#lib-row-p051')?.getAttribute('data-focused') !== 'true') {
+          return null
+        }
+        if (Math.abs(snapshot.scrollTop - scrollTop) > 2) return null
+        return snapshot
+      },
+      { queries: queriesBefore, scrollTop: scrollBefore },
+      { message: 'L03 property save kept 100 rows/draft/scroll and applied p101', timeout: 10000 },
+    )
+    assert.equal(snapshotTail(saved).payload.cursor, undefined)
+    assert.deepEqual(saved.errors, [])
+  })
+})
+
+function snapshotTail(snapshot) {
+  return snapshot.queryCalls[snapshot.queryCalls.length - 1]
+}
+
+test('L03: quick status keeps an unsaved title draft and 100 rows; a following property save stays on the full range', async () => {
+  await withPage('l03-quick-status-draft', async (page) => {
+    await l03OpenHundred(page)
+    await l03SelectWithDraft(page, 'p051', 'L03 未保存草稿标题')
+    const scrollBefore = await l03ScrollList(page, 660)
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.mutatePaper('p101', {
+        title: '外部刷新状态用于第二页',
+        status: '在读',
+      })
+    })
+    const beforeQuick = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page
+      .getByRole('group', { name: '阅读状态' })
+      .getByRole('button', { name: '已读', exact: true })
+      .click()
+    await poll(
+      page,
+      ({ queries, scrollTop }) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.updateCalls < 1 || snapshot.rows !== 100) return null
+        if (snapshot.queryCalls.length <= queries) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (snapshot.queryCalls.at(-1)?.payload.limit !== 100) return null
+        if (snapshot.titleValue !== 'L03 未保存草稿标题') return null
+        const row051 = document.getElementById('lib-row-p051')?.innerText ?? ''
+        if (!row051.includes('已读')) return null
+        const row101 = document.getElementById('lib-row-p101')?.innerText ?? ''
+        if (!row101.includes('外部刷新状态用于第二页') || !row101.includes('在读')) return null
+        if (document.querySelector('#lib-row-p051')?.getAttribute('data-focused') !== 'true') {
+          return null
+        }
+        if (Math.abs(snapshot.scrollTop - scrollTop) > 2) return null
+        return snapshot
+      },
+      { queries: beforeQuick, scrollTop: scrollBefore },
+      {
+        message: 'L03 quick status kept draft/range and applied second-page change',
+        timeout: 10000,
+      },
+    )
+    // Saving the still-dirty unsaved title afterward must retain the same range too.
+    await page.locator('#lib-prop-title').fill('L03 后续保存标题')
+    const beforeSave = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.getByRole('button', { name: '保存属性', exact: true }).click()
+    const saved = await poll(
+      page,
+      ({ queries, scrollTop }) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.updateCalls < 2 || snapshot.rows !== 100) return null
+        if (snapshot.queryCalls.length <= queries) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (snapshot.queryCalls.at(-1)?.payload.limit !== 100) return null
+        if (snapshot.titleValue !== 'L03 后续保存标题') return null
+        const row051 = document.getElementById('lib-row-p051')?.innerText ?? ''
+        if (!row051.includes('L03 后续保存标题') || !row051.includes('已读')) return null
+        const row101 = document.getElementById('lib-row-p101')?.innerText ?? ''
+        if (!row101.includes('外部刷新状态用于第二页')) return null
+        if (Math.abs(snapshot.scrollTop - scrollTop) > 2) return null
+        return snapshot
+      },
+      { queries: beforeSave, scrollTop: scrollBefore },
+      { message: 'L03 subsequent property save kept 100 rows and draft result', timeout: 10000 },
+    )
+    assert.deepEqual(saved.errors, [])
+  })
+})
+
+test('L03: remount validation refreshes an external second-page row and keeps 100 rows, scroll and draft', async () => {
+  await withPage('l03-remount-validate-second-page', async (page) => {
+    await l03OpenHundred(page)
+    await l03SelectWithDraft(page, 'p051', 'L03 重挂后台校验草稿')
+    const scrollBefore = await l03ScrollList(page, 700)
+    const queriesBefore = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.evaluate(() => window.__RD_LIB_TEST__.unmount())
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.mutatePaper('p101', {
+        title: '重挂后外部 p101 标题',
+        status: '已读',
+      })
+    })
+    await page.evaluate(() => window.__RD_LIB_TEST__.mount())
+    const validated = await poll(
+      page,
+      ({ queries, scrollTop }) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 100) return null
+        if (snapshot.queryCalls.length <= queries) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (snapshot.queryCalls.at(-1)?.payload.limit !== 100) return null
+        if (snapshot.titleValue !== 'L03 重挂后台校验草稿') return null
+        const row101 = document.getElementById('lib-row-p101')?.innerText ?? ''
+        if (!row101.includes('重挂后外部 p101 标题') || !row101.includes('已读')) return null
+        if (document.querySelector('#lib-row-p051')?.getAttribute('data-focused') !== 'true') {
+          return null
+        }
+        if (Math.abs(snapshot.scrollTop - scrollTop) > 2) return null
+        return snapshot
+      },
+      { queries: queriesBefore, scrollTop: scrollBefore },
+      { message: 'L03 remount validation updated second page and preserved state', timeout: 10000 },
+    )
+    assert.equal(validated.queryCalls.at(-1)?.payload.cursor, undefined)
+    assert.deepEqual(validated.errors, [])
+  })
+})
+
+test('L03: filter and sort stay intact while saving keeps all 100 loaded rows', async () => {
+  await withPage('l03-filter-sort-save', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows === 50 && snapshot.queryCalls.length >= 1 ? snapshot : null
+      },
+      undefined,
+      { message: 'L03 filter-sort initial rows', timeout: 10000 },
+    )
+    // Leave 100 fixture papers so the tag filter has exactly 100 matches.
+    await page.evaluate(() => {
+      const api = window.__RD_LIB_TEST__
+      for (let n = 101; n <= 120; n += 1) {
+        api.mutatePaper(`p${String(n).padStart(3, '0')}`, { tags: [] })
+      }
+    })
+    await page.locator('button.lib-side-item', { hasText: '#fixture' }).first().click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.bodyText.includes('匹配 100 篇') &&
+          snapshot.queryCalls.length >= 2 &&
+          snapshot.queryCalls.every((call) => call.finished)
+          ? snapshot
+          : null
+      },
+      undefined,
+      { message: 'L03 tag filter active with 100 matches', timeout: 10000 },
+    )
+    const sort = page.locator('select[aria-label="排序方式"]')
+    await sort.selectOption('title')
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.queryCalls.length >= 3 &&
+          snapshot.queryCalls.every((call) => call.finished) &&
+          document.querySelector('select[aria-label="排序方式"]')?.value === 'title'
+          ? snapshot
+          : null
+      },
+      undefined,
+      { message: 'L03 title sort applied', timeout: 10000 },
+    )
+    await page.getByRole('button', { name: '加载更多', exact: true }).click()
+    await poll(
+      page,
+      () => (window.__RD_LIB_TEST__?.snapshot().rows === 100 ? true : null),
+      undefined,
+      {
+        message: 'L03 100 filtered/sorted rows loaded',
+        timeout: 10000,
+      },
+    )
+    await l03SelectWithDraft(page, 'p051', 'L03 筛选排序保存标题')
+    const scrollBefore = await l03ScrollList(page, 620)
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.mutatePaper('p099', {
+        title: '筛选内 p099 外部新标题',
+        status: '已读',
+      })
+    })
+    const beforeSave = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.getByRole('button', { name: '保存属性', exact: true }).click()
+    const saved = await poll(
+      page,
+      ({ queries, scrollTop }) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 100 || snapshot.updateCalls < 1) return null
+        if (snapshot.queryCalls.length <= queries) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        const tail = snapshot.queryCalls.at(-1)
+        if (tail?.payload.limit !== 100 || tail?.payload.sort !== 'title') return null
+        if (JSON.stringify(tail?.payload.tags) !== JSON.stringify(['fixture'])) return null
+        if (document.querySelector('select[aria-label="排序方式"]')?.value !== 'title') return null
+        if (snapshot.titleValue !== 'L03 筛选排序保存标题') return null
+        const row099 = document.getElementById('lib-row-p099')?.innerText ?? ''
+        if (!row099.includes('筛选内 p099 外部新标题') || !row099.includes('已读')) return null
+        if (document.querySelector('#lib-row-p051')?.getAttribute('data-focused') !== 'true') {
+          return null
+        }
+        if (Math.abs(snapshot.scrollTop - scrollTop) > 2) return null
+        return snapshot
+      },
+      { queries: beforeSave, scrollTop: scrollBefore },
+      { message: 'L03 save kept filter, sort, 100 rows and refreshed p099', timeout: 10000 },
+    )
+    assert.deepEqual(saved.errors, [])
+  })
+})
+
+test('L03: revalidation moves out a loaded filtered row and prunes only that non-focused selection', async () => {
+  await withPage('l03-moveout-loaded-selection', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows === 50 && snapshot.queryCalls.length >= 1 ? snapshot : null
+      },
+      undefined,
+      { message: 'L03 move-out initial rows', timeout: 10000 },
+    )
+    await page.locator('button.lib-side-item', { hasText: '#fixture' }).first().click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.queryCalls.length >= 2 &&
+          snapshot.queryCalls.every((call) => call.finished)
+          ? snapshot
+          : null
+      },
+      undefined,
+      { message: 'L03 move-out fixture filter active', timeout: 10000 },
+    )
+    await page.getByRole('button', { name: '加载更多', exact: true }).click()
+    await poll(
+      page,
+      () => (window.__RD_LIB_TEST__?.snapshot().rows === 100 ? true : null),
+      undefined,
+      {
+        message: 'L03 move-out 100 rows loaded',
+        timeout: 10000,
+      },
+    )
+    const p101 = page.locator('#lib-row-p101')
+    await p101.scrollIntoViewIfNeeded()
+    await p101.click()
+    const p051 = page.locator('#lib-row-p051')
+    await p051.scrollIntoViewIfNeeded()
+    await p051.click({ modifiers: ['Control'] })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot?.bodyText.includes('已选 2 篇') &&
+          document.querySelector('#lib-row-p051')?.getAttribute('data-focused') === 'true'
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'L03 focus p051 and multi-select p101', timeout: 5000 },
+    )
+    const before = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().queryCalls.length)
+    await page.evaluate(() => window.__RD_LIB_TEST__.unmount())
+    await page.evaluate(() => window.__RD_LIB_TEST__.mutatePaper('p101', { tags: ['moved-out'] }))
+    await page.evaluate(() => window.__RD_LIB_TEST__.mount())
+    const verified = await poll(
+      page,
+      (queriesBefore) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 100) return null
+        if (snapshot.queryCalls.length < queriesBefore + 2) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (document.getElementById('lib-row-p101') !== null) return null
+        if (document.getElementById('lib-row-p020') === null) return null
+        if (document.querySelector('#lib-row-p051')?.getAttribute('data-focused') !== 'true')
+          return null
+        if (snapshot.bodyText.includes('已选 2 篇')) return null
+        if (!snapshot.bodyText.includes('不再属于当前筛选结果')) return null
+        const probes = snapshot.queryCalls.filter(
+          (call) => call.payload.focusId === 'p101' && call.payload.limit === 1,
+        )
+        return probes.length === 1 ? snapshot : null
+      },
+      before,
+      { message: 'L03 move-out removed row and pruned stale multi-selection', timeout: 10000 },
+    )
+    assert.deepEqual(verified.errors, [])
+  })
+})
+
+test('L03: revalidation handles deletion of a loaded page row and replaces it with the next row', async () => {
+  await withPage('l03-delete-loaded-page', async (page) => {
+    await l03OpenHundred(page)
+    const p101 = page.locator('#lib-row-p101')
+    await p101.scrollIntoViewIfNeeded()
+    await p101.click()
+    const p051 = page.locator('#lib-row-p051')
+    await p051.scrollIntoViewIfNeeded()
+    await p051.click({ modifiers: ['Control'] })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot?.bodyText.includes('已选 2 篇') &&
+          document.querySelector('#lib-row-p051')?.getAttribute('data-focused') === 'true'
+          ? true
+          : null
+      },
+      undefined,
+      { message: 'L03 delete scenario selected p101 and focused p051', timeout: 5000 },
+    )
+    const before = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().queryCalls.length)
+    await page.evaluate(() => window.__RD_LIB_TEST__.unmount())
+    await page.evaluate(() => window.__RD_LIB_TEST__.deletePaper('p101'))
+    await page.evaluate(() => window.__RD_LIB_TEST__.mount())
+    const verified = await poll(
+      page,
+      (queriesBefore) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 100 || snapshot.papersCount !== 119) return null
+        if (snapshot.queryCalls.length < queriesBefore + 2) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (document.getElementById('lib-row-p101') !== null) return null
+        if (document.getElementById('lib-row-p020') === null) return null
+        if (document.querySelector('#lib-row-p051')?.getAttribute('data-focused') !== 'true')
+          return null
+        if (snapshot.bodyText.includes('已选 2 篇')) return null
+        if (!snapshot.bodyText.includes('不再属于当前筛选结果')) return null
+        return snapshot
+      },
+      before,
+      { message: 'L03 deleted loaded row removed and selection pruned', timeout: 10000 },
+    )
+    assert.deepEqual(verified.errors, [])
+  })
+})
+
+test('L03: an evicted/expired cursor is rebuilt across loaded rows and load-more succeeds without an error banner', async () => {
+  await withPage('l03-stale-cursor-recovery', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows === 50 && snapshot.queryCalls.length >= 1 ? snapshot : null
+      },
+      undefined,
+      { message: 'L03 stale-cursor initial rows', timeout: 10000 },
+    )
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.failNextQueryError(
+        'ERR_VALIDATION',
+        '分页游标已失效，请回到第一页刷新',
+      )
+    })
+    const before = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().queryCalls.length)
+    await page.getByRole('button', { name: '加载更多', exact: true }).click()
+    const recovered = await poll(
+      page,
+      (queriesBefore) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 100) return null
+        if (snapshot.queryCalls.length < queriesBefore + 3) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (snapshot.bodyText.includes('分页游标已失效')) return null
+        if (snapshot.bodyText.includes('加载更多失败')) return null
+        if (document.getElementById('lib-row-p051') === null) return null
+        return snapshot
+      },
+      before,
+      { message: 'L03 stale cursor rebuilt and next page appended', timeout: 10000 },
+    )
+    assert.deepEqual(recovered.errors, [])
+  })
+})
+
+test('L03: the same connection switching vault root drops old-library rows/draft and reloads the new root', async () => {
+  await withPage('l03-same-connection-root-switch', async (page) => {
+    await l03OpenHundred(page)
+    await l03SelectWithDraft(page, 'p051', '旧论文库的草稿绝不能带到新库')
+    const scrollBefore = await l03ScrollList(page, 650)
+    assert.ok(scrollBefore > 100)
+    await page.evaluate(() => window.__RD_LIB_TEST__.unmount())
+    await page.evaluate(() => window.__RD_LIB_TEST__.setVaultRoot('/isolated/second-vault'))
+    await page.evaluate(() => window.__RD_LIB_TEST__.mount())
+    const switched = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 100) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (!snapshot.bodyText.includes('论文库已切换')) return null
+        if (document.querySelector('#lib-row-p120')?.getAttribute('data-focused') !== 'true')
+          return null
+        if (snapshot.scrollTop > 2) return null
+        return snapshot
+      },
+      undefined,
+      {
+        message: 'L03 root switch cleared old state and focused the new first row',
+        timeout: 10000,
+      },
+    )
+    await page.locator('#lib-tab-properties').click()
+    await page.locator('#lib-prop-title').waitFor({ state: 'visible', timeout: 10000 })
+    await poll(
+      page,
+      () => {
+        const input = document.getElementById('lib-prop-title')
+        return input instanceof HTMLInputElement && !input.disabled ? true : null
+      },
+      undefined,
+      { message: 'L03 root switch form ready', timeout: 10000 },
+    )
+    const titleValue = await page.locator('#lib-prop-title').inputValue()
+    assert.equal(titleValue, 'Fixture Paper 120')
+    assert.ok(!switched.bodyText.includes('旧论文库的草稿'))
+    assert.deepEqual(switched.errors, [])
+  })
+})
+
+test('T07: cached A paints before slow B follow-up and B is requested once', async () => {
+  await withPage('t07-browser-partial', async (page) => {
+    await page.goto(`${origin}/bilingual.html?fixture=partial-pending&partial=1`, {
+      waitUntil: 'domcontentloaded',
+    })
+    const early = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const logs = api.snapshot().rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        const rendered = [
+          ...document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]'),
+        ].map((el) => el.textContent ?? '')
+        if (logs.length !== 2) return null
+        if (logs[1].finishedAt !== undefined) return null
+        if (!rendered.some((text) => text.includes('第一段'))) return null
+        return { logs, rendered, errors: api.snapshot().errors }
+      },
+      undefined,
+      { message: 'T07 cached A painted while B follow-up pending', timeout: 10000 },
+    )
+    assert.equal(early.errors.length, 0)
+    const firstIds = early.logs[0].payload.units.map((unit) => unit.id)
+    const followIds = early.logs[1].payload.units.map((unit) => unit.id)
+    assert.equal(firstIds.length, 2)
+    assert.deepEqual(followIds, [firstIds[1]], 'follow-up asks only pending B, not accepted A')
+    assert.ok(!early.rendered.some((text) => text.includes('第二段')))
+
+    const done = await poll(
+      page,
+      () => {
+        const api = window.__RD_TEST__
+        if (!api) return null
+        const rendered = [
+          ...document.querySelectorAll('[data-rd-mirror-page] [data-rd-zh="1"]'),
+        ].map((el) => el.textContent ?? '')
+        if (rendered.length < 2 || !rendered.some((text) => text.includes('第二段'))) return null
+        const logs = api.snapshot().rpcLogs.filter((log) => log.endpoint === 'translate.inline')
+        if (logs.length !== 2 || logs[1].finishedAt === undefined) return null
+        return { logs, rendered, errors: api.snapshot().errors }
+      },
+      undefined,
+      { message: 'T07 pending B completes without repaint/requeue loops', timeout: 10000 },
+    )
+    assert.equal(done.errors.length, 0)
+    assert.equal(done.logs.length, 2, 'exactly one initial attempt and one follow-up')
+    assert.deepEqual(
+      done.logs[1].payload.units.map((unit) => unit.id),
+      [firstIds[1]],
+    )
+  })
+})
+
+// L03-fix root-switch concurrency additions. Merge before `async function main() {`.
+// The last two tests require the minimal test API described in
+// .tmp/l03-fix/entry-library-api.diff (setUpdateDelay / setImportDelay).
+
+test('L03fix: switching root then loading more drops the old cursor instead of appending old-root rows', async () => {
+  await withPage('l03fix-loadmore-after-root-switch', async (page) => {
+    await l03OpenHundred(page)
+    const before = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().queryCalls.length)
+    await page.evaluate(() => window.__RD_LIB_TEST__.setVaultRoot('/isolated/second-vault'))
+    await page.getByRole('button', { name: '加载更多', exact: true }).click()
+    const switched = await poll(
+      page,
+      (queriesBefore) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 50) return null
+        if (snapshot.queryCalls.length < queriesBefore + 2) return null
+        if (!snapshot.queryCalls.every((call) => call.finished)) return null
+        if (!snapshot.bodyText.includes('论文库已切换')) return null
+        if (snapshot.scrollTop > 2) return null
+        return snapshot
+      },
+      before,
+      { message: 'L03fix loadMore detected root switch and reloaded only B', timeout: 10000 },
+    )
+    const afterSwitch = switched.queryCalls.slice(before)
+    assert.ok(
+      afterSwitch.some((call) => typeof call.payload.cursor === 'string'),
+      'the old cursor request was attempted first',
+    )
+    const last = afterSwitch.at(-1)
+    assert.equal(last?.payload.cursor, undefined, 'recovery reloaded from the new root first page')
+    assert.equal(switched.bodyText.includes('已选 2 篇'), false)
+    assert.deepEqual(switched.errors, [])
+  })
+})
+
+test('L03fix: an in-flight old-root property save cannot overwrite the switched root form or saved row', async () => {
+  await withPage('l03fix-update-during-root-switch', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows === 50 && snapshot.queryCalls.length >= 1 ? snapshot : null
+      },
+      undefined,
+      { message: 'L03fix update scenario initial rows', timeout: 10000 },
+    )
+    await l03SelectWithDraft(page, 'p120', '旧库延迟保存标题')
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.setUpdateDelay(1200)
+      window.__RD_LIB_TEST__.setVaultRoot('/isolated/second-vault')
+    })
+    await page.getByRole('button', { name: '保存属性', exact: true }).click()
+    await page.waitForTimeout(80)
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.rows === 50 &&
+          snapshot.queryCalls.every((call) => call.finished) &&
+          snapshot.bodyText.includes('论文库已切换')
+          ? snapshot
+          : null
+      },
+      undefined,
+      {
+        message: 'L03fix switched root loaded new detail before old save returned',
+        timeout: 10000,
+      },
+    )
+    const queriesAtSwitch = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await page.locator('#lib-tab-properties').click()
+    await page.locator('#lib-prop-title').waitFor({ state: 'visible', timeout: 10000 })
+    await page.waitForTimeout(60)
+    assert.equal(
+      await page.locator('#lib-prop-title').inputValue(),
+      'Fixture Paper 120',
+      'new root detail/form loaded before the old save returns',
+    )
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        const update = snapshot?.logs.filter((call) => call.method === 'paper.properties.update')
+        return snapshot && update && update.length === 1 && update[0]?.finished ? snapshot : null
+      },
+      undefined,
+      { message: 'L03fix old-root property save finally returned', timeout: 10000 },
+    )
+    await page.waitForTimeout(180)
+    const settled = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot())
+    assert.equal(
+      settled.titleValue,
+      'Fixture Paper 120',
+      'old save must not replace new root form/detail',
+    )
+    assert.ok(!settled.bodyText.includes('旧库延迟保存标题'), 'old save draft/title must not leak')
+    assert.equal(
+      settled.queryCalls.length,
+      queriesAtSwitch,
+      'ignored old save must not trigger another new-root refresh',
+    )
+    assert.deepEqual(settled.errors, [])
+  })
+})
+
+test('L03fix: an in-flight old-root import returning after switch cannot write its batch or refresh into the new root', async () => {
+  await withPage('l03fix-import-during-root-switch', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot && snapshot.rows === 50 && snapshot.queryCalls.length >= 1 ? snapshot : null
+      },
+      undefined,
+      { message: 'L03fix import scenario initial rows', timeout: 10000 },
+    )
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.setImportDelay(700)
+      window.__RD_LIB_TEST__.setVaultRoot('/isolated/second-vault')
+    })
+    await page.locator('input[type="file"]').setInputFiles([
+      {
+        name: 'old-root.pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.4 old root'),
+      },
+    ])
+    await page.waitForTimeout(90)
+    await page.getByRole('button', { name: '刷新', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        return snapshot &&
+          snapshot.rows === 50 &&
+          snapshot.queryCalls.every((call) => call.finished) &&
+          snapshot.bodyText.includes('论文库已切换')
+          ? snapshot
+          : null
+      },
+      undefined,
+      { message: 'L03fix switched root refreshed during delayed import', timeout: 10000 },
+    )
+    const queriesAtSwitch = await page.evaluate(
+      () => window.__RD_LIB_TEST__.snapshot().queryCalls.length,
+    )
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        const finished = snapshot?.logs.some(
+          (call) => call.method === 'import.uploadFinish' && call.finished,
+        )
+        return snapshot && finished ? snapshot : null
+      },
+      undefined,
+      { message: 'L03fix old-root import finally finished', timeout: 10000 },
+    )
+    await page.waitForTimeout(200)
+    const settled = await page.evaluate(() => window.__RD_LIB_TEST__.snapshot())
+    assert.equal(
+      settled.queryCalls.length,
+      queriesAtSwitch,
+      'ignored old import must not start another refresh on the new root',
+    )
+    assert.ok(
+      !settled.bodyText.includes('old-root.pdf'),
+      'old import batch/files must not appear in new root UI',
+    )
+    assert.ok(
+      !settled.bodyText.includes('导入完成，论文库已刷新'),
+      'old import success notice must not leak',
+    )
+    assert.deepEqual(settled.errors, [])
   })
 })
 

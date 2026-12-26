@@ -68,6 +68,16 @@ import {
   planLibraryFooter,
 } from './library/layout.js'
 import {
+  type AuthoritativePaperMutation,
+  didLibraryRootChange,
+  droppedLoadedSelectedIds,
+  isStaleCursorError,
+  mergeLoadedPaper,
+  paperAfterMutation,
+  paperFromDetail,
+  removeSelectedIds,
+} from './library/list-sync.js'
+import {
   addProjectDelta,
   addTagDelta,
   type BatchOperation,
@@ -103,6 +113,7 @@ import {
   clearAllCriteria,
   clearWorklistFilters,
   commitSearch,
+  createDefaultQueryState,
   createRequestTracker,
   effectiveQuery,
   hasActiveCriteria,
@@ -487,6 +498,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   const dragDepthRef = React.useRef(0)
   const batchAbortRef = React.useRef<AbortController | null>(null)
   const batchEpochRef = React.useRef(0)
+  /** Invalidates every in-flight callback captured from the previous vault root. */
+  const rootEpochRef = React.useRef(0)
   const [draggingFiles, setDraggingFiles] = React.useState(false)
   /** Null until the layout effect measures the real root width before paint. */
   const [containerWidth, setContainerWidth] = React.useState<number | null>(null)
@@ -494,8 +507,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   const connection = props.connection
 
   // --- helpers -------------------------------------------------------------
-  function isCurrentSession(target: LibrarySession): boolean {
-    return aliveRef.current && sessionRef.current === target
+  function isCurrentSession(target: LibrarySession, rootEpoch?: number): boolean {
+    return (
+      aliveRef.current &&
+      sessionRef.current === target &&
+      (rootEpoch === undefined || rootEpochRef.current === rootEpoch)
+    )
   }
 
   /** D02: a new scope/refresh/clear/unmount invalidates any in-flight batch. */
@@ -575,6 +592,42 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     })
   }
 
+  /**
+   * L03: the same connection now answers for another vault root. Cached rows,
+   * selections and drafts belong to the previous library and must not leak.
+   */
+  function resetBoundStateForLibrarySwitch(target: LibrarySession): void {
+    rootEpochRef.current += 1
+    cancelActiveBatch()
+    ;(queryTrackerRef.current as RequestTracker).invalidate()
+    ;(detailTrackerRef.current as RequestTracker).invalidate()
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current)
+      noticeTimerRef.current = null
+    }
+    target.drafts.clear()
+    importBatchMemories.delete(target)
+    importBatchFilesRef.current = []
+    target.query = createDefaultQueryState()
+    target.result = null
+    target.firstPage = undefined
+    target.items = []
+    target.detail = null
+    target.detailId = undefined
+    target.selection = emptySelection()
+    target.lastViewedId = undefined
+    target.scrollTop = 0
+    target.tab = 'notes'
+    if (scrollRef.current !== null) scrollRef.current.scrollTop = 0
+    const d02 = d02State(target)
+    d02.selectionScope = null
+    d02.scopeViewId = newScopeViewId()
+    d02.selectionLabels.clear()
+    d02.selectionBaselines.clear()
+    uiRef.current = createInitialUi(false)
+    setTick((value) => value + 1)
+  }
+
   function syncFormFromDetail(
     target: LibrarySession,
     detail: WorkspaceDetail,
@@ -612,6 +665,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     id: string,
     options: { forceFormReset?: boolean } = {},
   ): Promise<void> {
+    const rootEpoch = rootEpochRef.current
     const tracker = detailTrackerRef.current as RequestTracker
     const ticket = tracker.begin()
     if (target.detailId !== id) {
@@ -626,7 +680,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         { id },
       )
       if (
-        !isCurrentSession(target) ||
+        !isCurrentSession(target, rootEpoch) ||
         !tracker.isCurrent(ticket) ||
         target.selection.focusedId !== id
       )
@@ -637,7 +691,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       updateUi({ detailLoading: false, detailError: null })
     } catch (error) {
       if (
-        !isCurrentSession(target) ||
+        !isCurrentSession(target, rootEpoch) ||
         !tracker.isCurrent(ticket) ||
         target.selection.focusedId !== id
       )
@@ -675,6 +729,8 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         { ...payload, ...(options.fresh === true ? { fresh: true } : {}) },
       )
       if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return false
+      const libraryChanged = didLibraryRootChange(target.result?.vault.root, result.vault.root)
+      if (libraryChanged) resetBoundStateForLibrarySwitch(target)
       const previous = target.selection
       target.result = result
       target.firstPage = result
@@ -741,6 +797,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           // A notification callback must not break the library view.
         }
       }
+      if (libraryChanged) {
+        pushNotice('info', '论文库已切换，已重新载入新库并清空旧库草稿。')
+      }
       return true
     } catch (error) {
       if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return false
@@ -753,8 +812,9 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     }
   }
 
-  async function loadMore(): Promise<void> {
+  async function loadMore(retryStaleCursor = true): Promise<void> {
     const target = sessionRef.current
+    const rootEpoch = rootEpochRef.current
     const cursor = target.query.cursor
     if (cursor === undefined || uiRef.current.loadingMore || uiRef.current.queryLoading) return
     const tracker = queryTrackerRef.current as RequestTracker
@@ -767,6 +827,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         toWorkspaceQuery(target.query, { cursor }),
       )
       if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
+      if (didLibraryRootChange(target.result?.vault.root, result.vault.root)) {
+        resetBoundStateForLibrarySwitch(target)
+        pushNotice('info', '论文库已切换，已重新载入新库并清空旧库草稿。')
+        await loadFirstPage(target, { fresh: true, refreshDetail: true })
+        return
+      }
       target.result = result
       target.items = appendUniquePapers(target.items, result.items)
       const d02 = d02State(target)
@@ -776,6 +842,16 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       updateUi({ loadingMore: false, queryError: null })
     } catch (error) {
       if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
+      // L03: the Host keeps only a few query snapshots. An evicted/expired
+      // cursor is rebuilt from page one across the loaded range, then the
+      // requested next page is retried once with the fresh cursor.
+      if (retryStaleCursor && isStaleCursorError(error)) {
+        updateUi({ loadingMore: false, queryError: null })
+        const recovered = await reloadLoadedRange(target)
+        if (!recovered || !isCurrentSession(target, rootEpoch)) return
+        await loadMore(false)
+        return
+      }
       updateUi({ loadingMore: false, queryError: errorMessage(error) })
     }
   }
@@ -857,6 +933,32 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     bump()
   }
 
+  /** Merge one accepted paper mutation into the loaded list without touching other rows. */
+  function mergeMutationMeta(
+    target: LibrarySession,
+    id: string,
+    mutation: AuthoritativePaperMutation,
+  ): void {
+    if (
+      mutation.detail === undefined &&
+      mutation.patch === undefined &&
+      mutation.deltas === undefined
+    ) {
+      return
+    }
+    if (mutation.detail !== undefined) {
+      rememberPaperLabels(d02State(target), [mutation.detail])
+    }
+    const current =
+      target.items.find((paper) => paper.id === id) ??
+      (target.detail?.id === id ? paperFromDetail(target.detail) : undefined)
+    if (current === undefined) return
+    const updated = paperAfterMutation(current, mutation, target.result?.projects ?? [])
+    const nextItems = mergeLoadedPaper(target.items, updated)
+    if (nextItems !== target.items) target.items = nextItems
+    rememberPaperLabels(d02State(target), [updated])
+  }
+
   function applyDetailIfSelected(
     target: LibrarySession,
     id: string,
@@ -867,7 +969,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     if (target.selection.focusedId !== id) return false
     target.detail = detail
     target.detailId = detail.id
-    rememberPaperLabels(d02State(target), [detail])
+    mergeMutationMeta(target, id, { detail })
     syncFormFromDetail(target, detail, forceFormReset)
     return true
   }
@@ -879,6 +981,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     successText: string,
   ): Promise<void> {
     if (uiRef.current.mutationBusy) return
+    const rootEpoch = rootEpochRef.current
     updateUi({ mutationBusy: true })
     try {
       const result = await callLibraryRpc<PropertyUpdateResult>(
@@ -886,7 +989,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         'paper.properties.update',
         buildDeltaRequest(paperId, delta),
       )
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       if (result.status === 'conflict') {
         if (result.detail !== undefined && target.selection.focusedId === paperId) {
           target.detail = result.detail
@@ -901,6 +1004,11 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         return
       }
       const focused = target.selection.focusedId === paperId
+      mergeMutationMeta(
+        target,
+        paperId,
+        result.detail === undefined ? { deltas: delta } : { detail: result.detail },
+      )
       const applied = focused ? applyDetailIfSelected(target, paperId, result.detail) : false
       updateUi({
         mutationBusy: false,
@@ -913,7 +1021,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       )
       await reloadLoadedRange(target, { refreshDetail: !(focused && applied) })
     } catch (error) {
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       updateUi({ mutationBusy: false, pendingReset: null })
       pushNotice('error', `修改失败：${errorMessage(error)}`)
     }
@@ -957,6 +1065,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     patch: PropertyPatch,
     base: Record<string, unknown>,
   ): Promise<void> {
+    const rootEpoch = rootEpochRef.current
     updateUi({ formBusy: true, formErrors: {}, formError: null, conflicts: null })
     try {
       const result = await callLibraryRpc<PropertyUpdateResult>(
@@ -964,7 +1073,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         'paper.properties.update',
         buildPatchRequest(id, patch, base),
       )
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       if (result.status === 'conflict') {
         if (target.selection.focusedId === id) {
           if (result.detail !== undefined) {
@@ -987,6 +1096,14 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         bump()
         return
       }
+      // L03: reflect the accepted detail/row immediately; the range refresh
+      // below may also bring in unrelated external changes, but a transient
+      // refresh failure must not leave this saved row stale in the list.
+      mergeMutationMeta(
+        target,
+        id,
+        result.detail === undefined ? { patch } : { detail: result.detail },
+      )
       // The server accepted the write for `id`: that paper's draft is done even
       // if the user has already switched to another paper while waiting.
       target.drafts.discard(id)
@@ -1029,7 +1146,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       pushNotice('success', result.status === 'saved' ? '属性已保存' : '没有需要保存的更改')
       await reloadLoadedRange(target, { refreshDetail: result.detail === undefined })
     } catch (error) {
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       // Failed writes leave the draft and its baselines untouched.
       updateUi({ formBusy: false, formError: `保存失败：${errorMessage(error)}` })
     }
@@ -1104,6 +1221,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const target = sessionRef.current
     const id = target.selection.focusedId
     if (id === undefined || uiRef.current.formBusy) return
+    const rootEpoch = rootEpochRef.current
     const tracker = detailTrackerRef.current as RequestTracker
     const ticket = tracker.begin()
     snapshotFormDraft(target)
@@ -1115,7 +1233,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         { id },
       )
       if (
-        !isCurrentSession(target) ||
+        !isCurrentSession(target, rootEpoch) ||
         !tracker.isCurrent(ticket) ||
         target.selection.focusedId !== id
       )
@@ -1134,7 +1252,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       })
       pushNotice('info', '已重新载入当前内容，草稿已丢弃')
     } catch (error) {
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       updateUi({ formBusy: false, formError: `重新载入失败：${errorMessage(error)}` })
     }
   }
@@ -1165,23 +1283,30 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   async function confirmFormReset(target: LibrarySession, pending: PendingReset): Promise<void> {
     const id = pending.paperId
     if (uiRef.current.formBusy) return
+    const rootEpoch = rootEpochRef.current
     updateUi({ pendingReset: null, formBusy: true, formError: null })
     let deltaApplied = false
     try {
+      const resetDelta = quickStatusDelta('待读', {
+        resetLastPage: true,
+        baseline: pending.baseline,
+      })
       const first = await callLibraryRpc<PropertyUpdateResult>(
         propsRef.current.connection,
         'paper.properties.update',
-        buildDeltaRequest(
-          id,
-          quickStatusDelta('待读', { resetLastPage: true, baseline: pending.baseline }),
-        ),
+        buildDeltaRequest(id, resetDelta),
       )
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       if (first.status === 'conflict') {
         updateUi({ formBusy: false, formError: '状态未写入：内容发生冲突，请重新载入后再试。' })
         return
       }
       deltaApplied = true
+      mergeMutationMeta(
+        target,
+        id,
+        first.detail === undefined ? { deltas: resetDelta } : { detail: first.detail },
+      )
       const stillSelected = target.selection.focusedId === id
       if (stillSelected && first.detail !== undefined) {
         target.detail = first.detail
@@ -1221,9 +1346,16 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           'paper.properties.update',
           buildPatchRequest(id, pending.patch, pending.base),
         )
-        if (!isCurrentSession(target)) return
+        if (!isCurrentSession(target, rootEpoch)) return
         if (target.selection.focusedId !== id) {
-          if (second.status !== 'conflict') target.drafts.discard(id)
+          if (second.status !== 'conflict') {
+            mergeMutationMeta(
+              target,
+              id,
+              second.detail === undefined ? { patch: pending.patch } : { detail: second.detail },
+            )
+            target.drafts.discard(id)
+          }
           updateUi({ formBusy: false })
           await reloadLoadedRange(target, { refreshDetail: true })
           return
@@ -1239,6 +1371,11 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           await reloadLoadedRange(target, { refreshDetail: false })
           return
         }
+        mergeMutationMeta(
+          target,
+          id,
+          second.detail === undefined ? { patch: pending.patch } : { detail: second.detail },
+        )
         target.drafts.discard(id)
         if (second.detail !== undefined) {
           target.detail = second.detail
@@ -1292,7 +1429,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       )
       await reloadLoadedRange(target, { refreshDetail: false })
     } catch (error) {
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       snapshotFormDraft(target)
       updateUi({ formBusy: false, formError: `保存失败：${errorMessage(error)}` })
       if (deltaApplied) void reloadLoadedRange(target, { refreshDetail: false })
@@ -1303,6 +1440,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const target = sessionRef.current
     const detail = target.detail
     if (detail === null || uiRef.current.projectBusy) return
+    const rootEpoch = rootEpochRef.current
     if (detail.incompatibleFields.includes('projects')) {
       updateUi({ projectPanelError: '课题字段现有类型不兼容，在 Obsidian 修复后才能关联。' })
       return
@@ -1323,7 +1461,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         'paper.properties.update',
         buildDeltaRequest(detail.id, addProjectDelta(key)),
       )
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       if (result.status === 'conflict') {
         updateUi({ projectBusy: false, projectPanelError: '内容发生冲突，未写入。' })
         return
@@ -1335,6 +1473,11 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         projectUsePapersTemplate: false,
         projectPanelError: null,
       })
+      mergeMutationMeta(
+        target,
+        detail.id,
+        result.detail === undefined ? { deltas: addProjectDelta(key) } : { detail: result.detail },
+      )
       const applied = applyDetailIfSelected(target, detail.id, result.detail)
       pushNotice(
         result.status === 'saved' ? 'success' : 'info',
@@ -1344,7 +1487,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         refreshDetail: !(applied && target.selection.focusedId === detail.id),
       })
     } catch (error) {
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       updateUi({ projectBusy: false, projectPanelError: `关联失败：${errorMessage(error)}` })
     }
   }
@@ -1353,6 +1496,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const target = sessionRef.current
     const detail = target.detail
     if (detail === null || uiRef.current.projectBusy) return
+    const rootEpoch = rootEpochRef.current
     if (detail.incompatibleFields.includes('projects')) return
     updateUi({ projectBusy: true, projectPanelError: null })
     try {
@@ -1361,19 +1505,26 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         'paper.properties.update',
         buildDeltaRequest(detail.id, removeProjectDelta(key)),
       )
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       if (result.status === 'conflict') {
         updateUi({ projectBusy: false, projectPanelError: '内容发生冲突，未写入。' })
         return
       }
       updateUi({ projectBusy: false, projectPanelError: null })
+      mergeMutationMeta(
+        target,
+        detail.id,
+        result.detail === undefined
+          ? { deltas: removeProjectDelta(key) }
+          : { detail: result.detail },
+      )
       const applied = applyDetailIfSelected(target, detail.id, result.detail)
       pushNotice('success', `已移出课题「${title}」（仅移除链接，不删除课题笔记）`)
       await reloadLoadedRange(target, {
         refreshDetail: !(applied && target.selection.focusedId === detail.id),
       })
     } catch (error) {
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       updateUi({ projectBusy: false, projectPanelError: `移除失败：${errorMessage(error)}` })
     }
   }
@@ -1383,6 +1534,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     const detail = target.detail
     const current = uiRef.current
     if (detail === null || current.projectBusy) return
+    const rootEpoch = rootEpochRef.current
     const name = current.projectNewName.trim()
     if (name.length === 0) {
       updateUi({ projectPanelError: '请输入课题名称' })
@@ -1404,7 +1556,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         'projects.create',
         { name, template: current.projectUsePapersTemplate ? 'papers' : 'blank' },
       )
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       const stillSame = target.selection.focusedId === targetId && target.detail?.id === targetId
       let linkError: string | null = null
       let linkApplied = false
@@ -1424,7 +1576,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
               'paper.properties.update',
               buildDeltaRequest(targetId, addProjectDelta(created.project.key)),
             )
-            if (!isCurrentSession(target)) return
+            if (!isCurrentSession(target, rootEpoch)) return
             if (linked.status === 'conflict') linkError = '内容发生冲突'
             else {
               linkApplied = true
@@ -1435,7 +1587,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
           }
         }
       }
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       if (stillSame && linkedDetail !== undefined)
         applyDetailIfSelected(target, targetId, linkedDetail)
       if (!stillSame) {
@@ -1475,7 +1627,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       const appliedNow = stillSame && linkApplied && target.selection.focusedId === targetId
       await reloadLoadedRange(target, { refreshDetail: !appliedNow })
     } catch (error) {
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       updateUi({ projectBusy: false, projectPanelError: `新建课题失败：${errorMessage(error)}` })
     }
   }
@@ -1506,6 +1658,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   async function runBatch(operation: BatchOperation): Promise<void> {
     if (uiRef.current.batchBusy) return
     const target = sessionRef.current
+    const rootEpoch = rootEpochRef.current
     const ids = batchSelectionIds(target.selection)
     if (ids.length === 0) return
     const d02 = d02State(target)
@@ -1568,7 +1721,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         payload,
         controller.signal,
       )
-      if (!isCurrentSession(target) || runId !== batchEpochRef.current) return
+      if (!isCurrentSession(target, rootEpoch) || runId !== batchEpochRef.current) return
       if (batchAbortRef.current === controller) batchAbortRef.current = null
       const report: BatchReportItem[] = result.items.map((item) => {
         const loaded =
@@ -1624,12 +1777,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       if (isActiveController) batchAbortRef.current = null
       const isCurrentRun = isActiveController && runId === batchEpochRef.current
       if (controller.signal.aborted || !isCurrentRun) {
-        if (isCurrentRun && isCurrentSession(target) && uiRef.current.batchBusy) {
+        if (isCurrentRun && isCurrentSession(target, rootEpoch) && uiRef.current.batchBusy) {
           updateUi({ batchBusy: false })
         }
         return
       }
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       if (
         error instanceof ClientRpcError &&
         (error.code === 'ERR_SELECTION_STALE' || error.code === 'ERR_SELECTION_INVALID')
@@ -1715,6 +1868,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   ): Promise<void> {
     const target = sessionRef.current
     if (uiRef.current.importBusy) return
+    const rootEpoch = rootEpochRef.current
     const isRetry = options.retryIndices !== undefined
     if (!isRetry) {
       importBatchMemories.delete(target)
@@ -1727,7 +1881,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       const submittedAsync =
         outcome !== undefined && typeof (outcome as PromiseLike<unknown>).then === 'function'
       const resolved = await outcome
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       const incoming =
         resolved !== null &&
         typeof resolved === 'object' &&
@@ -1790,7 +1944,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         notifyActivity: false,
         reportError: false,
       })
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       if (!refreshed) {
         updateUi({
           importBusy: false,
@@ -1813,7 +1967,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       }
       pushNotice('success', submittedAsync ? '导入完成，论文库已刷新' : '已提交导入并刷新论文库')
     } catch (error) {
-      if (!isCurrentSession(target)) return
+      if (!isCurrentSession(target, rootEpoch)) return
       updateUi({ importBusy: false, importNotice: null, importError: errorMessage(error) })
     }
   }
@@ -1842,13 +1996,14 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   async function retryImportRefresh(): Promise<void> {
     const target = sessionRef.current
     if (uiRef.current.importBusy || uiRef.current.queryLoading) return
+    const rootEpoch = rootEpochRef.current
     updateUi({ importRefreshError: null, queryError: null })
     const refreshed = await loadFirstPage(target, {
       notifyActivity: false,
       fresh: true,
       reportError: false,
     })
-    if (!isCurrentSession(target)) return
+    if (!isCurrentSession(target, rootEpoch)) return
     if (!refreshed) {
       updateUi({
         importRefreshError: '仍未读取到最新列表，请稍后点击“重新刷新”重试。',
@@ -2166,6 +2321,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   async function refreshBaseAssetStatus(): Promise<void> {
+    const rootEpoch = rootEpochRef.current
     updateUi({ baseBusy: true, baseError: null })
     try {
       const status = await callLibraryRpc<ObsidianBaseStatus>(
@@ -2173,16 +2329,17 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         'obsidian.base.status',
         {},
       )
-      if (!aliveRef.current) return
+      if (!aliveRef.current || rootEpochRef.current !== rootEpoch) return
       updateUi({ baseStatus: status, baseBusy: false })
     } catch (error) {
-      if (!aliveRef.current) return
+      if (!aliveRef.current || rootEpochRef.current !== rootEpoch) return
       updateUi({ baseBusy: false, baseError: `检查论文库 Base 失败：${errorMessage(error)}` })
     }
   }
 
   async function installVerifiedBase(): Promise<void> {
     if (uiRef.current.baseBusy) return
+    const rootEpoch = rootEpochRef.current
     updateUi({ baseBusy: true, baseError: null })
     try {
       const status = await callLibraryRpc<ObsidianBaseStatus>(
@@ -2190,14 +2347,14 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         'obsidian.base.install',
         {},
       )
-      if (!aliveRef.current) return
+      if (!aliveRef.current || rootEpochRef.current !== rootEpoch) return
       updateUi({ baseStatus: status, baseBusy: false })
       pushNotice(
         status.state === 'installed' ? 'success' : 'info',
         status.state === 'installed' ? '已安装论文库 Base 到 Research/论文库.base' : status.message,
       )
     } catch (error) {
-      if (!aliveRef.current) return
+      if (!aliveRef.current || rootEpochRef.current !== rootEpoch) return
       updateUi({ baseBusy: false, baseError: `安装论文库 Base 失败：${errorMessage(error)}` })
     }
   }
@@ -2244,6 +2401,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
 
   // --- silent cache revalidation (returning from the reader) ----------------
   async function refreshDetailSilently(target: LibrarySession, id: string): Promise<void> {
+    const rootEpoch = rootEpochRef.current
     const tracker = detailTrackerRef.current as RequestTracker
     const ticket = tracker.begin()
     try {
@@ -2253,7 +2411,7 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
         { id },
       )
       if (
-        !isCurrentSession(target) ||
+        !isCurrentSession(target, rootEpoch) ||
         !tracker.isCurrent(ticket) ||
         target.selection.focusedId !== id
       )
@@ -2322,7 +2480,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   function applyLoadedRangeToTarget(
     target: LibrarySession,
     snapshot: LoadedRangeSnapshot,
-  ): LoadedRangeApplication {
+  ): LoadedRangeApplication & { libraryChanged: boolean } {
+    const libraryChanged = didLibraryRootChange(
+      target.result?.vault.root,
+      snapshot.firstPage.vault.root,
+    )
+    if (libraryChanged) resetBoundStateForLibrarySwitch(target)
     const applied = applyLoadedRangeResult(target, snapshot)
     target.items = applied.items
     target.firstPage = applied.firstPage
@@ -2341,7 +2504,74 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       target.detailId = undefined
     }
     if (applied.selectionChanged && applied.focusedChanged) clearSelectionScopedUi(target)
-    return applied
+    if (libraryChanged) {
+      const first = applied.items[0]?.id
+      const selection = first === undefined ? emptySelection() : singleSelection(first)
+      target.selection = selection
+      if (first !== undefined) target.lastViewedId = first
+      return {
+        ...applied,
+        selection,
+        selectionChanged: true,
+        focusedChanged: true,
+        libraryChanged: true,
+      }
+    }
+    return { ...applied, libraryChanged: false }
+  }
+
+  /**
+   * A multi-selected row that was loaded before can vanish from a partial
+   * fresh range because it was filtered out/deleted OR because new rows pushed
+   * it beyond the loaded window. Ask the Host's focus verdict for just those
+   * ids; only a proven non-match removes it from the selection.
+   */
+  async function verifyDroppedLoadedSelection(
+    target: LibrarySession,
+    tracker: RequestTracker,
+    ticket: number,
+    previousSelection: LibrarySelection,
+    previousItems: readonly WorkspacePaper[],
+    freshItems: readonly WorkspacePaper[],
+  ): Promise<{ selection?: LibrarySelection; notice?: LibraryFocusNotice }> {
+    const rootEpoch = rootEpochRef.current
+    const appliedSelection = target.selection
+    const candidates = droppedLoadedSelectedIds(
+      previousSelection,
+      previousItems,
+      freshItems,
+    ).filter((id) => id !== appliedSelection.focusedId && appliedSelection.selectedIds.includes(id))
+    if (candidates.length === 0) return {}
+    const d02 = d02State(target)
+    const removedIds: string[] = []
+    for (const id of candidates) {
+      if (!isCurrentSession(target, rootEpoch) || !tracker.isCurrent(ticket)) return {}
+      try {
+        const checked = await callLibraryRpc<WorkspacePageResult>(
+          propsRef.current.connection,
+          'library.query',
+          toWorkspaceQuery(target.query, {
+            limit: 1,
+            focusId: id,
+            scopeViewId: d02.scopeViewId,
+          }),
+        )
+        if (!isCurrentSession(target, rootEpoch) || !tracker.isCurrent(ticket)) return {}
+        if (checked.focus !== undefined && checked.focus.matched === false) {
+          removedIds.push(id)
+        }
+      } catch {
+        // Unproven absence keeps the explicit selection; batch still validates
+        // the selection scope and fails closed on the Host.
+      }
+    }
+    if (!isCurrentSession(target, rootEpoch) || !tracker.isCurrent(ticket)) return {}
+    const removal = removeSelectedIds(appliedSelection, removedIds)
+    if (!removal.changed) return {}
+    return {
+      selection: removal.selection,
+      ...(removal.notice === undefined ? {} : { notice: removal.notice }),
+    }
   }
 
   /**
@@ -2376,15 +2606,56 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       })
       return false
     }
+    const previousSelection = target.selection
+    const previousItems = [...target.items]
     const applied = applyLoadedRangeToTarget(target, outcome.snapshot)
+    if (applied.libraryChanged) {
+      updateUi({
+        queryLoading: false,
+        queryError: null,
+        loadingMore: false,
+        rowMenu: null,
+        focusNotice: null,
+      })
+      pushNotice('info', '论文库已切换，已重新载入新库并清空旧库草稿。')
+      if (applied.selection.focusedId !== undefined) {
+        void loadDetail(target, applied.selection.focusedId)
+      }
+      return true
+    }
+    let selectionNotice: LibraryFocusNotice | undefined = applied.notice
+    let selectionChanged = applied.selectionChanged
+    if (outcome.snapshot.cursor !== undefined) {
+      const verified = await verifyDroppedLoadedSelection(
+        target,
+        tracker,
+        ticket,
+        previousSelection,
+        previousItems,
+        applied.items,
+      )
+      if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return false
+      if (verified.selection !== undefined && target.selection === applied.selection) {
+        target.selection = verified.selection
+        applied.selection = verified.selection
+        selectionNotice = verified.notice ?? selectionNotice
+        selectionChanged = true
+      }
+    }
     updateUi({
       queryLoading: false,
       queryError: null,
       loadingMore: false,
       rowMenu: null,
-      focusNotice: applied.notice ?? (applied.selectionChanged ? null : uiRef.current.focusNotice),
+      focusNotice:
+        target.selection === applied.selection
+          ? (selectionNotice ?? (selectionChanged ? null : uiRef.current.focusNotice))
+          : uiRef.current.focusNotice,
     })
-    if (options.refreshDetail !== false || applied.focusedChanged) {
+    if (
+      target.selection === applied.selection &&
+      (options.refreshDetail !== false || applied.focusedChanged)
+    ) {
       if (applied.selection.focusedId !== undefined) {
         void loadDetail(target, applied.selection.focusedId)
       }
@@ -2427,7 +2698,14 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
     if (target.selection.focusedId !== initialFocus) return
     const fetched = outcome.snapshot
-    if (sameLoadedRange(target.items, target.result, fetched.items, fetched.firstPage)) {
+    const libraryChanged = didLibraryRootChange(
+      target.result?.vault.root,
+      fetched.firstPage.vault.root,
+    )
+    if (
+      !libraryChanged &&
+      sameLoadedRange(target.items, target.result, fetched.items, fetched.firstPage)
+    ) {
       // Same visible rows/facets: adopt this fresh snapshot's cursor/metadata
       // so "load more" never depends on an old in-memory Host snapshot.
       target.items = fetched.items
@@ -2438,17 +2716,55 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       d02.selectionScope = (fetched.firstPage ?? fetched.lastResult)?.selectionScope ?? null
       rememberPaperLabels(d02, fetched.items)
     } else {
+      const previousSelection = target.selection
+      const previousItems = [...target.items]
       const applied = applyLoadedRangeToTarget(target, fetched)
+      if (applied.libraryChanged) {
+        updateUi({
+          queryLoading: false,
+          queryError: null,
+          loadingMore: false,
+          rowMenu: null,
+          focusNotice: null,
+        })
+        pushNotice('info', '论文库已切换，已重新载入新库并清空旧库草稿。')
+        if (applied.selection.focusedId !== undefined) {
+          void loadDetail(target, applied.selection.focusedId)
+        }
+        return
+      }
+      let selectionNotice: LibraryFocusNotice | undefined = applied.notice
+      let selectionChanged = applied.selectionChanged
+      if (fetched.cursor !== undefined) {
+        const verified = await verifyDroppedLoadedSelection(
+          target,
+          tracker,
+          ticket,
+          previousSelection,
+          previousItems,
+          applied.items,
+        )
+        if (!isCurrentSession(target) || !tracker.isCurrent(ticket)) return
+        if (verified.selection !== undefined && target.selection === applied.selection) {
+          target.selection = verified.selection
+          applied.selection = verified.selection
+          selectionNotice = verified.notice ?? selectionNotice
+          selectionChanged = true
+        }
+      }
+      const stillApplied = target.selection === applied.selection
       updateUi({
         queryLoading: false,
         queryError: null,
         loadingMore: false,
         rowMenu: null,
-        focusNotice: applied.notice ?? uiRef.current.focusNotice,
+        focusNotice: stillApplied
+          ? (selectionNotice ?? (selectionChanged ? null : uiRef.current.focusNotice))
+          : uiRef.current.focusNotice,
       })
       pushNotice('info', '检测到论文库有更新，已刷新列表并保留阅读位置与未保存的草稿。')
       if (applied.focusedChanged) {
-        if (applied.selection.focusedId !== undefined) {
+        if (stillApplied && applied.selection.focusedId !== undefined) {
           void loadDetail(target, applied.selection.focusedId)
         }
         return

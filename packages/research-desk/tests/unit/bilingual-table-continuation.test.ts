@@ -11,6 +11,13 @@ import {
   type BilingualRawItem,
   buildBilingualModel,
 } from '../../src/client/bilingual/model.js'
+import {
+  clearTableContinuationStore,
+  lookupPrefetchedTablePageModel,
+  MAX_PREFETCHED_TABLE_MODELS,
+  prefetchTablePageAttachment,
+  tableContinuationStoreStats,
+} from '../../src/client/bilingual/table-continuation-store.js'
 
 function line(
   text: string,
@@ -243,5 +250,257 @@ describe('T05 cross-page table continuation wiring', () => {
     })
     expect(tablesOf(afterClear)[0]?.continued).toBeUndefined()
     expect(tablesOf(afterClear)[0]?.continuationOf).toBeUndefined()
+  })
+})
+
+describe('T05 parent/session prefetch for unmounted previous pages', () => {
+  it('prefetches only the previous page model and links page 9 before page 8 is ever mounted', async () => {
+    const cache = new Map<number, BilingualMirrorMemo>()
+    const bytes = new Uint8Array([7, 8, 9])
+    const first = tablePage(8, 'Table 2', false)
+    const second = tablePage(9, 'Table 2', true)
+    let loads = 0
+    const load = async (): Promise<BilingualPageModel> => {
+      loads += 1
+      return first
+    }
+    const request = {
+      paperId: 'paper-a',
+      bytes,
+      page: 8,
+      documentKey: 'doc-a',
+      load,
+      isCurrent: () => true,
+    }
+    // Concurrent/duplicate parent requests share one parse.
+    await Promise.all([
+      prefetchTablePageAttachment(cache, request),
+      prefetchTablePageAttachment(cache, { ...request }),
+    ])
+    expect(loads).toBe(1)
+    await prefetchTablePageAttachment(cache, { ...request })
+    expect(loads).toBe(1)
+    expect(
+      lookupPrefetchedTablePageModel(cache, {
+        paperId: 'paper-a',
+        bytes,
+        page: 8,
+        documentKey: 'doc-a',
+      }),
+    ).toBe(first)
+
+    const linked = linkedTablePageModel(cache, {
+      paperId: 'paper-a',
+      bytes,
+      page: 9,
+      documentKey: 'doc-a',
+      base: second,
+    })
+    expect(tablesOf(linked)[0]).toMatchObject({
+      id: 'p9-table-1',
+      continued: true,
+      continuationOf: 'p8-table-1',
+    })
+    expect(tablesOf(linked)[0]?.continuedTo).toBeUndefined()
+    expect(tableContinuationStoreStats(cache)).toMatchObject({
+      mountedPages: [],
+      prefetchedPages: [8],
+      prefetchedCount: 1,
+      inFlight: 0,
+    })
+  })
+
+  it('never lets prefetched or mounted page models cross paper, documentKey or byte identity', async () => {
+    const cache = new Map<number, BilingualMirrorMemo>()
+    const bytesA = new Uint8Array([1, 1])
+    const bytesB = new Uint8Array([2, 2])
+    const first = tablePage(8, 'Table 2', false)
+    const second = tablePage(9, 'Table 2', true)
+    await prefetchTablePageAttachment(cache, {
+      paperId: 'paper-a',
+      bytes: bytesA,
+      page: 8,
+      documentKey: 'doc-a1',
+      load: async () => first,
+      isCurrent: () => true,
+    })
+    const linkedWithin = linkedTablePageModel(cache, {
+      paperId: 'paper-a',
+      bytes: bytesA,
+      page: 9,
+      documentKey: 'doc-a1',
+      base: second,
+    })
+    expect(tablesOf(linkedWithin)[0]?.continued).toBe(true)
+
+    // Same prefetched page 8 must not link across any part of the identity.
+    for (const scope of [
+      { paperId: 'paper-a', bytes: bytesA, documentKey: 'doc-a2' },
+      { paperId: 'paper-b', bytes: bytesA, documentKey: 'doc-a1' },
+      { paperId: 'paper-a', bytes: bytesB, documentKey: 'doc-a1' },
+      { paperId: 'paper-a', bytes: bytesA, documentKey: undefined },
+    ]) {
+      const linked = linkedTablePageModel(cache, { ...scope, page: 9, base: second })
+      expect(tablesOf(linked)[0]?.continued).toBeUndefined()
+      expect(tablesOf(linked)[0]?.continuationOf).toBeUndefined()
+    }
+
+    // A mounted page-8 model follows the same identity boundary.
+    registerTablePageAttachment(cache, {
+      paperId: 'paper-b',
+      bytes: bytesB,
+      page: 8,
+      documentKey: 'doc-b1',
+      model: first,
+    })
+    const otherDocument = linkedTablePageModel(cache, {
+      paperId: 'paper-a',
+      bytes: bytesA,
+      page: 9,
+      documentKey: 'doc-a2',
+      base: second,
+    })
+    expect(tablesOf(otherDocument)[0]?.continued).toBeUndefined()
+    const paperB = linkedTablePageModel(cache, {
+      paperId: 'paper-b',
+      bytes: bytesB,
+      page: 9,
+      documentKey: 'doc-b1',
+      base: second,
+    })
+    expect(tablesOf(paperB)[0]).toMatchObject({
+      continued: true,
+      continuationOf: 'p8-table-1',
+    })
+  })
+
+  it('fails safe to no badge and drops late prefetches after clear or session mismatch', async () => {
+    const cache = new Map<number, BilingualMirrorMemo>()
+    const bytes = new Uint8Array([3, 4])
+    const first = tablePage(8, 'Table 2', false)
+    const second = tablePage(9, 'Table 2', true)
+    await expect(
+      prefetchTablePageAttachment(cache, {
+        paperId: 'paper-a',
+        bytes,
+        page: 8,
+        documentKey: 'doc-a',
+        load: async () => {
+          throw new Error('模拟上页解析失败')
+        },
+        isCurrent: () => true,
+      }),
+    ).resolves.toBeUndefined()
+    expect(tableContinuationStoreStats(cache)).toMatchObject({
+      prefetchedCount: 0,
+      inFlight: 0,
+    })
+    const failed = linkedTablePageModel(cache, {
+      paperId: 'paper-a',
+      bytes,
+      page: 9,
+      documentKey: 'doc-a',
+      base: second,
+    })
+    expect(tablesOf(failed)[0]?.continued).toBeUndefined()
+
+    let release: ((model: BilingualPageModel) => void) | undefined
+    const pending = prefetchTablePageAttachment(cache, {
+      paperId: 'paper-a',
+      bytes,
+      page: 8,
+      documentKey: 'doc-a',
+      load: () =>
+        new Promise<BilingualPageModel>((resolve) => {
+          release = resolve
+        }),
+      isCurrent: () => true,
+    })
+    await Promise.resolve()
+    clearTableContinuationStore(cache)
+    release?.(first)
+    await pending
+    expect(tableContinuationStoreStats(cache)).toMatchObject({
+      prefetchedCount: 0,
+      inFlight: 0,
+    })
+    const afterClear = linkedTablePageModel(cache, {
+      paperId: 'paper-a',
+      bytes,
+      page: 9,
+      documentKey: 'doc-a',
+      base: second,
+    })
+    expect(tablesOf(afterClear)[0]?.continued).toBeUndefined()
+
+    // A late result whose session guard reports stale is also discarded.
+    let releaseStale: ((model: BilingualPageModel) => void) | undefined
+    let current = true
+    const stale = prefetchTablePageAttachment(cache, {
+      paperId: 'paper-a',
+      bytes,
+      page: 8,
+      documentKey: 'doc-a',
+      load: () =>
+        new Promise<BilingualPageModel>((resolve) => {
+          releaseStale = resolve
+        }),
+      isCurrent: () => current,
+    })
+    await Promise.resolve()
+    current = false
+    releaseStale?.(first)
+    await stale
+    expect(tableContinuationStoreStats(cache)).toMatchObject({
+      prefetchedCount: 0,
+      inFlight: 0,
+    })
+  })
+
+  it('bounds retained prefetched models and drops the duplicate when a prefetched page mounts', async () => {
+    const cache = new Map<number, BilingualMirrorMemo>()
+    const bytes = new Uint8Array([5, 6])
+    for (const page of [8, 9, 10]) {
+      const model = tablePage(page, 'Table 2', page > 8)
+      await prefetchTablePageAttachment(cache, {
+        paperId: 'paper-a',
+        bytes,
+        page,
+        documentKey: 'doc-a',
+        load: async () => model,
+        isCurrent: () => true,
+      })
+    }
+    expect(MAX_PREFETCHED_TABLE_MODELS).toBe(2)
+    expect(tableContinuationStoreStats(cache).prefetchedPages).toEqual([9, 10])
+    expect(
+      lookupPrefetchedTablePageModel(cache, {
+        paperId: 'paper-a',
+        bytes,
+        page: 8,
+        documentKey: 'doc-a',
+      }),
+    ).toBeUndefined()
+    expect(
+      lookupPrefetchedTablePageModel(cache, {
+        paperId: 'paper-a',
+        bytes,
+        page: 10,
+        documentKey: 'doc-a',
+      }),
+    ).toBeDefined()
+
+    const mountedModel = tablePage(10, 'Table 2', true)
+    registerTablePageAttachment(cache, {
+      paperId: 'paper-a',
+      bytes,
+      page: 10,
+      documentKey: 'doc-a',
+      model: mountedModel,
+    })
+    const stats = tableContinuationStoreStats(cache)
+    expect(stats.mountedPages).toEqual([10])
+    expect(stats.prefetchedPages).toEqual([9])
+    expect(stats.prefetchedCount).toBeLessThanOrEqual(MAX_PREFETCHED_TABLE_MODELS)
   })
 })

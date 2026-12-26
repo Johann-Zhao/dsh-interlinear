@@ -1,5 +1,5 @@
 /** Unwrap the DSH connection RPC result shape and normalise user-facing errors. */
-import { type ClientConnection, RPC_CHANNEL } from '../../shared/rpc.js'
+import { type ClientConnection, ClientRpcError, RPC_CHANNEL } from '../../shared/rpc.js'
 
 export function errorMessage(error: unknown): string {
   if (typeof error === 'string') {
@@ -37,12 +37,23 @@ export async function callLibraryRpc<T>(
   try {
     raw = await connection.rpc.call(RPC_CHANNEL, endpoint, payload)
   } catch (error) {
-    throw new Error(errorMessage(error))
+    if (error instanceof ClientRpcError) throw error
+    const code =
+      error !== null && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
+    throw new ClientRpcError(errorMessage(error), typeof code === 'string' ? code : undefined)
   }
   if (raw !== null && typeof raw === 'object' && 'ok' in raw) {
     const result = raw as { ok: unknown; value?: unknown; error?: unknown }
     if (result.ok === true) return result.value as T
-    throw new Error(errorMessage(result.error ?? raw))
+    const failure = result.error
+    const code =
+      failure !== null && typeof failure === 'object'
+        ? (failure as { code?: unknown }).code
+        : undefined
+    throw new ClientRpcError(
+      errorMessage(failure ?? raw),
+      typeof code === 'string' ? code : undefined,
+    )
   }
   return raw as T
 }

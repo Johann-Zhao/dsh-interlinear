@@ -40,8 +40,9 @@ import {
   BilingualMirrorPage,
   type BilingualPageStatus,
   clearBilingualMemoCache,
+  prefetchTablePageAttachment,
 } from './bilingual/mirror-page.js'
-import type { BilingualPageModel } from './bilingual/model.js'
+import { attachMedia, type BilingualPageModel } from './bilingual/model.js'
 import { inlineToolbarModel } from './bilingual/toolbar-status.js'
 import {
   type ZhHighlightIssueReason,
@@ -5491,10 +5492,63 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         : t('bridge.error')
   const bridgePing = bridge.status === 'ok' ? bridge.ping : undefined
 
+  // T05: prefetch only the previous page's parsed table model for a translated
+  // target page whose previous page is not mounted. This is local model
+  // extraction for continuation link metadata: it creates no translation
+  // session, sends no RPC and never auto-translates the previous page.
+  React.useEffect(() => {
+    if (!inlineMode || opened === undefined) return
+    // Mirrors only exist when the translated face is actually shown.
+    if (narrowInline && inlineReadingSide !== 'zh') return
+    const paperId = opened.record.id
+    const openEpoch = openEpochRef.current
+    const bytes = pdfBytesRef.current
+    const extract = chunkRef.current?.extractBilingualPage
+    if (bytes === undefined || extract === undefined) return
+    const documentKey = expectedDocumentKeyFor(paperId, openEpoch)
+    const memoCache = mirrorMemoCacheRef.current
+    const targets = new Set<number>([currentPage, ...renderedPagesRef.current])
+    for (const target of targets) {
+      if (target <= 1) continue
+      const previous = target - 1
+      // A rendered previous page already mounts its own MirrorPage and owns
+      // attachment registration. Prefetch only a missing previous neighbor.
+      if (renderedPagesRef.current.has(previous)) continue
+      void prefetchTablePageAttachment(memoCache, {
+        paperId,
+        bytes,
+        page: previous,
+        ...(documentKey === undefined ? {} : { documentKey }),
+        // Local table parsing only: attachMedia derives table regions/blocks
+        // from the extracted page without media cropping or any translation.
+        load: async () => attachMedia(await extract({ bytes, pageNumber: previous }), []),
+        isCurrent: () =>
+          isOpenActive(paperId, openEpoch) &&
+          mirrorMemoCacheRef.current === memoCache &&
+          pdfBytesRef.current === bytes &&
+          expectedDocumentKeyFor(paperId, openEpoch) === documentKey,
+      })
+    }
+  }, [
+    chunkReady,
+    currentPage,
+    expectedDocumentKeyFor,
+    inlineMode,
+    inlineReadingSide,
+    isOpenActive,
+    narrowInline,
+    opened,
+    pagePaintVersions,
+  ])
+
   /** Focus mode: full-viewport reader that hides everything except the paper. */
   const inFocus = focusReading && opened !== undefined
-  /** Reading mode hides the page header/bridge; diagnostics live in a disclosure. */
+  /** Library has no duplicate global page title; the reader owns its title bar. */
   const inReading = opened !== undefined
+  const inlineDocumentKey =
+    opened === undefined
+      ? undefined
+      : expectedDocumentKeyFor(opened.record.id, openEpochRef.current)
   // R06: highlight actions, Chinese-highlight mismatches and cross-block
   // selection hints all surface in one viewport-pinned polite live region.
   const zhHighlightNoticeText = describeZhHighlightReports(zhHighlightReports)
@@ -5510,6 +5564,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     {
       ref: pageRootRef,
       'data-rd-scroll-root': 'page',
+      'data-rd-view': inReading ? 'reader' : 'library',
       onScroll: opened !== undefined ? handleReaderScroll : undefined,
       style: {
         padding: '24px 28px 64px',
@@ -5572,10 +5627,6 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           ...debugLog.map((line, index) => h('div', { key: `${index}-${line}` }, line)),
         )
       : null,
-    inReading ? null : h('h1', { style: { fontSize: 24, margin: '0 0 8px' } }, t('page.title')),
-    inReading
-      ? null
-      : h('p', { style: { margin: '0 0 16px', color: colors.muted } }, t('page.subtitle')),
     h(
       'section',
       {
@@ -7123,6 +7174,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                         key: `${opened.record.id}:${page}`,
                         paperId: opened.record.id,
                         page,
+                        ...(inlineDocumentKey === undefined
+                          ? {}
+                          : { documentKey: inlineDocumentKey }),
                         active: page === currentPage,
                         bytes: inlineBytes,
                         displayWidth: contentWidth,

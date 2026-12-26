@@ -644,8 +644,7 @@ function collectWorkspaceFingerprint(root: string): WorkspaceFingerprint {
     for (const found of listFiles(path.join(root, 'Research', directory), { skipHidden: true })) {
       const key = `${directory}:${found.relative}`
       try {
-        const stat = statSync(found.file)
-        entries.set(key, `${key}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`)
+        entries.set(key, fingerprintFilePart(key, found.file))
       } catch {
         entries.set(key, `${key}:unreadable`)
       }
@@ -657,18 +656,26 @@ function collectWorkspaceFingerprint(root: string): WorkspaceFingerprint {
     if (!found.file.toLowerCase().endsWith('.pdf')) continue
     const key = `PDF:${found.relative}`
     try {
-      const stat = statSync(found.file, { bigint: true })
-      entries.set(key, `${key}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`)
+      entries.set(key, fingerprintFilePart(key, found.file))
     } catch {
       entries.set(key, `${key}:unreadable`)
     }
   }
   return {
     entries,
-    digest: createHash('sha256')
-      .update([...entries.values()].join('\n'))
-      .digest('hex'),
+    digest: fingerprintDigest(entries),
   }
+}
+
+function fingerprintFilePart(key: string, file: string): string {
+  const stat = statSync(file, { bigint: true })
+  return `${key}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`
+}
+
+function fingerprintDigest(entries: ReadonlyMap<string, string>): string {
+  return createHash('sha256')
+    .update([...entries.values()].join('\n'))
+    .digest('hex')
 }
 
 interface StoredWorkspaceIndex {
@@ -719,13 +726,113 @@ interface WarmSnapshot {
   /** Per-file stat parts behind `fingerprint`; see syncWorkspaceSnapshotNote. */
   entries: Map<string, string>
   checkedAt: number
+  /** Set after an incremental save; the next ordinary read revalidates once. */
+  validationPending?: boolean
+  /** Project catalog changed: other papers' project-unresolved diagnostics are stale. */
+  projectGraphDirty?: boolean
 }
 
 let warmSnapshot: WarmSnapshot | undefined
 const WORKSPACE_WARM_TTL_MS = 500
 
+/** Keep project labels in the warm paper index current when a link patch sees
+ * a freshly scanned Projects folder. Paper membership still revalidates via
+ * fingerprint before any ordinary read trusts the snapshot. */
+function adoptScannedProjects(
+  root: string,
+  projects: WorkspaceProject[],
+  managed: Map<string, WorkspaceProject>,
+): void {
+  if (warmSnapshot === undefined || warmSnapshot.root !== root) return
+  const projectShape = (items: readonly WorkspaceProject[]): string =>
+    items
+      .map((project) => `${project.key}\u0000${project.title}\u0000${String(project.managed)}`)
+      .sort()
+      .join('\u0001')
+  const projectCatalogChanged =
+    projectShape(warmSnapshot.snapshot.projects) !== projectShape(projects)
+  const projectsDir = path.join(root, 'Research', 'Projects')
+  const entries = new Map(warmSnapshot.entries)
+  for (const key of [...entries.keys()]) {
+    if (key.startsWith('Projects:')) entries.delete(key)
+  }
+  for (const project of projects) {
+    const relative = toPosix(path.relative(projectsDir, project.file))
+    const key = `Projects:${relative}`
+    try {
+      entries.set(key, fingerprintFilePart(key, project.file))
+    } catch {
+      entries.set(key, `${key}:unreadable`)
+    }
+  }
+  warmSnapshot.snapshot = {
+    ...warmSnapshot.snapshot,
+    projects,
+    managedProjects: managed,
+  }
+  warmSnapshot.entries = entries
+  warmSnapshot.fingerprint = fingerprintDigest(entries)
+  warmSnapshot.validationPending = true
+  if (projectCatalogChanged) {
+    // Projects changed outside the internal note write: every paper's
+    // project-unresolved issue and project labels may differ. Force the next
+    // ordinary read to rebuild derived state once; never persist this hybrid
+    // snapshot as a trusted cold index.
+    warmSnapshot.projectGraphDirty = true
+    discardPendingWorkspaceIndex(root)
+  }
+}
+const WORKSPACE_INDEX_DEBOUNCE_MS = 100
+interface PendingWorkspaceIndex {
+  snapshot: Snapshot
+  fingerprint: string
+  timer: ReturnType<typeof setTimeout>
+}
+/** Coalesce full-index rewrites across rapid saves, isolated by vault root. */
+const pendingWorkspaceIndexes = new Map<string, PendingWorkspaceIndex>()
+
+function flushPendingWorkspaceIndex(root: string): void {
+  const pending = pendingWorkspaceIndexes.get(root)
+  if (pending === undefined) return
+  pendingWorkspaceIndexes.delete(root)
+  clearTimeout(pending.timer)
+  writeStoredWorkspaceIndex(root, pending.snapshot, pending.fingerprint)
+}
+
+function flushAllPendingWorkspaceIndexes(): void {
+  for (const root of [...pendingWorkspaceIndexes.keys()]) flushPendingWorkspaceIndex(root)
+}
+
+function discardPendingWorkspaceIndex(root: string): void {
+  const pending = pendingWorkspaceIndexes.get(root)
+  if (pending === undefined) return
+  pendingWorkspaceIndexes.delete(root)
+  clearTimeout(pending.timer)
+}
+
+function scheduleStoredWorkspaceIndex(root: string, snapshot: Snapshot, fingerprint: string): void {
+  const existing = pendingWorkspaceIndexes.get(root)
+  if (existing !== undefined) {
+    // Keep the first deadline (bounded coalescing latency) but always write
+    // the newest in-memory snapshot at that deadline.
+    existing.snapshot = snapshot
+    existing.fingerprint = fingerprint
+    return
+  }
+  const timer = setTimeout(() => {
+    const pending = pendingWorkspaceIndexes.get(root)
+    if (pending === undefined || pending.timer !== timer) return
+    pendingWorkspaceIndexes.delete(root)
+    writeStoredWorkspaceIndex(root, pending.snapshot, pending.fingerprint)
+  }, WORKSPACE_INDEX_DEBOUNCE_MS)
+  if (typeof timer === 'object' && 'unref' in timer) timer.unref()
+  pendingWorkspaceIndexes.set(root, { snapshot, fingerprint, timer })
+}
+
 /** Internal writes must be visible immediately; external changes use fresh refresh or the short TTL. */
 export function invalidateWorkspaceSnapshot(root?: string): void {
+  if (root === undefined) flushAllPendingWorkspaceIndexes()
+  else flushPendingWorkspaceIndex(root)
   if (warmSnapshot !== undefined && (root === undefined || warmSnapshot.root === root)) {
     warmSnapshot = undefined
   }
@@ -769,25 +876,6 @@ function noteFileIdentity(file: string): string {
 }
 
 /**
- * True only when the saved note is the sole fingerprint entry that changed.
- * A size difference, an added/removed file, or any other changed part means
- * the old snapshot cannot be patched without risking stale external content.
- */
-function onlyNoteEntryChanged(
-  previous: ReadonlyMap<string, string>,
-  current: ReadonlyMap<string, string>,
-  targetKey: string,
-): boolean {
-  if (previous.size !== current.size) return false
-  if (!previous.has(targetKey) || !current.has(targetKey)) return false
-  for (const [key, part] of previous) {
-    if (key === targetKey) continue
-    if (current.get(key) !== part) return false
-  }
-  return true
-}
-
-/**
  * E03: after a note-only internal write (progress, properties, highlights,
  * AI excerpt), patch the warm snapshot instead of throwing it away. The next
  * query would otherwise re-read and re-parse every note in the vault.
@@ -795,12 +883,19 @@ function onlyNoteEntryChanged(
  * Only one already-loaded paper may change. Anything that could alter paper
  * membership, project definitions or duplicate detection falls back to the
  * existing full-scan invalidation, as does a missing/foreign warm snapshot.
- * Before pairing old snapshot entries with a new fingerprint, every other
- * fingerprint entry must still match the disk. Otherwise an unrelated
- * external edit would be hidden behind the freshly stored fingerprint.
+ *
+ * E03 hot path: never stat the whole vault here. The patched fingerprint keeps
+ * the warm entries for every untouched file (not freshly collected disk
+ * facts) and only replaces the written note's identity. If an unrelated note
+ * changed externally, the next fresh collect computes a different digest and
+ * rebuilds: the old entry can never be paired with a fingerprint that claims
+ * the external bytes were observed. The full index write is coalesced below.
  */
 function syncWorkspaceSnapshotNote(root: string, notePath: string): void {
-  const fallback = (): void => invalidateWorkspaceSnapshot(root)
+  const fallback = (): void => {
+    discardPendingWorkspaceIndex(root)
+    invalidateWorkspaceSnapshot(root)
+  }
   try {
     const warm = warmSnapshot
     if (warm === undefined || warm.root !== root) {
@@ -836,17 +931,6 @@ function syncWorkspaceSnapshotNote(root: string, notePath: string): void {
     const content = readFileSync(notePath, 'utf8')
     const afterRead = noteFileIdentity(notePath)
     if (beforeRead !== afterRead) {
-      fallback()
-      return
-    }
-    const current = collectWorkspaceFingerprint(root)
-    if (!onlyNoteEntryChanged(warm.entries, current.entries, targetKey)) {
-      fallback()
-      return
-    }
-    // The directory scan must describe the same target bytes we just read;
-    // an external writer may have replaced this note during the scan.
-    if (noteFileIdentity(notePath) !== afterRead) {
       fallback()
       return
     }
@@ -888,40 +972,72 @@ function syncWorkspaceSnapshotNote(root: string, notePath: string): void {
         left.paper.title.localeCompare(right.paper.title) ||
         left.paper.id.localeCompare(right.paper.id),
     )
+    // The fingerprint entry must describe the exact bytes read above. Do not
+    // collect/stat any other note or PDF here.
+    if (noteFileIdentity(notePath) !== afterRead) {
+      fallback()
+      return
+    }
+    const entries = new Map(warm.entries)
+    entries.set(targetKey, fingerprintFilePart(targetKey, notePath))
+    if (noteFileIdentity(notePath) !== afterRead) {
+      fallback()
+      return
+    }
+    const fingerprint = fingerprintDigest(entries)
     const snapshot: Snapshot = { ...existing, papers, issues, created: Date.now() }
     warmSnapshot = {
       root,
       snapshot,
-      fingerprint: current.digest,
-      entries: current.entries,
+      fingerprint,
+      entries,
       checkedAt: Date.now(),
+      validationPending: true,
+      projectGraphDirty: warm.projectGraphDirty === true,
     }
-    writeStoredWorkspaceIndex(root, snapshot, current.digest)
+    if (warm.projectGraphDirty === true) {
+      discardPendingWorkspaceIndex(root)
+    } else {
+      scheduleStoredWorkspaceIndex(root, snapshot, fingerprint)
+    }
   } catch {
     fallback()
   }
 }
 
-function readWorkspaceSnapshot(root: string, force = false): Snapshot {
+function readWorkspaceSnapshot(root: string, force = false, allowPending = false): Snapshot {
   const now = Date.now()
   if (
     !force &&
     warmSnapshot !== undefined &&
     warmSnapshot.root === root &&
-    now - warmSnapshot.checkedAt < WORKSPACE_WARM_TTL_MS
+    now - warmSnapshot.checkedAt < WORKSPACE_WARM_TTL_MS &&
+    (allowPending || warmSnapshot.validationPending !== true)
   ) {
     return warmSnapshot.snapshot
   }
+  // A fresh read must observe the latest completed internal saves on disk;
+  // flush a debounced full-index write before computing the new fingerprint.
+  // A dirty project graph is never flushed as a trusted cold index.
+  const dirtyProjectGraph =
+    warmSnapshot !== undefined &&
+    warmSnapshot.root === root &&
+    warmSnapshot.projectGraphDirty === true
+  if (dirtyProjectGraph) discardPendingWorkspaceIndex(root)
+  else flushPendingWorkspaceIndex(root)
   const { entries, digest: fingerprint } = collectWorkspaceFingerprint(root)
   if (
+    !dirtyProjectGraph &&
     warmSnapshot !== undefined &&
     warmSnapshot.root === root &&
     warmSnapshot.fingerprint === fingerprint
   ) {
     warmSnapshot.checkedAt = now
+    warmSnapshot.validationPending = false
     return warmSnapshot.snapshot
   }
   try {
+    if (dirtyProjectGraph) throw new Error('project-derived diagnostics need rebuild')
     const cached = fromStoredIndex(
       JSON.parse(readFileSync(workspaceIndexFile(root), 'utf8')),
       root,
@@ -937,6 +1053,7 @@ function readWorkspaceSnapshot(root: string, force = false): Snapshot {
   const scanned = scanWorkspace(root)
   const snapshot: Snapshot = { ...scanned, created: Date.now() }
   warmSnapshot = { root, snapshot, fingerprint, entries, checkedAt: now }
+  discardPendingWorkspaceIndex(root)
   writeStoredWorkspaceIndex(root, snapshot, fingerprint)
   return snapshot
 }
@@ -1214,6 +1331,8 @@ export function createWorkspace(options: WorkspaceOptions) {
     appError('ERR_WRITE_CONFLICT', message, hint)
   const selectionScopes = new Map<string, SelectionScopeRecord>()
   const snapshotScopes = new Map<string, string>()
+  /** Query cursors are only valid for the vault root that created the snapshot. */
+  const snapshotRoots = new Map<string, string>()
 
   const deleteScope = (token: string): void => {
     selectionScopes.delete(token)
@@ -1273,6 +1392,7 @@ export function createWorkspace(options: WorkspaceOptions) {
         throw appError('ERR_VALIDATION', '分页游标已失效，请回到第一页刷新')
       }
       const saved = typeof payload.sid === 'string' ? snapshots.get(payload.sid) : undefined
+      const savedRoot = typeof payload.sid === 'string' ? snapshotRoots.get(payload.sid) : undefined
       const key = JSON.stringify({
         q: query.q?.trim() ?? '',
         statuses: query.statuses ?? [],
@@ -1282,7 +1402,7 @@ export function createWorkspace(options: WorkspaceOptions) {
         sort: query.sort ?? 'added',
         order: query.order ?? 'desc',
       })
-      if (saved === undefined || payload.key !== key) {
+      if (saved === undefined || savedRoot !== root || payload.key !== key) {
         throw appError('ERR_VALIDATION', '论文库已变化或分页游标不匹配，请从第一页重新加载')
       }
       snapshot = saved
@@ -1290,12 +1410,14 @@ export function createWorkspace(options: WorkspaceOptions) {
       snapshot = readWorkspaceSnapshot(root, query.fresh === true)
       const sid = randomUUID()
       snapshots.set(sid, snapshot)
+      snapshotRoots.set(sid, root)
       ;(snapshot as Snapshot & { sid?: string }).sid = sid
       while (snapshots.size > 8) {
         const oldest = [...snapshots.entries()].sort((a, b) => a[1].created - b[1].created)[0]
         if (oldest === undefined) break
         snapshots.delete(oldest[0])
         snapshotScopes.delete(oldest[0])
+        snapshotRoots.delete(oldest[0])
       }
     }
     const sid = (snapshot as Snapshot & { sid?: string }).sid ?? ''
@@ -1438,9 +1560,10 @@ export function createWorkspace(options: WorkspaceOptions) {
     root: string,
     id: string,
     force = false,
+    allowPending = false,
   ): { loaded: LoadedPaper; all: readonly LoadedPaper[] } => {
     if (!isSafePaperId(id)) throw appError('ERR_VALIDATION', '论文 id 不合法')
-    const scanned = readWorkspaceSnapshot(root, force)
+    const scanned = readWorkspaceSnapshot(root, force, allowPending)
     const loaded = scanned.papers.find((paper) => paper.paper.id === id)
     if (loaded === undefined) {
       const duplicate = scanned.issues.some(
@@ -1462,9 +1585,81 @@ export function createWorkspace(options: WorkspaceOptions) {
     return { loaded, all: scanned.papers }
   }
 
+  /**
+   * E03 write baseline: read the target note's current bytes from disk, but do
+   * not stat/parse the other notes on every save. If the warm snapshot is
+   * absent or its target mapping is ambiguous (duplicate/missing/moved or
+   * re-identified note), fall back to the authoritative fresh scan.
+   */
+  const uniqueForWrite = (
+    root: string,
+    id: string,
+  ): { loaded: LoadedPaper; all: readonly LoadedPaper[] } => {
+    if (!isSafePaperId(id)) throw appError('ERR_VALIDATION', '论文 id 不合法')
+    const warm = warmSnapshot
+    if (warm === undefined || warm.root !== root) return unique(root, id, true)
+    const scanned = warm.snapshot
+    const index = scanned.papers.findIndex((paper) => paper.paper.id === id)
+    if (
+      index < 0 ||
+      scanned.issues.some((issue) => issue.id === id && issue.code === 'id-duplicate')
+    ) {
+      return unique(root, id, true)
+    }
+    const previous = scanned.papers[index]
+    if (previous === undefined) return unique(root, id, true)
+    const notePath = previous.paper.notePath
+    let before: string
+    let content: string
+    let after: string
+    try {
+      before = noteFileIdentity(notePath)
+      content = readFileSync(notePath, 'utf8')
+      after = noteFileIdentity(notePath)
+    } catch {
+      return unique(root, id, true)
+    }
+    if (before !== after) return unique(root, id, true)
+    let parsed: ReturnType<typeof parseNote>
+    try {
+      parsed = parseNote(content)
+    } catch {
+      return unique(root, id, true)
+    }
+    if (parsed.frontmatter['id'] !== id) return unique(root, id, true)
+    const globalIssues: WorkspaceIssue[] = []
+    const updated = loadPaper({
+      vaultRoot: root,
+      id,
+      file: notePath,
+      content,
+      parsed,
+      projects: scanned.managedProjects,
+      globalIssues,
+    })
+    if (updated === undefined) return unique(root, id, true)
+    if (noteFileIdentity(notePath) !== after) return unique(root, id, true)
+    const all = scanned.papers.slice()
+    all[index] = updated
+    all.sort(
+      (left, right) =>
+        left.paper.title.localeCompare(right.paper.title) ||
+        left.paper.id.localeCompare(right.paper.id),
+    )
+    return { loaded: updated, all }
+  }
+
   const detail = (root: string, id: string): WorkspaceDetail => {
     const { loaded, all } = unique(root, id)
     return detailFromLoaded(loaded, all)
+  }
+  /** Result of an internal write we just patched: do not force a vault-wide
+   * fingerprint revalidation merely to build the saved response. */
+  const detailAfterInternalWrite = (root: string, id: string): WorkspaceDetail => {
+    const scanned = readWorkspaceSnapshot(root, false, true)
+    const loaded = scanned.papers.find((paper) => paper.paper.id === id)
+    if (loaded === undefined) return detail(root, id)
+    return detailFromLoaded(loaded, scanned.papers)
   }
 
   const updateProperties = (root: string, request: PropertyUpdateRequest): PropertyUpdateResult => {
@@ -1477,7 +1672,7 @@ export function createWorkspace(options: WorkspaceOptions) {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       // Every write attempt compares against the latest bytes on disk, never a
       // short-lived list snapshot that predates an external Obsidian edit.
-      const { loaded, all } = unique(root, request.id, true)
+      const { loaded, all } = uniqueForWrite(root, request.id)
       if (request.patch !== undefined) {
         const keys = Object.keys(request.patch) as EditableProperty[]
         for (const key of keys) {
@@ -1524,7 +1719,7 @@ export function createWorkspace(options: WorkspaceOptions) {
           if (error instanceof NoteWriteConflictError) continue
           throw error
         }
-        return { status: 'saved', detail: detail(root, request.id) }
+        return { status: 'saved', detail: detailAfterInternalWrite(root, request.id) }
       }
 
       const changes: Record<string, unknown> = {}
@@ -1534,7 +1729,7 @@ export function createWorkspace(options: WorkspaceOptions) {
       const currentLastPage = loaded.paper.lastPage ?? null
       for (const delta of request.delta ?? []) {
         if (delta.op !== 'set-status') continue
-        const hasExplicitLastPage = Object.prototype.hasOwnProperty.call(delta, 'expectedLastPage')
+        const hasExplicitLastPage = Object.hasOwn(delta, 'expectedLastPage')
         if (delta.expectedStatus === undefined || !hasExplicitLastPage) {
           throw appError(
             'ERR_VALIDATION',
@@ -1577,7 +1772,7 @@ export function createWorkspace(options: WorkspaceOptions) {
         if (error instanceof NoteWriteConflictError) continue
         throw error
       }
-      return { status: 'saved', detail: detail(root, request.id) }
+      return { status: 'saved', detail: detailAfterInternalWrite(root, request.id) }
     }
     throw appError('ERR_INTERNAL', '笔记在保存期间持续被其他程序修改，本次未写入', '请稍后重试。')
   }
@@ -1776,7 +1971,11 @@ export function createWorkspace(options: WorkspaceOptions) {
       result['tags'] = normalizeList(patch.tags.map((tag) => tag.replace(/^#+/, '')))
     }
     if (patch.projects !== undefined) {
-      const managed = scanWorkspace(root).managedProjects
+      // Project existence is a Projects-folder concern; never parse every
+      // paper note just to normalize a project link patch.
+      const projects = scanProjects(root)
+      adoptScannedProjects(root, projects.projects, projects.managed)
+      const managed = projects.managed
       const keys = normalizeList(patch.projects)
       for (const key of keys) {
         if (!managed.has(key)) throw appError('ERR_VALIDATION', `找不到课题笔记：${key}`)
@@ -1832,7 +2031,9 @@ export function createWorkspace(options: WorkspaceOptions) {
       ? fm['rd_projects'].filter((item): item is string => typeof item === 'string')
       : []
     if (delta.op === 'add-project') {
-      const projects = scanWorkspace(root).managedProjects
+      const scannedProjects = scanProjects(root)
+      adoptScannedProjects(root, scannedProjects.projects, scannedProjects.managed)
+      const projects = scannedProjects.managed
       if (!projects.has(delta.project)) {
         throw appError('ERR_VALIDATION', `请先在当前知识库创建课题笔记：${delta.project}`)
       }
@@ -1870,10 +2071,10 @@ export function createWorkspace(options: WorkspaceOptions) {
       throw appError('ERR_VALIDATION', '这个课题名称不能用作笔记文件名，请换一个名称')
     }
     const key = `Research/Projects/${safe}`
-    const scanned = scanWorkspace(root)
+    const scanned = scanProjects(root)
     if (
-      scanned.managedProjects.has(key) ||
-      [...scanned.managedProjects.keys()].some((item) => item.toLowerCase() === key.toLowerCase())
+      scanned.managed.has(key) ||
+      [...scanned.managed.keys()].some((item) => item.toLowerCase() === key.toLowerCase())
     ) {
       throw appError('ERR_VALIDATION', `课题笔记已存在：${safe}`)
     }
@@ -1950,7 +2151,7 @@ export function createWorkspace(options: WorkspaceOptions) {
   ): number => {
     if (!Number.isInteger(page) || page < 1) throw appError('ERR_VALIDATION', '页码必须是正整数')
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const { loaded } = unique(root, id, true)
+      const { loaded } = uniqueForWrite(root, id)
       const currentStatus = loaded.paper.status
       const currentLastPage = loaded.paper.lastPage ?? null
       const baselineStatus = baseline.expectedStatus
@@ -1977,7 +2178,7 @@ export function createWorkspace(options: WorkspaceOptions) {
       if (loaded.paper.lastPage === page) {
         return page
       }
-      const status = parseNote(loaded.content).frontmatter.status
+      const status = loaded.paper.status
       const promote = page > 1 && status !== '已读' && status !== '在读'
       const next = patchFrontmatterContent(loaded.content, {
         last_page: page,

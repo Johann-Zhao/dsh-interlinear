@@ -25,9 +25,22 @@ import {
   PageTranslationSession,
   type PageTranslationSnapshot,
 } from './page-session.js'
-import { applyTableContinuationLinks } from './table-regions.js'
+import {
+  clearTableContinuationStore,
+  getTableContinuationView,
+  linkedTablePageModel,
+  registerTablePageAttachment,
+} from './table-continuation-store.js'
 import { errorMessageOf, translationContextForBatch } from './translation.js'
 import { paintZhHighlights, type ZhHighlightPaintReport } from './zh-text.js'
+
+// Preserve the established MirrorPage helper imports for existing callers/tests.
+export {
+  linkedTablePageModel,
+  prefetchTablePageAttachment,
+  registerTablePageAttachment,
+  tableContinuationStoreStats,
+} from './table-continuation-store.js'
 
 const h = React.createElement
 
@@ -64,118 +77,14 @@ export interface BilingualMirrorMemo {
 export function clearBilingualMemoCache(cache: Map<number, BilingualMirrorMemo>): void {
   for (const memo of cache.values()) memo.translation?.dispose()
   cache.clear()
-  const attachments = tableAttachmentStores.get(cache)
-  if (attachments !== undefined) {
-    attachments.pages.clear()
-    attachments.version += 1
-    for (const listener of [...attachments.listeners]) {
-      try {
-        listener()
-      } catch {
-        // A stale mounted page must not prevent clearing the paper cache.
-      }
-    }
-  }
-}
-
-interface BilingualPageAttachment {
-  paperId: string
-  bytes: Uint8Array
-  page: number
-  model: BilingualPageModel
-}
-
-/**
- * T05: cross-page table continuation links are scoped by the existing per-paper
- * memoCache identity and then by (paperId, bytes, page). Nothing is global: a
- * cleared cache drops its attachments and a different document's bytes/paperId
- * can never provide a previous table for this page.
- */
-interface TableAttachmentStore {
-  pages: Map<number, BilingualPageAttachment>
-  listeners: Set<() => void>
-  version: number
-  subscribe: (listener: () => void) => () => void
-  getVersion: () => number
-}
-
-const tableAttachmentStores = new WeakMap<Map<number, BilingualMirrorMemo>, TableAttachmentStore>()
-
-function createTableAttachmentStore(): TableAttachmentStore {
-  const store: TableAttachmentStore = {
-    pages: new Map(),
-    listeners: new Set(),
-    version: 0,
-    subscribe: (listener) => {
-      store.listeners.add(listener)
-      return () => {
-        store.listeners.delete(listener)
-      }
-    },
-    getVersion: () => store.version,
-  }
-  return store
-}
-
-function tableAttachmentStore(memoCache: Map<number, BilingualMirrorMemo>): TableAttachmentStore {
-  let store = tableAttachmentStores.get(memoCache)
-  if (store === undefined) {
-    store = createTableAttachmentStore()
-    tableAttachmentStores.set(memoCache, store)
-  }
-  return store
-}
-
-function notifyTableAttachmentStore(store: TableAttachmentStore): void {
-  store.version += 1
-  for (const listener of [...store.listeners]) {
-    try {
-      listener()
-    } catch {
-      // One page's render failure must not stop other pages' link refresh.
-    }
-  }
-}
-
-export function registerTablePageAttachment(
-  memoCache: Map<number, BilingualMirrorMemo>,
-  attachment: { paperId: string; bytes: Uint8Array; page: number; model: BilingualPageModel },
-): void {
-  const store = tableAttachmentStore(memoCache)
-  const previous = store.pages.get(attachment.page)
-  if (
-    previous !== undefined &&
-    previous.paperId === attachment.paperId &&
-    previous.bytes === attachment.bytes &&
-    previous.model === attachment.model
-  ) {
-    return
-  }
-  store.pages.set(attachment.page, { ...attachment })
-  notifyTableAttachmentStore(store)
-}
-
-/** Pure link resolution over the same document's cached pages plus this page's fresh model. */
-export function linkedTablePageModel(
-  memoCache: Map<number, BilingualMirrorMemo>,
-  input: { paperId: string; bytes: Uint8Array; page: number; base: BilingualPageModel },
-): BilingualPageModel {
-  const store = tableAttachmentStore(memoCache)
-  const models = new Map<number, BilingualPageModel>()
-  for (const attachment of store.pages.values()) {
-    if (attachment.paperId !== input.paperId || attachment.bytes !== input.bytes) continue
-    models.set(attachment.page, attachment.model)
-  }
-  models.set(input.page, input.base)
-  const linked = applyTableContinuationLinks(
-    [...models.values()].sort((first, second) => first.page - second.page),
-  )
-  return linked.find((model) => model.page === input.page) ?? input.base
+  clearTableContinuationStore(cache)
 }
 
 export interface BilingualMirrorPageProps {
   paperId: string
   page: number
+  /** Pinned PDF content identity; table link/prefetch entries never cross documents. */
+  documentKey?: string
   active: boolean
   bytes: Uint8Array
   /** Target CSS width of the right page (equals the left page width). */
@@ -446,6 +355,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   const {
     paperId,
     page,
+    documentKey,
     active,
     bytes,
     displayWidth,
@@ -508,7 +418,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   )
   const baseDisplayModel = mediaPlan.displayModel
   const mediaFallback = mediaPlan.mode === 'fallback'
-  const attachmentStore = tableAttachmentStore(memoCache)
+  const attachmentStore = getTableContinuationView(memoCache)
   const attachmentVersion = React.useSyncExternalStore(
     attachmentStore.subscribe,
     attachmentStore.getVersion,
@@ -520,8 +430,14 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     void attachmentVersion
     return baseDisplayModel === undefined
       ? undefined
-      : linkedTablePageModel(memoCache, { paperId, bytes, page, base: baseDisplayModel })
-  }, [attachmentVersion, baseDisplayModel, bytes, memoCache, page, paperId])
+      : linkedTablePageModel(memoCache, {
+          paperId,
+          bytes,
+          page,
+          ...(documentKey === undefined ? {} : { documentKey }),
+          base: baseDisplayModel,
+        })
+  }, [attachmentVersion, baseDisplayModel, bytes, documentKey, memoCache, page, paperId])
   const blocks = displayModel?.blocks ?? []
   const units = React.useMemo(
     () => (displayModel === undefined ? [] : bilingualSourceUnits(displayModel, includeReferences)),
@@ -577,8 +493,14 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     ) {
       return
     }
-    registerTablePageAttachment(memoCache, { paperId, bytes, page, model: baseDisplayModel })
-  }, [baseDisplayModel, bytes, mediaPlan.mode, memoCache, page, paperId])
+    registerTablePageAttachment(memoCache, {
+      paperId,
+      bytes,
+      page,
+      ...(documentKey === undefined ? {} : { documentKey }),
+      model: baseDisplayModel,
+    })
+  }, [baseDisplayModel, bytes, documentKey, mediaPlan.mode, memoCache, page, paperId])
 
   const diagReport = React.useCallback(
     (data: Record<string, unknown>): void => {

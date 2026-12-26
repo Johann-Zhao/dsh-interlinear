@@ -22,6 +22,14 @@ import type {
   WorkspacePaper,
 } from '../../src/shared/workspace'
 
+// L05b real-container replay: optional outer host shell with an actual sidebar
+// sibling and host padding (no visual change to LibraryWorkspace). Default
+// `/library.html` stays a direct child of #root for existing exact-width cases.
+const hostParams = new URL(window.location.href).searchParams
+const hostFixture = hostParams.get('host') === '1'
+const hostSidebarWidth = Math.max(0, Number(hostParams.get('sidebar') ?? '320') || 0)
+const hostPaddingX = Math.max(0, Number(hostParams.get('pad') ?? '28') || 0)
+
 interface PaperSeed {
   id: string
   title: string
@@ -240,7 +248,7 @@ function handleQuery(payload: Record<string, unknown>, sequence: number): Worksp
     snapshotId: `fixture-snapshot-${sequence}`,
     issues: [],
     projects: [],
-    vault,
+    vault: { ...vault },
     ...(state.omitSelectionScope
       ? {}
       : {
@@ -440,6 +448,9 @@ const state: {
   lastBatchResult: unknown
   omitSelectionScope: boolean
   nextBatchReject: { delayMs: number; message: string } | null
+  nextQueryError: { code: string; message: string } | null
+  updateDelayMs: number
+  importDelayMs: number
   logs: RpcLogEntry[]
   errors: string[]
 } = {
@@ -455,6 +466,9 @@ const state: {
   lastBatchResult: null,
   omitSelectionScope: false,
   nextBatchReject: null,
+  nextQueryError: null,
+  updateDelayMs: 0,
+  importDelayMs: 0,
   logs: [],
   errors: [],
 }
@@ -512,6 +526,11 @@ async function handleRpc(
 ): Promise<unknown> {
   if (method === 'library.query') {
     state.query += 1
+    if (state.nextQueryError !== null) {
+      const failure = state.nextQueryError
+      state.nextQueryError = null
+      return { ok: false, error: failure }
+    }
     if (state.failQueries > 0) {
       state.failQueries -= 1
       return { ok: false, error: { code: 'ERR_INTERNAL', message: '模拟论文库读取失败' } }
@@ -529,6 +548,9 @@ async function handleRpc(
     return { ok: true, value: toDetail(paper) }
   }
   if (method === 'paper.properties.update') {
+    if (state.updateDelayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, state.updateDelayMs))
+    }
     state.update += 1
     const result = handleUpdate(payload)
     if (result !== null && typeof result === 'object' && 'status' in result) {
@@ -787,16 +809,71 @@ async function mockImportFiles(
 
 function FixtureApp(): React.ReactElement {
   const [importProgress, setImportProgress] = React.useState('')
-  return React.createElement(LibraryWorkspace, {
+  const workspace = React.createElement(LibraryWorkspace, {
     connection,
     importProgress,
     onOpen: () => {},
     onOpenObsidian: () => {},
-    onImportFiles: (files: FileList | File[]) =>
-      mockImportFiles(Array.from(files), setImportProgress),
+    onImportFiles: async (files: FileList | File[]) => {
+      const list = Array.from(files)
+      if (state.importDelayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, state.importDelayMs))
+      }
+      return await mockImportFiles(list, setImportProgress)
+    },
     onImportPath: () => {},
     onImportFolder: () => {},
   })
+  if (!hostFixture) return workspace
+  return React.createElement(
+    'div',
+    {
+      id: 'host-shell',
+      style: {
+        display: 'flex',
+        width: '100%',
+        height: '100vh',
+        boxSizing: 'border-box',
+        background: '#eef0f3',
+        overflow: 'hidden',
+      },
+    },
+    React.createElement(
+      'aside',
+      {
+        id: 'host-sidebar',
+        'aria-label': '模拟外层侧栏',
+        style: {
+          flex: '0 0 auto',
+          width: `${hostSidebarWidth}px`,
+          minWidth: 0,
+          boxSizing: 'border-box',
+          padding: '16px 12px',
+          background: '#e5e7eb',
+          borderRight: '1px solid #d0d5dd',
+          fontSize: 12,
+          color: '#475467',
+        },
+      },
+      '外层侧栏',
+    ),
+    React.createElement(
+      'div',
+      {
+        id: 'host-panel',
+        style: {
+          flex: '1 1 auto',
+          minWidth: 0,
+          height: '100vh',
+          boxSizing: 'border-box',
+          padding: `24px ${hostPaddingX}px 64px`,
+          overflowY: 'auto',
+          overflowX: 'hidden',
+        },
+      },
+      workspace,
+    ),
+  )
 }
 
 let root: Root | null = null
@@ -845,6 +922,11 @@ interface LibraryTestApi {
     payload: { delta?: unknown[]; itemDeltas?: Array<{ id: string; delta: unknown[] }> },
   ): Promise<unknown>
   failNextQuery(count?: number): void
+  failNextQueryError(code: string, message: string): void
+  deletePaper(id: string): void
+  setVaultRoot(root: string): void
+  setUpdateDelay(ms: number): void
+  setImportDelay(ms: number): void
   snapshot(): {
     queryCalls: RpcLogEntry[]
     detailCalls: number
@@ -926,6 +1008,23 @@ const api: LibraryTestApi = {
   },
   failNextQuery(count = 1) {
     state.failQueries = Math.max(0, Math.trunc(count))
+  },
+  failNextQueryError(code, message) {
+    state.nextQueryError = { code, message }
+  },
+  deletePaper(id) {
+    const index = papers.findIndex((paper) => paper.id === id)
+    if (index >= 0) papers.splice(index, 1)
+    byId.delete(id)
+  },
+  setVaultRoot(root) {
+    vault.root = root
+  },
+  setUpdateDelay(ms) {
+    state.updateDelayMs = Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : 0
+  },
+  setImportDelay(ms) {
+    state.importDelayMs = Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : 0
   },
   snapshot: () => {
     const list = document.getElementById('lib-paper-list')

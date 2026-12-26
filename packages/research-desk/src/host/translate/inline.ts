@@ -3,9 +3,11 @@
  * plain text in, plain text out. Geometry, fonts, boxes and layout never enter
  * this module.
  *
- * Each page owns one versioned cache file. Independent pages may run at once;
- * requests touching the same page serialize and merge successful blocks.
- * Only blocks that pass deterministic checks are written as accepted output.
+ * Each page owns one versioned cache file. Independent requests may run at
+ * once; identical in-flight provider calls share one T07 call while every
+ * cache writer merges the latest disk entries before publishing accepted
+ * blocks. Only blocks that pass deterministic checks are written as accepted
+ * output.
  *
  * Translation is staged:
  * 1. `translateInlineAttempt` performs one first pass per batch, persists
@@ -34,7 +36,7 @@ import type {
   TranslationBriefStatus,
 } from '../../shared/translate.js'
 import { diag, diagnosticsEnabled } from '../diagnostics.js'
-import { completeJson, type LlmTextPort, type LlmTextRequest } from '../llm/port.js'
+import { type LlmTextPort, type LlmTextRequest, parseJsonObject } from '../llm/port.js'
 import {
   buildInlineUserPrompt,
   PAPER_INLINE_PROMPT_VERSION,
@@ -50,6 +52,7 @@ import {
   repairInstructions,
   termDependency,
 } from './checks.js'
+import { completeSharedModelCall, sharedModelKey } from './inflight-model.js'
 
 const MAX_BATCH_CHARS = 3200
 const MAX_BATCH_UNITS = 28
@@ -155,8 +158,6 @@ interface RepairRecord {
   diagnosticStartedAt?: number
 }
 
-/** Keyed by the page cache file, so a slow page never queues another page. */
-const running = new Map<string, Promise<unknown>>()
 /** Opaque single-use tokens; records keep source text only in process memory. */
 const repairRecords = new Map<string, RepairRecord>()
 /** Marks errors raised by our own call timeout (not provider-reported failures). */
@@ -321,6 +322,36 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true
 }
 
+/**
+ * Identity of the translation recipe. The exact batch prompt (which carries
+ * unit source text/kind, page, title, brief terms and neighbour context) is
+ * hashed separately by sharedModelKey; this scope binds the call to one
+ * paper/document/model/prompt generation and language.
+ */
+function inlineModelScope(input: {
+  vaultRoot: string
+  id: string
+  title: string
+  page: number
+  documentKey?: string
+  model?: string
+  brief?: TranslationBrief
+  context?: InlineTranslationContext
+}): string {
+  return JSON.stringify([
+    'inline',
+    path.resolve(input.vaultRoot),
+    input.id,
+    input.title,
+    input.page,
+    input.documentKey ?? '',
+    input.model ?? '',
+    PAPER_INLINE_PROMPT_VERSION,
+    input.brief ?? null,
+    input.context ?? null,
+  ])
+}
+
 interface InlineDiagnosticContext {
   requestId: string
   emit: (data: Record<string, unknown>) => void
@@ -383,17 +414,6 @@ function batchUnits(
   return batches
 }
 
-function serializePage<T>(file: string, task: () => Promise<T>): Promise<T> {
-  const previous = running.get(file)
-  const run = (previous === undefined ? Promise.resolve() : previous.catch(() => undefined)).then(
-    task,
-  )
-  running.set(file, run)
-  return run.finally(() => {
-    if (running.get(file) === run) running.delete(file)
-  })
-}
-
 /**
  * Run one model completion with both the request-local timeout and the
  * caller's cancellation signal. The returned error never includes model text.
@@ -404,33 +424,19 @@ async function completeWithBudget(
   timeoutMs: number,
   outerSignal?: AbortSignal,
   onResponse?: (text: string) => void,
+  scopeKey?: string,
 ): Promise<unknown> {
-  if (outerSignal?.aborted === true) throw abortError()
-  const controller = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let onOuterAbort: (() => void) | undefined
-  let rejectAbort: ((reason: unknown) => void) | undefined
-  const aborted = new Promise<never>((_, reject) => {
-    rejectAbort = reject
+  const text = await completeSharedModelCall({
+    key: sharedModelKey(scopeKey ?? '', request),
+    llm,
+    request,
+    ...(outerSignal === undefined ? {} : { signal: outerSignal }),
+    timeoutMs,
+    timeoutError: () => timeoutError(timeoutMs),
+    cancelError: () => abortError(),
   })
-  const interrupt = (error: unknown) => {
-    if (!controller.signal.aborted) controller.abort()
-    rejectAbort?.(error)
-  }
-  timer = setTimeout(() => interrupt(timeoutError(timeoutMs)), timeoutMs)
-  onOuterAbort = () => interrupt(abortError())
-  outerSignal?.addEventListener('abort', onOuterAbort, { once: true })
-  try {
-    const call = completeJson(llm, request, {
-      signal: controller.signal,
-      retries: 0,
-      ...(onResponse === undefined ? {} : { onResponse }),
-    })
-    return await Promise.race([call, aborted])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-    if (onOuterAbort !== undefined) outerSignal?.removeEventListener('abort', onOuterAbort)
-  }
+  onResponse?.(text)
+  return parseJsonObject(text)
 }
 
 /**
@@ -445,9 +451,10 @@ async function completeObserved(
   outerSignal: AbortSignal | undefined,
   diagnostics: InlineDiagnosticContext | undefined,
   meta: { attempt: 1 | 2; batch: number; blocks: number; chars: number },
+  scopeKey?: string,
 ): Promise<unknown> {
   if (diagnostics === undefined) {
-    return completeWithBudget(llm, request, timeoutMs, outerSignal)
+    return completeWithBudget(llm, request, timeoutMs, outerSignal, undefined, scopeKey)
   }
   diagnostics.emit({ stage: 'model-start', ...meta })
   const modelStartedAt = Date.now()
@@ -474,6 +481,7 @@ async function completeObserved(
         hasResponse = true
         rawChars = text.length
       },
+      scopeKey,
     )
     diagnostics.emit({
       stage: 'model-complete',
@@ -514,7 +522,11 @@ function persistAccepted(
   accepted: ReadonlyMap<string, { zh: string; qualityKey: string }>,
 ): void {
   if (accepted.size === 0) return
-  const entries = { ...cache.entries }
+  // T07: identical requests now run concurrently and share only the provider
+  // call, not the cache write. Re-read the latest file synchronously so one
+  // request can never overwrite entries accepted by another request.
+  const fresh = readCache(file, cache.id, cache.page, cache.documentKey)
+  const entries = { ...fresh.entries }
   for (const unit of requested) {
     const item = accepted.get(unit.id)
     if (item === undefined) continue
@@ -524,7 +536,7 @@ function persistAccepted(
       zh: item.zh,
     }
   }
-  writeCache(file, { ...cache, entries })
+  writeCache(file, { ...fresh, entries })
   cache.entries = entries
 }
 
@@ -677,7 +689,17 @@ export async function translateInlineAttempt(
   const documentKey = options.document?.contentKey
   const file = cachePath(vaultRoot, context.id, page, documentKey)
   const requestedAt = diagnostics === undefined ? 0 : Date.now()
-  return serializePage(file, async () => {
+  const scopeKey = inlineModelScope({
+    vaultRoot,
+    id: context.id,
+    title: context.title,
+    page,
+    ...(documentKey === undefined ? {} : { documentKey }),
+    ...(options.model === undefined ? {} : { model: options.model }),
+    ...(options.brief === undefined ? {} : { brief: options.brief }),
+    ...(options.context === undefined ? {} : { context: options.context }),
+  })
+  return (async (): Promise<InlineTranslationAttemptResult> => {
     if (diagnostics !== undefined) {
       diagnostics.emit({
         stage: 'queue',
@@ -796,6 +818,7 @@ export async function translateInlineAttempt(
               options.signal,
               diagnostics,
               { attempt: 1, batch: batchIndex, blocks: batch.length, chars: batchChars },
+              scopeKey,
             )
           } catch (error) {
             lastError = error
@@ -935,7 +958,7 @@ export async function translateInlineAttempt(
       ...(partialError === undefined ? {} : { error: partialError }),
       ...(options.briefStatus === undefined ? {} : { briefStatus: options.briefStatus }),
     }
-  })
+  })()
 }
 
 /**
@@ -1003,7 +1026,17 @@ export async function repairInlineTranslation(
 
   const file = cachePath(record.vaultRoot, record.id, record.page, record.documentKey)
   const requestedAt = diagnostics === undefined ? 0 : Date.now()
-  return serializePage(file, async () => {
+  const scopeKey = inlineModelScope({
+    vaultRoot: record.vaultRoot,
+    id: record.id,
+    title: record.title,
+    page: record.page,
+    ...(record.documentKey === undefined ? {} : { documentKey: record.documentKey }),
+    ...(record.model === undefined ? {} : { model: record.model }),
+    ...(record.brief === undefined ? {} : { brief: record.brief }),
+    ...(record.context === undefined ? {} : { context: record.context }),
+  })
+  return (async (): Promise<InlineTranslationRepairResult> => {
     if (diagnostics !== undefined) {
       diagnostics.emit({
         stage: 'queue',
@@ -1063,6 +1096,7 @@ export async function repairInlineTranslation(
           options.signal,
           diagnostics,
           { attempt: 2, batch: batchIndex, blocks: batch.length, chars: batchChars },
+          scopeKey,
         )
       } catch (caught) {
         remaining.push(...pending.slice(start))
@@ -1170,7 +1204,7 @@ export async function repairInlineTranslation(
       ...(error === undefined ? {} : { error }),
       ...(record.briefStatus === undefined ? {} : { briefStatus: record.briefStatus }),
     }
-  })
+  })()
 }
 
 /**

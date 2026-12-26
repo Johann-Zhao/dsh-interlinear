@@ -399,6 +399,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
           model: translationModel,
           ...(brief === undefined ? {} : { brief }),
           sourceIdentity,
+          scopeId: `${path.resolve(vaultState.vaultRoot)}\u0000${input.paperId}`,
           ...(requestId === undefined ? {} : { requestId }),
           ...(options?.signal === undefined ? {} : { signal: options.signal }),
         })
@@ -436,6 +437,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
               llm: activeLlm,
               model: translationModel,
               reader: docReader,
+              document,
               expectedContentKey: document.contentKey,
               ...(options?.signal === undefined ? {} : { signal: options.signal }),
             },
@@ -675,6 +677,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
         llm: paper.activeLlm,
         model: translationModel,
         reader: paper.reader,
+        document: paper.document,
         expectedContentKey: paper.document.contentKey,
         ...(signal === undefined ? {} : { signal }),
       },

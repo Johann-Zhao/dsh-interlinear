@@ -28,6 +28,7 @@ import {
   relevantTerms,
   repairInstructions,
 } from './checks.js'
+import { completeSharedModelCall, sharedModelKey } from './inflight-model.js'
 
 export interface TranslationCache {
   get(key: string): string | undefined
@@ -43,6 +44,8 @@ export interface TranslateDeps {
   brief?: TranslationBrief
   /** DocumentRef.contentKey of the paper PDF the selection was read from (D04). */
   sourceIdentity?: string
+  /** Paper scope for in-flight coalescing only; never changes the cache recipe. */
+  scopeId?: string
   model?: string
   /** Max characters per model call (default 1200). */
   chunkChars?: number
@@ -159,11 +162,13 @@ export function translationCacheKey(
   glossary: readonly LexiconEntry[],
   options: { model?: string; brief?: TranslationBrief; sourceIdentity?: string } = {},
 ): string {
+  const glossaryFingerprint = createHash('sha1').update(JSON.stringify(glossary)).digest('hex')
   const digest = createHash('sha1')
     .update(
       [
         TRANSLATE_PROMPT_VERSION,
         glossaryVersion(glossary),
+        glossaryFingerprint,
         options.model ?? '',
         options.sourceIdentity ?? '',
         options.brief === undefined ? '' : JSON.stringify(options.brief),
@@ -175,6 +180,26 @@ export function translationCacheKey(
     )
     .digest('hex')
   return `translate:${digest}`
+}
+
+/**
+ * T07: identity of one selection recipe for in-flight provider coalescing.
+ * The exact prompt (text, context, terms, repair instructions) is hashed with
+ * this scope by sharedModelKey. paper/scopeId and document identity are both
+ * explicit so different papers/documents can never share a call.
+ */
+function selectionModelScope(deps: TranslateDeps, context: string | undefined): string {
+  return JSON.stringify([
+    'selection',
+    deps.scopeId ?? '',
+    deps.sourceIdentity ?? '',
+    deps.model ?? '',
+    TRANSLATE_PROMPT_VERSION,
+    glossaryVersion(deps.glossary ?? []),
+    deps.glossary ?? [],
+    deps.brief ?? null,
+    context ?? '',
+  ])
 }
 
 /** Split into sentence-packed chunks no longer than `maxChars`. */
@@ -216,6 +241,7 @@ async function translateChunk(
   diagnostics: SelectionDiagnostic | undefined,
   chunkIndex: number,
   signal: AbortSignal,
+  scopeKey: string,
 ): Promise<{ zh: string; report: BlockQualityReport; attempts: number }> {
   const legacy = (terms ?? [])
     .filter((term) => term.policy === 'strict')
@@ -234,7 +260,13 @@ async function translateChunk(
   const callModel = async (input: LlmTextRequest, attempt: 1 | 2): Promise<string> => {
     if (signal.aborted) throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消')
     if (diagnostics === undefined) {
-      const text = await deps.llm.complete(input, signal)
+      const text = await completeSharedModelCall({
+        key: sharedModelKey(scopeKey, input),
+        llm: deps.llm,
+        request: input,
+        signal,
+        cancelError: () => appError('ERR_MODEL_TIMEOUT', '翻译请求已取消'),
+      })
       if (signal.aborted) throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消')
       return text
     }
@@ -253,7 +285,13 @@ async function translateChunk(
       })
     }
     try {
-      const text = await deps.llm.complete({ ...input, onFirstDelta }, signal)
+      const text = await completeSharedModelCall({
+        key: sharedModelKey(scopeKey, input),
+        llm: deps.llm,
+        request: { ...input, onFirstDelta },
+        signal,
+        cancelError: () => appError('ERR_MODEL_TIMEOUT', '翻译请求已取消'),
+      })
       if (signal.aborted) throw appError('ERR_MODEL_TIMEOUT', '翻译请求已取消')
       diagnostics.emit({
         stage: 'model-complete',
@@ -353,6 +391,7 @@ export async function translateSelection(
     ...(deps.brief === undefined ? {} : { brief: deps.brief }),
     ...(deps.sourceIdentity === undefined ? {} : { sourceIdentity: deps.sourceIdentity }),
   })
+  const scopeKey = selectionModelScope(deps, input.context)
 
   const cacheStartedAt = diagnostics === undefined ? 0 : Date.now()
   const hit = deps.cache?.get(key)
@@ -405,6 +444,7 @@ export async function translateSelection(
           diagnostics,
           chunkIndex,
           signal,
+          scopeKey,
         )
         translated.push(result.zh)
         issues.push(...result.report.issues)

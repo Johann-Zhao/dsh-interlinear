@@ -9,14 +9,21 @@ import {
   type BilingualMirrorMemo,
   BilingualMirrorPage,
   type BilingualPageStatus,
+  clearBilingualMemoCache,
 } from '../../src/client/bilingual/mirror-page'
 import {
+  attachMedia,
   BILINGUAL_MODEL_VERSION,
   type BilingualGraphicBox,
   type BilingualPageModel,
   type BilingualRawItem,
   buildBilingualModel,
 } from '../../src/client/bilingual/model'
+import {
+  prefetchTablePageAttachment,
+  type TableContinuationStats,
+  tableContinuationStoreStats,
+} from '../../src/client/bilingual/table-continuation-store'
 import {
   type InlineToolbarModel,
   inlineToolbarModel,
@@ -57,6 +64,24 @@ interface BilingualTestApi {
     graphics: Array<{ x: number; y: number; width: number; height: number }> | undefined,
   ): void
   unmount(): void
+  /** T05 continuation-jump parent harness: move the single mounted target page. */
+  jumpTo(page: number): void
+  /** T05: switch paper/document identity like reopening a paper (clears per-paper memo). */
+  switchContinuationScope(scope: {
+    paperId: string
+    documentKey: string
+    bytesKey: string
+    failPrev?: boolean
+  }): void
+  /** T05: remount the current page without changing paper/document/page identity. */
+  remountContinuationPage(): void
+  continuationStats(): TableContinuationStats
+  extractCalls(): Array<{
+    page: number
+    paperId: string
+    documentKey?: string
+    source: 'mirror' | 'prefetch'
+  }>
   toolbar(): InlineToolbarModel | undefined
   snapshot(): {
     ready: boolean
@@ -69,6 +94,13 @@ interface BilingualTestApi {
     pdfStats: { documentLoads: number; pageRenders: number }
     graphicBoxes: number
     graphics: Array<{ x: number; y: number; width: number; height: number }>
+    continuation: TableContinuationStats
+    extracts: Array<{
+      page: number
+      paperId: string
+      documentKey?: string
+      source: 'mirror' | 'prefetch'
+    }>
   }
 }
 
@@ -98,6 +130,8 @@ function parseDelays(): Record<string, number> {
 const delays = parseDelays()
 const failCall = Number(params.get('failCall') ?? '0')
 const fixtureMode = params.get('fixture') ?? 'default'
+const partialMode = params.get('partial') === '1'
+let partialServed = false
 
 const state = {
   ready: false,
@@ -124,6 +158,46 @@ let setGraphicsExternal:
   | ((graphics: Array<{ x: number; y: number; width: number; height: number }> | undefined) => void)
   | undefined
 let setMountedExternal: ((mounted: boolean) => void) | undefined
+let jumpContinuationExternal: ((page: number) => void) | undefined
+let switchContinuationExternal:
+  | ((scope: {
+      paperId: string
+      documentKey: string
+      bytesKey: string
+      failPrev?: boolean
+    }) => void)
+  | undefined
+let remountContinuationExternal: (() => void) | undefined
+let activeContinuationCache: Map<number, BilingualMirrorMemo> | undefined
+
+interface ContinuationExtractCall {
+  page: number
+  paperId: string
+  documentKey?: string
+  source: 'mirror' | 'prefetch'
+}
+
+interface ContinuationScope {
+  paperId: string
+  documentKey: string
+  bytesKey: string
+  failPrev?: boolean
+}
+
+const continuationExtracts: ContinuationExtractCall[] = []
+const EMPTY_CONTINUATION_STATS: TableContinuationStats = {
+  mountedPages: [],
+  prefetchedPages: [],
+  prefetchedCount: 0,
+  inFlight: 0,
+  generation: 0,
+}
+
+function currentContinuationStats(): TableContinuationStats {
+  return activeContinuationCache === undefined
+    ? { ...EMPTY_CONTINUATION_STATS }
+    : tableContinuationStoreStats(activeContinuationCache)
+}
 
 window.addEventListener('error', (event) => {
   state.errors.push(String(event.message))
@@ -177,6 +251,43 @@ const rpc = async <T,>(
     }
     if (failCall === seq) throw new Error('模拟翻译服务暂不可用')
     const request = payload as unknown as InlineTranslationRequest
+    if (fixtureMode === 'partial-pending' && partialMode) {
+      if (!partialServed && request.units.length >= 2) {
+        partialServed = true
+        const cachedUnit = request.units[0]
+        const pendingUnit = request.units[1]
+        if (cachedUnit === undefined || pendingUnit === undefined) {
+          throw new Error('partial-pending fixture requires two source units')
+        }
+        const partial: InlineTranslationResult = {
+          page: request.page,
+          units: [{ ...cachedUnit, zh: '〔测试占位译文〕第一段' }],
+          missingIds: [pendingUnit.id],
+          pendingIds: [pendingUnit.id],
+          cached: true,
+          briefStatus: 'ready',
+        }
+        log.finishedAt = performance.now()
+        log.durationMs = log.finishedAt - log.startedAt
+        log.ok = true
+        return partial as T
+      }
+      await sleep(350, options.signal)
+      const follow: InlineTranslationResult = {
+        page: request.page,
+        units: request.units.map((unit) => ({
+          ...unit,
+          zh: '〔测试占位译文〕第二段',
+        })),
+        missingIds: [],
+        cached: false,
+        briefStatus: 'ready',
+      }
+      log.finishedAt = performance.now()
+      log.durationMs = log.finishedAt - log.startedAt
+      log.ok = true
+      return follow as T
+    }
     const result: InlineTranslationResult = {
       page: request.page,
       units: request.units.map((unit) => ({
@@ -287,6 +398,19 @@ function syntheticLateMediaModel(page: number): BilingualPageModel {
   })
 }
 
+/** T07 partial-pending replay: two prose blocks, first cached, second deferred. */
+function syntheticPartialPendingModel(page: number): BilingualPageModel {
+  return buildBilingualModel({
+    page,
+    width: 612,
+    height: 792,
+    items: [
+      syntheticLine('The first paragraph is already translated.', 72, 110, 330),
+      syntheticLine('The second paragraph is requested separately.', 72, 150, 330),
+    ],
+  })
+}
+
 function syntheticAlignedRows(startBaseline: number): BilingualRawItem[] {
   return [
     syntheticLine('Model', 100, startBaseline, 25),
@@ -325,7 +449,158 @@ async function extractForMirror(input: {
   if (fixtureMode === 'two-tables') return syntheticTwoTableModel(input.pageNumber)
   if (fixtureMode === 'late-media') return syntheticLateMediaModel(input.pageNumber)
   if (fixtureMode === 'continuation') return syntheticContinuationModel(input.pageNumber)
+  if (fixtureMode === 'partial-pending') return syntheticPartialPendingModel(input.pageNumber)
   return extractBilingualPage(input)
+}
+
+/**
+ * T05 component replay: only the target page has a mounted real MirrorPage.
+ * The parent harness mirrors index.tsx: on open/jump it prefetches the
+ * previous page model through the session helper (parsing only, no
+ * translation), clears the per-paper memo on paper/document switch, and lets
+ * the mounted target page link against the prefetched neighbor. Models are
+ * synthetic; MirrorPage, the continuation store, extraction calls and RPC
+ * logs are the real product paths.
+ */
+function ContinuationJumpApp(): React.ReactElement {
+  const memoCacheRef = React.useRef<Map<number, BilingualMirrorMemo> | undefined>(undefined)
+  if (memoCacheRef.current === undefined) memoCacheRef.current = new Map()
+  const memoCache = memoCacheRef.current
+  activeContinuationCache = memoCache
+  const bytesMapRef = React.useRef(new Map<string, Uint8Array>())
+  const delayPrev = Math.max(0, Number(params.get('delayPrev') ?? '0') || 0)
+  const [scope, setScope] = React.useState<ContinuationScope>({
+    paperId: 'paper-a',
+    documentKey: 'doc-a1',
+    bytesKey: 'a',
+  })
+  const [page, setPage] = React.useState(9)
+  const [mountToken, setMountToken] = React.useState(0)
+  const scopeRef = React.useRef(scope)
+  scopeRef.current = scope
+  const pageRef = React.useRef(page)
+  pageRef.current = page
+
+  jumpContinuationExternal = (next: number): void => {
+    if (!Number.isFinite(next)) return
+    setPage(Math.max(1, Math.trunc(next)))
+  }
+  remountContinuationExternal = (): void => {
+    setMountToken((current) => current + 1)
+  }
+  switchContinuationExternal = (next: ContinuationScope): void => {
+    // Mirrors opening another paper/document in Workbench: the per-paper memo
+    // and its table attachment scope are discarded before the new paper shows.
+    clearBilingualMemoCache(memoCache)
+    setScope({ ...next })
+    setPage(9)
+    setMountToken((current) => current + 1)
+  }
+
+  const bytesForScope = (wanted: ContinuationScope): Uint8Array => {
+    const existing = bytesMapRef.current.get(wanted.bytesKey)
+    if (existing !== undefined) return existing
+    const next = wanted.bytesKey === 'a' ? state.bytes : state.bytes.slice()
+    bytesMapRef.current.set(wanted.bytesKey, next)
+    return next
+  }
+  const bytes = bytesForScope(scope)
+
+  React.useEffect(() => {
+    if (page <= 1) return
+    let alive = true
+    const currentScope = scope
+    const wantedPage = page - 1
+    const scopeBytes = bytesMapRef.current.get(currentScope.bytesKey)
+    if (scopeBytes === undefined) return
+    void prefetchTablePageAttachment(memoCache, {
+      paperId: currentScope.paperId,
+      bytes: scopeBytes,
+      page: wantedPage,
+      documentKey: currentScope.documentKey,
+      load: async () => {
+        continuationExtracts.push({
+          page: wantedPage,
+          paperId: currentScope.paperId,
+          documentKey: currentScope.documentKey,
+          source: 'prefetch',
+        })
+        if (currentScope.failPrev === true) throw new Error('模拟上页表格解析失败')
+        if (delayPrev > 0) {
+          await new Promise((resolve) => {
+            window.setTimeout(resolve, delayPrev)
+          })
+        }
+        // Parent-side local table parse (no translation): normalize the raw
+        // extracted page into the table/caption model used for link metadata.
+        return attachMedia(syntheticContinuationModel(wantedPage), [])
+      },
+      isCurrent: () =>
+        alive &&
+        scopeRef.current === currentScope &&
+        pageRef.current === page &&
+        activeContinuationCache === memoCache,
+    })
+    return () => {
+      alive = false
+    }
+  }, [delayPrev, memoCache, mountToken, page, scope])
+
+  const extract = React.useCallback(
+    async ({
+      pageNumber,
+    }: {
+      bytes: Uint8Array
+      pageNumber: number
+    }): Promise<BilingualPageModel> => {
+      continuationExtracts.push({
+        page: pageNumber,
+        paperId: scope.paperId,
+        documentKey: scope.documentKey,
+        source: 'mirror',
+      })
+      return syntheticContinuationModel(pageNumber)
+    },
+    [scope],
+  )
+  const source = fixtureMeta.pages[0] ?? { page: 1, width: 612, height: 792 }
+  return React.createElement(
+    'div',
+    {
+      style: {
+        minHeight: '100vh',
+        padding: '24px',
+        background: '#eef0f3',
+        boxSizing: 'border-box',
+      },
+    },
+    React.createElement(
+      'div',
+      { 'data-rd-test-frame': '1', style: { width: '740px', margin: '0 auto' } },
+      React.createElement(BilingualMirrorPage, {
+        key: `${scope.paperId}:${scope.documentKey}:${page}:${mountToken}`,
+        paperId: scope.paperId,
+        page,
+        documentKey: scope.documentKey,
+        active: true,
+        bytes,
+        displayWidth: 740,
+        sourceWidth: source.width,
+        sourceHeight: source.height,
+        sourceCanvas: state.sourceCanvas,
+        graphics: [],
+        sourceRevision: 0,
+        includeReferences: false,
+        forceToken: 0,
+        rpc,
+        extract,
+        onHeight,
+        onStatus,
+        memoCache,
+        diagnostics,
+      }),
+    ),
+  )
 }
 
 function App(): React.ReactElement {
@@ -402,6 +677,17 @@ const api: BilingualTestApi = {
   unmount(): void {
     setMountedExternal?.(false)
   },
+  jumpTo(page: number): void {
+    jumpContinuationExternal?.(page)
+  },
+  switchContinuationScope(scope): void {
+    switchContinuationExternal?.(scope)
+  },
+  remountContinuationPage(): void {
+    remountContinuationExternal?.()
+  },
+  continuationStats: currentContinuationStats,
+  extractCalls: () => continuationExtracts.map((entry) => ({ ...entry })),
   toolbar: () => inlineToolbarModel(state.statuses.at(-1)),
   snapshot: () => {
     const graphics = state.graphics ?? []
@@ -419,6 +705,8 @@ const api: BilingualTestApi = {
       pdfStats: pdfStats(),
       graphicBoxes: graphics.length,
       graphics: graphics.map((box) => ({ ...box })),
+      continuation: currentContinuationStats(),
+      extracts: continuationExtracts.map((entry) => ({ ...entry })),
     }
   },
 }
@@ -451,12 +739,17 @@ async function boot(): Promise<void> {
   state.graphics =
     fixtureMode === 'late-media'
       ? undefined
-      : fixtureMode === 'two-tables' || fixtureMode === 'continuation'
+      : fixtureMode === 'two-tables' ||
+          fixtureMode === 'continuation' ||
+          fixtureMode === 'continuation-jump' ||
+          fixtureMode === 'partial-pending'
         ? []
         : translationGraphics(overlay)
   const rootElement = document.getElementById('root')
   if (rootElement === null) throw new Error('missing #root')
-  createRoot(rootElement).render(React.createElement(App))
+  createRoot(rootElement).render(
+    React.createElement(fixtureMode === 'continuation-jump' ? ContinuationJumpApp : App),
+  )
   state.ready = true
 }
 

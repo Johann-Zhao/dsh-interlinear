@@ -43,6 +43,10 @@ interface StoredPaperBrief {
   sourceHash: string
   /** DocumentRef.contentKey (`parserVersion:contentSha256`) for real papers. */
   contentKey?: string
+  /** Fast-hit binding for note title changes without re-reading the PDF text. */
+  titleHash?: string
+  /** Digest of the sanitized brief; detects malformed/tampered fast records. */
+  briefDigest?: string
   brief: TranslationBrief
 }
 
@@ -61,6 +65,8 @@ export interface PaperBriefDeps {
   reader?: VaultReader
   /** Refuse to prepare a brief for a different PDF content identity (late reply guard). */
   expectedContentKey?: string
+  /** Already-resolved document identity; lets cache hits skip full-text reads. */
+  document?: DocumentRef
 }
 
 /**
@@ -132,9 +138,9 @@ function hasHan(value: string): boolean {
 }
 
 /** Validate an untrusted model/cache value into a bounded brief. */
-export function sanitizeTranslationBrief(
+function sanitizeBriefValue(
   value: unknown,
-  fullSourceText: string,
+  fullSourceText: string | undefined,
 ): TranslationBrief | undefined {
   const raw = asRecord(value)
   if (raw === undefined) return undefined
@@ -149,7 +155,7 @@ export function sanitizeTranslationBrief(
     if (entry === undefined) continue
     const source = typeof entry.source === 'string' ? entry.source.trim().replace(/\s+/g, ' ') : ''
     if (source.length < 2 || source.length > 100) continue
-    if (!termOccurs(fullSourceText, source)) continue
+    if (fullSourceText !== undefined && !termOccurs(fullSourceText, source)) continue
     const identity = source.toLowerCase()
     if (seen.has(identity)) continue
     const rawPolicy = entry.policy
@@ -169,6 +175,13 @@ export function sanitizeTranslationBrief(
   }
   if (terms.length === 0) return undefined
   return { domain, focus, terms }
+}
+
+export function sanitizeTranslationBrief(
+  value: unknown,
+  fullSourceText: string,
+): TranslationBrief | undefined {
+  return sanitizeBriefValue(value, fullSourceText)
 }
 
 /** Deterministic bounded mixture of opening pages, section starts and ending. */
@@ -221,7 +234,7 @@ export function buildBriefExcerpt(
 
 function readCachedBrief(
   file: string,
-  expected: { model: string; sourceHash: string; contentKey?: string },
+  expected: { model: string; sourceHash: string; contentKey?: string; titleHash?: string },
   fullSourceText: string,
 ): TranslationBrief | undefined {
   if (!existsSync(file)) return undefined
@@ -232,11 +245,65 @@ function readCachedBrief(
       raw.promptVersion !== TRANSLATION_BRIEF_PROMPT_VERSION ||
       raw.model !== expected.model ||
       raw.sourceHash !== expected.sourceHash ||
-      (expected.contentKey !== undefined && raw.contentKey !== expected.contentKey)
+      (expected.contentKey !== undefined && raw.contentKey !== expected.contentKey) ||
+      (raw.titleHash !== undefined &&
+        (expected.titleHash === undefined || raw.titleHash !== expected.titleHash)) ||
+      (raw.briefDigest !== undefined &&
+        (asRecord(raw.brief) === undefined ||
+          briefDigest(asRecord(raw.brief) as unknown as TranslationBrief) !== raw.briefDigest))
     ) {
       return undefined
     }
     return sanitizeTranslationBrief(raw.brief, fullSourceText)
+  } catch {
+    return undefined
+  }
+}
+
+function titleDigest(title: string): string {
+  return digest(`brief-title\u0000${title}`)
+}
+
+function briefDigest(brief: TranslationBrief): string {
+  return digest(`brief-body\u0000${JSON.stringify(brief)}`)
+}
+
+/**
+ * T07 fast hit for a content-addressed brief. The document contentKey binds
+ * the parsed source text (parserVersion + PDF SHA-256), the title hash binds
+ * note metadata, and the brief digest rejects altered/incomplete records.
+ * Older records without these bindings deliberately miss and fall back to the
+ * full-text verification path.
+ */
+function readFastCachedBrief(
+  file: string,
+  context: PaperBriefContext,
+  model: string,
+  contentKey: string,
+): TranslationBrief | undefined {
+  if (!existsSync(file)) return undefined
+  try {
+    const raw = asRecord(JSON.parse(readFileSync(file, 'utf8')))
+    if (
+      raw?.version !== CACHE_VERSION ||
+      raw.promptVersion !== TRANSLATION_BRIEF_PROMPT_VERSION ||
+      raw.model !== model ||
+      raw.contentKey !== contentKey ||
+      typeof raw.sourceHash !== 'string' ||
+      raw.sourceHash.length === 0 ||
+      raw.titleHash !== titleDigest(context.title) ||
+      typeof raw.briefDigest !== 'string'
+    ) {
+      return undefined
+    }
+    const record = asRecord(raw.brief)
+    if (
+      record === undefined ||
+      briefDigest(record as unknown as TranslationBrief) !== raw.briefDigest
+    ) {
+      return undefined
+    }
+    return sanitizeBriefValue(record, undefined)
   } catch {
     return undefined
   }
@@ -286,6 +353,13 @@ export async function loadCachedPaperBrief(
   ) {
     return undefined
   }
+  if (document?.contentKey !== undefined) {
+    // The supplied/identified DocumentRef already binds current PDF bytes.
+    // Trust only new, fully digest-bound records; everything else falls back
+    // to the full-text validation below.
+    const fast = readFastCachedBrief(declaredFile, context, model, document.contentKey)
+    if (fast !== undefined) return fast
+  }
   let pages: Array<{ page: number; text: string }>
   try {
     if (typeof reader.readText === 'function') {
@@ -317,6 +391,7 @@ export async function loadCachedPaperBrief(
   const expected = {
     model,
     sourceHash,
+    titleHash: titleDigest(context.title),
     ...(contentKey === undefined ? {} : { contentKey }),
   }
   return (
@@ -355,6 +430,7 @@ async function createBrief(
   const expected = {
     model: deps.model,
     sourceHash,
+    titleHash: titleDigest(context.title),
     ...(contentKey === undefined ? {} : { contentKey }),
   }
   const cached =
@@ -392,6 +468,8 @@ async function createBrief(
       model: deps.model,
       sourceHash,
       ...(contentKey === undefined ? {} : { contentKey }),
+      titleHash: titleDigest(context.title),
+      briefDigest: briefDigest(brief),
       brief,
     })
     return { brief, cancelled: false }
@@ -429,13 +507,39 @@ export async function preparePaperBrief(
     return undefined
   }
   const reader = deps.reader ?? createVaultReader(vaultRoot)
+  let knownDocument = deps.document
+  if (
+    knownDocument === undefined &&
+    deps.expectedContentKey !== undefined &&
+    typeof reader.identify === 'function'
+  ) {
+    try {
+      const identified = await reader.identify(context.id)
+      if (identified.contentKey === deps.expectedContentKey) knownDocument = identified
+    } catch {
+      // Fall through to the normal read/error handling below.
+    }
+  }
+  if (isSignalAborted(parent)) return undefined
+  if (
+    knownDocument?.contentKey !== undefined &&
+    (deps.expectedContentKey === undefined || deps.expectedContentKey === knownDocument.contentKey)
+  ) {
+    const fast = readFastCachedBrief(
+      briefFile(vaultRoot, context.id, model, knownDocument.contentKey),
+      context,
+      model,
+      knownDocument.contentKey,
+    )
+    if (fast !== undefined) return fast
+  }
   let pages: Array<{ page: number; text: string }>
-  let document: DocumentRef | undefined
+  let document: DocumentRef | undefined = knownDocument
   try {
     if (typeof reader.readText === 'function') {
       const read = await reader.readText(context.id)
       pages = read.pages
-      document = read.document
+      document = read.document ?? document
     } else {
       pages = (await reader.fullText?.(context.id)) ?? []
     }
