@@ -71,6 +71,20 @@
 > - **E04（部分完成，覆盖提高）**：`cd36e77` 新 D02 旧败新成：旧 0/10 新 10/10（仅 D02-2/D02-7 直接旧缺陷，其余如实说明），真 vault 探针 4/4 旧败新成且记录 legacy 单条兼容豁免；P0 仅 E01 缺旧败新成，E04 仍部分。
 > - **最终自动状态**：**19 项自动验收完成 / 15 项部分完成 / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
 
+## 第六批续作（2026-12-27；代码/测试 `4965736`）
+
+> 详细证据见 [整改实施记录](2026-12-25-implementation.md) §14–§15、[review-wave6-a](2026-12-27-review-wave6-a.md)、[review-wave6-b](2026-12-27-review-wave6-b.md) 与 [旧败新成 R03/R06 等](2026-12-27-oldfail-newpass-r03r06.md)。
+>
+> - **L05（自动验收完成）**：`4965736`。L05b 删除库视图重复全局 h1/p，保留阅读 h2/库名；真实 ResizeObserver 与宿主 sidebar/padding 夹具使三/二/一栏边界精确切换，window resize=0、无横向溢出、查询不增、抽屉/详情可操作；3 条新回放。残余：真实桌面 DPI 未人工实测。
+> - **T07（自动验收完成）**：`4965736`。in-flight 模型调用按 LlmTextPort 对象身份 + exact scope/prompt 合并（WeakMap；独立复核发现的跨 port 共享错误结果已修并加 2 回归）；逐 waiter 取消/超时/最后 abort/缓存读改写合并；glossary 内容指纹进 cache key；新格式 brief 在已验证 DocumentRef 下快命中零全文/零 identify（标题/PDF/版本/模型/篡改/旧格式安全回退）；partial-pending 真实浏览器回放 A 先出、B 仅补一次。残余：未接线 legacy paper-service 缺 scope/model、旧 cache 首 cold、exact 批次粒度、真实模型性能。
+> - **L03（自动验收完成）**：`4965736`。保存/快捷/项目成功本地合并+范围刷新保 100 行/草稿/滚动/选择；校验全部已加载页（分片/快照）、过期 cursor 重建、移出筛选/删除/切 root 精确处理；复核发现旧 root 在途回包污染新 root、Host cursor 未绑定 root 跨库泄漏两项 must-fix，均以 rootEpoch/cancel + snapshotRoots/loadMore 重建修复，另修 resetLastPage fallback 1→null；新增 13 unit（含 root-safety 3）+11 浏览器回放（L03 8+L03fix 3）。残余：Host 8 内存快照/TTL、逐候选 focus 快照风险、批量成功不本地合并、旧 root 服务端写不可撤回、路径别名/同 root 重建不可区分、真实 Host 100+ 行 E2E。
+> - **E03（自动验收完成）**：`4965736`。修复外部先改 B 再保存 A 固化 B 旧内容 P1；热保存目标重读+指纹仅替换目标+validationPending；索引按 root 100ms 合并落盘、原子 rename 失败留旧完整索引；项目 patch 改 scanProjects 不全库 parse；项目 catalog 外部变化 dirty 下次普通/fresh 重建全部 project-unresolved（must-fix 已修并由独立探针确认 resolved）。500 篇库 5 次保存 stat 5025→60/readdir 10035→5/索引写 5→1/字节约 2.97MB→0.62MB，parse 20，项目 patch parse 6。残余：保存后首次读取全库指纹（0 parse）、项目图变化下次全量重建、唯一写读目标后外部新同 id 副本不立即报 duplicate、pending 强杀只丢缓存优化/无 fsync、项目内部极端组合未测。
+> - **T05（仍部分完成）**：`4965736` 父级/会话层上页模型预取（本地表格解析、不发上页翻译 RPC、paperId+documentKey+bytes+page、LRU2、失败安全无徽标、切篇清理），直接跳第 9 页仅挂页 9 也在预取到达后显示唯一续表徽标/返回页 8 无徽标；7 单测 + 2 组件回放（合成模型，非完整 index PDF 第9页 E2E）。真实 K1/Fast-RUA/仅图形覆盖续表样本仍缺。
+> - **E06（仍部分完成）**：index 约 8182 行、library-workspace 约 5526 行（本轮 L03/root 加固增加）；继续拆分未做。
+> - **E04（仍部分完成）**：`ac5af3c` 新 [R03/R06 等旧败新成](2026-12-27-oldfail-newpass-r03r06.md)：R03/R06 旧 0/6→新 6/6 均直接旧失败；A03 2 条直接旧败新成；R04 旧 2 条仅新探针缺失、T09 两版均过，不冒充旧败。P0 仅 E01 缺旧败新成。
+> - **独立复核结论**：wave6-a 初查 T07/E03 两项 must-fix 均修复后独立探针通过（T07 a=1,b=1；E03 项目诊断与 fresh 一致，4 文件 17/17）；wave6-b 初查 L03 M1/M2 must-fix 均修复并新增 3 unit+3 browser 回放通过，S1 同修。最终 T07/L03/E03/L05b 自动验收完成，T05 保持部分。
+> - **最终自动状态**：**23 项自动验收完成 / 11 项部分完成 / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |

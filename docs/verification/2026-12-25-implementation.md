@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -266,3 +266,40 @@
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **487.3 KB**、`lib/client.js` **1099.3 KB**、`lib/client.pdf.js` **2762.0 KB**。
 - `npm run verify:clean`：在 `28866d8` 的干净克隆中 **exit 0**（`.tmp/audit/b5-clean-verify.log`）：克隆 **346 个文件**、0 PDF、0 CRLF；`npm ci`、`check`（113 文件 / 1143 条）、`build`（487.3/1099.3/2762.0 KB）、`test:browser`（70/70）全部成功并清理临时检出。
 - **最终状态**：35 项 = **19 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09）、15 项部分完成、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收；DSH headless 官方 API 最小 smoke（§6）仅证明路由/模型/密钥可用。
+
+
+## 14. 第六批：L05b、T07、L03、E03 闭环与 T05 父级预取（代码/测试 `4965736`）
+
+本轮并行：audit-reader 实施 T05 父级预取 + L05b；audit-translation 实施 T07；audit-library 实施 L03；audit-safety 实施 E03 并复核 L03；audit-library 复核 T05/L05b/T07/E03；audit-release 补 R03/R06/R04/A03/T09 旧败新成（`ac5af3c`，[doc](2026-12-27-oldfail-newpass-r03r06.md)）；主代理合并 L03/L03fix/T07 浏览器回放并完成最终验证。
+
+### 14.1 落盘改动
+
+- **L05b**：`index.tsx` 删库视图全局 `h1 page.title`/`p page.subtitle`；保留 reader h2 `阅读：${title}`、返回、库名；根 `data-rd-view` 测试标记。`run.mjs` 旧断言改为 h1=0/旧标题消失/库名仍存在；`entry-library` 可选真实宿主 sidebar+padding 夹具、`entry-workbench` 直接改 `#wb-root`；3 条真实回放（Workbench 标题去重、Workbench 外层宽度无 window resize、library 精确 ResizeObserver 边界+宿主侧栏 990/1310/690→二/三/一）。`window resize=0`、`queryCalls` 不增、无溢出。
+- **T05**：新 `bilingual/table-continuation-store.ts`（身份 paperId+documentKey+bytes 对象身份+page；预取上页仅 extract+attachMedia(model,[]) 本地解析、不建翻译 session/不发 RPC；LRU2、同请求去重、generation clear、失败安全；真实挂载替换预取）；`mirror-page.tsx` 可选 documentKey 并贯通注册/关联/清理；`index.tsx` inline 模式且译文侧显示时对当前页/渲染页的未渲染上一页预取，校验 openEpoch/paper/bytes/docKey/memo 对象，切篇/换文档清 store。单测 7 条（新增 4）+ 2 条真实 MirrorPage/entry-bilingual 组件回放（合成 continuation 模型，无第 8 页 RPC；直接挂页 9 先正文后唯一续表徽标、跳页 8 首表无徽标；paper/doc/bytes 隔离、失败无徽标、重挂有界）。
+- **T07**：新 `host/translate/inflight-model.ts`：WeakMap<LlmTextPort, Map<key,run>> + exact scope/prompt key；每 waiter 独立 timer/AbortSignal，单取消/超时不影响他人，最后取消才 abort provider，map/timer 清理；`inline.ts` 移除整页 serializePage，缓存写入改读改写合并；`service.ts` selection 共享；`index.ts` selection 传 scopeId=vaultRoot+paperId；cache key 加 glossary 内容指纹；`brief.ts` 新格式缓存加 titleHash/briefDigest，在已验证 DocumentRef.contentKey 匹配下免全文/identify，旧记录/损坏/标题/内容/模型/prompt/版本失败回退或拒绝；`host/index.ts` 传 document。新增 `translation-t07-inflight.test.ts` 17 条（含复核跨 LlmTextPort 回归）、`translation-brief-fast-cache.test.ts` 4 条；主代理为 `entry-bilingual` 加 `?fixture=partial-pending&partial=1` 合成两段+A 缓存 pending B 350ms，并插入 `T07: cached A paints before slow B follow-up and B is requested once` 真实浏览器回放通过（首段先显示、B 只补一次、无循环/错）。
+- **L03**：新 `library/list-sync.ts`（paperFromDetail/AfterPatch/AfterDeltas/AfterMutation、mergeLoadedPaper、dropped selected、stale cursor error、root change）；`library-workspace.ts` 本地合并+范围刷新保 100 行；`reloadLoadedRange`/`validateCachedSession` 全已加载页校验（<=200 fresh，>200 快照 cursor 分片）；`verifyDroppedLoadedSelection`；`loadMore` stale cursor 重建重试；同连接 root 切换 `resetBoundStateForLibrarySwitch` 清 UI/查询/选择/草稿/scope/batch + `rootEpochRef` + cancelActiveBatch，全部异步回包捕获 epoch 并 isCurrentSession(target, rootEpoch) 断言；`library/rpc.ts` 保留 ClientRpcError.code。复核发现 must-fix：旧 root 回包仍可污染新 root、Host cursor 不校验 root（跨库旧条目）→ Host `snapshotRoots` 校验 root 不符 ERR_VALIDATION，客户端 loadMore 校验响应 root 并 reset+重载；S1 `resetLastPage` 本地 fallback 改为删除 lastPage 与 Host null 一致。新增 `library-list-sync.test.ts` 10、`l03-root-switch-safety.test.ts` 3；8 条 L03 + 3 条 L03fix 真实浏览器回放（其中 L03fix 覆盖切 root 后 loadMore 丢弃旧 cursor 响应重载 50 行、旧 root 属性保存在途 1200ms 不覆盖新库表单/行、旧 root 导入在途 700ms 不回写/刷新新库）。
+- **E03**：`workspace.ts` `uniqueForWrite` 目标重读；`syncWorkspaceSnapshotNote` 不再全库收指纹，仅替换目标 note 身份并设 validationPending；下一次普通/fresh 校验不一致重建；索引按 root `scheduleStoredWorkspaceIndex` 100ms 合并写一次最新快照、flushPending 在查询/失效；项目 link/add-project/create 改 `scanProjects`；`adoptScannedProjects` 比较项目 catalog 置 `projectGraphDirty`，readWorkspaceSnapshot 遇 dirty 丢弃 hybrid/旧索引全量重建；dirty 时 sync 不调度/不落盘 hybrid。新增 `e03-save-performance.test.ts` 4 条，e03-incremental-index 8 条（含外部重叠 P1）；真实 500 篇库 5 次保存 stat 5025→60、readdir 10035→5、索引写 5→1/字节 615,749（基准 2,971,255），parse 20；项目 patch parse 6、scanWorkspace 0。wave6-a 初查项目改名+link 后其它篇诊断 stale must-fix → dirty 修复后独立探针确认 p002 与 fresh scan 完全一致；4 文件 17/17 通过。
+
+### 14.2 独立复核与修订
+
+- [review-wave6-a](2026-12-27-review-wave6-a.md)：T05 当前范围无 must-fix（真实样本/仅图形续表残余）；L05b 完成；T07 must-fix 跨 LlmTextPort 共享错误结果→已用 WeakMap 隔离+2 回归，探针 a=1,b=1；E03 must-fix 项目改名 stale 诊断→dirty 重建后探针一致，可自动验收。
+- [review-wave6-b](2026-12-27-review-wave6-b.md)：L03 初查 M1（旧 root 在途回包污染新 root）/M2（Host cursor 未绑定 root、loadMore 跨库追加）must-fix；修复 rootEpoch/cancelActiveBatch/全部 async 回包 epoch 守卫 + Host snapshotRoots + loadMore root 检查；新增 l03-root-switch-safety 3 条真实临时库 unit 与 L03fix 3 条真实浏览器回放通过，S1 同修；最终 M1/M2 resolved，可自动验收；S2/S4/旧 root 服务端写/路径别名等列为残余。
+- 主代理集成：L03 API diff 打入 entry-library（vault 克隆、nextQueryError、failNextQueryError/deletePaper/setVaultRoot、setUpdateDelay/setImportDelay），L03 8 条 + L03fix 3 条 + T07 1 条合入 run.mjs；修正 entry-bilingual partial fixture TS 边界；全量 87/87 与 clean 复验通过。
+
+### 14.3 残余（第六批结束后）
+
+- **T05**：真实 K1 p8/p27、Fast-RUA p5/p8、仅图形覆盖才识别的跨页续表、真实 index PDF 第 9 页直跳 E2E 未验；预取模型无 graphics（attachMedia [])，合成 continuation 夹具不等真实样本；LRU 只限预取 2 页、mounted 页模型留到切篇清；真实桌面 1366/125% DPI 未验。
+- **E06**：index 约 8182 行、library-workspace 约 5526 行仍大；未继续拆。
+- **T07**：未接线 legacy `paper-service.translate` 未传 scope/model（同 key 仍可能合并非目标 provider；新路径经新 service 已隔离）；旧缓存因术语指纹入 key 首次全 cold；合并仅 exact provider 请求粒度（不同批次/重叠单位不共享）；旧格式 brief 首次全文校验；快路径信任已校验 DocumentRef（过期 direct caller 无额外 identify）；真实 provider/大论文性能未测。
+- **L03**：Host 8 内存快照/TTL、逐候选 focus 查询可能挤占快照/scope（S2）、批量成功只范围刷新不本地合并（S4）、真实 ≤8 eviction 压力未跑、旧 root 已发出的服务端写不能撤回、路径别名/同 root 重建无法识别（S5）、真实 Host 100+ 行 E2E 仍以 mock 为主。
+- **E03**：保存后首次读取仍一次全库 stat/readdir 指纹（0 parse）；项目图外部变化下一次普通/fresh 需全库重建；warm 后外部新复制同 id 副本不立即 duplicate 报警（should-fix）；索引 100ms 合并窗强杀丢一次缓存优化但不丢笔记且冷恢复重建；无 fsync；索引仍 v1 文件名；多 root 切槽首保存可能回退目标扫描；无真实 Obsidian 并发/大库内存验收。
+- **L04/L01/E04/T03/T09 残余/T01/E01/E02/A01/R01/R02/T10** 见前批矩阵；T09 真实 provider 形状/聊天 UI 特化未验；E04 P0 仅 E01 缺旧败新成且真实桌面未验。
+- **真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收**。
+
+## 15. 第六批最终自动验证（代码/测试 `4965736`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **118 测试文件通过 / 3 skipped（121）**，**1185 条通过 / 10 skipped（1195）**；TypeScript 通过；Biome **242 files，0 error、162 warnings、138 infos**（`.tmp/audit/b6-check-4.log`）。
+- `npm run -w @local/research-desk test:browser`：**87/87 通过**（原 70 + T05 2 + L05b 3 + L03 8 + T07 1 + L03fix 3；`.tmp/audit/b6-browser-full-final.log`）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **500.7 KB**、`lib/client.js` **1120.7 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `4965736` 的干净克隆中 **exit 0**（`.tmp/audit/b6-clean-verify.log`）：克隆 **356 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（87/87）全部成功并清理临时检出。
+- **最终状态**：35 项 = **23 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03）、11 项部分完成、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。

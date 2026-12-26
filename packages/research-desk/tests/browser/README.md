@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（70 项；2026-12-27 第五批续作后）
+## 已覆盖用例（87 项；2026-12-27 第六批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -125,6 +125,23 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 68 | `A03: a late in-flight citation jump cannot mark or paint over a newer search step` | workbench（`?a03=1`） | 引文 RPC 延迟期间用户进入下一搜索匹配：最终 2/2 第2页，迟到引文不设返回按钮、不画第1页、不覆盖搜索/聊天状态 |
 | 69 | `T09: slow selection A is superseded by fast B and its late success never overwrites B` | workbench | 真实 .textLayer 两段选区：慢 A(1000ms) 先发出，新选择 B 关闭 A 弹层并 abort A，快 B(30ms) 先显示；A 晚到带 signalAbortedAtFinish=true，B 译文保持、无旧 A/失败/重试按钮 |
 | 70 | `T09: stale selection A failure after fast B success does not replace B or offer its retry` | workbench | 慢 A 排队返回 undefined（旧路径会报 RPC 无响应+重试），新选择 B(30ms) 成功；A 晚到后仍显示 B 译文、无翻译失败/RPC 无响应、无重试按钮 |
+| 71 | `T05: direct jump mounts only page 9 and prefetches page 8 for the continuation badge; jumping back to page 8 shows no badge or contamination` | bilingual（合成 continuation） | 仅挂第9页、预取延迟1800ms：页9正文先渲染无第8页翻译RPC；预取到达后唯一续表徽标(owner p9-table-1/continued=1/continuationOf=p8-table-1)；跳页8仅首表无徽标；回页9唯一徽标恢复 |
+| 72 | `T05: continuation prefetch is isolated across paper/document identity, fails safe to no badge, and stays bounded on remount` | bilingual（合成） | 切 paper-b/doc-b/新bytes且页8预取失败：页9正常翻译无徽标、无错误、prefetch空/inFlight0；切 paper-c 成功仅出现自身续表徽标，LRU≤2、重挂复用无额外抽取、只翻译挂载页 |
+| 73 | `workbench: L05b library hides duplicate page title/subtitle and reader keeps its reading title` | workbench | 库视图 data-rd-view=library、h1=0、无旧全局标题/副标题、库名信息按钮唯一可见、搜索/刷新/导入/继续阅读；打开阅读 view=reader、h2=阅读：A Reproducible Reading Fixture 可见、返回可见；返回库仍 h1=0/列表在 |
+| 74 | `workbench: L05b container width follows outer width without window resize across three/two/one modes` | workbench | 1366×1000 改 #wb-root 宽度不触发 window resize：1310→three、1000→three、999→two、760→two、759→one compact、784→two、1310→three；轨道/工作清单/筛选按钮匹配、无横向溢出、二栏抽屉可关/一栏详情可返回、window resize=0、library.query=1 |
+| 75 | `library: L05b container ResizeObserver switches three/two/one at exact boundaries and under outer host sidebar changes` | library（host 夹具） | #root 1440/1000/999/760/759/1000/1440→lib-root 精确三/三/二/二/一/三/三；外层 sidebar=320/pad=28 时 990→two、隐藏→1310→three、恢复→two、620→690→one、恢复→two；window resize=0、queryCalls不增、无h1/溢出/错误，抽屉/详情可用 |
+| 76 | `L03: saving a property keeps 100 rows, scroll, focus and saved title while refreshing a changed second-page row` | library | 加载100行/滚动/选p051/填草稿保存→仍100行/滚动/焦点/保存标题；外部改第二页p101标题+状态被范围刷新带入 |
+| 77 | `L03: quick status keeps an unsaved title draft and 100 rows; a following property save stays on the full range` | library | 快捷“已读”保留未保存标题草稿与100行；随后保存标题仍100行且行状态/标题正确 |
+| 78 | `L03: remount validation refreshes an external second-page row and keeps 100 rows, scroll and draft` | library | 卸载重挂后台校验更新第二页p101外部改动，仍100行、滚动与草稿保留 |
+| 79 | `L03: filter and sort stay intact while saving keeps all 100 loaded rows` | library | tag筛选+title排序加载100行，保存后筛选/排序/100行保持，外部改p099被刷新 |
+| 80 | `L03: revalidation moves out a loaded filtered row and prunes only that non-focused selection` | library | 过滤页外部移出非焦点已选p101：刷新行替换、多选仅精准移除该项/留焦点、focusNotice提示 |
+| 81 | `L03: revalidation handles deletion of a loaded page row and replaces it with the next row` | library | 删除已加载p101→补充下一行、选择精准清理 |
+| 82 | `L03: an evicted/expired cursor is rebuilt across loaded rows and load-more succeeds without an error banner` | library | 注入过期cursor后“加载更多”自动用已加载范围重建并追加到100，无错误banner |
+| 83 | `L03: the same connection switching vault root drops old-library rows/draft and reloads the new root` | library | 同连接切vault root清旧草稿/选择/滚动并加载新库首行/详情 |
+| 84 | `T07: cached A paints before slow B follow-up and B is requested once` | bilingual（partial-pending） | 首响应 A缓存立即显示第一段、B pending；第二次请求仅含B.id（不发A）、350ms后第二段出现；共2次translate.inline、无额外repair循环、无错误 |
+| 85 | `L03fix: switching root then loading more drops the old cursor instead of appending old-root rows` | library | 旧root加载100行→切root→加载更多先发旧cursor→丢弃响应并fresh重载新root首屏50行/滚动0/切库提示/errors空，不append成100 |
+| 86 | `L03fix: an in-flight old-root property save cannot overwrite the switched root form or saved row` | library | 旧root保存延迟1200ms→切root；旧保存回包完成后新库表单仍Fixture Paper 120、无旧标题、query不增、errors空 |
+| 87 | `L03fix: an in-flight old-root import returning after switch cannot write its batch or refresh into the new root` | library | 旧root导入延迟700ms→切root；旧import.uploadFinish完成后query不增、新库无old-root.pdf/旧成功通知、errors空 |
 
 ## 边界
 
