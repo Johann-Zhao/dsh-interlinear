@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-12-27 · 第十批：E01 收尾、ReaderTopbar/library chrome 拆分、旧 RPC 退役与 chat 清理根因（状态 25/35，部分 9）
+
+本批无新整项闭环，状态保持 **25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**；三份交叉复核发现 1 个 chat 清理 must-fix（wrong root）后修复并复验 resolved，其余无 must-fix。
+
+- **E01/R02 收尾（`1b07d38`；E01/R02 整项仍部分）**：
+  - index `clearMirrorPendingClick/armMirrorPendingClick`：仅诊断开启读时钟；3s TTL timer 仅清同一 pending 对象，新点击先清旧 timer；关闭诊断/退出对照/切篇 reset/停止/卸载均主动清，原 5s 过期兜底；诊断关闭零 timer/时钟。
+  - `diagnosticsEnabled` getter 首次抛错锁存静默无 id：page-session try/catch、MirrorPage `diagnosticsOn()` 统一包裹所有 isEnabled 读取，getter 只调用一次/不抛中断翻译/不记录错误文本/不生成 UUID/不请求 id；enabled 正常路径/redo/refresh 不受影响。
+  - 回放 timing bounds：elapsed/duration 必须 finite/非负、duration<=elapsed+2、request-start<=page-end、与 pointerdown→观察 wallSpan 对齐；零 UUID 回放完整 inline→redo→toolbar retry→失败→banner retry，实测 uuidCalls=0/diagEvents=0/全部 RPC 无 requestId 字段；mid-run off→on 保持旧 run 无 id、下一 refresh 完整 UUID 链。
+  - 新 `reader-topbar.tsx` 319 行纯 props：原 index 412 行 sticky 顶栏（普通/专注两 chrome、返回/标题/缩放/专注/对照/侧栏/AI/笔记菜单/fixed notes 菜单/内联槽），refs/回调由父注入，DOM/aria/条件/文案/菜单 placement 保持；index 8828→8617（−211；主+新 8936 vs 8828 +108）；新 reader-topbar 3 单测、全量 107 browser 回归。
+  - 复核：无 must-fix；定向 unit 10 文件 165 条、browser filter 20/20。残余：自动新增 units 无 refresh/retry 沿用旧/空 attempt、pending 被消费后 timer 闲挂至多 3s、ReaderTopbar 测试非真实挂载（由 R02/R06 覆盖）、真实桌面/provider 时长未验。
+- **E06 继续拆 library chrome（`1b07d38`；E06 仍部分）**：
+  - 新 `library/chrome.tsx` 593 行纯 props：baseAssetDescription 纯 helper、BaseAssetSection、InfoPopover（lib-vault-info dialog/aria/style/issues/嵌套 Base）、Topbar（身份按钮、搜索 form/input draftQ/IME composition/KeyDown/submit、刷新/导入面板、refs 原对象透传）、Banners（progress>busy>notice、result、import/query errors+retry、focusNotice/role/颜色/空 null）。
+  - main 只留 renderTopbar/renderBanners 薄转发；`library-workspace.ts` 4446→3993（−453；新 593；本轮合计 +140），非净减；新 `library-chrome.test.ts` 5 条（状态文案/base/InfoPopup/嵌套/回调、Topbar 搜索 composition/KeyDown/submit/导入/刷新、Banners 全状态与关闭/重试/知道了/进度 fallback）；library 14 文件 156 条；临时 browser 16/16。
+  - 复核无 must-fix；should-fix：IME composition→Enter 不提交的真实 Workbench 回放、InfoPopover/Banners 真正点击/关闭/重试的 browser 交互、preventDefault/notice 非 success 分支断言；E06 仍部分（main 3993/index 8617），剩余 RowMenu/ResetDialog/DetailPane/ListPane/import wrappers。
+- **L01 旧 RPC 退役（`1b07d38`；L01 仍部分）**：
+  - `shared/rpc.ts` RPC_METHODS 删除 `library.page`、`vault.get`（51 项）及 RpcResults 对应项/未用 import；`host/rpc.ts` 删除 LibraryGateway.libraryPage、VaultGateway.get 接口与 switch 整块/未用 imports；`tests/unit/rpc.test.ts` 改为退役契约：RPC_METHODS 不含两端点，带 legacy spy 调用均返回 `ERR_NOT_FOUND`（当前未知端点真实码）且 spy 调用 0 次。
+  - 复核确认：RPC_METHODS 51 与 host switch 51 双向一致，RpcResults 43 键无孤立；运行时 src 无旧调用；host/index 内部 `libraryPage`/vault `get` backing、shared/vault 类型、reading-progress-status 直接调用、browser mock 仍保留但不在 RPC 协议暴露。旧客户端/第三方硬调会收到明确 ERR_NOT_FOUND；同版本插件无断裂。
+  - L01 仍部分：内部 legacy backing/类型、连接恢复仅 apply 一次、无断连/空库/热启动/PDF 打开耗时实测；需后续处理/评估。
+- **chat-completion ENOTEMPTY 清理修复（`1b07d38`；测试稳定性）**：
+  - 根因：`saveAiExcerpt` 同步更新 warm snapshot 并调度 `workspace.ts` 100ms unref debounce 写 `Research/.research-desk/workspace-index-v1.json`；旧 afterEach 直接 Windows `rm(root)` 时偶发 timer 在删 `.research-desk` 时写索引 → ENOTEMPTY + 遗留 orphan（历史 2 个 orphan 仅剩该 JSON）。非 A02 后台写/fd。
+  - 首次修误传外层 mkdtemp `root` 给 `invalidateWorkspaceSnapshot`；复核独立探针证伪（timer key 是 `vault=path.join(root,'vault')`，外层 root 不命中）；已修为 `invalidateWorkspaceSnapshot(vault)`，同步 flush/cancel 后再 `rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:20})`。
+  - 确定性探针 3/3（错误 key 对照漏 timer、正确 vault 同步 flush/cancel 删除后180ms不重建、超过100ms后删除无迟到 JSON/orphan）；单文件 15 轮 15/15、新增 orphan=0；复核独立复跑 chat 30+rpc 23=53/53、确认 must-fix resolved。仅改测试清理/注释，不改 A02 断言/时序/产品；产品 workspace/gateway 尚无显式 dispose 为长期 should-fix。
+- **独立复核（三份）**：[review-wave10-e01](docs/verification/2026-12-27-review-wave10-e01.md) 无 must-fix、定向165/20 browser；[review-wave10-chrome](docs/verification/2026-12-27-review-wave10-chrome.md) 无 must-fix、14 文件156/20 browser、行数 −453/+593/+140 核实；[review-wave10-safety](docs/verification/2026-12-27-review-wave10-safety.md) 初查 chat wrong root must-fix→修后 resolved、RPC 退役可验收，保留产品 dispose/长期清理自检 should-fix。
+- **最终验证（代码/测试 `1b07d38`）**：`npm run check` **exit 0**（128 文件通过 /3 skipped（131）、1284 条通过 /10 skipped（1294）；TypeScript 通过；Biome 257 files 0 error /168 warnings /138 infos）；`npm run test:browser` **107/107**；`npm run build` Host **508.4 KB** / Client **1154.9 KB** / PDF **2762.0 KB**；`npm run verify:clean` 在 `1b07d38` 干净克隆复验（实施记录 §23）。
+- **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收；`docs/30` 只读原件保持未修改、未提交。
+
 ## 2026-12-27 · 第九批：E01 引擎零 UUID/点击阶段、T03/T07 快照收口、E06 过滤侧栏拆分与 E04 扩展旧败（状态 25/35，部分 9）
 
 本批无新整项闭环，状态保持 **25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**；三份交叉复核发现的 must-fix 均已修复并二次复核 resolved。

@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）；第九批 E01 零 UUID/点击阶段、T03/T07 brief 快照收口、E06 filters-sidebar 与 E04 扩展旧败见第 20 节（代码/测试截至 `e6939d3`，最终干净复验见第 21 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）；第九批 E01 零 UUID/点击阶段、T03/T07 brief 快照收口、E06 filters-sidebar 与 E04 扩展旧败见第 20 节（代码/测试截至 `e6939d3`，最终干净复验见第 21 节）；第十批 E01 收尾、ReaderTopbar/library chrome、旧 RPC 退役与 chat 清理根因见第 22 节（代码/测试截至 `1b07d38`，最终干净复验见第 23 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -416,4 +416,39 @@
 - `npm run -w @local/research-desk test:browser`：**107/107 通过**（`.tmp/audit/b9-browser-full-1.log` 为 106，mid-run 修复后新增 107；clean verify 复跑 107/107）。
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **510.0 KB**、`lib/client.js` **1152.2 KB**、`lib/client.pdf.js` **2762.0 KB**。
 - `npm run verify:clean`：在 `e6939d3` 干净克隆中 **exit 0**（`.tmp/audit/b9-clean-verify.log`）：克隆 **379 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（107/107）全部成功并清理临时检出。
+- **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。
+
+
+## 22. 第十批：E01 收尾、ReaderTopbar/library chrome、L01 RPC 退役与 chat 清理根因（代码/测试 `1b07d38`）
+
+本轮：audit-reader 做 E01 cleanup + ReaderTopbar；audit-library 做 library chrome + S4 测试已前轮；audit-safety 修 chat ENOTEMPTY +退役 legacy RPC；audit-translation、audit-reader、audit-library 交叉复核；主代理合并/验证。状态保持 25/9/1。
+
+### 22.1 落盘改动
+
+- **E01/R02**：index `clearMirrorPendingClick/armMirrorPendingClick`（3s TTL timer 按对象身份、新点击清旧 timer；关闭诊断/退出对照/切篇 reset/停止/卸载主动清；诊断关闭零 timer/Date.now）；page-session/MirrorPage 对 getter 抛错首次锁存静默无 id，不抛错/不写日志/不中断翻译；run.mjs timing bounds（finite/非负/duration<=elapsed+2/start<=end/wallSpan 对齐）和零 UUID 序列扩展 redo→toolbar retry→banner retry；mid-run 回放保持。新 `reader-topbar.tsx` 319 行纯 props 搬原 412 行 sticky 顶栏；index 8828→8617（−211；总+108）；新 reader-topbar.test 3。
+- **E06**：新 `library/chrome.tsx` 593 行纯 props（baseAssetDescription/BaseAssetSection/InfoPopover/Topbar/Banners），main 4446→3993（−453；本轮 +140）；新 library-chrome.test 5；library 14 文件 156；临时 browser 16/16。
+- **L01**：shared/rpc.ts 删 RPC_METHODS `library.page`/`vault.get` 与 RpcResults；host/rpc.ts 删 LibraryGateway.libraryPage、VaultGateway.get 与 switch/imports；rpc.test 改退役契约（RPC_METHODS 无两方法；spy gateway 调用两端点均 ERR_NOT_FOUND 且 spy 0 次）。内部 host/index backing/shared/vault LibraryPageResult/browser mock 保留不暴露；L01 仍部分。
+- **chat 清理 flake**：根因测试 afterEach `invalidateWorkspaceSnapshot(root)` 错传外层 mkdtemp root，pending timer key 是 vault=root/vault；首修被复核独立探针证伪；改为 `invalidateWorkspaceSnapshot(vault)` 同步 flush/cancel 后 `rm(root,maxRetries5,retryDelay20)`；探针 3/3、单文件 15/15 无新 orphan；只改测试清理/注释。
+
+### 22.2 复核结论
+
+- [review-wave10-e01](2026-12-27-review-wave10-e01.md)：无 must-fix；10 文件 165 unit、20 browser 过滤；ReaderTopbar 行为/refs/回调/E01 cleanup 复核通过；should-fix：ReaderTopbar 单测非真实挂载（真实 R02/R06 覆盖）、pending 被消费后 timer 闲挂至多 3s、MirrorPage 自定义 throwing reporter 无专门单测、timing bounds 是边界非 SLA、自动新增 units 沿用旧/空 attempt 残余。
+- [review-wave10-chrome](2026-12-27-review-wave10-chrome.md)：无 must-fix；library 14 文件 156、20 browser 通过；−453/+593/+140 与总 5590 核实；should-fix：Topbar IME composition→Enter 不提交真实回放、InfoPopover/Banners 浏览器点击/关闭/重试、preventDefault/notice 非成功分支断言。
+- [review-wave10-safety](2026-12-27-review-wave10-safety.md)：初查 chat wrong root 必须修（外层 root 漏 timer），修复后复验 resolved（chat30+rpc23=53，探针3/3，15轮压力）；RPC 退役可验收（51 methods/cases一致、RpcResults 43 keys无孤立、旧调用 ERR_NOT_FOUND+spy0）；should-fix 产品 workspace/gateway dispose 与长期 drain 自检；内部 backing 未清属已记录残余。
+
+### 22.3 残余（第十批结束后）
+
+- **E01**：真实桌面/模型首段等待、替换稿独立 first-visible、自动新增 units 无 refresh/retry 沿用旧/空 attempt、pending 被消费后 timer 闲挂 3s、MirrorPage 自定义 reporter 单测不足、真实 lead SLA；整项仍部分。E02 仍部分（真实首读时长/跨端 requestId，见 §18）。
+- **E06**：main 3993/index 8617 仍大；残 RowMenu/ResetDialog/DetailPane/ListPane/import wrappers；本轮 +140（not net reduction）；chrome/IME/popover/banners browser 交互 should-fix。
+- **L01**：RPC 协议/handlers 退役但内部 legacy backing（libraryPage/vault get、shared/vault LibraryPageResult、reading-progress-status 直接调用）在；连接恢复仅 apply 一次；断连/空库/热启动/PDF 打开计时未验，整项仍部分。
+- **chat**：测试 teardown 已治本（正确 vault flush/cancel），无产品改动；workspace/gateway 无显式 dispose，长期若销毁 vault root 应调用同 helper（unref timer 只写 disposable cache，不丢笔记）。
+- **R01/R02、E04、T05、A01/T10** 沿用：R02 本轮 timing/零 UUID/ReaderTopbar 回放加强；真实桌面/长文多页/缩放/搜索抓手/真实模型、L01 等未闭环；E04 仅证据/真实桌面并发未验；T05 样本缺；A01/T10 暂停。
+- **测试**：本批全量 check 多次 exit0，chat 清理问题已通过正确 root 修复并独立验证，不宣称其他 Windows 临时清理竞态已清零。
+
+## 23. 第十批最终自动验证（代码/测试 `1b07d38`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **128 测试文件通过 / 3 skipped（131）**，**1284 条通过 / 10 skipped（1294）**；TypeScript 通过；Biome **257 files，0 error、168 warnings、138 infos**（`.tmp/audit/b10-check-final.log`）。
+- `npm run -w @local/research-desk test:browser`：**107/107 通过**（`.tmp/reader/logs/round10-browser.log`）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **508.4 KB**、`lib/client.js` **1154.9 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `1b07d38` 干净克隆中 **exit 0**（`.tmp/audit/b10-clean-verify.log`）：克隆 **386 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（107/107）全部成功并清理临时检出。
 - **最终状态**：35 项 = **25 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04）、9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。

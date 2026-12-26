@@ -118,6 +118,16 @@
 > - **E04 旧败新成扩展**：`c359f70` [E03/T07/L03-S4 证据](2026-12-27-oldfail-newpass-e03-t07.md)：旧/新干净归档、npm ci/build 均过。E03 陈旧 B 外部并发两版均过（未形成旧败，如实记录），热保存 I/O 上界（旧 stat5025/readdir10035/indexWrites5 vs 新 60/5/索引合并 1 写）与项目 patch（旧 parse1004/stat2007/readdir2513 vs 新 6/13/2）两条直接旧败新成；T07 相同 attempt 并发两版均 1 次 provider（不计旧败），不同 LlmTextPort 旧错共享/取消一个 waiter 旧提前 abort/最后取消+重试旧额外调用、brief 热命中旧 reads2 新 0，直接旧败新成；L03-S4 旧 1/2 新 2/2（批量+刷新失败旧报告成功但四行仍旧待读），共享标签旧也过仅护栏。E04 仍部分（真实桌面/Obsidian/模型/多进程；P0 八项有记录/对照仍含仅缺口/部分子场景）。
 > - **最终自动状态**：**25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
 
+## 第十批续作（2026-12-27；代码/测试 `1b07d38`）
+
+> 详细证据见 [整改实施记录](2026-12-25-implementation.md) §22–§23 与三份复核：[E01/R02](2026-12-27-review-wave10-e01.md)、[E06 chrome](2026-12-27-review-wave10-chrome.md)、[chat/L01](2026-12-27-review-wave10-safety.md)。本批无新整项闭环，状态仍 **25/9/1**。
+>
+> - **E01/R02（整项仍部分；本轮 cleanup/ReaderTopbar 可验收）**：`1b07d38` pendingClick 3s timer+身份校验/主动清（关闭诊断、退出对照、切篇、停止、卸载），保留 5s 兜底，诊断关闭零 timer/钟；getter 抛错双端锁存静默无 id 不中断翻译；timing bounds 断言、零 UUID 回放覆盖 redo→toolbar retry→banner retry 且全 RPC 无 requestId，mid-run no-id→下一 refresh UUID 链保持；ReaderTopbar 319 行纯 props 搬出原 412 行 sticky 顶栏，index 8828→8617（−211；总 +108）；复核无 must-fix、定向10文件165/20 browser；残余：自动新增 units 无 refresh/retry 沿用旧/空 attempt、pending 被消费后 timer 闲挂至多3s、ReaderTopbar 静态单测由真实回归覆盖、真实桌面/模型时长/替换稿独立 first-visible。
+> - **E06（仍部分）**：`1b07d38` 新 library/chrome.tsx 593 行（BaseAssetSection/InfoPopover/Topbar/Banners 纯 props），main 4446→3993（−453；本轮 +140），新 5 单测/library 14文件156条/20 browser；复核无 must-fix，should-fix IME组成Enter真实回放、InfoPopover/Banners真实点击、preventDefault/notice非成功分支；main 3993/index 8617仍大，残 RowMenu/ResetDialog/DetailPane/ListPane/import wrappers。
+> - **L01（仍部分）**：`1b07d38` RPC_METHODS 删 library.page/vault.get（51项）、RpcResults 对应项；host/rpc gateway接口/switch handlers整块删除；rpc.test 改退役契约旧调用 ERR_NOT_FOUND 且 spy 0；复核可验收，方法/handler 51 双向一致/43 keys无孤立/无运行时旧调用；内部 backing（host/index libraryPage/vault get、shared/vault LibraryPageResult、reading-progress-status直接调用）与 browser mock 保留且不暴露；连接恢复仅 apply 一次、断连/空库/热启动/PDF 打开计时未验，整项部分。
+> - **chat 清理稳定性**：`1b07d38` 根因测试 afterEach 的 `invalidateWorkspaceSnapshot(root)` 用外层 mkdtemp root，但 pending timer key 是 `vault=root/vault`；复核独立探针证明漏 drain。修为 `invalidateWorkspaceSnapshot(vault)` 后同步 flush/cancel 再 rm(maxRetries5/retryDelay20)；探针3/3（错误 key 仍写、正确 flush/cancel删除后180ms无重建、延迟>100ms删除无迟到 JSON/orphan）；单文件15轮15/15；复核独立 chat30+rpc23=53/53确认 resolved；仅改测试清理/注释，A02断言/时序/产品未改；产品 workspace/gateway 尚无 dispose，长期 should-fix（timer unref/仅 disposable cache 写，不数据丢失）。
+> - **最终自动状态**：**25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |
