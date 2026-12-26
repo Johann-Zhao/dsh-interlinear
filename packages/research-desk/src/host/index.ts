@@ -22,7 +22,6 @@ import type {
   ChatJobStatus,
   ChatMode,
   ChatQuestion,
-  LibraryQuery,
   NoteMeta,
   ReadingStatus,
   SearchHit,
@@ -74,7 +73,6 @@ import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.j
 import { prepareContext, summarizeContext } from './vault/context.js'
 import { type DocumentRef, readCurrentDocument } from './vault/document-identity.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
-import { collectLibraryItems, queryLibrary } from './vault/library.js'
 import { migrateLegacyLibrary } from './vault/migrate.js'
 import { createNativeImporter } from './vault/native-import.js'
 import { updateNoteRawFile } from './vault/note.js'
@@ -1038,7 +1036,6 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   return {
     workspace,
     vault: {
-      get: async () => vaultInfo(),
       set: async (targetPath: string) => {
         const target = path.resolve(targetPath)
         const stat = await fs.stat(target).catch(() => undefined)
@@ -1103,8 +1100,6 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }
       return results
     },
-    libraryPage: async (query: LibraryQuery) =>
-      queryLibrary(collectLibraryItems(vaultState.vaultRoot), query),
     uploadStart: async (name: string, size: number) => uploads.start(name, size),
     uploadChunk: async (uploadId: string, offset: number, base64: string) => {
       try {

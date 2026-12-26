@@ -12478,6 +12478,345 @@ test('L01: reader tag/status and progress saves stay vault.get-free and returnin
     )
   })
 })
+test('L01: empty vault shows the real empty state with one query and zero detail/PDF requests', async () => {
+  await withPage('l01-empty-vault', async (page) => {
+    await page.goto(`${origin}/workbench.html?empty=1&delay=library.query:260`, {
+      waitUntil: 'domcontentloaded',
+    })
+    const seen = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot?.ready) return null
+        const query = snapshot.logs.find((log) => log.method === 'library.query')
+        if (!query || query.finishedAt === undefined || !query.ok) return null
+        const text = document.body.innerText
+        if (!text.includes('论文库还是空的')) return null
+        return {
+          logs: snapshot.logs,
+          text,
+          errors: snapshot.errors,
+          rows: document.querySelectorAll('[id^="lib-row-"]').length,
+        }
+      },
+      undefined,
+      { message: 'L01 empty vault rendered', timeout: 10000 },
+    )
+    const count = (method) => seen.logs.filter((log) => log.method === method).length
+    assert.equal(count('library.query'), 1, 'empty startup sends exactly one primary query')
+    assert.equal(count('library.detail'), 0, 'empty vault has no detail request')
+    assert.equal(count('vault.get'), 0, 'empty startup does not rescan via vault.get')
+    assert.equal(count('library.page'), 0, 'empty startup never uses legacy library.page')
+    for (const method of ['paper.open', 'paper.page', 'paper.pdfChunk']) {
+      assert.equal(count(method), 0, `empty vault sends no ${method}`)
+    }
+    assert.equal(seen.rows, 0, 'no paper row is rendered')
+    assert.ok(seen.text.includes('导入 PDF 开始整理论文。'), 'empty-state hint is visible')
+    assert.deepEqual(seen.errors, [], 'no in-page runtime errors')
+    console.log(
+      `[L01-empty] library.query=${count('library.query')} detail=${count('library.detail')} vault.get=${count('vault.get')} library.page=${count('library.page')} rows=${seen.rows}`,
+    )
+  })
+})
+test('L01: offline startup shows bridge and library failures, manual bridge retry recovers and reloads once', async () => {
+  await withPage('l01-offline-recovery', async (page) => {
+    await page.goto(`${origin}/workbench.html?offline=1`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const retry = document.querySelector('[data-rd-bridge-retry="1"]')
+        if (!snapshot?.ready || retry === null) return null
+        const text = document.body.innerText
+        if (!text.includes('插件桥接不可用') || !text.includes('模拟连接不可用')) return null
+        if (!text.includes('读取论文库失败')) return null
+        const section = retry.closest('section')
+        if (section === null || getComputedStyle(section).display === 'none') return null
+        return {
+          logs: snapshot.logs,
+          errors: snapshot.errors,
+          text,
+        }
+      },
+      undefined,
+      { message: 'L01 offline errors and manual retry are visible', timeout: 10000 },
+    )
+    const offline = await page.evaluate(() => window.__RD_TEST__.snapshot())
+    assert.equal(offline.connectionOnline, false)
+    assert.equal(
+      offline.logs.filter((log) => log.method === 'library.query').length,
+      0,
+      'offline transport rejects before a host RPC is issued',
+    )
+    // Staying offline must not cause an automatic retry storm.
+    await page.waitForTimeout(300)
+    assert.equal(
+      (await page.evaluate(() => window.__RD_TEST__.snapshot())).logs.length,
+      0,
+      'no background ping/query storm while disconnected',
+    )
+    await page.evaluate(() => window.__RD_TEST__.setConnectionOnline(true))
+    await page.locator('[data-rd-bridge-retry="1"]').click()
+    const recovered = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot?.ready) return null
+        if (document.querySelector('[data-rd-bridge-retry="1"]') !== null) return null
+        const text = document.body.innerText
+        if (!text.includes('A Reproducible Reading Fixture')) return null
+        if (text.includes('读取论文库失败') || text.includes('插件桥接不可用')) return null
+        const query = snapshot.logs.find((log) => log.method === 'library.query')
+        if (!query || query.finishedAt === undefined || !query.ok) return null
+        return {
+          logs: snapshot.logs,
+          errors: snapshot.errors,
+          text,
+          rows: document.querySelectorAll('[id^="lib-row-"]').length,
+        }
+      },
+      undefined,
+      { message: 'L01 bridge retry recovered bridge and library automatically', timeout: 10000 },
+    )
+    const count = (method) => recovered.logs.filter((log) => log.method === method).length
+    assert.equal(count('ping'), 1, 'manual bridge retry performs exactly one ping')
+    assert.equal(count('library.query'), 1, 'recovered library mount sends one primary query')
+    assert.equal(count('library.detail'), 1, 'recovered library loads the selected detail once')
+    assert.equal(count('vault.get'), 0)
+    assert.equal(count('library.page'), 0)
+    assert.equal(count('paper.open'), 0)
+    assert.equal(recovered.rows, 1)
+    assert.deepEqual(recovered.errors, [])
+    await page.waitForTimeout(250)
+    const settled = await page.evaluate(() => window.__RD_TEST__.snapshot())
+    assert.equal(
+      settled.logs.filter((log) => log.method === 'library.query').length,
+      1,
+      'recovery does not start a query loop',
+    )
+    console.log(
+      `[L01-offline] offlineLogs=${offline.logs.length} → ping=${count('ping')} library.query=${count('library.query')} detail=${count('library.detail')} vault.get=${count('vault.get')} rows=${recovered.rows}`,
+    )
+  })
+})
+test('L01: a transient library.query failure keeps cached rows and manual Retry restores without legacy scans', async () => {
+  await withPage('l01-query-failure-retry', async (page) => {
+    await page.goto(`${origin}/workbench.html`, { waitUntil: 'domcontentloaded' })
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const query = snapshot?.logs.find((log) => log.method === 'library.query')
+        if (!snapshot?.ready || document.getElementById('lib-row-fixture-paper') === null)
+          return null
+        if (!query || query.finishedAt === undefined || !query.ok) return null
+        if (!document.body.innerText.includes('A Reproducible Reading Fixture')) return null
+        return true
+      },
+      undefined,
+      { message: 'L01 baseline library ready', timeout: 15000 },
+    )
+    const before = await page.evaluate(() => window.__RD_TEST__.snapshot())
+    assert.equal(before.logs.filter((log) => log.method === 'library.query').length, 1)
+    await page.evaluate(() => {
+      window.__RD_TEST__.queue('library.query', null, [
+        {
+          delay: 30,
+          value: {
+            __rdQueuedError: true,
+            error: { code: 'ERR_INTERNAL', message: '模拟查询暂时失败' },
+          },
+        },
+      ])
+    })
+    await page.locator('button[title="重新读取当前知识库的磁盘内容"]').click()
+    const failed = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const queries = snapshot?.logs.filter((log) => log.method === 'library.query') ?? []
+        if (queries.length !== 2) return null
+        const last = queries[1]
+        if (!last || last.finishedAt === undefined || last.ok !== false) return null
+        const text = document.body.innerText
+        if (!text.includes('读取论文库失败：模拟查询暂时失败（仍显示上次成功读取的内容）')) {
+          return null
+        }
+        return { logs: snapshot.logs, text, errors: snapshot.errors }
+      },
+      undefined,
+      { message: 'L01 failed refresh keeps rows and shows error banner', timeout: 10000 },
+    )
+    assert.ok(failed.text.includes(TITLE), 'cached paper remains visible after failed query')
+    assert.equal(await page.locator('#lib-row-fixture-paper').count(), 1)
+    assert.equal(
+      await page.locator('[data-rd-bridge-retry="1"]').count(),
+      0,
+      'bridge stays healthy',
+    )
+    await page.waitForTimeout(300)
+    const idle = await page.evaluate(() => window.__RD_TEST__.snapshot())
+    assert.equal(
+      idle.logs.filter((log) => log.method === 'library.query').length,
+      2,
+      'query failure does not auto-retry in a loop',
+    )
+    await page.locator('button.lib-btn-danger', { hasText: '重试' }).click()
+    const retried = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        const queries = snapshot?.logs.filter((log) => log.method === 'library.query') ?? []
+        if (queries.length !== 3) return null
+        const last = queries[2]
+        if (!last || last.finishedAt === undefined || !last.ok) return null
+        const text = document.body.innerText
+        if (text.includes('读取论文库失败：')) return null
+        if (!text.includes('A Reproducible Reading Fixture')) return null
+        return { logs: snapshot.logs, text, errors: snapshot.errors }
+      },
+      undefined,
+      { message: 'L01 manual Retry recovers the query', timeout: 10000 },
+    )
+    const count = (method) => retried.logs.filter((log) => log.method === method).length
+    assert.equal(count('library.query'), 3, 'one initial, one failed refresh, one manual Retry')
+    assert.equal(count('library.page'), 0)
+    assert.equal(count('vault.get'), 0)
+    assert.equal(count('paper.open'), 0)
+    assert.ok(retried.text.includes(TITLE), 'recovered rows remain available')
+    assert.deepEqual(retried.errors, [])
+    console.log(
+      `[L01-query-retry] library.query=${count('library.query')} failedKeptRows=true manualRetryOk=true vault.get=${count('vault.get')} library.page=${count('library.page')}`,
+    )
+  })
+})
+test('L01: delayed PDF module prewarm and reader open share one load and one chunk without scans', async () => {
+  await withPage('l01-pdf-open-warm', async (page) => {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.goto(`${origin}/workbench.html?loaderDelay=450`, { waitUntil: 'domcontentloaded' })
+    const warm = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot?.ready || snapshot.pdfModuleLoads !== 1) return null
+        if (document.querySelector('button[title="打开阅读器继续阅读"]') === null) return null
+        const query = snapshot.logs.find((log) => log.method === 'library.query')
+        if (!query || query.finishedAt === undefined || !query.ok) return null
+        return { logs: snapshot.logs, pdfModuleLoads: snapshot.pdfModuleLoads }
+      },
+      undefined,
+      { message: 'L01 idle PDF renderer prewarm started', timeout: 10000 },
+    )
+    const beforeOpen = warm.logs.length
+    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+    const opened = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_TEST__?.snapshot()
+        if (!snapshot?.ready || snapshot.pdfModuleLoads !== 1) return null
+        if (document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') === null)
+          return null
+        const openLog = snapshot.logs.find((log) => log.method === 'paper.open')
+        if (!openLog || openLog.finishedAt === undefined || !openLog.ok) return null
+        return {
+          logs: snapshot.logs,
+          errors: snapshot.errors,
+          pdfModuleLoads: snapshot.pdfModuleLoads,
+        }
+      },
+      undefined,
+      { message: 'L01 reader opened after shared PDF renderer load', timeout: 30000 },
+    )
+    const openLogs = opened.logs.slice(beforeOpen)
+    const count = (method) => openLogs.filter((log) => log.method === method).length
+    assert.equal(opened.pdfModuleLoads, 1, 'prewarm and first read share one renderer module load')
+    assert.equal(count('paper.open'), 1, 'opening sends one paper.open')
+    assert.equal(count('paper.lastPage.get'), 1, 'opening reads saved progress once')
+    assert.equal(count('paper.pdfChunk'), 1, 'the small fixture PDF is read in one chunk')
+    assert.equal(count('paper.page'), 0, 'the opened first page is used without an extra page RPC')
+    assert.equal(count('paper.lastPage.set'), 0, 'opening does not write progress')
+    assert.equal(count('library.query'), 0, 'opening does not re-query the library')
+    assert.equal(count('vault.get'), 0, 'opening does not use vault.get')
+    assert.equal(count('library.page'), 0, 'opening does not use legacy library.page')
+    const openEntry = openLogs.find((log) => log.method === 'paper.open')
+    assert.equal(openEntry.payload.id, 'fixture-paper')
+    assert.ok(
+      opened.logs.filter((log) => log.method === 'paper.pdfChunk').every((log) => log.ok === true),
+      'no PDF chunk failed or restarted',
+    )
+    assert.deepEqual(opened.errors, [])
+    console.log(
+      `[L01-pdf-open] pdfModuleLoads=${opened.pdfModuleLoads} paper.open=${count('paper.open')} lastPage.get=${count('paper.lastPage.get')} pdfChunk=${count('paper.pdfChunk')} paper.page=${count('paper.page')} library.query=${count('library.query')} vault.get=${count('vault.get')}`,
+    )
+  })
+})
+test('L01: warm library remount keeps cached rows with one validation query and no legacy scans', async () => {
+  await withPage('l01-warm-remount', async (page) => {
+    await page.goto(`${origin}/library.html`, { waitUntil: 'domcontentloaded' })
+    const loaded = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows < 50) return null
+        if (snapshot.queryCalls.length < 1) return null
+        const last = snapshot.queryCalls[snapshot.queryCalls.length - 1]
+        if (!last?.finished) return null
+        return {
+          queries: snapshot.queryCalls.length,
+          rows: snapshot.rows,
+          logs: snapshot.logs,
+        }
+      },
+      undefined,
+      { message: 'L01 library cold load complete', timeout: 10000 },
+    )
+    assert.equal(loaded.queries, 1, 'cold library load sends one primary query')
+    assert.equal(
+      loaded.logs.filter((log) => log.method === 'vault.get' || log.method === 'library.page')
+        .length,
+      0,
+      'cold library load avoids legacy scans',
+    )
+    await page.evaluate(() => window.__RD_LIB_TEST__.unmount())
+    await poll(page, () => document.getElementById('lib-paper-list') === null, undefined, {
+      message: 'L01 warm library unmounted',
+      timeout: 5000,
+    })
+    await page.evaluate(() => window.__RD_LIB_TEST__.mount())
+    const warm = await poll(
+      page,
+      (expected) => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows < 50) return null
+        if (snapshot.queryCalls.length !== expected + 1) return null
+        const last = snapshot.queryCalls[snapshot.queryCalls.length - 1]
+        if (!last?.finished) return null
+        if (!document.body.innerText.includes('Fixture Paper 120')) return null
+        return {
+          queries: snapshot.queryCalls.length,
+          rows: snapshot.rows,
+          last,
+          logs: snapshot.logs,
+          errors: snapshot.errors,
+        }
+      },
+      loaded.queries,
+      { message: 'L01 warm remount validated once', timeout: 10000 },
+    )
+    assert.equal(warm.queries, 2, 'warm remount performs exactly one range validation query')
+    assert.equal(warm.rows, loaded.rows, 'all previously loaded rows are restored')
+    assert.equal(warm.last.payload.cursor, undefined, 'validation asks for the first range')
+    assert.equal(
+      warm.logs.filter((log) => log.method === 'vault.get' || log.method === 'library.page').length,
+      0,
+      'warm remount does not rescan through legacy routes',
+    )
+    assert.deepEqual(warm.errors, [])
+    console.log(
+      `[L01-warm] rows=${warm.rows} library.query=${loaded.queries}→${warm.queries} validationLimit=${warm.last.payload.limit} legacyScans=0`,
+    )
+  })
+})
 test('E01: Workbench bilingual translation shares one requestId from click through extract/canvas to rAF-confirmed first-visible', async () => {
   await withPage('e01-translation-visible-stages', async (page) => {
     await page.setViewportSize({ width: 1280, height: 900 })
@@ -14899,6 +15238,357 @@ test('E01: diagnostics enabled mid-run keeps that run id-free and gives the next
     console.log(
       `[E01-midrun-toggle] oldRun=${oldCallCount} calls no requestId; nextRun=${nextRun.requestId} calls=${nextRun.calls.length} stages=${stages.join('→')}`,
     )
+  })
+})
+
+test('R11 chrome: topbar IME composition Enter does not submit library search; composition end + Enter submits once', async () => {
+  await withPage('r11-topbar-ime-composition', async (page) => {
+    await openD02Library(page)
+    const input = page.locator('input[aria-label="搜索论文"]')
+    await input.waitFor({ state: 'visible', timeout: 8000 })
+    await input.click()
+    await input.fill('ni')
+    await page.evaluate(() => {
+      const field = document.querySelector('input[aria-label="搜索论文"]')
+      if (!(field instanceof HTMLInputElement)) throw new Error('missing library search input')
+      field.focus()
+      field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'ni' }))
+    })
+    // Real Playwright Enter while searchComposingRef is true.
+    await input.press('Enter')
+    const during = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot) return null
+        return {
+          queries: snapshot.queryCalls.length,
+          value: document.querySelector('input[aria-label="搜索论文"]').value,
+        }
+      },
+      undefined,
+      { message: 'R11 IME enter state sampled', timeout: 4000 },
+    )
+    await page.waitForTimeout(180)
+    const afterWait = await page.evaluate(() => {
+      const snapshot = window.__RD_LIB_TEST__?.snapshot()
+      const field = document.querySelector('input[aria-label="搜索论文"]')
+      return { queries: snapshot?.queryCalls.length ?? -1, value: field.value }
+    })
+    assert.equal(during.queries, 1)
+    assert.equal(afterWait.queries, 1, 'Enter during composition must not run library.query')
+    assert.equal(
+      afterWait.value,
+      'ni',
+      'composition draft stays in the input, not cleared by submit',
+    )
+
+    await page.evaluate(() => {
+      const field = document.querySelector('input[aria-label="搜索论文"]')
+      if (!(field instanceof HTMLInputElement)) throw new Error('missing library search input')
+      field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你' }))
+    })
+    await input.fill('机器学习')
+    await input.press('Enter')
+    const submitted = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length < 2) return null
+        const last = snapshot.queryCalls.at(-1)
+        return {
+          queries: snapshot.queryCalls.length,
+          q: typeof last?.payload.q === 'string' ? last.payload.q : '',
+          value: document.querySelector('input[aria-label="搜索论文"]').value,
+          errors: snapshot.errors,
+        }
+      },
+      undefined,
+      { message: 'R11 compositionend + Enter submits library search once', timeout: 8000 },
+    )
+    assert.equal(submitted.queries, 2, 'only the post-composition Enter submits one query')
+    assert.equal(submitted.q, '机器学习')
+    assert.equal(submitted.value, '机器学习')
+    assert.deepEqual(submitted.errors, [])
+  })
+})
+
+test('R11 chrome: InfoPopover opens real nested Base status, recovers via 重新检查, installs via mock, closes notice/panel/backdrop', async () => {
+  await withPage('r11-info-popover-base', async (page) => {
+    await openD02Library(page)
+    await page.evaluate(() => {
+      window.__RD_LIB_TEST__.failNextBaseStatus('模拟 Base 检查失败')
+    })
+    const infoTrigger = page.locator('.lib-root header button[aria-controls="lib-vault-info"]')
+    assert.equal(await infoTrigger.getAttribute('aria-expanded'), 'false')
+    await infoTrigger.click()
+    await poll(
+      page,
+      () => {
+        const panel = document.getElementById('lib-vault-info')
+        if (!panel) return null
+        const text = panel.innerText
+        if (!text.includes('检查论文库 Base 失败：模拟 Base 检查失败')) return null
+        const retry = [...panel.querySelectorAll('button')].find(
+          (button) => button.textContent === '重新检查',
+        )
+        return retry ? { text } : null
+      },
+      undefined,
+      { message: 'InfoPopover shows nested Base failure and 重新检查', timeout: 8000 },
+    )
+    assert.equal(await infoTrigger.getAttribute('aria-expanded'), 'true')
+    const panel = page.locator('#lib-vault-info')
+    assert.equal(await panel.getAttribute('role'), 'dialog')
+    assert.equal(await panel.getAttribute('aria-label'), '论文库信息')
+    const initialText = await panel.innerText()
+    assert.ok(initialText.includes('实际位置'))
+    assert.ok(initialText.includes('总唯一论文数'))
+
+    const logs = async () =>
+      await page.evaluate(() =>
+        window.__RD_LIB_TEST__
+          .snapshot()
+          .logs.map((entry) => ({ method: entry.method, finished: entry.finished })),
+      )
+    assert.deepEqual(
+      (await logs())
+        .filter((entry) => entry.method.startsWith('obsidian.base.'))
+        .map((entry) => [entry.method, entry.finished]),
+      [['obsidian.base.status', true]],
+    )
+
+    await panel.getByRole('button', { name: '重新检查', exact: true }).click()
+    await poll(
+      page,
+      () => {
+        const panel = document.getElementById('lib-vault-info')
+        if (!panel) return null
+        if (panel.innerText.includes('检查论文库 Base 失败')) return null
+        const install = [...panel.querySelectorAll('button')].find(
+          (button) => button.textContent === '安装论文库 Base',
+        )
+        return install ? true : null
+      },
+      undefined,
+      { message: 'nested Base 重新检查 recovers to canInstall status', timeout: 8000 },
+    )
+    assert.deepEqual(
+      (await logs())
+        .filter((entry) => entry.method.startsWith('obsidian.base.'))
+        .map((entry) => [entry.method, entry.finished]),
+      [
+        ['obsidian.base.status', true],
+        ['obsidian.base.status', true],
+      ],
+    )
+
+    await panel.getByRole('button', { name: '安装论文库 Base', exact: true }).click()
+    const installed = await poll(
+      page,
+      () => {
+        const panel = document.getElementById('lib-vault-info')
+        if (!panel) return null
+        if (!panel.innerText.includes('已安装，内容与经验证模板一致')) return null
+        if (
+          [...panel.querySelectorAll('button')].some(
+            (button) => button.textContent === '安装论文库 Base',
+          )
+        )
+          return null
+        const statuses = [...document.querySelectorAll('.lib-root div[role="status"]')]
+        const notice = statuses.find((entry) =>
+          (entry.textContent ?? '').includes('已安装论文库 Base 到 Research/论文库.base'),
+        )
+        if (!notice) return null
+        return { noticeText: notice.textContent ?? '' }
+      },
+      undefined,
+      { message: 'nested Base install updates status and shows success notice', timeout: 8000 },
+    )
+    assert.ok(installed.noticeText.includes('已安装论文库 Base 到 Research/论文库.base'))
+    assert.deepEqual(
+      (await logs())
+        .filter((entry) => entry.method.startsWith('obsidian.base.'))
+        .map((entry) => [entry.method, entry.finished]),
+      [
+        ['obsidian.base.status', true],
+        ['obsidian.base.status', true],
+        ['obsidian.base.install', true],
+      ],
+    )
+    await panel.getByRole('button', { name: '关闭', exact: true }).click()
+    await poll(
+      page,
+      () => (document.getElementById('lib-vault-info') === null ? true : null),
+      undefined,
+      {
+        message: 'InfoPopover close button closes panel',
+        timeout: 4000,
+      },
+    )
+    assert.equal(await infoTrigger.getAttribute('aria-expanded'), 'false')
+    const notice = page
+      .locator('.lib-root div[role="status"]')
+      .filter({ hasText: '已安装论文库 Base 到 Research/论文库.base' })
+    await notice.getByRole('button', { name: '关闭', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.body.innerText.includes('已安装论文库 Base 到 Research/论文库.base') ? null : true,
+      undefined,
+      { message: 'success notice closed from banner', timeout: 4000 },
+    )
+
+    await infoTrigger.click()
+    await poll(
+      page,
+      () => {
+        const reopened = document.getElementById('lib-vault-info')
+        return reopened && reopened.innerText.includes('已安装，内容与经验证模板一致') ? true : null
+      },
+      undefined,
+      { message: 'InfoPopover reopens with cached installed status after refresh', timeout: 8000 },
+    )
+    // Backdrop click via the actual previous sibling element's bubbling click event.
+    await page.locator('#lib-vault-info').evaluate((panelElement) => {
+      const backdrop = panelElement.previousElementSibling
+      if (!(backdrop instanceof HTMLElement)) throw new Error('missing info backdrop')
+      backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await poll(
+      page,
+      () => (document.getElementById('lib-vault-info') === null ? true : null),
+      undefined,
+      {
+        message: 'InfoPopover backdrop closes panel',
+        timeout: 4000,
+      },
+    )
+    assert.equal(await infoTrigger.getAttribute('aria-expanded'), 'false')
+    assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
+  })
+})
+
+test('R11 chrome Banners: query-error retry, focus notice dismiss, and notice error role/close work through real UI', async () => {
+  await withPage('r11-banners-real-actions', async (page) => {
+    await openD02Library(page)
+    const refresh = page.getByTitle('重新读取当前知识库的磁盘内容')
+    await page.evaluate(() => window.__RD_LIB_TEST__.failNextQuery(1))
+    await refresh.click()
+    await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 50) return null
+        const alert = [...document.querySelectorAll('.lib-root div[role="alert"]')].find((entry) =>
+          (entry.textContent ?? '').includes(
+            '读取论文库失败：模拟论文库读取失败（仍显示上次成功读取的内容）',
+          ),
+        )
+        if (!alert) return null
+        const button = [...alert.querySelectorAll('button')].find(
+          (entry) => entry.textContent === '重试',
+        )
+        return button ? { rows: snapshot.rows } : null
+      },
+      undefined,
+      { message: 'query-error alert appears while prior 50 rows stay rendered', timeout: 8000 },
+    )
+    const queryAlert = page
+      .locator('.lib-root div[role="alert"]')
+      .filter({ hasText: '读取论文库失败：模拟论文库读取失败' })
+    await queryAlert.getByRole('button', { name: '重试', exact: true }).click()
+    const retried = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.queryCalls.length < 2) return null
+        if (snapshot.bodyText.includes('读取论文库失败：')) return null
+        return { rows: snapshot.rows, queries: snapshot.queryCalls.length }
+      },
+      undefined,
+      { message: 'query-error 重试 succeeds and removes alert', timeout: 8000 },
+    )
+    assert.equal(retried.rows, 50)
+
+    // Focus a row, remove it externally, then refresh: applyFocusOutcome produces
+    // a real focusNotice banner; dismiss it with 知道了.
+    await page.locator('#lib-row-p120').click()
+    await poll(
+      page,
+      () => {
+        const row = document.getElementById('lib-row-p120')
+        return row?.getAttribute('data-focused') === 'true' ? true : null
+      },
+      undefined,
+      { message: 'R11 focused p120 before external removal', timeout: 6000 },
+    )
+    await page.evaluate(() => window.__RD_LIB_TEST__.deletePaper('p120'))
+    await refresh.click()
+    const focusNotice = await poll(
+      page,
+      () => {
+        const status = document.querySelector('.lib-root div[role="status"]')
+        const text = status?.textContent ?? ''
+        if (!text.includes('选中的论文已不在当前论文库中，已改选相邻论文。')) return null
+        const known = [...(status?.querySelectorAll('button') ?? [])].find(
+          (button) => button.textContent === '知道了',
+        )
+        return known ? { text } : null
+      },
+      undefined,
+      { message: 'focus notice appears after focused paper disappears on refresh', timeout: 8000 },
+    )
+    assert.ok(focusNotice.text.includes('已改选相邻论文'))
+    const focusBanner = page
+      .locator('.lib-root div[role="status"]')
+      .filter({ hasText: '选中的论文已不在当前论文库中' })
+    await focusBanner.getByRole('button', { name: '知道了', exact: true }).click()
+    await poll(
+      page,
+      () => (document.body.innerText.includes('选中的论文已不在当前论文库中') ? null : true),
+      undefined,
+      { message: 'focus notice dismissed by 知道了', timeout: 4000 },
+    )
+
+    // Trigger a real error notice from a failed quick status save; it must be
+    // an alert and its 关闭 button must clear only that notice.
+    const firstRow = page.locator('[id^="lib-row-"]').first()
+    await firstRow.click()
+    const readingStatus = page.getByRole('group', { name: '阅读状态', exact: true })
+    await readingStatus.waitFor({ state: 'visible', timeout: 8000 })
+    await page.evaluate(() => window.__RD_LIB_TEST__.failNextUpdate('模拟快捷状态失败'))
+    await readingStatus.getByRole('button', { name: '已读', exact: true }).click()
+    const errorNotice = await poll(
+      page,
+      () => {
+        const alert = [...document.querySelectorAll('.lib-root div[role="alert"]')].find((entry) =>
+          (entry.textContent ?? '').includes('修改失败：模拟快捷状态失败'),
+        )
+        if (!alert) return null
+        return { role: alert.getAttribute('role'), text: alert.textContent ?? '' }
+      },
+      undefined,
+      { message: 'quick status failure produces notice error alert', timeout: 8000 },
+    )
+    assert.equal(errorNotice.role, 'alert')
+    assert.ok(errorNotice.text.includes('修改失败：模拟快捷状态失败'))
+    const errorBanner = page
+      .locator('.lib-root div[role="alert"]')
+      .filter({ hasText: '修改失败：模拟快捷状态失败' })
+    await errorBanner.getByRole('button', { name: '关闭', exact: true }).click()
+    await poll(
+      page,
+      () => (document.body.innerText.includes('修改失败：模拟快捷状态失败') ? null : true),
+      undefined,
+      { message: 'notice error dismissed with its 关闭 button', timeout: 4000 },
+    )
+    assert.equal(
+      await page.evaluate(() => window.__RD_LIB_TEST__.paperState('p119')?.status),
+      '待读',
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
   })
 })
 

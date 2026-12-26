@@ -453,6 +453,14 @@ const state: {
   nextQueryError: { code: string; message: string } | null
   updateDelayMs: number
   importDelayMs: number
+  failNextBaseStatusMessage: string | null
+  failNextUpdateMessage: string | null
+  baseStatus: {
+    relativePath: string
+    state: 'missing' | 'installed' | 'modified' | 'blocked'
+    canInstall: boolean
+    message: string
+  } | null
   logs: RpcLogEntry[]
   errors: string[]
 } = {
@@ -473,6 +481,14 @@ const state: {
   nextQueryError: null,
   updateDelayMs: 0,
   importDelayMs: 0,
+  failNextBaseStatusMessage: null,
+  failNextUpdateMessage: null,
+  baseStatus: {
+    relativePath: 'Research/论文库.base',
+    state: 'missing',
+    canInstall: true,
+    message: '尚未安装',
+  },
   logs: [],
   errors: [],
 }
@@ -528,6 +544,29 @@ async function handleRpc(
   seq: number,
   signal?: AbortSignal,
 ): Promise<unknown> {
+  if (method === 'obsidian.base.status') {
+    if (state.failNextBaseStatusMessage !== null) {
+      const message = state.failNextBaseStatusMessage
+      state.failNextBaseStatusMessage = null
+      return { ok: false, error: { code: 'ERR_INTERNAL', message } }
+    }
+    return { ok: true, value: state.baseStatus }
+  }
+  if (method === 'obsidian.base.install') {
+    const current = state.baseStatus
+    if (current === null) {
+      return { ok: false, error: { code: 'ERR_INTERNAL', message: '模拟 Base 状态缺失' } }
+    }
+    if (current.state === 'missing') {
+      state.baseStatus = {
+        relativePath: current.relativePath,
+        state: 'installed',
+        canInstall: false,
+        message: '已安装',
+      }
+    }
+    return { ok: true, value: state.baseStatus }
+  }
   if (method === 'library.query') {
     state.query += 1
     if (state.queryDelayMs > 0) {
@@ -555,6 +594,11 @@ async function handleRpc(
     return { ok: true, value: toDetail(paper) }
   }
   if (method === 'paper.properties.update') {
+    if (state.failNextUpdateMessage !== null) {
+      const message = state.failNextUpdateMessage
+      state.failNextUpdateMessage = null
+      throw new Error(message)
+    }
     if (state.updateDelayMs > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, state.updateDelayMs))
     }
@@ -948,6 +992,16 @@ interface LibraryTestApi {
   setVaultRoot(root: string): void
   setUpdateDelay(ms: number): void
   setImportDelay(ms: number): void
+  failNextBaseStatus(message: string): void
+  setBaseStatus(
+    status: {
+      relativePath: string
+      state: 'missing' | 'installed' | 'modified' | 'blocked'
+      canInstall: boolean
+      message: string
+    } | null,
+  ): void
+  failNextUpdate(message: string): void
   snapshot(): {
     queryCalls: RpcLogEntry[]
     detailCalls: number
@@ -1052,6 +1106,15 @@ const api: LibraryTestApi = {
   },
   setImportDelay(ms) {
     state.importDelayMs = Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : 0
+  },
+  failNextBaseStatus(message) {
+    state.failNextBaseStatusMessage = message
+  },
+  setBaseStatus(status) {
+    state.baseStatus = status === null ? null : { ...status }
+  },
+  failNextUpdate(message) {
+    state.failNextUpdateMessage = message
   },
   snapshot: () => {
     const list = document.getElementById('lib-paper-list')

@@ -5,6 +5,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createGateway } from '../../src/host/index'
 import { ensureVaultLayout, noteFilePath } from '../../src/host/vault/config'
+import { invalidateWorkspaceSnapshot } from '../../src/host/vault/workspace'
 
 let root: string
 let vault: string
@@ -53,6 +54,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  invalidateWorkspaceSnapshot(vault)
   await rm(root, { recursive: true, force: true })
 })
 
@@ -65,11 +67,12 @@ describe('automatic reading progress → 在读', () => {
     const meta = await gateway.getNoteMeta('legacy-progress')
     expect(meta.status).toBe('在读')
 
-    const result = await gateway.libraryPage({ collection: 'reading' })
+    const result = gateway.workspace.query({ statuses: ['在读'] })
     expect(result.items.map((item) => item.id)).toEqual(['legacy-progress'])
     expect(result.items[0]?.status).toBe('在读')
-    expect(result.counts.reading).toBe(1)
-    expect(result.counts.pending).toBe(0)
+    expect(result.totalMatched).toBe(1)
+    expect(result.facets.status['在读']).toBe(1)
+    expect(result.facets.status['待读']).toBe(0)
     // Display-only derivation: reading the library never writes the note.
     expect(readFileSync(file, 'utf8')).toBe(before)
   })

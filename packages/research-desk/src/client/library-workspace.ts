@@ -34,8 +34,8 @@ import { BatchPanel, BatchReport, type BatchReportItem } from './library/batch-p
 import { Banners, Topbar } from './library/chrome.js'
 import { copyTextToClipboard } from './library/clipboard.js'
 import { classifyListView, type ListViewState } from './library/detail.js'
-import { DetailHeader } from './library/detail-header.js'
-import { DetailTabBar, HighlightsTab, NotesTab } from './library/detail-tabs.js'
+import { DetailPane, ResetDialog, RowMenu } from './library/detail-overlays.js'
+import { HighlightsTab, NotesTab } from './library/detail-tabs.js'
 import { ActiveFilterChips, FilterDrawer, FilterSidebar } from './library/filters-sidebar.js'
 import {
   formatHighlightBlockRef,
@@ -50,7 +50,6 @@ import {
 } from './library/format.js'
 import { ImportPanel, ImportResult } from './library/import-panel.js'
 import {
-  formatDetailEmptyHint,
   formatMatchCount,
   libraryListEmptyCopy,
   planLibraryColumns,
@@ -153,7 +152,6 @@ import {
   NOTE_SECTION,
   SECTION_ROW,
   SECTION_TITLE,
-  SMALL_TEXT,
 } from './library/view-theme.js'
 
 const h = React.createElement
@@ -2128,6 +2126,12 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
   }
 
   function handleSearchKeyDown(event: React.KeyboardEvent<HTMLInputElement>): void {
+    if (event.key === 'Enter' && (searchComposingRef.current || event.nativeEvent.isComposing)) {
+      // Enter confirms an IME candidate, not the search form. Prevent the
+      // input's implicit form submission while composition owns the key.
+      event.preventDefault()
+      return
+    }
     if (shouldSubmitOnEnter(event.nativeEvent, searchComposingRef.current)) {
       event.preventDefault()
       submitSearch()
@@ -3431,202 +3435,66 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     )
   }
 
+  // --- render: right detail pane -------------------------------------------
   function renderRowMenu(): React.ReactNode {
-    const menu = ui.rowMenu
-    if (menu === null) return null
-    const paper =
-      session.items.find((item) => item.id === menu.paperId) ??
-      (session.detail?.id === menu.paperId ? session.detail : undefined)
-    if (paper === undefined) return null
-    const closeThen = (action: () => void): void => {
-      closeRowMenu(false)
-      action()
-    }
-    return h(
-      React.Fragment,
-      { key: 'row-menu-layer' },
-      h('div', {
-        key: 'row-menu-backdrop',
-        'aria-hidden': true,
-        style: { position: 'fixed', inset: 0, zIndex: 55, background: 'transparent' },
-        onMouseDown: (event: React.MouseEvent) => {
-          event.preventDefault()
-          closeRowMenu(false)
-        },
-      }),
-      h(
-        'div',
-        {
-          key: 'row-menu',
-          ref: rowMenuRef,
-          id: 'lib-row-menu',
-          role: 'menu',
-          'aria-label': `更多操作：${paper.title}`,
-          onKeyDown: handleRowMenuKeyDown,
-          style: {
-            position: 'fixed',
-            left: menu.x,
-            top: menu.y,
-            zIndex: 56,
-            width: 210,
-            maxWidth: 'calc(100vw - 16px)',
-            background: COLORS.solid,
-            border: `1px solid ${COLORS.border}`,
-            borderRadius: 8,
-            boxShadow: '0 10px 28px rgba(0,0,0,0.2)',
-            padding: 4,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 1,
-          },
-        },
-        h(
-          'button',
-          {
-            type: 'button',
-            role: 'menuitem',
-            tabIndex: -1,
-            className: 'lib-menu-item',
-            disabled: paper.status === '已读' || ui.mutationBusy,
-            onClick: () => closeThen(() => void quickStatusForPaper(paper, '已读')),
-          },
-          paper.status === '已读' ? '已是已读' : '标为已读',
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            role: 'menuitem',
-            tabIndex: -1,
-            className: 'lib-menu-item',
-            disabled: paper.status === '在读' || ui.mutationBusy,
-            onClick: () => closeThen(() => void quickStatusForPaper(paper, '在读')),
-          },
-          paper.status === '在读' ? '已是在读' : '标为在读',
-        ),
-        h('div', {
-          role: 'separator',
-          style: { height: 1, background: COLORS.border, margin: '3px 0' },
-        }),
-        h(
-          'button',
-          {
-            type: 'button',
-            role: 'menuitem',
-            tabIndex: -1,
-            className: 'lib-menu-item',
-            onClick: () => closeThen(() => void copyPaperLink(paper)),
-          },
-          '复制论文双链',
-        ),
-      ),
-    )
+    return h(RowMenu, {
+      ui,
+      items: session.items,
+      detail: session.detail,
+      menuRef: rowMenuRef,
+      onClose: () => closeRowMenu(false),
+      onKeyDown: handleRowMenuKeyDown,
+      onQuickStatus: (paper, status) => void quickStatusForPaper(paper, status),
+      onCopyPaperLink: (paper) => void copyPaperLink(paper),
+    })
   }
 
   function renderResetDialog(): React.ReactNode {
-    const pending = ui.pendingReset
-    if (pending === null) return null
-    const detail = session.detail?.id === pending.paperId ? session.detail : undefined
-    const paper = detail ?? session.items.find((item) => item.id === pending.paperId)
-    const lastPage =
-      detail?.lastPage ??
-      (paper !== undefined && 'lastPage' in paper ? paper.lastPage : undefined) ??
-      0
-    const title = paper?.title ?? pending.paperId
-    const isForm = pending.mode === 'form'
-    const busy = isForm ? ui.formBusy : ui.mutationBusy
-    return h(
-      React.Fragment,
-      { key: 'reset-layer' },
-      h('div', {
-        key: 'reset-backdrop',
-        'aria-hidden': true,
-        style: { position: 'fixed', inset: 0, zIndex: 80, background: 'rgba(0,0,0,0.32)' },
-        onClick: cancelReset,
-      }),
-      h(
-        'div',
-        {
-          key: 'reset-dialog',
-          role: 'alertdialog',
-          'aria-modal': true,
-          'aria-labelledby': 'lib-reset-title',
-          'aria-describedby': 'lib-reset-desc',
-          style: {
-            position: 'fixed',
-            zIndex: 81,
-            top: '50%',
-            left: '50%',
-            transform: 'translate(-50%, -50%)',
-            width: 'min(420px, calc(100vw - 32px))',
-            background: COLORS.solid,
-            border: `1px solid ${COLORS.border}`,
-            borderRadius: 12,
-            padding: 16,
-            boxShadow: '0 16px 44px rgba(0,0,0,0.3)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          },
-        },
-        h(
-          'h3',
-          { id: 'lib-reset-title', style: { margin: 0, fontSize: 15 } },
-          '退回待读，并重置上次页码？',
-        ),
-        h(
-          'p',
-          {
-            id: 'lib-reset-desc',
-            style: { margin: 0, fontSize: 13, lineHeight: 1.65, overflowWrap: 'anywhere' },
-          },
-          `《${title}》上次读到第 ${lastPage} 页。退回「待读」时需要同时重置上次页码，否则下次刷新仍会按阅读页码显示为「在读」。`,
-        ),
-        h(
-          'p',
-          { style: { margin: 0, fontSize: 12, lineHeight: 1.6, color: COLORS.muted } },
-          isForm
-            ? '选择「重置页码并保存」会先写入状态和页码，再保存表单中的其他改动；选择「取消」不会写入任何修改，草稿会保留。'
-            : '选择「重置页码并标为待读」会同时清空上次页码；选择「取消」不会写入任何修改。',
-        ),
-        h(
-          'div',
-          {
-            style: {
-              display: 'flex',
-              gap: 8,
-              justifyContent: 'flex-end',
-              flexWrap: 'wrap',
-              marginTop: 2,
-            },
-          },
-          h(
-            'button',
-            {
-              ref: cancelResetRef,
-              type: 'button',
-              className: 'lib-btn',
-              disabled: busy,
-              onClick: cancelReset,
-            },
-            '取消，不写入',
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'lib-btn lib-btn-primary',
-              disabled: busy,
-              onClick: confirmReset,
-            },
-            isForm ? '重置页码并保存' : '重置页码并标为待读',
-          ),
-        ),
-      ),
-    )
+    return h(ResetDialog, {
+      ui,
+      detail: session.detail,
+      items: session.items,
+      cancelRef: cancelResetRef,
+      onCancel: cancelReset,
+      onConfirm: confirmReset,
+    })
   }
 
-  // --- render: right detail pane -------------------------------------------
+  function renderDetailPane(): React.ReactElement {
+    return h(DetailPane, {
+      session: {
+        selection: session.selection,
+        detail: session.detail,
+        tab: session.tab,
+        result: session.result,
+      },
+      ui,
+      layout,
+      projectButtonRef,
+      onBack: () => updateUi({ narrowDetailOpen: false }),
+      onRetryDetail: (focusedId) => {
+        const target = sessionRef.current
+        if (focusedId !== undefined) void loadDetail(target, focusedId)
+      },
+      onRetryRefresh: () => {
+        const target = sessionRef.current
+        if (target.selection.focusedId !== undefined)
+          void loadDetail(target, target.selection.focusedId)
+      },
+      onOpen: (id, target) => propsRef.current.onOpen(id, target),
+      onOpenObsidian: (notePath) => propsRef.current.onOpenObsidian(notePath),
+      onRemoveProject: (key, title) => void removeProjectFromDetail(key, title),
+      onToggleProjectPanel: toggleProjectPanel,
+      onQuickStatus: (status) => void handleQuickStatus(status),
+      onProjectNameChange: (value) => updateUi({ projectNewName: value, projectPanelError: null }),
+      onCreateProject: () => void createAndLinkProject(),
+      onUsePapersTemplateChange: (checked) => updateUi({ projectUsePapersTemplate: checked }),
+      onAddExisting: (key) => void addExistingProject(key),
+      onSelectTab: setTab,
+      renderBody: renderDetailBody,
+    })
+  }
+
   function renderPropertiesTab(detail: WorkspaceDetail): React.ReactNode {
     return h(PropertiesTab, {
       detail,
@@ -3667,180 +3535,6 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
       onShowHighlights: () => setTab('highlights'),
       onSelectRelated: selectPaperFromDetail,
     })
-  }
-
-  function renderDetailPane(): React.ReactElement {
-    const focusedId = session.selection.focusedId
-    const detail = session.detail
-    if (focusedId === undefined) {
-      return h(
-        'div',
-        {
-          'data-rd-detail-empty': '1',
-          style: {
-            padding: layout.compact ? '10px 4px' : '12px 4px',
-            fontSize: 12,
-            color: COLORS.muted,
-            lineHeight: 1.55,
-            overflowWrap: 'anywhere',
-          },
-        },
-        formatDetailEmptyHint(session.result !== null && session.result.totalAll > 0),
-      )
-    }
-    if (detail === null || detail.id !== focusedId) {
-      if (ui.detailError !== null && !ui.detailLoading) {
-        return h(
-          'div',
-          {
-            role: 'alert',
-            style: {
-              border: `1px solid ${COLORS.border}`,
-              borderRadius: 10,
-              padding: '18px 14px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              minWidth: 0,
-            },
-          },
-          h('strong', { style: { fontSize: 14 } }, '读取论文详情失败'),
-          h(
-            'div',
-            { style: { ...SMALL_TEXT, color: COLORS.danger, overflowWrap: 'anywhere' } },
-            ui.detailError,
-          ),
-          h(
-            'div',
-            null,
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'lib-btn',
-                onClick: () => {
-                  const target = sessionRef.current
-                  if (focusedId !== undefined) void loadDetail(target, focusedId)
-                },
-              },
-              '重试',
-            ),
-          ),
-        )
-      }
-      return h(
-        'div',
-        {
-          role: 'status',
-          'aria-live': 'polite',
-          'aria-busy': 'true',
-          style: {
-            border: `1px solid ${COLORS.border}`,
-            borderRadius: 10,
-            padding: '22px 16px',
-            fontSize: 12,
-            color: COLORS.muted,
-          },
-        },
-        '正在读取论文笔记…',
-      )
-    }
-    return h(
-      'div',
-      {
-        style: {
-          display: 'flex',
-          flexDirection: 'column',
-          gap: layout.compact ? 8 : 10,
-          minWidth: 0,
-        },
-      },
-      layout.narrow
-        ? h(
-            'button',
-            {
-              type: 'button',
-              className: 'lib-btn',
-              onClick: () => updateUi({ narrowDetailOpen: false }),
-              style: { alignSelf: 'flex-start' },
-            },
-            '← 返回列表',
-          )
-        : null,
-      ui.detailError !== null
-        ? h(
-            'div',
-            {
-              role: 'alert',
-              style: {
-                display: 'flex',
-                gap: 8,
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                fontSize: 12,
-                color: COLORS.danger,
-                lineHeight: 1.5,
-              },
-            },
-            h(
-              'span',
-              { style: { minWidth: 0, overflowWrap: 'anywhere' } },
-              `刷新详情失败：${ui.detailError}（仍显示上次成功读取的内容）`,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'lib-btn lib-btn-danger',
-                onClick: () => {
-                  const target = sessionRef.current
-                  if (target.selection.focusedId !== undefined)
-                    void loadDetail(target, target.selection.focusedId)
-                },
-              },
-              '重试',
-            ),
-          )
-        : null,
-      h(DetailHeader, {
-        detail,
-        mutationBusy: ui.mutationBusy,
-        detailLoading: ui.detailLoading,
-        projectBusy: ui.projectBusy,
-        projectPanelOpen: ui.projectPanelOpen,
-        projectButtonRef,
-        onOpen: (id) => propsRef.current.onOpen(id),
-        onOpenObsidian: (notePath) => propsRef.current.onOpenObsidian(notePath),
-        onRemoveProject: (key, title) => void removeProjectFromDetail(key, title),
-        onToggleProjectPanel: toggleProjectPanel,
-        onQuickStatus: (status) => void handleQuickStatus(status),
-        projectPanel: {
-          projects: session.result?.projects ?? [],
-          projectsLoaded: session.result !== null,
-          projectBusy: ui.projectBusy,
-          projectNewName: ui.projectNewName,
-          usePapersTemplate: ui.projectUsePapersTemplate,
-          panelError: ui.projectPanelError,
-          onAddExisting: (key) => void addExistingProject(key),
-          onNewProjectNameChange: (value) =>
-            updateUi({ projectNewName: value, projectPanelError: null }),
-          onCreateProject: () => void createAndLinkProject(),
-          onUsePapersTemplateChange: (checked) => updateUi({ projectUsePapersTemplate: checked }),
-        },
-      }),
-      h(DetailTabBar, { activeTab: session.tab, onSelectTab: setTab }),
-      h(
-        'div',
-        {
-          id: 'lib-detail-tabpanel',
-          role: 'tabpanel',
-          'aria-labelledby': `lib-tab-${session.tab}`,
-          tabIndex: 0,
-          style: { minWidth: 0, outlineOffset: 2 },
-        },
-        renderDetailBody(detail),
-      ),
-    )
   }
 
   // --- render: root --------------------------------------------------------

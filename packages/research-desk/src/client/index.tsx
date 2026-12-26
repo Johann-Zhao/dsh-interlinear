@@ -64,6 +64,7 @@ import {
   type PageAttemptHandle,
   PageAttemptTracker,
 } from './client-diagnostics.js'
+import { createRecoverableConnection } from './connection-recovery.js'
 import { findMatchingHighlight, findMatchingZhHighlight } from './highlight-match.js'
 import { shouldSubmitOnEnter } from './ime.js'
 import {
@@ -488,11 +489,23 @@ type BridgeState =
   | { status: 'ok'; ping: PingResult }
   | { status: 'error'; message: string }
 
+interface BridgeController {
+  state: BridgeState
+  retry: () => void
+}
+
+const defaultTranslate = (key: string): string => key
+
 function useBridge(
   connection: ClientConnection | undefined,
   t: (key: string) => string,
-): BridgeState {
+): BridgeController {
   const [state, setState] = React.useState<BridgeState>({ status: 'loading' })
+  const [pingAttempt, setPingAttempt] = React.useState(0)
+  const retry = React.useCallback((): void => {
+    setState({ status: 'loading' })
+    setPingAttempt((attempt) => attempt + 1)
+  }, [])
   React.useEffect(() => {
     let cancelled = false
     if (connection === undefined || typeof connection.rpc?.call !== 'function') {
@@ -520,8 +533,8 @@ function useBridge(
     return () => {
       cancelled = true
     }
-  }, [connection, t])
-  return state
+  }, [connection, pingAttempt, t])
+  return { state, retry }
 }
 
 interface WorkbenchProps {
@@ -625,11 +638,27 @@ interface MirrorTranslationDiagnosticAttempt {
 const MIRROR_PENDING_CLICK_TTL_MS = 3000
 
 export function Workbench(props: WorkbenchProps): React.ReactElement {
-  const t = props.t ?? ((key: string) => key)
+  const t = props.t ?? defaultTranslate
   React.useEffect(() => {
     ensureChatMarkdownStyle()
   }, [])
-  const bridge = useBridge(props.connection, t)
+  const bridgeController = useBridge(props.connection, t)
+  const bridge = bridgeController.state
+  const bridgeWasErrorRef = React.useRef(false)
+  const [libraryRecovery, setLibraryRecovery] = React.useState(0)
+  React.useEffect(() => {
+    if (bridge.status === 'error') {
+      bridgeWasErrorRef.current = true
+      return
+    }
+    // L01: once a failed bridge ping is manually retried successfully, remount
+    // the library view so it reuses the stable session store key and reloads
+    // from page one without any background polling/retry loop.
+    if (bridge.status === 'ok' && bridgeWasErrorRef.current) {
+      bridgeWasErrorRef.current = false
+      setLibraryRecovery((generation) => generation + 1)
+    }
+  }, [bridge.status])
   const diagnostics = React.useMemo(
     () =>
       createClientDiagnostics({
@@ -2797,13 +2826,22 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   /** Load editable note metadata (tags / reading status). */
   const refreshNoteMeta = React.useCallback(
-    async (paperId: string, epoch: number = openEpochRef.current): Promise<void> => {
+    async (
+      paperId: string,
+      epoch: number = openEpochRef.current,
+      knownLastPage?: number | null,
+    ): Promise<void> => {
       const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
       if (!isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) return
       try {
         const [meta, lastPage] = await Promise.all([
           rpc<NoteMeta>('note.meta.get', { id: paperId }),
-          rpc<number | null>('paper.lastPage.get', { id: paperId }).catch(() => null),
+          // Open already read lastPage to choose the resume page. Reuse that
+          // answer instead of issuing the same RPC a second time for the same
+          // open epoch; an explicit unknown (failed read) still refetches.
+          knownLastPage !== undefined
+            ? Promise.resolve(knownLastPage)
+            : rpc<number | null>('paper.lastPage.get', { id: paperId }).catch(() => null),
         ])
         if (meta === undefined || !isPinnedSessionActive(paperId, epoch, expectedDocumentKey)) {
           return
@@ -3353,11 +3391,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setChunkReady(false)
         setThumbs({})
         thumbsRef.current = {}
+        let last: number | null | undefined
         try {
-          const last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
+          last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
           if (!isCurrentOpen()) return
           resumePageRef.current = target?.page ?? last ?? null
         } catch {
+          last = undefined
           if (!isCurrentOpen()) return
           resumePageRef.current = target?.page ?? null
         }
@@ -3405,7 +3445,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         // same open session; never clear chat state after this point.
         void prepareChatContext(result.record.id, epoch)
         void refreshSummary(result.record.id, epoch)
-        void refreshNoteMeta(result.record.id, epoch)
+        void refreshNoteMeta(result.record.id, epoch, last)
         setReaderStatus(`已打开：${result.record.title} · 共 ${result.pageCount} 页`)
         setLibraryStatus('')
         pushDebug('打开完成')
@@ -6186,9 +6226,31 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
             },
             bridge.status === 'error' ? bridge.message : '…',
           ),
+      bridge.status === 'error'
+        ? h(
+            'button',
+            {
+              type: 'button',
+              'data-rd-bridge-retry': '1',
+              onClick: bridgeController.retry,
+              style: {
+                marginTop: 10,
+                padding: '4px 12px',
+                borderRadius: 6,
+                border: `1px solid ${colors.border}`,
+                background: 'transparent',
+                color: colors.fg,
+                cursor: 'pointer',
+                fontSize: 12,
+              },
+            },
+            '重新检查连接',
+          )
+        : null,
     ),
     opened === undefined
       ? h(LibraryWorkspace, {
+          key: `library-recovery-${libraryRecovery}`,
           connection: props.connection,
           onOpen: (id: string, target?: { page: number; highlightId?: string }) => {
             void openPaper(id, target)
@@ -8584,7 +8646,18 @@ export function apply(ctx: ClientPluginContext): void {
     ctx.effect?.(() => locale.register(NS, { zh, en }), 'research-desk: locale')
   }
   const t = locale?.bind?.(NS) ?? ((key: string) => key)
-  const connection = ctx.get('connection') as ClientConnection | undefined
+  // L01: resolve DSH's connection service lazily on every call. The slot is
+  // registered once, while the injected service may become available or be
+  // replaced later; one stable adapter also keeps the library session-store
+  // key intact. Recovery stays manual (ping retry / library retry), no polling.
+  const resolveConnection = (): ClientConnection | undefined => {
+    try {
+      return ctx.get('connection') as ClientConnection | undefined
+    } catch {
+      return undefined
+    }
+  }
+  const connection = createRecoverableConnection(resolveConnection, t('bridge.unavailable'))
 
   slots.inject('main', () =>
     slots.inject('sidebar.panellist', () => {

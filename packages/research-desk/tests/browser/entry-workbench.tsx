@@ -6,6 +6,7 @@
  */
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
+import { createRecoverableConnection } from '../../src/client/connection-recovery'
 import { Workbench } from '../../src/client/index'
 import * as pdfChunk from '../../src/client/pdf/entry'
 import type { ParsedPage } from '../../src/shared/documents'
@@ -48,12 +49,16 @@ interface WorkbenchTestApi {
     errors: string[]
     delays: Record<string, number>
     pdfStats: { documentLoads: number; pageRenders: number }
+    pdfModuleLoads: number
+    connectionOnline: boolean
     thumbs: { calls: ThumbCall[] }
     documents: Record<string, { contentKey: string; contentSha256: string }>
     diagEvents: Array<Record<string, unknown>>
   }
   /** A04 browser replay controls: override one method/paper delay at runtime. */
   setDelay(method: string, paperId: string | null, ms: number): void
+  /** L01: toggle the mock connection service for offline/recovery replays. */
+  setConnectionOnline(online: boolean): void
   /** Queue deterministic responses (and optional per-call delays) for a method/paper. */
   queue(
     method: string,
@@ -112,6 +117,8 @@ const d04Mode = params.get('d04') === '1'
 const d01Mode = params.get('d01') === '1'
 const d03Mode = params.get('d03') === '1'
 const diagMode = params.get('diag') === '1'
+const emptyLibraryMode = params.get('empty') === '1'
+const loaderDelayMs = Math.max(0, Number(params.get('loaderDelay') ?? '0') || 0)
 // R04 performance fixture: long Markdown answer and optional virtual page count.
 const perfMode = params.get('perf') === '1'
 const perfStreamMode = perfMode && params.get('perfStream') === '1'
@@ -249,6 +256,8 @@ const responseQueues = new Map<string, Array<{ delay?: number; value: unknown }>
 const state = {
   ready: false,
   bytes: new Uint8Array(),
+  connectionOnline: params.get('offline') !== '1',
+  pdfModuleLoads: 0,
   rpcSeq: 0,
   logs: [] as RpcLogEntry[],
   errors: [] as string[],
@@ -741,6 +750,22 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       })
     }
     case 'library.query':
+      if (emptyLibraryMode) {
+        return ok({
+          ...workspacePageResult,
+          items: [],
+          totalMatched: 0,
+          totalAll: 0,
+          facets: {
+            status: { 待读: 0, 在读: 0, 已读: 0 },
+            flags: { 'with-summary': 0, 'with-highlights': 0, 'needs-info': 0 },
+            tags: [],
+            projects: [],
+          },
+          nextCursor: null,
+          snapshotId: 'empty-fixture-snapshot',
+        })
+      }
       return ok(
         a04Mode
           ? a04PageResult
@@ -798,7 +823,7 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
       const meta = noteMetaFor(paperId)
       const page = Number(payload.page ?? 1)
       const hasExpectedStatus = payload.expectedStatus !== undefined
-      const hasExpectedLastPage = Object.prototype.hasOwnProperty.call(payload, 'expectedLastPage')
+      const hasExpectedLastPage = Object.hasOwn(payload, 'expectedLastPage')
       if (
         (hasExpectedStatus && payload.expectedStatus !== meta.status) ||
         (hasExpectedLastPage && (payload.expectedLastPage ?? null) !== meta.lastPage)
@@ -1111,7 +1136,7 @@ function handleRpc(method: string, payload: Record<string, unknown>): RpcRespons
         : []
       for (const delta of deltas) {
         if (delta.op !== 'set-status') continue
-        const hasExpectedLastPage = Object.prototype.hasOwnProperty.call(delta, 'expectedLastPage')
+        const hasExpectedLastPage = Object.hasOwn(delta, 'expectedLastPage')
         if (delta.expectedStatus === undefined || !hasExpectedLastPage) {
           return {
             ok: false,
@@ -1411,7 +1436,7 @@ async function callRpc(
 
 type WorkbenchConnection = NonNullable<React.ComponentProps<typeof Workbench>['connection']>
 
-const connection = {
+const liveConnection = {
   rpc: {
     call: async (
       _channel: string,
@@ -1421,6 +1446,10 @@ const connection = {
     ) => await callRpc(method, payload ?? {}, signal),
   },
 } as unknown as WorkbenchConnection
+const connection = createRecoverableConnection(
+  () => (state.connectionOnline ? liveConnection : undefined),
+  '模拟连接不可用',
+) as unknown as WorkbenchConnection
 
 const MESSAGES: Record<string, string> = {
   'tab.label': '科研工作台',
@@ -1468,6 +1497,8 @@ const api: WorkbenchTestApi = {
     errors: [...state.errors],
     delays: { ...delays },
     pdfStats: pdfChunk.pdfStats(),
+    pdfModuleLoads: state.pdfModuleLoads,
+    connectionOnline: state.connectionOnline,
     thumbs: {
       calls: thumbState.calls.map((call) => ({ ...call, pages: [...call.pages] })),
     },
@@ -1482,6 +1513,9 @@ const api: WorkbenchTestApi = {
   setDelay: (method, paperId, ms) => {
     if (!Number.isFinite(ms) || ms < 0) return
     methodDelays.set(responseKey(method, paperId), ms)
+  },
+  setConnectionOnline: (online) => {
+    state.connectionOnline = online
   },
   queue: (method, paperId, entries) => {
     const key = responseKey(method, paperId)
@@ -1519,7 +1553,13 @@ async function boot(): Promise<void> {
   const response = await fetch('/fixtures/reading-fixture.pdf', { cache: 'no-store' })
   if (!response.ok) throw new Error(`fixture fetch failed: ${response.status}`)
   state.bytes = new Uint8Array(await response.arrayBuffer())
-  globalThis.__RD_LOAD_CHUNK__ = async () => thumbChunk
+  globalThis.__RD_LOAD_CHUNK__ = async () => {
+    state.pdfModuleLoads += 1
+    if (loaderDelayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, loaderDelayMs))
+    }
+    return thumbChunk
+  }
   const rootElement = document.getElementById('root')
   if (rootElement === null) throw new Error('missing #root')
   createRoot(rootElement).render(React.createElement(App))

@@ -10,7 +10,6 @@ import {
   vaultPaths,
 } from '../../src/host/vault/config'
 import { scanVault, summarizeNoteFile } from '../../src/host/vault/index-store'
-import { collectLibraryItems } from '../../src/host/vault/library'
 import { parseNote, renderNote } from '../../src/host/vault/note'
 import { readStoredSummary, writeStoredSummary } from '../../src/host/vault/summary'
 import { isAppError } from '../../src/shared/errors'
@@ -145,8 +144,7 @@ describe('damaged notes are skipped by read-only vault scans', () => {
     expect(summarizeNoteFile(brokenFile)).toBeUndefined()
   })
 
-  it('collectLibraryItems and scanVault skip broken and frontmatter-less notes without throwing', () => {
-    expect(collectLibraryItems(vault).map((item) => item.id)).toEqual([GOOD_ID])
+  it('scanVault skips broken and frontmatter-less notes without throwing', () => {
     expect(scanVault(vault).map((item) => item.id)).toEqual([GOOD_ID])
   })
 

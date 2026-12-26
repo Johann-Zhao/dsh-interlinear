@@ -103,23 +103,6 @@ export interface LibraryCounts {
   withHighlights: number
 }
 
-export interface LibraryQuery {
-  collection?: LibraryCollection
-  /** Title / author / tag substring search. */
-  q?: string
-  tag?: string
-  sort?: LibrarySort
-  order?: 'asc' | 'desc'
-  offset?: number
-  limit?: number
-}
-
-export interface LibraryPageResult {
-  items: LibraryItem[]
-  total: number
-  counts: LibraryCounts
-}
-
 // --- AI chat (ADR-0008: whole-paper context, no RAG yet) --------------------
 
 export interface PaperContextPage {
