@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -226,3 +226,43 @@
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **472.3 KB**、`lib/client.js` **1093.6 KB**、`lib/client.pdf.js` **2762.0 KB**。
 - `npm run verify:clean`：在 `f1e202e` 的干净克隆中 **exit 0**（`.tmp/audit/b4-clean-verify.log`）：克隆 **331 个文件**、0 PDF、0 CRLF；`npm ci`、`check`（109 文件/1096 条通过）、`build`（Host 472.3 KB / Client 1093.6 KB / PDF 2762.0 KB）、`test:browser`（61/61）全部成功并清理临时检出。
 - **最终状态**：35 项 = **16 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06）、18 项部分完成、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收；DSH headless 官方 API 最小 smoke（§6）仅证明路由/模型/密钥可用。
+
+
+## 12. 第五批：A03、R04、T09 与 L04/E06 推进（代码/测试 `28866d8`）
+
+本轮并行：audit-reader 实施 A03/R04；audit-translation 完成 T09 brief 父取消/provider 错误分类；audit-safety 完成 L04 增量批索引及并发窗口修补；audit-library 完成 E06 library 视图拆分并做 wave5 独立复核（[review-wave5](2026-12-27-review-wave5.md)）；audit-release 补 D02 旧败新成（`cd36e77`，[fourth-batch](2026-12-25-oldfail-newpass-fourth-batch.md)）；主代理合并 T09 两条浏览器回放并修正模拟选区/参数，跑最终全量验证。
+
+### 12.1 落盘改动
+
+- **A03**：新 `src/client/search-navigation.ts`（87 行）：search/citation ticket、begin/return、`highlightForPage` 优先级。`index.tsx` 的 `jumpToSearchMatch`/`stepSearch`/`runSearch`/`clearSearch`/`jumpToCitation`/RPC catch/重绘均校验代次并读取最新 `searchPaintRef`；旧搜索/旧引文回包不再覆盖新状态或画错页；返回恢复 searchStatus/序号/scrollTop。`search-navigation.test.ts` 7 条 + run.mjs 4 条真实 Workbench 回放（`?a03=1`）：定位→引文→返回(300px)→下一匹配/重新搜索；旧搜索晚到；慢 A/快 B；迟到引文不覆盖新搜索。
+- **R04**：新 `chat-composer.tsx`(117 行)、`chat-messages.tsx`(334 行)、`chat-perf.ts`(25 行，仅测试注入)；`index.tsx` 移顶层 `chatInput` state，改 draft ref/resetToken、稳定 submit/摘录回调、memo 消息/Markdown/模块 remarkPlugins；保留关闭重开草稿、切篇清空、IME、Shift+Enter、pending/A04、引用 chip/焦点、流式更新/保存摘录。实测：长回答 7844 字符输入 20 字同步均值 8.62–9.46→0.05 ms/键（p95 12.8–14.8→0.2，max→0.3），真实键盘 rAF max 25.8–26.7→16.8ms、>25ms 帧 1–3→0；composer=20/message=list=markdown=0，长消息 DOM/首个 h3/文本节点及 100 页槽 wrapper 身份不变；流式 partial/full 渲染 `[0,3293,8804]`、摘录 payload 8804 字符保存成功；3 条 R04 真实回放（长 Markdown/键盘、IME 合成+Shift+Enter、引文 chip 聚焦/关闭重开草稿）。全量 browser 70/70。
+- **T09**：
+  - `host/translate/brief.ts`：`preparePaperBrief` 可选父 signal，`briefRuns` 改共享 controller/promise/waiters，单 waiter 取消只移除自己，最后取消才 abort，父取消不写缓存/不触发失败冷却，timer/监听清理；`host/index.ts` selection/inline/attempt 传 RPC signal。
+  - `host/llm/dsh-adapter.ts`(新增 201 行 diff)：`classifyModelError` 覆盖 DSH 风格带码对象、Error.code、status/401/403/407、嵌套 cause/failure/error、同步/流中抛错、finish error/aborted、普通 Error 中英文消息兜底；定义 `ERR_MODEL_AUTH`/`ERR_MODEL_CONFIG` 及固定中文安全消息/hint；raw 不进入 error message/hint/RPC/UI。`stream-answer.ts`、`translate/inline.ts`、`lookup/dictionary.ts`、`host/index.ts` chat.start 均复用/保留分类；`shared/errors.ts` 新码与 `shared/vault.ts` ChatJobStatus.errorCode。
+  - 测试：`translation-brief-signal.test.ts` 7 条；`provider-error-propagation.test.ts` 24 条（分类/透传/无泄漏/重试策略，fake stream 与真实 RpcHandler）；更新 dsh-adapter/chat-completion/diagnostics 既有断言，工具条既有 27 条通过。主代理集成 `.tmp/t09` 2 条真实 A/B 划词回放到 run.mjs（修正候选文本按节点读取与 poll 参数传递），在 70 条全量中通过。
+- **L04**：`native-import.ts` 缓存顶层目录条目集合与签名，首次/外部目录/note/条目变化建一次缓存；发布后先读签名→枚举条目比对期望集合→一致才 upsert/回写较早签名，不一致或失败即失效缓存（`afterPublish` seam 回归）；`CachedWorkspacePaper` 增量 upsert。`l04-import-hash-cache.test.ts` 3 条：500 篇库 10 文件 scan 1 次/hash 500 次、外部改写/增/删重建、并发发布后新增不漏检；测试 17.2→4.6s；相关套件 14 文件/125 条。
+- **E06**：从 `library-workspace.ts` 搬出 `library/properties-tab.tsx`(553)、`batch-panel.tsx`(374)、`import-panel.tsx`(270)、`view-theme.ts`(40) 纯 props 视图；主文件 6213→5213 行；状态/协议/selectionScope/Abort/D03 基线仍归主组件；DOM/id/aria/文案/键盘/禁用/实时 batchTag 保持；新增 `library-extracted-views.test.ts` 6 条；18/18 library|workbench 回放通过。`index.tsx` 8407→8129 行（加新组件）；E06 仍部分。
+- **E04 D02**：`cd36e77` 新 [D02 旧败新成](2026-12-25-oldfail-newpass-fourth-batch.md)：旧 0/10、新 10/10（仅 D02-2、D02-7 为直接旧行为缺陷，其余旧失败归因如实说明）；真实临时 vault Host 探针 4/4 旧败新成（越界/跨 view/失效/过期，旧单条写、新 batch 零写拒绝），并记录 legacy 单条兼容豁免。E04 P0 仅 E01 尚缺旧败新成，E04 仍部分。
+
+### 12.2 独立复核与收尾
+
+- [review-wave5](2026-12-27-review-wave5.md)：**无 must-fix**；复本 132/132 定向单测，R04|A03|T09 7/7，library|workbench 18/18。指出 L04 发布后 stamp 窗口（should-fix）→ safety 已用“先签名→枚举目录条目核对→不一致失效/回写较早签名”修复，并新增 `afterPublish` 确定性回归；R04 补 2 条真实回放（指出的 IME/Shift+Enter、关闭重开草稿/引文 chip 场景）；主代理清理 T09 页脚过时注释、修复 biome 非空断言/赋值表达式 lint。
+- 结论：A03/R04/T09 可按自动验收完成计；L04/E06 仍部分；E04 覆盖提高仍部分。
+
+### 12.3 残余（第五批结束后）
+
+- **A03**：在途 clear/return、编辑触发的重绘竞态未额外专测；搜索/引文仅限当前阅读器，T05 续表/真实样本另有缺口。
+- **R04**：性能数字为 headless Chromium 合成 InputEvent 与单次真实键盘 rAF，不是桌面 SLA；`updateVisiblePages` 全量遍历与页槽/滚动复杂度未优化；流式增长的单条 Markdown 仍重解析；IME 用合成 CompositionEvent，不是真实 OS 输入法；聊天列表/长历史内存未测。
+- **T09**：错误分类基于合成错误形状的启发式，真实 provider 的 403 配额/普通 400 等边界未验；聊天/选句弹层未按 errorCode 特化重试按钮（工具条已做）；`ChatJobStatus.errorCode` 客户端未消费；`session.retry/refresh` 编程入口仍可调用；A/B 延迟（1000/900 vs 30ms）宽裕但非严格事件栅栏；真实取消 60s timer 端到端浏览器未单独驱动。
+- **L04**：缓存仅进程内，重启/新 gateway/root 淘汰首次仍全量扫描/哈希；索引依赖文件签名，极端保持签名不变的改写不感知；无真实字节/内存峰值、>4MiB 多块流式上传、真实 Obsidian 多进程并发验收。
+- **E06**：index.tsx 8129 行、library-workspace.ts 5213 行仍大；详情主面板/列表行/菜单、阅读器核心状态仍在主体；不宣称完成。
+- **E04**：P0 E01 尚未形成旧败新成，D03 进度子场景与真实桌面/Obsidian 并发未验。
+- **T05/L05b/L01/L03/E03/T03/T07/E01/E02/A01/T10** 见前批残余与矩阵；真实 DSH 桌面/Obsidian 并发/Research Desk 桌面真实模型仍未验收。
+
+## 13. 第五批最终自动验证（代码/测试 `28866d8`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **113 测试文件通过 / 3 skipped（116）**，**1143 条通过 / 10 skipped（1153）**；TypeScript 通过；Biome **234 files，0 error、152 warnings、137 infos**（`.tmp/audit/b5-check-final.log`）。
+- `npm run -w @local/research-desk test:browser`：**70/70 通过**（61 + R04 3 + A03 4 + T09 2；`.tmp/audit/b5-browser-full-final.log`）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **487.3 KB**、`lib/client.js` **1099.3 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `28866d8` 的干净克隆中 **exit 0**（`.tmp/audit/b5-clean-verify.log`）：克隆 **346 个文件**、0 PDF、0 CRLF；`npm ci`、`check`（113 文件 / 1143 条）、`build`（487.3/1099.3/2762.0 KB）、`test:browser`（70/70）全部成功并清理临时检出。
+- **最终状态**：35 项 = **19 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09）、15 项部分完成、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收；DSH headless 官方 API 最小 smoke（§6）仅证明路由/模型/密钥可用。

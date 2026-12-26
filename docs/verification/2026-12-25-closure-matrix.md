@@ -59,6 +59,18 @@
 > - **E04（部分完成 → 仍部分完成）**：`4e27438` 新增 [T01/D01/D03 旧败新成](2026-12-25-oldfail-newpass-third-batch.md)：T01 浏览器 2 条旧败新成 +1 回归；D01 浏览器 rebind 旧败 + 真实临时 vault 2/2 旧败新成；D03 外部状态 delta 旧败新成、600ms 进度真实旧 Host 零写未形成旧败。P0 仍缺 D02、E01 的旧败新成，D03 进度只部分成立；不宣称 E04 关闭。
 > - **最终自动状态**：**16 项自动验收完成 / 18 项部分完成 / 1 项未开始（T10）**（16+18+1=35）。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
 
+## 第五批续作（2026-12-27；代码/测试 `28866d8`）
+
+> 详细证据见 [整改实施记录](2026-12-25-implementation.md) §12–§13、[review-wave5](2026-12-27-review-wave5.md) 与 [D02 旧败新成](2026-12-25-oldfail-newpass-fourth-batch.md)。
+>
+> - **A03（部分完成 → 自动验收完成）**：`28866d8`。`search-navigation.ts` 双 ticket/按页高亮优先级；`index.tsx` 所有搜索/引文 await、catch、重绘路径按代次守卫并始终用最新 paint ref；用户下一步/重搜/清除引文清临时标记；7 条单测 + 4 条真实浏览器回放通过。残余：在途 clear/return、编辑重绘等未额外专测。
+> - **R04（部分完成 → 自动验收完成）**：`28866d8`。ChatComposer 本地草稿隔离（memo/forwardRef、IME、Shift+Enter）、ChatMessageList/ChatMarkdown memo 与模块常量 remarkPlugins、保存摘录稳定代理、chat-perf 测试探针；输入 20 字同步 headless 相对 8.62–9.46→0.05ms/键、rAF max 25.8–26.7→16.8ms，输入时 message/list/markdown 渲染 0 次、100 页槽身份不变；3 条真实回放含 IME/Shift+Enter/草稿保留/引文 chip 聚焦。残余：未做页槽/滚动全部遍历优化、流式增长消息重解析当前条、仅 headless 读数与合成 IME 事件，不是桌面 SLA。
+> - **T09（部分完成 → 自动验收完成）**：`28866d8`。brief 父 AbortSignal/共享 waiter/取消不写缓存不冷却/timer 清理，选句/inline/attempt RPC 信号接线；adapter/stream/inline/lookup/chat 对鉴权/配置映射新 `ERR_MODEL_AUTH`/`ERR_MODEL_CONFIG` 与固定安全文案、不泄漏 raw；7 条 brief signal + 24 条 provider 分类/无泄漏等单测，2 条真实 A/B 划词乱序回放通过。残余：合成错误形状启发式、真实 provider 403 配额/400 未验；聊天/选句弹层未按 errorCode 特化重试按钮，工具条已做；客户端未消费 `ChatJobStatus.errorCode`；`session.retry/refresh` 仍可编程调用。
+> - **L04（部分完成，实质推进）**：`28866d8`。批内共享增量工作区索引；500 篇库 10 文件 scanWorkspace 10→1、hashFile 500 次；3 条 L04 测试含外部改/增/删与发布后并发新增窗口；scan 重建只在外部变化/缓存失效时发生。残余：缓存进程内，重启/新 gateway 首次全量扫描哈希，无字节/内存峰值、>4MiB 多块上传或真实 Obsidian 并发验收。
+> - **E06（部分完成，继续拆分）**：`28866d8`。library-workspace 6213→5213 行，拆出属性/批量/导入面板与 view-theme；6 条抽离单测、library|workbench 18/18。index 8129 行仍大；不关项。
+> - **E04（部分完成，覆盖提高）**：`cd36e77` 新 D02 旧败新成：旧 0/10 新 10/10（仅 D02-2/D02-7 直接旧缺陷，其余如实说明），真 vault 探针 4/4 旧败新成且记录 legacy 单条兼容豁免；P0 仅 E01 缺旧败新成，E04 仍部分。
+> - **最终自动状态**：**19 项自动验收完成 / 15 项部分完成 / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |

@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（61 项；2026-12-25 第四批续作后）
+## 已覆盖用例（70 项；2026-12-27 第五批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -116,6 +116,15 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 59 | `library: D02-7 old Host without selectionScope fails closed with zero batch requests` | library | 旧 Host 响应缺 selectionScope：客户端显示错误、不发送 batch、不降级逐篇 update、零写入 |
 | 60 | `library: D02-8 old batch report is cleared by scope change, refresh, clear selection and normal selection change` | library | scope 变更/刷新/取消选择/普通改选后旧逐项报告与 busy 清空，不残留到新选择 |
 | 61 | `library: D02-9 a late rejection from a cancelled batch cannot clear the newer batch busy state` | library | 已取消批次的晚到 reject 不清新批 busy/不写旧错；新批两篇正常写入，最终 itemWrites 仅新批 2 项 |
+| 62 | `R04: chat draft is isolated in a memo composer; long Markdown and page slots are not re-rendered while typing` | workbench（`?perf=1`） | 含 64 段 7844 字符长回答：真实输入 20 字 composer 仅渲染 20 次，chat-list/message/markdown 渲染 0 次；长消息 DOM 节点与 100 个页槽 wrapper 身份保持；记录输入同步耗时与真实键盘 rAF（相对 headless 读数）；流式 partial/full 更新、摘录保存、关闭重开草稿保留 |
+| 63 | `R04: Shift+Enter and IME composition never submit early; draft edits leave memoized answers untouched` | workbench（`?perf=1`） | Shift+Enter 插换行不发送、随后 Enter 提交多行；compositionstart 与 isComposing=true 的 Enter 不提交，结束后的普通 Enter 提交一次；期间消息/Markdown 不重渲染；合成 CompositionEvent 非真实 OS IME |
+| 64 | `R04: closing and reopening the dock keeps a non-pending draft and the quote chip still focuses its input` | workbench | 真实 PDF 文本层选区 24 字符→点选区问 AI→引文 chip/输入框聚焦且无请求；输入未发送草稿→关闭/重开 AI→草稿完整、发送可用、chip 保留、焦点回输入框无 chat.start；切篇清草稿由 A04 既有回放护栏 |
+| 65 | `A03: search selection, citation mark, return viewport and next/re-search precedence replay` | workbench（`?a03=1`） | 搜 `page` 1/2→点引文显示临时定位且保留搜索词序号→返回恢复 scrollTop=300 并清临时标记重绘搜索→再点引文后下一匹配 2/2 第2页且第1页橙色 0→再点引文后重新搜索 1/2 第1页；验证返回/下一匹配/重搜清引文 |
+| 66 | `A03: a late old search result never overwrites a citation that won in the meantime` | workbench（`?a03=1`） | 慢搜索 RPC 在引文成功后返回被丢弃：仍显示引文临时定位与返回按钮，不被搜索结果/计数/高亮覆盖 |
+| 67 | `A03: slow search A resolving after fast search B cannot overwrite B results or paint` | workbench（`?a03=1`） | 慢 A(`page` 1000ms) 与快 B(`pagination` 20ms) 并发：最终 B 1/1 第2页、仅第2页橙色、第1页橙色 0，A 晚到忽略 |
+| 68 | `A03: a late in-flight citation jump cannot mark or paint over a newer search step` | workbench（`?a03=1`） | 引文 RPC 延迟期间用户进入下一搜索匹配：最终 2/2 第2页，迟到引文不设返回按钮、不画第1页、不覆盖搜索/聊天状态 |
+| 69 | `T09: slow selection A is superseded by fast B and its late success never overwrites B` | workbench | 真实 .textLayer 两段选区：慢 A(1000ms) 先发出，新选择 B 关闭 A 弹层并 abort A，快 B(30ms) 先显示；A 晚到带 signalAbortedAtFinish=true，B 译文保持、无旧 A/失败/重试按钮 |
+| 70 | `T09: stale selection A failure after fast B success does not replace B or offer its retry` | workbench | 慢 A 排队返回 undefined（旧路径会报 RPC 无响应+重试），新选择 B(30ms) 成功；A 晚到后仍显示 B 译文、无翻译失败/RPC 无响应、无重试按钮 |
 
 ## 边界
 
