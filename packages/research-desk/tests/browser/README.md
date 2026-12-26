@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（87 项；2026-12-27 第六批续作后）
+## 已覆盖用例（99 项；2026-12-27 第七批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -142,6 +142,18 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 85 | `L03fix: switching root then loading more drops the old cursor instead of appending old-root rows` | library | 旧root加载100行→切root→加载更多先发旧cursor→丢弃响应并fresh重载新root首屏50行/滚动0/切库提示/errors空，不append成100 |
 | 86 | `L03fix: an in-flight old-root property save cannot overwrite the switched root form or saved row` | library | 旧root保存延迟1200ms→切root；旧保存回包完成后新库表单仍Fixture Paper 120、无旧标题、query不增、errors空 |
 | 87 | `L03fix: an in-flight old-root import returning after switch cannot write its batch or refresh into the new root` | library | 旧root导入延迟700ms→切root；旧import.uploadFinish完成后query不增、新库无old-root.pdf/旧成功通知、errors空 |
+| 88 | `E01: Workbench page reading reports click→extract→canvas→first-visible only after a real rAF sees the painted page` | workbench（?diag=1） | 打开阅读后同一 UUID 顺序 click→extract-start→extract-end→canvas-ready→first-visible；first-visible 在下一 rAF 且 canvas painted/可见容器 intersects；诊断关闭时零请求/零事件 |
+| 89 | `E01: diagnostics off keeps page reading free of diagnostic RPCs and stage events` | workbench | 关闭诊断打开阅读不发送 diagnostics.record、不产生诊断阶段事件/诊断请求 |
+| 90 | `L01: reader tag/status and progress saves stay vault.get-free and returning to library queries fresh state` | workbench | 保存标签 l01-saved/已读/进度第2页全程 vault.get=0；返回库 library.query 1→2 且动态 mock 返回新鲜元数据，行显示已读/上次第2页、侧栏 facet l01-saved |
+| 91 | `E01: Workbench bilingual translation shares one requestId from click through extract/canvas to rAF-confirmed first-visible` | workbench（?diag=1） | 真实 MirrorPage：同一 requestId 贯穿 click→request-start→extract→canvas-ready→layout-ready→queue×2→first-paint→first-visible→page-end；zhFrame<firstVisibleFrame、源 canvas painted、5 个可见中文块；缓存重挂不再新增 events/RPC |
+| 92 | `L03 S4: batch success paints only saved/unchanged rows before reload, keeps conflict/failed untouched, draft/report, and survives failed refresh` | library（mock） | 四项批量(saved/conflict/unchanged/failed)：仅 p120/p118 已读、p119/p117 不变；report 逐项；注入刷新失败仍保留本地行/草稿/报告/50行/滚动，后续刷新纠偏 |
+| 93 | `L03 S4: shared tag batch locally updates accepted rows while delayed reload is pending, then authoritative refresh keeps report/tag` | library（mock） | 共享 add-tag 批量：reload 延迟3s 时 report 已可见、回到单篇标签已含 accepted tag；延迟权威刷新后标签保留且无关 p118 不受影响 |
+| 94 | `workbench T03: opt-in Host waiting phases paint cache, brief and first-batch before the result` | workbench | opt-in waiting 队列 cache/brief/first-batch：工具栏依次显示“正在读取缓存…/准备简报…/生成首批译文…”，busy=true/stop可用/retry/redo=false；ack 序列匹配、pending 批 units 不变、repair=0、最终 10 段完成 |
+| 95 | `workbench T03: ERR_MODEL_AUTH shows fixed safe copy and removes all blind retry controls` | workbench | ERR_MODEL_AUTH 固定安全文案“翻译模型鉴权或配置有误”，无 raw provider secret，stop/retry/redo 均不显示，只调用一次 |
+| 96 | `workbench T03: a failed second batch keeps accepted blocks and refills only missing units` | workbench | 第二批失败保留已接受块，只对缺块发 repair/补译一次，不重送已接受 |
+| 97 | `workbench T03: failed redo keeps the old draft, shows 重译失败, and retries explicitly` | workbench | 重译失败保留旧稿并显示“重译失败”，显式重试成功恢复 10/10；无自动循环 |
+| 98 | `T03: selection auth failure shows fixed notice without retry or raw provider text` | workbench（真实选区） | 选区 translate.selection 返回 ERR_MODEL_AUTH：popover 显示固定安全文案、无 raw/secret、无 retry 按钮、errors 空 |
+| 99 | `workbench T03: forced refresh consumes real waiting phases and finishes without looping` | workbench | 完成初译后点重译，真实 mock 返回 cache→brief→first-batch→passthrough：5 次 force 请求 ack 为 undefined/cache/brief/first-batch/undefined，工具栏回 10/10 完整、旧稿保留、redo 可点、无 stop/retry，500ms 后 RPC 数不再增长 |
 
 ## 边界
 

@@ -85,6 +85,18 @@
 > - **独立复核结论**：wave6-a 初查 T07/E03 两项 must-fix 均修复后独立探针通过（T07 a=1,b=1；E03 项目诊断与 fresh 一致，4 文件 17/17）；wave6-b 初查 L03 M1/M2 must-fix 均修复并新增 3 unit+3 browser 回放通过，S1 同修。最终 T07/L03/E03/L05b 自动验收完成，T05 保持部分。
 > - **最终自动状态**：**23 项自动验收完成 / 11 项部分完成 / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
 
+## 第七批续作（2026-12-27；代码/测试 `9dbd272`）
+
+> 详细证据见 [整改实施记录](2026-12-25-implementation.md) §16–§17、四份复核：[T03](2026-12-27-review-wave7-t03.md)、[L01/E01](2026-12-27-review-wave7-reader.md)、[L03S4/E06](2026-12-27-review-wave7-library.md)、[L04](2026-12-27-review-wave7-l04.md)。
+>
+> - **T03（自动验收完成）**：`9dbd272`。Host opt-in 分阶段 waiting（cache→brief→first-batch→result；legacy 单次 settled）；toolbar 固定中文阶段/停止/错误优先级；session/mirror/index 选句对鉴权/配置/不可用统一不可重试且不泄 raw；missing 无 token 改缺译文说明；补译中/补译失败/重译失败保留旧稿。复核三项 must-fix 全修并复验：forced refresh 等待循环（`force ? isCurrentSource : isCurrentMissing`）、UNAVAILABLE retry/refresh 守卫（`!== 'retryable'`）、协议违规/离页清 refreshing/refreshError；Host ack brief abort 直接退出。6 条新回放通过。残余：真实 provider/桌面等待、Host ack brief 重复准备、waiting 诊断 complete+waiting 口径、真实 Host missingIds 形状；legacy paper-service 未传 scope/model 等。
+> - **L04（自动验收完成，限定同进程核心）**：`9dbd272`。修复 `UploadStore.append` 用大正则在 4 MiB base64 栈溢出真实阻断→线性严格校验等价；仅测试 `onChunkWritten` seam。真实 9,449,529 B PDF 三块 RPC（4,194,304+4,194,304+1,060,921）增量落盘/逐字节 SHA/发布/清理/重复 finish 拒绝；5 MiB+17 两 chunk 字节计数；同名并发/abort/重复 abort；base64 边界。500 篇首批 scan1/hash500/parse1000、第二批均 0；新 importer 冷启动 +1/+506；9 MiB 进程 RSS/heap 参考读数（非 SLA）。复核无 must-fix、8 文件 30/30、坏/好 5.6M 串 11–18ms；残余：缓存仅进程内、重启/新 gateway/多进程全量哈希、无 UI >4 MiB 端到端、内存无 GC/阈值、大块同步写阻塞事件循环、metrics synthetic analyze seam/常量 bytes 标注。
+> - **L01（仍部分完成）**：`9dbd272`。删除仅保存标签/状态调用的 refreshVault 与未渲染 vault 状态；保存标签/状态/进度全程 vault.get=0，返回库重新查询动态显示已读/上次第2页/facet；旧 vault.get/library.page 路由、断连/空库/热启动/连接恢复/PDF 打开计时仍缺，故整项部分；窄口径“保存零 vault.get+返回库新元数据”可自动验收。
+> - **E01（仍部分完成）**：`9dbd272`。PageAttemptTracker/阅读与翻译阶段埋点（click/extract/canvas-ready/rAF+可见容器+源 canvas painted first-visible，同 requestId；关闭零 tracker id/时钟/RPC，隐私白名单），4 条回放；复核 M1–M4 已修：缓存重挂不伪报新 first-paint/不消耗 pendingClick（events/RPC 不增）、陈旧 extract 校验页/paper/epoch、仅目标页 rAF 不被多页 cancel、first-visible 自校验源 canvas painted。残余：真实桌面/模型首段等待、redo/retry 无 click、缓存短路少 stages、PageTranslationSession 关闭仍构造 attemptId（全局零 UUID 未达）；E02 实现未改/真实首次时长未测，仍部分。
+> - **L03 S4（L03 已闭环）**：`9dbd272`。批量 accepted saved/unchanged 行/详情/表单在 report/busy 完成前本地合并，conflict/failed/skipped 不写；刷新失败仍保留已保存结果/草稿/报告，后续成功刷新纠偏；list-sync 13 unit、2 新回放、复核 79 unit/23 browser 无 must-fix。should-fix：服务器 title、延迟窗口 facets/筛选集合、future batch delta 字段、更多批量类型/竞态。
+> - **E06（仍部分完成）**：`9dbd272`。新 library/detail-tabs.tsx 516 行纯 props，library-workspace 5662→5269（−393；合计反而 +123 行）；DOM/aria/键盘/内容保持，新 9 条 unit、复核无 must-fix；index 8794 行/library 5269 仍大。
+> - **最终自动状态**：**25 项自动验收完成 / 9 项部分完成（T05/E01/E02/A01/E04/R01/R02/L01/E06） / 1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发与 Research Desk 桌面真实模型质量/费用仍未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |
