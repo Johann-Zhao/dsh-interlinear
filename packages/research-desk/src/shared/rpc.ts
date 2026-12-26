@@ -12,7 +12,6 @@ import type {
   ChatJobStatus,
   ContextSummary,
   HighlightEntry,
-  LibraryPageResult,
   NoteMeta,
   SearchHit,
   StoredSummary,
@@ -43,7 +42,6 @@ export const RPC_METHODS = [
   'library.import',
   'library.importFolder',
   'library.update',
-  'library.page',
   'library.query',
   'library.detail',
   'import.uploadStart',
@@ -61,7 +59,6 @@ export const RPC_METHODS = [
   'translate.attempt',
   'translate.repair',
   'lookup.term',
-  'vault.get',
   'vault.set',
   'vault.scan',
   'vault.migrate',
@@ -125,14 +122,12 @@ export interface RpcResults {
   'library.list': PaperSummary[]
   'library.get': PaperRecord | null
   'library.import': LibraryImportResult
-  'library.page': LibraryPageResult
   'library.query': WorkspacePageResult
   'library.detail': WorkspaceDetail
   'import.uploadStart': { uploadId: string; chunkSize: number }
   'import.uploadChunk': { received: number; size: number }
   'import.uploadFinish': LibraryImportResult
   'import.uploadAbort': UploadAbortResult
-  'vault.get': VaultInfo
   'vault.set': VaultInfo
   'vault.scan': VaultPaperSummary[]
   'vault.migrate': {

@@ -12,6 +12,7 @@ import { collectStreamAnswer } from '../../src/host/vault/chat'
 import { noteFilePath, pdfFilePath, vaultPaths } from '../../src/host/vault/config'
 import { buildPaperContext } from '../../src/host/vault/context'
 import { renderNote } from '../../src/host/vault/note'
+import { invalidateWorkspaceSnapshot } from '../../src/host/vault/workspace'
 import { buildFixturePaper, READING_FIXTURE_TITLE } from '../helpers/generated-paper'
 
 const PAPER_ID = '2024-generated-reading-fixture'
@@ -128,7 +129,15 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks()
-  await rm(root, { recursive: true, force: true })
+  // saveAiExcerpt synchronously updates the warm workspace snapshot and
+  // schedules its disposable index flush on a 100 ms unref'd debounce timer.
+  // Flush/cancel that work before deleting the temp vault; otherwise a slow
+  // Windows recursive rm can still be traversing .research-desk when the timer
+  // atomically creates workspace-index-v1.json, yielding ENOTEMPTY and leaving
+  // the vault behind. This only drains cache work; saved-note assertions and
+  // A02 completion semantics are unchanged.
+  invalidateWorkspaceSnapshot(vault)
+  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
 })
 
 describe('A02 chat job: only an explicit stop with non-blank text is completed', () => {

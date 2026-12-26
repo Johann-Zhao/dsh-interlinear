@@ -94,7 +94,8 @@ import {
   placeReaderMenu,
   selectionAnchorVisible,
 } from './reader-overlay.js'
-import { inlineReadingSwitch, readerZoomControls } from './reader-toolbar-controls.js'
+import { readerZoomControls } from './reader-toolbar-controls.js'
+import { ReaderTopbar } from './reader-topbar.js'
 import {
   anchoredScrollPosition,
   clampRenderScale,
@@ -619,6 +620,10 @@ interface MirrorTranslationDiagnosticAttempt {
   firstVisibleReported?: boolean
 }
 
+/** A click that never produces a new request is dropped without waiting for
+ * the legacy 5 s attempt-expiry check (diagnostics-enabled only). */
+const MIRROR_PENDING_CLICK_TTL_MS = 3000
+
 export function Workbench(props: WorkbenchProps): React.ReactElement {
   const t = props.t ?? ((key: string) => key)
   React.useEffect(() => {
@@ -639,6 +644,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [props.connection],
   )
   diagnostics.setEnabled(bridge.status === 'ok' && bridge.ping.diagnostics === true)
+  const diagnosticsActive = diagnostics.isEnabled
   const pageDiagnostics = React.useMemo(() => new PageAttemptTracker(diagnostics), [diagnostics])
   const pageAttemptRef = React.useRef<PageAttemptHandle | undefined>(undefined)
   const pageAttemptTargetRef = React.useRef<number | undefined>(undefined)
@@ -648,6 +654,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     byPage: Map<number, MirrorTranslationDiagnosticAttempt>
   }>({ byPage: new Map() })
   const mirrorDiagFrameRef = React.useRef<number | undefined>(undefined)
+  const mirrorPendingTimerRef = React.useRef<number | undefined>(undefined)
   const chunkRef = React.useRef<PdfChunk | undefined>(undefined)
   /** Shared one-shot PDF module load: reused by idle warm-up and the open path. */
   const pdfChunkPromiseRef = React.useRef<Promise<PdfChunk> | undefined>(undefined)
@@ -1393,14 +1400,54 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     },
     [schedulePageFirstVisible],
   )
+  const clearMirrorPendingClick = React.useCallback((): void => {
+    if (mirrorPendingTimerRef.current !== undefined) {
+      window.clearTimeout(mirrorPendingTimerRef.current)
+      mirrorPendingTimerRef.current = undefined
+    }
+    mirrorDiagRef.current.pendingClick = undefined
+  }, [])
   const cancelMirrorTranslationDiagnostics = React.useCallback((): void => {
     if (mirrorDiagFrameRef.current !== undefined) {
       window.cancelAnimationFrame(mirrorDiagFrameRef.current)
       mirrorDiagFrameRef.current = undefined
     }
-    mirrorDiagRef.current.pendingClick = undefined
+    clearMirrorPendingClick()
     mirrorDiagRef.current.byPage.clear()
-  }, [])
+  }, [clearMirrorPendingClick])
+  const armMirrorPendingClick = React.useCallback(
+    (page: number): void => {
+      if (!diagnosticsActive) {
+        clearMirrorPendingClick()
+        return
+      }
+      clearMirrorPendingClick()
+      const pending = {
+        at: Date.now(),
+        page,
+        epoch: openEpochRef.current,
+      }
+      mirrorDiagRef.current.pendingClick = pending
+      mirrorPendingTimerRef.current = window.setTimeout(() => {
+        mirrorPendingTimerRef.current = undefined
+        // Only expire the exact click armed above: a newer click replaces the
+        // object and clears this timer, so a real fresh click is never lost.
+        if (mirrorDiagRef.current.pendingClick === pending) {
+          mirrorDiagRef.current.pendingClick = undefined
+        }
+      }, MIRROR_PENDING_CLICK_TTL_MS)
+    },
+    [clearMirrorPendingClick, diagnosticsActive],
+  )
+  React.useEffect(() => {
+    if (!diagnosticsActive) cancelMirrorTranslationDiagnostics()
+  }, [cancelMirrorTranslationDiagnostics, diagnosticsActive])
+  React.useEffect(
+    () => () => {
+      clearMirrorPendingClick()
+    },
+    [clearMirrorPendingClick],
+  )
   /**
    * E01 translation path: MirrorPage already owns a random attempt id and
    * reports DOM first-paint. Confirm that at least one actually rendered
@@ -1783,11 +1830,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       setInlineMode(false)
     } else {
       if (diagnostics.isEnabled) {
-        mirrorDiagRef.current.pendingClick = {
-          at: Date.now(),
-          page: currentPageRef.current,
-          epoch: openEpochRef.current,
-        }
+        armMirrorPendingClick(currentPageRef.current)
       }
       setInlineMode(true)
     }
@@ -1795,6 +1838,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     setSelectionMenu(undefined)
   }, [
     captureLayoutTransition,
+    armMirrorPendingClick,
     cancelMirrorTranslationDiagnostics,
     closeSelectionPopover,
     diagnostics,
@@ -5905,35 +5949,27 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     (pageNumber?: number) => {
       const page = pageNumber ?? currentPageRef.current
       if (diagnostics.isEnabled) {
-        mirrorDiagRef.current.pendingClick = {
-          at: Date.now(),
-          page,
-          epoch: openEpochRef.current,
-        }
+        armMirrorPendingClick(page)
       }
       setInlineRetryTokens((current) => ({
         ...current,
         [page]: (current[page] ?? 0) + 1,
       }))
     },
-    [diagnostics],
+    [armMirrorPendingClick, diagnostics],
   )
   const requestInlineRedo = React.useCallback(
     (pageNumber?: number) => {
       const page = pageNumber ?? currentPageRef.current
       if (diagnostics.isEnabled) {
-        mirrorDiagRef.current.pendingClick = {
-          at: Date.now(),
-          page,
-          epoch: openEpochRef.current,
-        }
+        armMirrorPendingClick(page)
       }
       setInlineForceTokens((current) => ({
         ...current,
         [page]: (current[page] ?? 0) + 1,
       }))
     },
-    [diagnostics],
+    [armMirrorPendingClick, diagnostics],
   )
 
   const renderInlineToolbar = (inFocus: boolean) => {
@@ -5952,11 +5988,13 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         activeSide: inlineReadingSide,
         onChooseSide: chooseInlineReadingSide,
       },
-      onStop: () =>
+      onStop: () => {
+        clearMirrorPendingClick()
         setInlineCancelTokens((current) => ({
           ...current,
           [currentPage]: (current[currentPage] ?? 0) + 1,
-        })),
+        }))
+      },
       onToggleReferences: () => setIncludeReferences((value) => !value),
       onRetry: () => requestInlineRetry(currentPage),
       onRedo: () => requestInlineRedo(currentPage),
@@ -6217,179 +6255,16 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   transition: 'margin-right 0.2s ease',
                 },
           },
-          h(
-            'div',
-            {
-              'data-rd-reader-topbar': inFocus ? 'focus' : 'reader',
-              ref: readerTopbarRef,
-              style: inFocus
-                ? {
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 12,
-                    marginBottom: 8,
-                    flexWrap: 'wrap',
-                    // Keep title / exit / ask-AI reachable while scrolling a long page.
-                    position: 'sticky',
-                    top: 0,
-                    zIndex: 5,
-                    padding: '6px 0 8px',
-                    background: 'var(--dsw-alias-bg-base, #fff)',
-                  }
-                : {
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    margin: '0 -20px 6px',
-                    padding: '8px 20px',
-                    position: 'sticky',
-                    top: 0,
-                    // R03: the bar stays clickable above overlay AI/thumbnail drawers
-                    // (65/66) and below selection UI (76) / self-test (80).
-                    zIndex: 68,
-                    background: 'var(--dsw-alias-bg-base, #fff)',
-                    borderBottom: `1px solid ${colors.border}`,
-                    flexWrap: 'wrap',
-                  },
-            },
-            inFocus
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    'data-rd-reader-back': '1',
-                    onClick: () => {
-                      const paperId = opened.record.id
-                      const page = currentPageRef.current
-                      const epoch = openEpochRef.current
-                      const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
-                      const baselineStatus = noteMetaRef.current?.status
-                      const baselineLastPage = noteLastPageRef.current ?? null
-                      if (lastPageTimerRef.current !== undefined) {
-                        clearTimeout(lastPageTimerRef.current)
-                        lastPageTimerRef.current = undefined
-                      }
-                      void (async () => {
-                        try {
-                          await rpc('paper.lastPage.set', {
-                            id: paperId,
-                            page,
-                            ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
-                            ...(baselineStatus === undefined
-                              ? {}
-                              : {
-                                  expectedStatus: baselineStatus,
-                                  expectedLastPage: baselineLastPage,
-                                }),
-                          })
-                        } catch (error) {
-                          if (!isOpenActive(paperId, epoch)) return
-                          if (isDocumentChangedError(error)) {
-                            leaveAfterDocumentChange(error)
-                            return
-                          }
-                          setReaderStatus(
-                            `页码未保存：${error instanceof Error ? error.message : String(error)}。请重试返回，或先保持本页。`,
-                          )
-                          return
-                        }
-                        if (!isOpenActive(paperId, epoch)) return
-                        // A04: leaving is a real close. Invalidate all pending
-                        // reader work and best-effort cancel the Host chat job.
-                        openEpochRef.current += 1
-                        activePaperRef.current = undefined
-                        resetPaperSessionUi()
-                        setOpened(undefined)
-                        currentPageDataRef.current = undefined
-                        resumePageRef.current = null
-                        openTargetRef.current = undefined
-                        renderEpochRef.current += 1
-                        renderSchedulerRef.current?.cancelAll()
-                        if (renderIdleTimerRef.current !== undefined) {
-                          clearTimeout(renderIdleTimerRef.current)
-                          renderIdleTimerRef.current = undefined
-                        }
-                        idlePagesRef.current = []
-                        pageRenderScaleRef.current.clear()
-                        zoomPreviewRef.current = false
-                        zoomAnchorRef.current = undefined
-                        pendingZoomRef.current = undefined
-                        if (zoomCommitTimerRef.current !== undefined) {
-                          clearTimeout(zoomCommitTimerRef.current)
-                          zoomCommitTimerRef.current = undefined
-                        }
-                        if (zoomRafRef.current !== 0) {
-                          cancelAnimationFrame(zoomRafRef.current)
-                          zoomRafRef.current = 0
-                        }
-                        lastReaderPointerRef.current = undefined
-                        setPanMode(false)
-                        spacePanRef.current = false
-                        setSpacePan(false)
-                        setPanning(false)
-                        panDragRef.current = null
-                        neededPagesRef.current.clear()
-                        pageRequestTasksRef.current.clear()
-                        for (const renderedPage of [...renderedPagesRef.current])
-                          clearPageDom(renderedPage)
-                        renderedPagesRef.current.clear()
-                        setPageLinksByPage({})
-                        setChunkReady(false)
-                        setPageSizes([])
-                        setInlineMode(false)
-                        setInlineHeights({})
-                        setInlineStatuses({})
-                        setInlineForceTokens({})
-                        setInlineRetryTokens({})
-                        setTranslationGraphicsByPage({})
-                        clearBilingualMemoCache(mirrorMemoCacheRef.current)
-                        setPagePaintVersions({})
-                        setThumbsOpen(false)
-                        setThumbs({})
-                        thumbsRef.current = {}
-                        setReaderStatus('')
-                        setSelectionMenu(undefined)
-                        closeSelectionPopover()
-                        setFocusReading(false)
-                        pdfBytesRef.current = undefined
-                        void chunkRef.current?.releaseDocument?.()
-                      })()
-                    },
-                    style: {
-                      padding: '3px 10px',
-                      borderRadius: 6,
-                      border: `1px solid ${colors.border}`,
-                      background: 'transparent',
-                      color: colors.muted,
-                      cursor: 'pointer',
-                      fontSize: 12,
-                      whiteSpace: 'nowrap',
-                      flexShrink: 0,
-                    },
-                  },
-                  '← 论文库',
-                ),
-            h(
-              'h2',
-              {
-                style: {
-                  fontSize: inFocus ? 15 : 14,
-                  margin: 0,
-                  flex: '0 1 220px',
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  // Narrow readers keep every primary control on one line and
-                  // rely on the library/notes for the full title.
-                  display:
-                    !inFocus && readerPaneWidth > 0 && readerPaneWidth < 1150 ? 'none' : undefined,
-                },
-              },
-              `阅读：${opened.record.title}`,
-            ),
-            inFocus
+          h(ReaderTopbar, {
+            inFocus,
+            focusReading,
+            colors,
+            readerPaneWidth,
+            title: opened.record.title,
+            pageCount: opened?.pageCount ?? 0,
+            currentPage,
+            topbarRef: readerTopbarRef,
+            zoomControls: inFocus
               ? null
               : readerZoomControls({
                   colors,
@@ -6402,233 +6277,147 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   onApplyZoom: applyZoom,
                   onScheduleZoom: scheduleZoom,
                 }),
-            inFocus
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => updateFocusReading(!focusReading),
-                    style: {
-                      padding: '3px 10px',
-                      borderRadius: 6,
-                      border: `1px solid ${colors.border}`,
-                      background: focusReading ? colors.accent : 'transparent',
-                      color: focusReading ? '#fff' : colors.muted,
-                      cursor: 'pointer',
-                      fontSize: 12,
-                      whiteSpace: 'nowrap',
-                      flexShrink: 0,
-                    },
-                  },
-                  focusReading ? '退出专注' : '专注阅读',
-                ),
-            inFocus
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => updateFocusReading(false),
-                    style: {
-                      padding: '3px 10px',
-                      borderRadius: 6,
-                      border: `1px solid ${colors.border}`,
-                      background: 'transparent',
-                      color: colors.muted,
-                      cursor: 'pointer',
-                      fontSize: 12,
-                      flexShrink: 0,
-                      whiteSpace: 'nowrap',
-                    },
-                  },
-                  '退出专注阅读',
-                )
-              : null,
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: toggleInlineMode,
-                title: inlineMode
-                  ? '退出左右对照，只保留原始 PDF'
-                  : '左侧原始 PDF，右侧原位中文译页',
-                style: {
-                  padding: '3px 12px',
-                  borderRadius: 6,
-                  border: `1px solid ${colors.border}`,
-                  background: inlineMode ? colors.accent : 'transparent',
-                  color: inlineMode ? '#fff' : colors.fg,
-                  cursor: 'pointer',
-                  fontSize: 12,
-                  fontWeight: inlineMode ? 600 : 400,
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0,
-                },
-              },
-              inlineMode ? '退出对照' : '中英对照',
-            ),
-            inFocus
-              ? null
-              : inlineReadingSwitch({
-                  visible: inlineMode && narrowInline,
-                  placement: 'sticky',
-                  activeSide: inlineReadingSide,
-                  colors,
-                  onChooseSide: chooseInlineReadingSide,
-                }),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => {
-                  if (chatOpen) {
-                    updateChatDock(false)
+            inlineMode,
+            narrowInline,
+            inlineReadingSide,
+            onChooseInlineReadingSide: chooseInlineReadingSide,
+            chatOpen,
+            readerMenuOpen,
+            menuRef: readerMenuRef,
+            menuTriggerRef: readerMenuTriggerRef,
+            menuPlacement: readerMenuPlacement,
+            toolsOpen,
+            inlineToolbar: inlineMode ? renderInlineToolbar(inFocus) : null,
+            onBack: () => {
+              const paperId = opened.record.id
+              const page = currentPageRef.current
+              const epoch = openEpochRef.current
+              const expectedDocumentKey = expectedDocumentKeyFor(paperId, epoch)
+              const baselineStatus = noteMetaRef.current?.status
+              const baselineLastPage = noteLastPageRef.current ?? null
+              if (lastPageTimerRef.current !== undefined) {
+                clearTimeout(lastPageTimerRef.current)
+                lastPageTimerRef.current = undefined
+              }
+              void (async () => {
+                try {
+                  await rpc('paper.lastPage.set', {
+                    id: paperId,
+                    page,
+                    ...(expectedDocumentKey === undefined ? {} : { expectedDocumentKey }),
+                    ...(baselineStatus === undefined
+                      ? {}
+                      : {
+                          expectedStatus: baselineStatus,
+                          expectedLastPage: baselineLastPage,
+                        }),
+                  })
+                } catch (error) {
+                  if (!isOpenActive(paperId, epoch)) return
+                  if (isDocumentChangedError(error)) {
+                    leaveAfterDocumentChange(error)
                     return
                   }
-                  openChatPanel()
-                },
-                style: {
-                  padding: '3px 12px',
-                  borderRadius: 6,
-                  border: 'none',
-                  background: chatOpen ? colors.accent : colors.fg,
-                  color: '#fff',
-                  cursor: 'pointer',
-                  fontSize: 12,
-                  fontWeight: 600,
-                  whiteSpace: 'nowrap',
-                  flexShrink: 0,
-                },
-              },
-              chatOpen ? '关闭 AI' : '问 AI',
-            ),
-            inFocus
-              ? null
-              : h(
-                  'div',
-                  { ref: readerMenuRef, style: { position: 'relative', flexShrink: 0 } },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      ref: readerMenuTriggerRef,
-                      onClick: toggleReaderMenu,
-                      'aria-haspopup': 'menu',
-                      'aria-expanded': readerMenuOpen,
-                      title: '笔记与摘要、只读笔记预览',
-                      style: {
-                        padding: '3px 12px',
-                        borderRadius: 6,
-                        border: `1px solid ${colors.border}`,
-                        background: readerMenuOpen ? colors.surface : 'transparent',
-                        color: colors.fg,
-                        cursor: 'pointer',
-                        fontSize: 12,
-                        whiteSpace: 'nowrap',
-                      },
-                    },
-                    `笔记与摘要 ${readerMenuOpen ? '▴' : '▾'}`,
-                  ),
-                  readerMenuOpen
-                    ? h(
-                        'div',
-                        {
-                          role: 'menu',
-                          'aria-label': '笔记与摘要',
-                          style: {
-                            // R06: fixed + viewport-clamped (840×900 wrapped bar used
-                            // to push the right-aligned menu 40 px off-screen).
-                            position: 'fixed',
-                            left: readerMenuPlacement?.left ?? 8,
-                            top: readerMenuPlacement?.top ?? 8,
-                            zIndex: 50,
-                            minWidth: 188,
-                            padding: 6,
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 4,
-                            background: '#fff',
-                            border: `1px solid ${colors.border}`,
-                            borderRadius: 8,
-                            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.14)',
-                          },
-                        },
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            role: 'menuitem',
-                            onClick: () => {
-                              setToolsOpen((value) => !value)
-                              setReaderMenuOpen(false)
-                            },
-                            style: {
-                              padding: '7px 10px',
-                              borderRadius: 6,
-                              border: 'none',
-                              background: toolsOpen ? colors.surface : 'transparent',
-                              color: colors.fg,
-                              cursor: 'pointer',
-                              fontSize: 12,
-                              textAlign: 'left',
-                              whiteSpace: 'nowrap',
-                            },
-                          },
-                          toolsOpen ? '收起笔记与摘要' : '展开笔记与摘要',
-                        ),
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            role: 'menuitem',
-                            onClick: () => {
-                              setReaderMenuOpen(false)
-                              if (opened === undefined) return
-                              const paperId = opened.record.id
-                              const openEpoch = openEpochRef.current
-                              if (!isOpenActive(paperId, openEpoch)) return
-                              void rpc<string>('note.preview', { id: paperId })
-                                .then((markdown) => {
-                                  if (markdown !== undefined && isOpenActive(paperId, openEpoch)) {
-                                    setNotePreview(markdown)
-                                  }
-                                })
-                                .catch((error: unknown) => {
-                                  if (!isOpenActive(paperId, openEpoch)) return
-                                  setGlobalError(
-                                    `预览笔记失败：${error instanceof Error ? error.message : String(error)}`,
-                                  )
-                                })
-                            },
-                            style: {
-                              padding: '7px 10px',
-                              borderRadius: 6,
-                              border: 'none',
-                              background: 'transparent',
-                              color: colors.fg,
-                              cursor: 'pointer',
-                              fontSize: 12,
-                              textAlign: 'left',
-                              whiteSpace: 'nowrap',
-                            },
-                          },
-                          '预览笔记（只读 Markdown）',
-                        ),
-                      )
-                    : null,
-                ),
-            inlineMode
-              ? h(
-                  'div',
-                  {
-                    key: 'sticky-inline-toolbar',
-                    'data-rd-sticky-inline': inFocus ? 'focus' : '1',
-                    style: { flexBasis: '100%', minWidth: 0 },
-                  },
-                  renderInlineToolbar(inFocus),
-                )
-              : null,
-          ),
+                  setReaderStatus(
+                    `页码未保存：${error instanceof Error ? error.message : String(error)}。请重试返回，或先保持本页。`,
+                  )
+                  return
+                }
+                if (!isOpenActive(paperId, epoch)) return
+                // A04: leaving is a real close. Invalidate all pending
+                // reader work and best-effort cancel the Host chat job.
+                openEpochRef.current += 1
+                activePaperRef.current = undefined
+                resetPaperSessionUi()
+                setOpened(undefined)
+                currentPageDataRef.current = undefined
+                resumePageRef.current = null
+                openTargetRef.current = undefined
+                renderEpochRef.current += 1
+                renderSchedulerRef.current?.cancelAll()
+                if (renderIdleTimerRef.current !== undefined) {
+                  clearTimeout(renderIdleTimerRef.current)
+                  renderIdleTimerRef.current = undefined
+                }
+                idlePagesRef.current = []
+                pageRenderScaleRef.current.clear()
+                zoomPreviewRef.current = false
+                zoomAnchorRef.current = undefined
+                pendingZoomRef.current = undefined
+                if (zoomCommitTimerRef.current !== undefined) {
+                  clearTimeout(zoomCommitTimerRef.current)
+                  zoomCommitTimerRef.current = undefined
+                }
+                if (zoomRafRef.current !== 0) {
+                  cancelAnimationFrame(zoomRafRef.current)
+                  zoomRafRef.current = 0
+                }
+                lastReaderPointerRef.current = undefined
+                setPanMode(false)
+                spacePanRef.current = false
+                setSpacePan(false)
+                setPanning(false)
+                panDragRef.current = null
+                neededPagesRef.current.clear()
+                pageRequestTasksRef.current.clear()
+                for (const renderedPage of [...renderedPagesRef.current]) clearPageDom(renderedPage)
+                renderedPagesRef.current.clear()
+                setPageLinksByPage({})
+                setChunkReady(false)
+                setPageSizes([])
+                setInlineMode(false)
+                setInlineHeights({})
+                setInlineStatuses({})
+                setInlineForceTokens({})
+                setInlineRetryTokens({})
+                setTranslationGraphicsByPage({})
+                clearBilingualMemoCache(mirrorMemoCacheRef.current)
+                setPagePaintVersions({})
+                setThumbsOpen(false)
+                setThumbs({})
+                thumbsRef.current = {}
+                setReaderStatus('')
+                setSelectionMenu(undefined)
+                closeSelectionPopover()
+                setFocusReading(false)
+                pdfBytesRef.current = undefined
+                void chunkRef.current?.releaseDocument?.()
+              })()
+            },
+            onToggleFocus: updateFocusReading,
+            onToggleInlineMode: toggleInlineMode,
+            onToggleChat: () => {
+              if (chatOpen) {
+                updateChatDock(false)
+                return
+              }
+              openChatPanel()
+            },
+            onToggleReaderMenu: toggleReaderMenu,
+            onToggleToolsMenu: () => {
+              setToolsOpen((value) => !value)
+              setReaderMenuOpen(false)
+            },
+            onPreviewNote: () => {
+              setReaderMenuOpen(false)
+              if (opened === undefined) return
+              const paperId = opened.record.id
+              const openEpoch = openEpochRef.current
+              if (!isOpenActive(paperId, openEpoch)) return
+              void rpc<string>('note.preview', { id: paperId })
+                .then((markdown) => {
+                  if (markdown !== undefined && isOpenActive(paperId, openEpoch)) {
+                    setNotePreview(markdown)
+                  }
+                })
+                .catch((error: unknown) => {
+                  if (!isOpenActive(paperId, openEpoch)) return
+                  setGlobalError(
+                    `预览笔记失败：${error instanceof Error ? error.message : String(error)}`,
+                  )
+                })
+            },
+          }),
           // R02: fixed one-line slots — page labels, progress hints and highlight
           // status text change while reading and must never change the height
           // above the pages (that would shift the text under the reader's eyes).

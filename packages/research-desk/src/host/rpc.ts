@@ -29,8 +29,6 @@ import type {
   ChatRequestMode,
   ContextSummary,
   HighlightEntry,
-  LibraryPageResult,
-  LibraryQuery,
   NoteMeta,
   SearchHit,
   StoredSummary,
@@ -59,7 +57,6 @@ export interface LibraryGateway {
   importFolder(
     dir: string,
   ): Promise<Array<{ file: string; status: string; id?: string; title?: string; error?: string }>>
-  libraryPage(query: LibraryQuery): Promise<LibraryPageResult>
   uploadStart(name: string, size: number): Promise<{ uploadId: string; chunkSize: number }>
   uploadChunk(
     uploadId: string,
@@ -189,7 +186,6 @@ export interface LibraryGateway {
 
 /** Vault operations (Obsidian data layer) implemented in host/index.ts. */
 export interface VaultGateway {
-  get(): Promise<VaultInfo>
   set(path: string): Promise<VaultInfo>
   scan(): Promise<VaultPaperSummary[]>
   migrate(): Promise<{
@@ -815,39 +811,6 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           const dir = requireString(params, 'dir')
           return { ok: true, value: await requireLibrary(deps).importFolder(dir) }
         }
-        case 'library.page': {
-          const query: LibraryQuery = {}
-          const collection = params.collection
-          if (typeof collection === 'string') {
-            const allowed = [
-              'all',
-              'pending',
-              'reading',
-              'read',
-              'with-summary',
-              'with-highlights',
-              'recent',
-            ]
-            if (!allowed.includes(collection)) throw appError('ERR_VALIDATION', '非法的集合参数')
-            query.collection = collection as NonNullable<LibraryQuery['collection']>
-          }
-          const sort = params.sort
-          if (typeof sort === 'string') {
-            const allowed = ['added', 'title', 'year', 'status', 'highlights']
-            if (!allowed.includes(sort)) throw appError('ERR_VALIDATION', '非法的排序字段')
-            query.sort = sort as NonNullable<LibraryQuery['sort']>
-          }
-          if (typeof params.q === 'string') query.q = params.q.slice(0, 200)
-          if (typeof params.tag === 'string') query.tag = params.tag.slice(0, 100)
-          if (params.order === 'asc' || params.order === 'desc') query.order = params.order
-          if (typeof params.offset === 'number' && Number.isInteger(params.offset)) {
-            query.offset = Math.max(0, params.offset)
-          }
-          if (typeof params.limit === 'number' && Number.isInteger(params.limit)) {
-            query.limit = Math.max(1, Math.min(200, params.limit))
-          }
-          return { ok: true, value: await requireLibrary(deps).libraryPage(query) }
-        }
         case 'library.query':
           return {
             ok: true,
@@ -1101,8 +1064,6 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             ),
           }
         }
-        case 'vault.get':
-          return { ok: true, value: await requireVault(deps).get() }
         case 'vault.set': {
           const path = requireString(params, 'path')
           return { ok: true, value: await requireVault(deps).set(path) }

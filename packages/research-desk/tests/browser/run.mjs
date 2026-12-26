@@ -14193,6 +14193,7 @@ test('E01: redo and retry button clicks start new diagnostic attempts at click t
             .filter((id) => typeof id === 'string'),
           clicks: window.__E01_REDO_CLICKS__,
           zhCount: document.querySelectorAll('[data-rd-zh="1"]').length,
+          wallNow: Date.now(),
         }
       },
       { baseline: baselineRedo },
@@ -14267,6 +14268,7 @@ test('E01: redo and retry button clicks start new diagnostic attempts at click t
             .filter((id) => typeof id === 'string'),
           clicks: window.__E01_REDO_CLICKS__,
           errors: snapshot.errors,
+          wallNow: Date.now(),
         }
       },
       { baseline: baselineRetry },
@@ -14370,6 +14372,7 @@ test('E01: redo and retry button clicks start new diagnostic attempts at click t
             .filter((id) => typeof id === 'string'),
           clicks: window.__E01_REDO_CLICKS__,
           errors: snapshot.errors,
+          wallNow: Date.now(),
         }
       },
       { baseline: baselineBanner },
@@ -14397,6 +14400,42 @@ test('E01: redo and retry button clicks start new diagnostic attempts at click t
     const redoLead = redoBatch.find((event) => event.stage === 'request-start')?.elapsedMs
     const retryLead = retryBatch.find((event) => event.stage === 'request-start')?.elapsedMs
     const bannerLead = bannerBatch.find((event) => event.stage === 'request-start')?.elapsedMs
+    const assertTimingBounds = (label, batch, wallNow, clickAt) => {
+      const numeric = (name, value, minimum = 0) => {
+        assert.equal(typeof value, 'number', `${label} ${name} is numeric`)
+        assert.ok(Number.isFinite(value), `${label} ${name} is finite (${String(value)})`)
+        assert.ok(value >= minimum, `${label} ${name} >= ${minimum} (got ${value})`)
+      }
+      for (const event of batch) {
+        if (event.elapsedMs !== undefined) numeric(`${event.stage}.elapsedMs`, event.elapsedMs)
+        if (event.durationMs !== undefined) {
+          numeric(`${event.stage}.durationMs`, event.durationMs)
+          if (event.elapsedMs !== undefined) {
+            assert.ok(
+              event.durationMs <= event.elapsedMs + 2,
+              `${label} ${event.stage} duration does not exceed elapsed from click`,
+            )
+          }
+        }
+      }
+      const start = batch.find((event) => event.stage === 'request-start')
+      const end = batch.find((event) => event.stage === 'page-end')
+      assert.ok(start !== undefined && end !== undefined)
+      assert.ok(start.elapsedMs <= end.elapsedMs)
+      const wallSpan = wallNow - clickAt
+      numeric(`${label}.wallSpan`, wallSpan)
+      assert.ok(
+        start.elapsedMs <= wallSpan + 5,
+        `${label} request-start elapsed agrees with click wall delta (${start.elapsedMs} <= ${wallSpan}+5)`,
+      )
+      assert.ok(
+        end.elapsedMs <= wallSpan + 20,
+        `${label} page-end elapsed stays within observed wall span (${end.elapsedMs} <= ${wallSpan}+20)`,
+      )
+    }
+    assertTimingBounds('redo', redoBatch, afterRedo.wallNow, afterRedo.clicks.at(-1)?.at)
+    assertTimingBounds('retry', retryBatch, afterRetry.wallNow, afterRetry.clicks.at(-1)?.at)
+    assertTimingBounds('banner', bannerBatch, afterBanner.wallNow, afterBanner.clicks.at(-1)?.at)
     console.log(
       `[E01-redo-retry] initial=${initial.requestId} redo=${afterRedo.requestId} stages=${redoStages.join('→')} lead=${redoLead} retry=${afterRetry.requestId} stages=${retryStages.join('→')} lead=${retryLead} banner=${afterBanner.requestId} stages=${bannerStages.join('→')} lead=${bannerLead}`,
     )
@@ -14456,6 +14495,71 @@ test('E01: diagnostics off inline translation, redo and retry allocate zero diag
       firstCalls + 1,
       { message: 'diagnostics-off redo completes without diagnostic ids', timeout: 10000 },
     )
+    const queueRetryableFailure = async () => {
+      await page.evaluate(() => {
+        window.__RD_TEST__.queue('translate.attempt', null, [
+          {
+            delay: 50,
+            value: {
+              __rdQueuedError: true,
+              error: { code: 'ERR_MODEL_RATE_LIMIT', message: '限流：诊断关闭重试' },
+            },
+          },
+          { delay: 80, value: { __rdDefault: true } },
+        ])
+      })
+    }
+    const waitCallsAndLabel = async (minCalls, pattern, message) => {
+      return await poll(
+        page,
+        ({ minCalls: required, pattern: expected }) => {
+          const label = document.querySelector('[data-rd-inline-status="1"]')?.textContent ?? ''
+          const calls = window.__RD_TEST__
+            ?.snapshot()
+            .logs.filter((log) => log.method === 'translate.attempt')
+          return new RegExp(expected).test(label) &&
+            calls !== undefined &&
+            calls.length >= required &&
+            calls.every((call) => call.finishedAt !== undefined)
+            ? calls.length
+            : null
+        },
+        { minCalls, pattern },
+        { message, timeout: 10000 },
+      )
+    }
+    // Toolbar retry after a real retryable failure.
+    await queueRetryableFailure()
+    await page.locator('[data-rd-inline-redo="1"]').click()
+    const failedForToolbar = await waitCallsAndLabel(
+      firstCalls + 2,
+      '^重译失败 · 已保留旧稿',
+      'diagnostics-off redo failure before toolbar retry',
+    )
+    await page.locator('[data-rd-inline-retry="1"]').click()
+    const retriedByToolbar = await waitCallsAndLabel(
+      failedForToolbar + 1,
+      '^右页已译 \\d+/\\d+ 段',
+      'diagnostics-off toolbar retry completes',
+    )
+    // Re-flow the in-flow retry banner and click it directly.
+    await queueRetryableFailure()
+    await page.locator('[data-rd-inline-redo="1"]').click()
+    const failedForBanner = await waitCallsAndLabel(
+      retriedByToolbar + 1,
+      '^重译失败 · 已保留旧稿',
+      'diagnostics-off redo failure before banner retry',
+    )
+    assert.ok(
+      await page.locator('[data-rd-retry-missing="1"]').isVisible(),
+      'retry banner is visible after the retryable failure',
+    )
+    await page.locator('[data-rd-retry-missing="1"]').click()
+    await waitCallsAndLabel(
+      failedForBanner + 1,
+      '^右页已译 \\d+/\\d+ 段',
+      'diagnostics-off in-flow banner retry completes',
+    )
     const spy = await page.evaluate(() => {
       const original = window.__RD_UUID_ORIGINAL__
       if (original !== undefined) Crypto.prototype.randomUUID = original
@@ -14474,7 +14578,9 @@ test('E01: diagnostics off inline translation, redo and retry allocate zero diag
     assert.deepEqual(spy.diagEvents, [], 'diagnostics disabled sends no page-attempt events')
     assert.deepEqual(spy.requestIds, [], 'diagnostics disabled sends no requestId payload fields')
     assert.deepEqual(spy.errors, [])
-    console.log(`[E01-disabled-zero-uuid] uuidCalls=${spy.calls} diagEvents=0 requestIds=0`)
+    console.log(
+      `[E01-disabled-zero-uuid] uuidCalls=${spy.calls} diagEvents=0 requestIds=0 redo/retry/banner=covered`,
+    )
   })
 })
 
@@ -14716,9 +14822,7 @@ test('E01: diagnostics enabled mid-run keeps that run id-free and gives the next
     )
     assert.ok(firstRun.calls.length >= 2, 'mid-run run has multiple batches')
     assert.ok(
-      firstRun.calls.every(
-        (call) => !Object.prototype.hasOwnProperty.call(call.payload, 'requestId'),
-      ),
+      firstRun.calls.every((call) => !Object.hasOwn(call.payload, 'requestId')),
       `old run never sends an empty requestId: ${JSON.stringify(firstRun.calls.map((call) => call.payload.requestId))}`,
     )
     assert.deepEqual(

@@ -243,6 +243,8 @@ export class PageTranslationSession {
   private attemptId: string
   /** Once a run starts (or rotates), later opt-in changes must not re-id that run. */
   private attemptIdLocked = false
+  /** A throwing/invalid diagnostics getter degrades once to the silent path. */
+  private diagnosticsFaulted = false
 
   constructor(
     readonly paperId: string,
@@ -256,8 +258,16 @@ export class PageTranslationSession {
   }
 
   private diagnosticsEnabled(): boolean {
+    if (this.diagnosticsFaulted) return false
     const enabled = this.options.diagnosticsEnabled
-    return typeof enabled === 'function' ? enabled() : enabled === true
+    try {
+      return typeof enabled === 'function' ? enabled() === true : enabled === true
+    } catch {
+      // Never let an opt-in diagnostic probe break translation. Latch off for
+      // this session (no error text/UUID/log leaving the engine).
+      this.diagnosticsFaulted = true
+      return false
+    }
   }
 
   /** Only opt-in diagnostics allocate a correlation id (E01 zero-overhead path). */

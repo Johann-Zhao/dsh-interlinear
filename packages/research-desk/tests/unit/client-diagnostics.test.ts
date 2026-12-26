@@ -336,6 +336,40 @@ describe('page session request correlation ids', () => {
     expect(requestIds.slice(2).length).toBeGreaterThan(0)
     expect(requestIds.slice(2).every((id) => id === ids[0])).toBe(true)
   })
+
+  it('catches a throwing diagnosticsEnabled getter once and stays on the silent id-free path', async () => {
+    let getterCalls = 0
+    const createRequestId = vi.fn(() => 'ffffffff-ffff-4fff-8fff-ffffffffffff')
+    const session = new PageTranslationSession('paper', 1, {
+      diagnosticsEnabled: () => {
+        getterCalls += 1
+        throw new Error('private diagnostic getter failure should not reach UI')
+      },
+      createRequestId,
+    })
+    expect(() => session.getSnapshot()).not.toThrow()
+    expect(session.getSnapshot().attemptId).toBe('')
+    expect(createRequestId).not.toHaveBeenCalled()
+    expect(getterCalls).toBe(1)
+    const requestIds: string[] = []
+    session.configure(async (batch, options) => {
+      requestIds.push(options.requestId)
+      return resultFor(batch)
+    })
+    session.setUnits([unit('a')])
+    expect(() => session.setActive(true)).not.toThrow()
+    await session.idle()
+    expect(session.getSnapshot()).toMatchObject({ phase: 'complete', attemptId: '' })
+    expect(requestIds).toEqual([''])
+    expect(createRequestId).not.toHaveBeenCalled()
+    expect(() => session.refresh()).not.toThrow()
+    await session.idle()
+    expect(requestIds).toEqual(['', ''])
+    expect(session.getSnapshot().attemptId).toBe('')
+    expect(createRequestId).not.toHaveBeenCalled()
+    // Conservative degradation is latched: the failing probe is not re-run.
+    expect(getterCalls).toBe(1)
+  })
 })
 
 describe('E01 page attempt stage tracker', () => {

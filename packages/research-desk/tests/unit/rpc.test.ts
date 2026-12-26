@@ -3,6 +3,7 @@ import { resolveHostConfig } from '../../src/host/config'
 import { createRpcHandler, type LibraryGateway, parseChatQuestion } from '../../src/host/rpc'
 import type { PaperRecord, PaperSummary } from '../../src/shared/library'
 import { summarize } from '../../src/shared/library'
+import { RPC_METHODS } from '../../src/shared/rpc'
 
 const fixedNow = new Date('2026-10-20T04:00:00.000Z')
 
@@ -96,18 +97,6 @@ const gateway: LibraryGateway = {
     { page: 2, count: 1, snippet: 'x', occurrences: [{ ordinal: 0, snippet: 'x' }] },
   ],
   previewNote: async () => '---\nid: x\n---\n\n## 摘要\n',
-  libraryPage: async () => ({
-    items: [],
-    total: 0,
-    counts: {
-      all: 0,
-      pending: 0,
-      reading: 0,
-      read: 0,
-      withSummary: 0,
-      withHighlights: 0,
-    },
-  }),
   uploadStart: async () => ({ uploadId: 'up-1', chunkSize: 1024 }),
   uploadChunk: async (_uploadId, _offset, base64) => ({
     received: base64.length,
@@ -358,7 +347,6 @@ describe('vault endpoints', () => {
     papers: [],
   }
   const vault = {
-    get: async () => vaultInfo,
     set: async (value: string) => ({
       ...vaultInfo,
       vaultRoot: value,
@@ -368,10 +356,43 @@ describe('vault endpoints', () => {
     migrate: async () => ({ items: [], created: 0, skipped: 0, failed: 0 }),
   }
 
-  it('returns the resolved vault info', async () => {
-    const result = await handler({ vault })('vault.get', {}, signal)
-    expect(result.ok).toBe(true)
-    if (result.ok) expect((result.value as typeof vaultInfo).vaultRoot).toBe('D:/vault')
+  it('retires vault.get and library.page from the RPC protocol and handler', async () => {
+    expect(RPC_METHODS).not.toContain('vault.get')
+    expect(RPC_METHODS).not.toContain('library.page')
+
+    let vaultReads = 0
+    const legacyVault = {
+      ...vault,
+      get: async () => {
+        vaultReads += 1
+        return vaultInfo
+      },
+    }
+    const retiredVault = await handler({ vault: legacyVault })('vault.get', {}, signal)
+    expect(retiredVault.ok).toBe(false)
+    if (!retiredVault.ok) {
+      expect(retiredVault.error.code).toBe('ERR_NOT_FOUND')
+      expect(retiredVault.error.message).toContain('vault.get')
+    }
+    expect(vaultReads).toBe(0)
+
+    let pageReads = 0
+    const legacyLibrary = {
+      ...gateway,
+      libraryPage: async () => {
+        pageReads += 1
+        return { items: [], total: 0 }
+      },
+    }
+    const retiredPage = await handler({
+      library: legacyLibrary as unknown as LibraryGateway,
+    })('library.page', {}, signal)
+    expect(retiredPage.ok).toBe(false)
+    if (!retiredPage.ok) {
+      expect(retiredPage.error.code).toBe('ERR_NOT_FOUND')
+      expect(retiredPage.error.message).toContain('library.page')
+    }
+    expect(pageReads).toBe(0)
   })
 
   it('switches the vault path and reports the new source', async () => {
@@ -388,12 +409,6 @@ describe('vault endpoints', () => {
     const result = await handler({ vault })('vault.set', {}, signal)
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.error.code).toBe('ERR_VALIDATION')
-  })
-
-  it('fails cleanly when the vault gateway is missing', async () => {
-    const result = await handler()('vault.get', {}, signal)
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.error.code).toBe('ERR_NOT_FOUND')
   })
 })
 

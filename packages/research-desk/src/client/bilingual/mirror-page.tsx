@@ -399,6 +399,20 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   const rootRef = React.useRef<HTMLElement | null>(null)
   const diagnosticsRef = React.useRef(diagnostics)
   diagnosticsRef.current = diagnostics
+  const diagnosticsFaultedRef = React.useRef(false)
+  const diagnosticsOn = React.useCallback((): boolean => {
+    if (diagnosticsFaultedRef.current) return false
+    const reporter = diagnosticsRef.current
+    if (reporter === undefined) return false
+    try {
+      return reporter.isEnabled === true
+    } catch {
+      // Opt-in diagnostics must never make translation fail. Latch the safe
+      // silent path; no error detail is logged or sent.
+      diagnosticsFaultedRef.current = true
+      return false
+    }
+  }, [])
   const [model, setModel] = React.useState<BilingualPageModel | undefined>(memo.model)
   const [extracting, setExtracting] = React.useState(memo.model === undefined)
   const [extractError, setExtractError] = React.useState<string>()
@@ -410,11 +424,11 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         maxUnits: 6,
         // E01: while diagnostics are off the session never asks for a UUID;
         // a later opt-in Host ping can still allocate ids for new runs.
-        diagnosticsEnabled: () => diagnosticsRef.current?.isEnabled === true,
+        diagnosticsEnabled: diagnosticsOn,
       })
     }
     return memo.translation
-  }, [memo, page, paperId])
+  }, [diagnosticsOn, memo, page, paperId])
   const lastForceToken = React.useRef(forceToken)
   const lastRetryToken = React.useRef(retryToken)
   const lastCancelToken = React.useRef(cancelToken)
@@ -516,9 +530,10 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
 
   const diagReport = React.useCallback(
     (data: Record<string, unknown>, expectedRequestId?: string): void => {
+      if (!diagnosticsOn()) return
       const reporter = diagnosticsRef.current
       const attempt = attemptRef.current
-      if (reporter === undefined || !reporter.isEnabled) return
+      if (reporter === undefined) return
       if (attempt.id === undefined || attempt.id === '' || attempt.startedAt === undefined) return
       if (expectedRequestId !== undefined && attempt.id !== expectedRequestId) return
       reporter.report('page-attempt', {
@@ -528,13 +543,12 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         ...data,
       })
     },
-    [page],
+    [diagnosticsOn, page],
   )
 
   const beginAttempt = React.useCallback(
     (nextId: string): void => {
-      const reporter = diagnosticsRef.current
-      if (reporter === undefined || !reporter.isEnabled) return
+      if (!diagnosticsOn()) return
       if (nextId.length === 0) return
       const attempt = attemptRef.current
       attempt.id = nextId
@@ -558,7 +572,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         })
       }
     },
-    [diagReport],
+    [diagReport, diagnosticsOn],
   )
 
   // Start a new timing attempt when the page first becomes active or after
@@ -631,9 +645,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
         // send '' to the Host, never begin an empty attempt, and wait for the
         // next refresh/retry run to allocate a real correlation id.
         const requestId =
-          diagnosticsRef.current?.isEnabled === true && options.requestId !== ''
-            ? options.requestId
-            : undefined
+          diagnosticsOn() && options.requestId !== '' ? options.requestId : undefined
         if (requestId !== undefined) {
           const attempt = attemptRef.current
           if (attempt.id !== requestId || attempt.startedAt === undefined) {
@@ -680,9 +692,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
       },
       async (request: InlineTranslationRepairRequest, options) => {
         const requestId =
-          diagnosticsRef.current?.isEnabled === true && options.requestId !== ''
-            ? options.requestId
-            : undefined
+          diagnosticsOn() && options.requestId !== '' ? options.requestId : undefined
         if (requestId !== undefined) {
           diagReport({ stage: 'repair-sent' }, requestId)
         }
@@ -728,6 +738,7 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
     active,
     beginAttempt,
     diagReport,
+    diagnosticsOn,
     includeReferences,
     mediaPlan.mode,
     model,
@@ -750,24 +761,24 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   React.useEffect(() => {
     if (model === undefined || forceToken === lastForceToken.current) return
     lastForceToken.current = forceToken
-    const nextId = diagnosticsRef.current?.isEnabled === true ? newDiagnosticRequestId() : undefined
+    const nextId = diagnosticsOn() ? newDiagnosticRequestId() : undefined
     if (nextId === undefined) {
       session.refresh()
       return
     }
     session.refresh(nextId)
-  }, [forceToken, model, session])
+  }, [diagnosticsOn, forceToken, model, session])
 
   React.useEffect(() => {
     if (model === undefined || retryToken === lastRetryToken.current) return
     lastRetryToken.current = retryToken
-    const nextId = diagnosticsRef.current?.isEnabled === true ? newDiagnosticRequestId() : undefined
+    const nextId = diagnosticsOn() ? newDiagnosticRequestId() : undefined
     if (nextId === undefined) {
       session.retry()
       return
     }
     session.retry(nextId)
-  }, [model, retryToken, session])
+  }, [diagnosticsOn, model, retryToken, session])
 
   React.useEffect(() => {
     if (cancelToken === undefined || cancelToken === lastCancelToken.current) return
@@ -941,9 +952,10 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   // Client-side milestones for opt-in timing only. When diagnostics are off
   // (or disabled) these effects return before touching the DOM or clocks.
   React.useEffect(() => {
+    if (!diagnosticsOn()) return
     const reporter = diagnosticsRef.current
     const attempt = attemptRef.current
-    if (reporter === undefined || !reporter.isEnabled) return
+    if (reporter === undefined) return
     if (
       attempt.id === undefined ||
       attempt.id === '' ||
@@ -968,9 +980,10 @@ export function BilingualMirrorPage(props: BilingualMirrorPageProps): React.Reac
   })
 
   React.useEffect(() => {
+    if (!diagnosticsOn()) return
     const reporter = diagnosticsRef.current
     const attempt = attemptRef.current
-    if (reporter === undefined || !reporter.isEnabled) return
+    if (reporter === undefined) return
     if (attempt.id === undefined || attempt.startedAt === undefined || attempt.ended === true)
       return
     if (translation.attemptId !== attempt.id) return
