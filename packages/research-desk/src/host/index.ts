@@ -102,6 +102,26 @@ interface PluginLogger {
   warn?: (message: string, data?: unknown) => void
 }
 
+const GATEWAY_DISPOSED_MESSAGE = '工作台已关闭，请重新加载插件。'
+
+/** Reject new calls after explicit gateway teardown; closure methods keep their behavior before dispose. */
+function guardGatewayMethods<T extends object>(core: T, isDisposed: () => boolean): T {
+  const guarded = { ...core } as T
+  for (const [key, value] of Object.entries(core)) {
+    if (typeof value !== 'function') continue
+    Object.defineProperty(guarded, key, {
+      enumerable: true,
+      configurable: true,
+      writable: true,
+      value: (...args: unknown[]) => {
+        if (isDisposed()) throw appError('ERR_NOT_FOUND', GATEWAY_DISPOSED_MESSAGE)
+        return Reflect.apply(value as (...params: unknown[]) => unknown, core, args)
+      },
+    })
+  }
+  return guarded
+}
+
 type Disposer = () => void | Promise<void>
 
 export interface PluginContext {
@@ -128,6 +148,7 @@ function createHttpClient(): HttpClient {
 export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const dataRoot = config.dataRoot
   const http = createHttpClient()
+  let disposed = false
   let llm: ReturnType<typeof createDshLlmPort> | undefined
   let llmService: DshLlmService | undefined
   let llmModel = ''
@@ -177,7 +198,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     }
     return reader.identify(id)
   }
-  const selectionCache = createMemoryCache()
+  let selectionCache = createMemoryCache()
   const unavailableModel = () =>
     appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
   const selectionLlm = (activeLlm: ReturnType<typeof getLlm>) =>
@@ -704,6 +725,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     id: string,
     outcome: InlineBriefOutcome,
   ): void => {
+    if (disposed) return
     const now = Date.now()
     for (const [key, entry] of inlineBriefOutcomes) {
       if (entry.expiresAt <= now) inlineBriefOutcomes.delete(key)
@@ -987,6 +1009,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   // for each file of a batch. Keep only a few recent roots to stay bounded.
   const nativeImporters = new Map<string, ReturnType<typeof createNativeImporter>>()
   const nativeImporterFor = (root: string): ReturnType<typeof createNativeImporter> => {
+    if (disposed) throw appError('ERR_NOT_FOUND', GATEWAY_DISPOSED_MESSAGE)
     let importer = nativeImporters.get(root)
     if (importer === undefined) {
       importer = createNativeImporter({ vaultRoot: root, http })
@@ -1033,37 +1056,40 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     return run
   }
 
-  return {
+  const gatewayCore = {
     workspace,
-    vault: {
-      set: async (targetPath: string) => {
-        const target = path.resolve(targetPath)
-        const stat = await fs.stat(target).catch(() => undefined)
-        if (stat === undefined || !stat.isDirectory()) {
-          throw appError('ERR_VALIDATION', `vault 路径不是目录：${target}`)
-        }
-        // Validate the layout first: never persist a path we cannot write to.
-        ensureVaultLayout(target)
-        writeSettings(dataRoot, { vaultPath: target })
-        vaultState = { vaultRoot: target, source: 'setting', candidates: vaultState.candidates }
-        diag('vault-set', { vaultRoot: target })
-        return vaultInfo()
+    vault: guardGatewayMethods(
+      {
+        set: async (targetPath: string) => {
+          const target = path.resolve(targetPath)
+          const stat = await fs.stat(target).catch(() => undefined)
+          if (stat === undefined || !stat.isDirectory()) {
+            throw appError('ERR_VALIDATION', `vault 路径不是目录：${target}`)
+          }
+          // Validate the layout first: never persist a path we cannot write to.
+          ensureVaultLayout(target)
+          writeSettings(dataRoot, { vaultPath: target })
+          vaultState = { vaultRoot: target, source: 'setting', candidates: vaultState.candidates }
+          diag('vault-set', { vaultRoot: target })
+          return vaultInfo()
+        },
+        scan: async () => scanVault(vaultState.vaultRoot),
+        migrate: async () => {
+          const result = migrateLegacyLibrary({
+            dataRoot,
+            vaultRoot: vaultState.vaultRoot,
+          })
+          diag('vault-migrate', {
+            vaultRoot: vaultState.vaultRoot,
+            created: result.created,
+            skipped: result.skipped,
+            failed: result.failed,
+          })
+          return result
+        },
       },
-      scan: async () => scanVault(vaultState.vaultRoot),
-      migrate: async () => {
-        const result = migrateLegacyLibrary({
-          dataRoot,
-          vaultRoot: vaultState.vaultRoot,
-        })
-        diag('vault-migrate', {
-          vaultRoot: vaultState.vaultRoot,
-          created: result.created,
-          skipped: result.skipped,
-          failed: result.failed,
-        })
-        return result
-      },
-    },
+      () => disposed,
+    ),
     // Retained only as legacy wire shapes. They never open LibraryStore.
     list: async () => [],
     get: async (_id: string) => undefined,
@@ -1226,6 +1252,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
       assertDocumentKey(prepared.document, expectedDocumentKey)
       await assertExpectedDocument(id, expectedDocumentKey)
+      if (disposed) throw appError('ERR_NOT_FOUND', GATEWAY_DISPOSED_MESSAGE)
       const prompt = buildChatPrompt(prepared.context, question)
       const jobId = randomUUID()
       const quote = chatQuoteFromQuestion(question)
@@ -1554,6 +1581,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       ) {
         throw documentChangedError('原文在生成摘要期间已变化，本次草稿未生成。')
       }
+      if (disposed) throw appError('ERR_NOT_FOUND', GATEWAY_DISPOSED_MESSAGE)
       const draftId = randomUUID()
       const notice = (generated as { notice?: string }).notice
       const writeIntent = makeSummaryIntent(root, id, currentAfterModel, baseSignature)
@@ -2076,6 +2104,25 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       options?: { signal?: AbortSignal },
     ) => translationTools.lookup(input, options),
   }
+
+  const disposeGateway = (): void => {
+    if (disposed) return
+    disposed = true
+    for (const job of chatJobs.values()) {
+      job.cancelled = true
+      job.controller.abort()
+    }
+    chatJobs.clear()
+    inlineBriefOutcomes.clear()
+    summaryDrafts.clear()
+    nativeImporters.clear()
+    workspace.dispose()
+    selectionCache = createMemoryCache()
+  }
+  return {
+    ...guardGatewayMethods(gatewayCore, () => disposed),
+    dispose: disposeGateway,
+  }
 }
 
 /**
@@ -2170,6 +2217,8 @@ export function apply(ctx: PluginContext, config: HostConfig = {}): void {
     }
     return () => {
       cleanup?.()
+      cleanup = undefined
+      gateway.dispose()
     }
   }, 'research-desk:rpc')
 }

@@ -4241,7 +4241,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     })
     pane.scrollLeft = target.scrollLeft
     root.scrollTop = target.scrollTop
-  }, [focusReading, readerScale])
+    // R01: remember the post-zoom reading position as the cached anchor for
+    // any later width/layout change. Without this, a resize (or async growth)
+    // arriving while the zoom gesture is still settling would restore the
+    // pre-zoom pane-top position and drift away from the zoomed viewport.
+    readingAnchorRef.current = captureReadingAnchor() ?? readingAnchorRef.current
+  }, [captureReadingAnchor, focusReading, readerScale])
 
   // Browser-like Ctrl/Cmd+wheel zoom anchored at the pointer, plus Shift+wheel
   // horizontal scrolling when zoomed. Native non-passive listener is required
@@ -6124,6 +6129,12 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
       onScroll: opened !== undefined ? handleReaderScroll : undefined,
       style: {
         padding: '24px 28px 64px',
+        // R01: keep enough trailing scroll range that an anchor near the end
+        // of the last page can stay at the same page fraction when a layout
+        // change (e.g. opening compare) makes the pages shorter. Without this
+        // range the browser clamps at the document bottom and jumps toward the
+        // top of the final page.
+        paddingBottom: inReading && opened !== undefined ? 'max(64px, 100vh)' : 64,
         width: '100%',
         maxWidth: 1600,
         margin: '0 auto',
@@ -6299,6 +6310,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
                   zIndex: 60,
                   margin: 0,
                   padding: '10px 24px 0',
+                  paddingBottom: opened !== undefined ? 'max(0px, 100vh)' : 0,
                   borderRadius: 0,
                   border: 'none',
                   background: 'var(--dsw-alias-bg-base, #fff)',

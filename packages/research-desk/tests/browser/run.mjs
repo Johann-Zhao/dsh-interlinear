@@ -149,6 +149,18 @@ function startServer() {
         response.end(fixtureBytes)
         return
       }
+      const multiPageFixture = /^\/fixtures\/reading-fixture-(\d+)\.pdf$/.exec(url.pathname)
+      if (multiPageFixture !== null) {
+        const pages = Number(multiPageFixture[1])
+        if (!Number.isInteger(pages) || pages < 3 || pages > 32) {
+          response.writeHead(404, headers)
+          response.end('invalid fixture page count')
+          return
+        }
+        response.writeHead(200, { ...headers, 'content-type': 'application/pdf' })
+        response.end(buildMiniPdf(pages))
+        return
+      }
       if (url.pathname.startsWith('/dist/')) {
         const name = path.basename(url.pathname)
         if (name !== 'workbench.js' && name !== 'bilingual.js' && name !== 'library.js') {
@@ -3474,7 +3486,7 @@ test('R05: a failed thumbnail batch only marks its own pages; the rest continue 
 // ---------------------------------------------------------------------------
 // R01/R02 replay helpers (real Workbench + real PDF.js, two-page fixture).
 // ---------------------------------------------------------------------------
-async function openR01Reader(page, query = '') {
+async function openR01Reader(page, query = '', paintedPage = 1) {
   await page.goto(`${origin}/workbench.html${query}`, { waitUntil: 'domcontentloaded' })
   await poll(page, () => (window.__RD_TEST__?.snapshot().ready === true ? true : null), undefined, {
     message: 'R01/R02 workbench ready',
@@ -3483,12 +3495,12 @@ async function openR01Reader(page, query = '') {
   await page.locator('button[title="打开阅读器继续阅读"]').first().click()
   await poll(
     page,
-    () =>
+    (expectedPage) =>
       document.querySelector('[data-rd-reader-back]') !== null &&
-      document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') !== null
+      document.querySelector(`[data-rd-page="${expectedPage}"] canvas[data-painted="1"]`) !== null
         ? true
         : null,
-    undefined,
+    paintedPage,
     { message: 'fixture reader painted page 1', timeout: 30000 },
   )
 }
@@ -15588,6 +15600,770 @@ test('R11 chrome Banners: query-error retry, focus notice dismiss, and notice er
       await page.evaluate(() => window.__RD_LIB_TEST__.paperState('p119')?.status),
       '待读',
     )
+    assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
+  })
+})
+
+test('R01: multi-page material-point zoom keeps the anchored page fraction through in/out zoom and resize interleave', async () => {
+  await withPage('r01-zoom-multipage', async (page) => {
+    await openR01Reader(page, '?pages=8')
+    const pageCount = await page.evaluate(
+      () => document.querySelectorAll('[data-rd-scroll-root="page"] [data-rd-page]').length,
+    )
+    assert.equal(pageCount, 8, 'multi-page fixture presents eight real PDF pages')
+    await page.waitForTimeout(200)
+    await scrollR01To(page, 5, 0.42)
+    await waitR01AtPage(page, 5)
+    await waitR01PagePainted(page, 5)
+    await page.waitForTimeout(180)
+    const point = await page.evaluate(() => {
+      const wrapper = document.querySelector('[data-rd-scroll-root="page"] [data-rd-page="5"]')
+      const row = wrapper?.firstElementChild
+      if (!(row instanceof HTMLElement)) throw new Error('missing page-5 row')
+      const rect = row.getBoundingClientRect()
+      return {
+        x: rect.left + rect.width * 0.72,
+        y: rect.top + rect.height * 0.62,
+        rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      }
+    })
+    const measureMaterial = async () =>
+      await page.evaluate(({ x, y }) => {
+        const row = document.querySelector(
+          '[data-rd-scroll-root="page"] [data-rd-page="5"]',
+        )?.firstElementChild
+        if (!(row instanceof HTMLElement)) return null
+        const rect = row.getBoundingClientRect()
+        const jump = document.querySelector('[data-rd-page-jump="1"]')?.textContent ?? ''
+        return {
+          fx: (x - rect.left) / rect.width,
+          fy: (y - rect.top) / rect.height,
+          width: rect.width,
+          height: rect.height,
+          currentPage: Number((jump.match(/第\s*(\d+)\s*\//) ?? [])[1] ?? 0),
+          zoomLabel: document.querySelector('[data-rd-zoom-label="1"]')?.textContent ?? '',
+        }
+      }, point)
+    const baseline = await measureMaterial()
+    assert.ok(baseline !== null)
+    assert.ok(Math.abs(baseline.fx - 0.72) < 0.02 && Math.abs(baseline.fy - 0.62) < 0.02)
+    await page.mouse.move(point.x, point.y)
+    await page.keyboard.press('Control+=')
+    await poll(
+      page,
+      () =>
+        (document.querySelector('[data-rd-zoom-label="1"]')?.textContent ?? '').includes('125%')
+          ? true
+          : null,
+      undefined,
+      { message: 'R01 zoom-in reaches 125%', timeout: 5000 },
+    )
+    await page.waitForTimeout(420)
+    const zoomedIn = await measureMaterial()
+    assert.ok(zoomedIn !== null)
+    assert.equal(zoomedIn.currentPage, 5)
+    assert.ok(
+      Math.abs(zoomedIn.fx - baseline.fx) <= 0.025 && Math.abs(zoomedIn.fy - baseline.fy) <= 0.025,
+      `zoom-in keeps material point (${JSON.stringify(baseline)} → ${JSON.stringify(zoomedIn)})`,
+    )
+    // Back to the original fit width: both pointer material fractions return
+    // exactly to baseline before zooming out to a multi-page view.
+    await page.keyboard.press('Control+-')
+    await poll(
+      page,
+      () =>
+        (document.querySelector('[data-rd-zoom-label="1"]')?.textContent ?? '').includes('100%')
+          ? true
+          : null,
+      undefined,
+      { message: 'R01 zoom returns to 100%', timeout: 5000 },
+    )
+    await page.waitForTimeout(420)
+    const backAtFit = await measureMaterial()
+    assert.ok(backAtFit !== null)
+    assert.equal(backAtFit.currentPage, 5)
+    assert.ok(
+      Math.abs(backAtFit.fx - baseline.fx) <= 0.025 &&
+        Math.abs(backAtFit.fy - baseline.fy) <= 0.025,
+      `zoom back to 100% keeps material point (${JSON.stringify(baseline)} → ${JSON.stringify(backAtFit)})`,
+    )
+    // Cross-page zoom-out: several pages now fit. Horizontal scrolling is
+    // clamped at zero because the narrower page is centred inside the pane,
+    // while the vertical material fraction and page identity must hold.
+    await page.keyboard.press('Control+-')
+    await poll(
+      page,
+      () =>
+        (document.querySelector('[data-rd-zoom-label="1"]')?.textContent ?? '').includes('75%')
+          ? true
+          : null,
+      undefined,
+      { message: 'R01 zoom-out reaches 75%', timeout: 5000 },
+    )
+    await page.waitForTimeout(450)
+    const zoomedOut = await measureMaterial()
+    assert.ok(zoomedOut !== null)
+    assert.equal(zoomedOut.currentPage, 5)
+    assert.ok(
+      Math.abs(zoomedOut.fy - baseline.fy) <= 0.025,
+      `zoom-out keeps vertical material point (${JSON.stringify(baseline)} → ${JSON.stringify(zoomedOut)})`,
+    )
+    const horizontalClamp = await page.evaluate(() => {
+      const pane = document.querySelector('[data-rd-scroll-root="page"]')
+      const row = pane?.querySelector('[data-rd-page="5"]')?.firstElementChild
+      if (!(pane instanceof HTMLElement) || !(row instanceof HTMLElement)) return null
+      const paneRect = pane.getBoundingClientRect()
+      const rowRect = row.getBoundingClientRect()
+      return {
+        fits: rowRect.width <= pane.clientWidth,
+        centeredLeft: rowRect.left - paneRect.left,
+        scrollLeft: pane.scrollLeft,
+        paneWidth: pane.clientWidth,
+      }
+    })
+    assert.ok(
+      horizontalClamp !== null &&
+        horizontalClamp.fits &&
+        horizontalClamp.scrollLeft === 0 &&
+        horizontalClamp.centeredLeft > 0,
+      `at 75% the page fits and is centred, so horizontal anchoring clamps at 0 (${JSON.stringify(horizontalClamp)})`,
+    )
+    console.log(
+      '[R01-zoom]',
+      JSON.stringify({
+        baseline: { fx: baseline.fx, fy: baseline.fy, page: baseline.currentPage },
+        in125: { fx: zoomedIn.fx, fy: zoomedIn.fy, page: zoomedIn.currentPage },
+        back100: { fx: backAtFit.fx, fy: backAtFit.fy, page: backAtFit.currentPage },
+        out75: { fx: zoomedOut.fx, fy: zoomedOut.fy, page: zoomedOut.currentPage },
+      }),
+    )
+
+    // Reset to fit and prepare the same mid-page point for a simultaneous
+    // zoom preview and outer width change (window resize / host sidebar).
+    await page.keyboard.press('Control+0')
+    await poll(
+      page,
+      () =>
+        (document.querySelector('[data-rd-zoom-label="1"]')?.textContent ?? '').includes('100%')
+          ? true
+          : null,
+      undefined,
+      { message: 'R01 zoom reset to 100%', timeout: 5000 },
+    )
+    await page.waitForTimeout(420)
+    await scrollR01To(page, 5, 0.42)
+    await page.waitForTimeout(180)
+    const beforeInterleave = await measureMaterial()
+    assert.ok(beforeInterleave !== null)
+    const viewport = page.viewportSize()
+    assert.ok(viewport !== null)
+    await page.mouse.move(point.x, point.y)
+    await page.keyboard.press('Control+=')
+    await page.setViewportSize({ width: viewport.width - 160, height: viewport.height })
+    await page.waitForTimeout(1100)
+    const afterInterleave = await measureMaterial()
+    assert.ok(afterInterleave !== null)
+    const interleaveTop = await measureR01Anchor(page, 5)
+    assert.equal(afterInterleave.currentPage, 5)
+    assert.ok(afterInterleave.zoomLabel.includes('125%'))
+    assert.ok(
+      Math.abs(afterInterleave.fy - beforeInterleave.fy) <= 0.025,
+      `zoom+resize interleave keeps page-5 vertical material fraction (${beforeInterleave.fy.toFixed(4)} → ${afterInterleave.fy.toFixed(4)})`,
+    )
+    assert.equal(interleaveTop.currentPage, 5)
+    assert.ok(
+      interleaveTop.height > beforeInterleave.height,
+      'viewport shrink produced a new zoomed layout',
+    )
+    console.log(
+      '[R01-zoom] in125=' +
+        `${baseline.fx.toFixed(4)}/${baseline.fy.toFixed(4)}→${zoomedIn.fx.toFixed(4)}/${zoomedIn.fy.toFixed(4)} ` +
+        `back100=${backAtFit.fx.toFixed(4)}/${backAtFit.fy.toFixed(4)} ` +
+        `out75=fy ${zoomedOut.fy.toFixed(4)}(page ${zoomedOut.currentPage}, fx clamped ${zoomedOut.fx.toFixed(3)}) ` +
+        `interleave=fy ${beforeInterleave.fy.toFixed(4)}→${afterInterleave.fy.toFixed(4)} topAnchor=${interleaveTop.offset.toFixed(3)}`,
+    )
+  })
+})
+
+test('R01/R02 multi-page: first, middle and last pages keep their anchor through AI, compare, focus, thumbnails and Esc', async () => {
+  await withPage('r01-multipage-reader-toggles', async (page) => {
+    await openR01Reader(page, '?pages=8')
+    const measurePage = async (rootKind, pageNumber) =>
+      await page.evaluate(
+        ({ rootKind, pageNumber }) => {
+          const scroller = document.querySelector(`[data-rd-scroll-root="${rootKind}"]`)
+          const wrapper =
+            rootKind === 'focus'
+              ? document.querySelector(
+                  `[data-rd-scroll-root="focus"] [data-rd-page="${pageNumber}"]`,
+                )
+              : document.querySelector(
+                  `[data-rd-scroll-root="page"] [data-rd-page="${pageNumber}"]`,
+                )
+          if (!(scroller instanceof HTMLElement) || !(wrapper instanceof HTMLElement)) return null
+          const rect = wrapper.getBoundingClientRect()
+          const px = scroller.getBoundingClientRect().top + 8 - rect.top
+          const jump =
+            document.querySelector('[data-rd-page-jump="1"]')?.textContent ??
+            document.querySelector('[data-rd-reader-status]')?.textContent ??
+            ''
+          return {
+            offset: px / Math.max(1, rect.height),
+            scrollTop: scroller.scrollTop,
+            currentPage: Number((jump.match(/第\s*(\d+)\s*\//) ?? [])[1] ?? 0),
+          }
+        },
+        { rootKind, pageNumber },
+      )
+    const expectAnchor = (label, before, after) => {
+      assert.ok(after !== null, `${label}: anchor geometry exists`)
+      assert.equal(
+        after.currentPage,
+        before.currentPage,
+        `${label}: stays on page ${before.currentPage}`,
+      )
+      assert.ok(
+        Math.abs(after.offset - before.offset) <= 0.025,
+        `${label}: offset ${before.offset.toFixed(4)} → ${after.offset.toFixed(4)}`,
+      )
+    }
+    const topbar = (kind) => page.locator(`[data-rd-reader-topbar="${kind}"]`)
+    const scrollAndWait = async (pageNumber, fraction) => {
+      await scrollR01To(page, pageNumber, fraction)
+      await waitR01AtPage(page, pageNumber)
+      await waitR01PagePainted(page, pageNumber)
+      await page.waitForTimeout(180)
+      return await measurePage('page', pageNumber)
+    }
+
+    // Middle page (5/8): all four layout-changing controls in one session.
+    const middle = await scrollAndWait(5, 0.3)
+    assert.ok(middle !== null)
+    assert.equal(middle.currentPage, 5)
+    await topbar('reader').getByRole('button', { name: '问 AI', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'multi-page AI dock opens',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(800)
+    expectAnchor('page5 AI open', middle, await measurePage('page', 5))
+    await topbar('reader').getByRole('button', { name: '关闭 AI', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'multi-page AI dock closes',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(800)
+    expectAnchor('page5 AI close', middle, await measurePage('page', 5))
+
+    await topbar('reader').getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-zh="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'multi-page compare opens translated slot',
+        timeout: 10000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page5 compare open', middle, await measurePage('page', 5))
+    await topbar('reader').getByRole('button', { name: '退出对照', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-zh="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'multi-page compare closes translated slot',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page5 compare close', middle, await measurePage('page', 5))
+
+    await topbar('reader').locator('button[title="打开页面缩略图列表"]').click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-thumbs="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'multi-page thumbnail rail opens',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page5 thumbnails open', middle, await measurePage('page', 5))
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-thumbs="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'multi-page thumbnail rail closes with Escape',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page5 Escape closes thumbnails', middle, await measurePage('page', 5))
+
+    await topbar('reader').getByRole('button', { name: '专注阅读', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-reader-topbar="focus"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'multi-page focus mode opens on page 5',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    const focused = await measurePage('focus', 5)
+    expectAnchor('page5 focus open', middle, focused)
+    await topbar('focus').getByRole('button', { name: '退出专注阅读', exact: true }).click()
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-reader-topbar="reader"]') !== null &&
+        document.querySelector('[data-rd-scroll-root="focus"]') === null
+          ? true
+          : null,
+      undefined,
+      { message: 'multi-page focus exits back to reader', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page5 focus exit', middle, await measurePage('page', 5))
+
+    // Final page (8/8): AI and compare still preserve the anchor near the end
+    // of the document, where scroll range / clamping is tightest.
+    const last = await scrollAndWait(8, 0.32)
+    assert.ok(last !== null)
+    assert.equal(last.currentPage, 8)
+    await topbar('reader').getByRole('button', { name: '问 AI', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'last-page AI dock opens',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page8 AI open', last, await measurePage('page', 8))
+    await topbar('reader').getByRole('button', { name: '关闭 AI', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'last-page AI dock closes',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page8 AI close', last, await measurePage('page', 8))
+    await topbar('reader').getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-zh="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'last-page compare opens',
+        timeout: 10000,
+      },
+    )
+    await page.waitForTimeout(850)
+    const page8Compare = await measurePage('page', 8)
+    expectAnchor('page8 compare open', last, page8Compare)
+    await topbar('reader').getByRole('button', { name: '退出对照', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-zh="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'last-page compare closes',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page8 compare close', last, await measurePage('page', 8))
+
+    // First page (1/8): the top boundary must not introduce a negative/zero
+    // clamped jump when AI + compare alter the reader width.
+    const first = await scrollAndWait(1, 0.16)
+    assert.ok(first !== null)
+    assert.equal(first.currentPage, 1)
+    await topbar('reader').getByRole('button', { name: '中英对照', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-zh="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'first-page compare opens',
+        timeout: 10000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page1 compare open', first, await measurePage('page', 1))
+    await topbar('reader').getByRole('button', { name: '退出对照', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-zh="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'first-page compare closes',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page1 compare close', first, await measurePage('page', 1))
+    await topbar('reader').getByRole('button', { name: '问 AI', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'first-page AI opens',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page1 AI open', first, await measurePage('page', 1))
+    await topbar('reader').getByRole('button', { name: '关闭 AI', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') === null ? true : null),
+      undefined,
+      {
+        message: 'first-page AI closes',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    expectAnchor('page1 AI close', first, await measurePage('page', 1))
+
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+    console.log(
+      `[R01/R02-multipage] pages=8 page1=${first.offset.toFixed(3)} page5=${middle.offset.toFixed(3)} page8=${last.offset.toFixed(3)} toggles=AI+compare+focus+thumbs+Esc`,
+    )
+  })
+})
+
+test('R01/R02 multi-page: opening directly at the saved final page paints and reports page 8 of 8', async () => {
+  await withPage('r01-multipage-direct-last', async (page) => {
+    await openR01Reader(page, '?pages=8&lastPage=8', 8)
+    await waitR01AtPage(page, 8)
+    await waitR01PagePainted(page, 8)
+    await page.waitForTimeout(160)
+    const geometry = await measureR01Anchor(page, 8)
+    assert.equal(geometry.currentPage, 8, 'reader opens directly on the saved final page')
+    assert.ok(
+      Math.abs(geometry.offset) <= 0.05,
+      `direct final-page open lands near the page top (${geometry.offset.toFixed(4)})`,
+    )
+    const status = await page.evaluate(() => {
+      const jump = document.querySelector('[data-rd-page-jump="1"]')?.textContent ?? ''
+      return {
+        jump: jump.replace(/\s+/g, ' ').trim(),
+        errors: window.__RD_TEST__.snapshot().errors,
+        totalPages: document.querySelectorAll('[data-rd-scroll-root="page"] [data-rd-page]').length,
+      }
+    })
+    assert.match(status.jump, /第 8 \/ 8 页/)
+    assert.equal(status.totalPages, 8)
+    assert.deepEqual(status.errors, [])
+    console.log(`[R01/R02-direct-last] jump="${status.jump}" offset=${geometry.offset.toFixed(4)}`)
+  })
+})
+
+test('R02: reader menu Arrow/Home/End/Enter navigation, tools focus trap and Escape focus return at depth', async () => {
+  await withPage('r02-menu-keyboard-focus', async (page) => {
+    await openR01Reader(page, '?pages=8')
+    await scrollR01To(page, 5, 0.3)
+    await waitR01AtPage(page, 5)
+    await waitR01PagePainted(page, 5)
+    await page.waitForTimeout(180)
+    const baseline = await measureR01Anchor(page, 5)
+    const topbar = page.locator('[data-rd-reader-topbar="reader"]')
+    await topbar.getByRole('button', { name: '问 AI', exact: true }).click()
+    await poll(
+      page,
+      () => (document.querySelector('[data-rd-chat="1"]') !== null ? true : null),
+      undefined,
+      {
+        message: 'R02 keyboard test AI opens',
+        timeout: 5000,
+      },
+    )
+    await page.waitForTimeout(850)
+    const beforeMenu = await measureR01Anchor(page, 5)
+    const trigger = topbar.locator('button[title="笔记与摘要、只读笔记预览"]')
+    assert.equal(await trigger.getAttribute('aria-haspopup'), 'menu')
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+    await trigger.click()
+    const menu = page.locator('[role="menu"][aria-label="笔记与摘要"]')
+    await menu.waitFor({ state: 'visible', timeout: 3000 })
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'true')
+    const items = menu.locator('[role="menuitem"]')
+    assert.equal(await items.count(), 2, 'reader menu exposes exactly two menuitems')
+    assert.deepEqual(
+      await items.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('role'))),
+      ['menuitem', 'menuitem'],
+    )
+    const activeState = async () =>
+      await page.evaluate(() => {
+        const active = document.activeElement
+        const triggerNode = document.querySelector('button[title="笔记与摘要、只读笔记预览"]')
+        const menuNode = document.querySelector('[role="menu"][aria-label="笔记与摘要"]')
+        const panel = document.querySelector('[data-rd-tools-panel-body="1"]')
+        if (!(active instanceof HTMLElement)) return null
+        return {
+          text: (active.textContent ?? '').trim(),
+          role: active.getAttribute('role'),
+          onTrigger: active === triggerNode,
+          inMenu: menuNode !== null && menuNode.contains(active),
+          inPanel: panel !== null && panel.contains(active),
+          menuOpen: menuNode !== null,
+          panelOpen: panel !== null,
+          ariaExpanded: triggerNode?.getAttribute('aria-expanded') ?? null,
+        }
+      })
+    assert.deepEqual(
+      await activeState(),
+      {
+        text: '笔记与摘要 ▴',
+        role: null,
+        onTrigger: true,
+        inMenu: false,
+        inPanel: false,
+        menuOpen: true,
+        panelOpen: false,
+        ariaExpanded: 'true',
+      },
+      'opening the menu keeps focus on its trigger',
+    )
+    await page.keyboard.press('ArrowDown')
+    let active = await activeState()
+    assert.ok(active?.inMenu && active.role === 'menuitem')
+    assert.ok(active.text.includes('展开笔记与摘要'))
+    await page.keyboard.press('ArrowDown')
+    active = await activeState()
+    assert.ok(active?.inMenu && active.text.includes('预览笔记（只读 Markdown）'))
+    await page.keyboard.press('End')
+    active = await activeState()
+    assert.ok(active?.inMenu && active.text.includes('预览笔记（只读 Markdown）'))
+    await page.keyboard.press('Home')
+    active = await activeState()
+    assert.ok(active?.inMenu && active.text.includes('展开笔记与摘要'))
+    await page.keyboard.press('ArrowUp')
+    active = await activeState()
+    assert.ok(
+      active?.inMenu && active.text.includes('预览笔记（只读 Markdown）'),
+      'ArrowUp wraps to last item',
+    )
+    await page.keyboard.press('ArrowDown')
+    active = await activeState()
+    assert.ok(
+      active?.inMenu && active.text.includes('展开笔记与摘要'),
+      'ArrowDown wraps to first item',
+    )
+    await page.keyboard.press('ArrowUp')
+    active = await activeState()
+    assert.ok(active?.inMenu && active.text.includes('预览笔记（只读 Markdown）'))
+    await page.keyboard.press('Home')
+
+    // First Escape closes only the menu; AI stays open and focus is returned
+    // to the menu trigger, not left on a removed node or moved into AI.
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () =>
+        document.querySelector('[role="menu"][aria-label="笔记与摘要"]') === null &&
+        document.querySelector('[data-rd-chat="1"]') !== null &&
+        document.activeElement ===
+          document.querySelector('button[title="笔记与摘要、只读笔记预览"]')
+          ? true
+          : null,
+      undefined,
+      { message: 'Esc closes menu only, returns focus to trigger, AI stays open', timeout: 3000 },
+    )
+    active = await activeState()
+    assert.ok(active?.onTrigger && active.ariaExpanded === 'false' && !active.menuOpen)
+    const afterMenuEsc = await measureR01Anchor(page, 5)
+    assert.equal(afterMenuEsc.currentPage, 5)
+    assert.ok(
+      Math.abs(afterMenuEsc.offset - beforeMenu.offset) <= 0.02,
+      `menu Escape keeps page-5 anchor (${beforeMenu.offset.toFixed(4)} → ${afterMenuEsc.offset.toFixed(4)})`,
+    )
+
+    // Second Escape closes AI only; the trigger keeps focus.
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-chat="1"]') === null &&
+        document.activeElement ===
+          document.querySelector('button[title="笔记与摘要、只读笔记预览"]')
+          ? true
+          : null,
+      undefined,
+      { message: 'second Esc closes AI and keeps trigger focus', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    const afterAiEsc = await measureR01Anchor(page, 5)
+    assert.equal(afterAiEsc.currentPage, 5)
+    assert.ok(Math.abs(afterAiEsc.offset - baseline.offset) <= 0.025)
+
+    // Keyboard Enter on the first menuitem opens the real notes modal. Focus
+    // moves into the dialog, Tab/Shift+Tab stay trapped, and Escape closes the
+    // single top layer and returns focus to the trigger.
+    await trigger.click()
+    await menu.waitFor({ state: 'visible', timeout: 3000 })
+    await page.keyboard.press('ArrowDown')
+    active = await activeState()
+    assert.ok(active?.inMenu && active.text.includes('展开笔记与摘要'))
+    await page.keyboard.press('Enter')
+    await poll(
+      page,
+      () => {
+        const panel = document.querySelector('[data-rd-tools-panel-body="1"]')
+        if (!(panel instanceof HTMLElement)) return null
+        if (document.querySelector('[role="menu"][aria-label="笔记与摘要"]') !== null) return null
+        if (!panel.contains(document.activeElement)) return null
+        return {
+          role: panel.getAttribute('role'),
+          ariaModal: panel.getAttribute('aria-modal'),
+          ariaLabel: panel.getAttribute('aria-label'),
+          activeClose:
+            document.activeElement instanceof HTMLElement &&
+            document.activeElement.hasAttribute('data-rd-tools-close'),
+        }
+      },
+      undefined,
+      { message: 'Enter opens the notes dialog and moves focus inside', timeout: 4000 },
+    )
+    const openedPanel = await page.evaluate(() => {
+      const panel = document.querySelector('[data-rd-tools-panel-body="1"]')
+      if (!(panel instanceof HTMLElement)) return null
+      return {
+        role: panel.getAttribute('role'),
+        ariaModal: panel.getAttribute('aria-modal'),
+        ariaLabel: panel.getAttribute('aria-label'),
+        activeInside: panel.contains(document.activeElement),
+        activeClose:
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.hasAttribute('data-rd-tools-close'),
+      }
+    })
+    assert.deepEqual(
+      {
+        role: openedPanel?.role,
+        ariaModal: openedPanel?.ariaModal,
+        ariaLabel: openedPanel?.ariaLabel,
+        activeInside: openedPanel?.activeInside,
+        activeClose: openedPanel?.activeClose,
+      },
+      {
+        role: 'dialog',
+        ariaModal: 'true',
+        ariaLabel: '笔记与摘要',
+        activeInside: true,
+        activeClose: true,
+      },
+    )
+    await page.keyboard.press('Shift+Tab')
+    let trapped = await activeState()
+    assert.ok(
+      trapped?.inPanel && trapped.panelOpen,
+      'Shift+Tab from first control wraps inside dialog',
+    )
+    await page.keyboard.press('Tab')
+    trapped = await activeState()
+    assert.ok(trapped?.inPanel, 'Tab from last control wraps back into dialog')
+    await page.keyboard.press('Escape')
+    await poll(
+      page,
+      () =>
+        document.querySelector('[data-rd-tools-panel-body="1"]') === null &&
+        document.querySelector('[role="menu"][aria-label="笔记与摘要"]') === null &&
+        document.querySelector('[data-rd-chat="1"]') === null &&
+        document.activeElement ===
+          document.querySelector('button[title="笔记与摘要、只读笔记预览"]')
+          ? true
+          : null,
+      undefined,
+      { message: 'Esc closes notes dialog only and restores trigger focus', timeout: 5000 },
+    )
+    await page.waitForTimeout(850)
+    const finalAnchor = await measureR01Anchor(page, 5)
+    assert.equal(finalAnchor.currentPage, 5)
+    assert.ok(
+      Math.abs(finalAnchor.offset - baseline.offset) <= 0.025,
+      `menu/tools keyboard flow preserves page-5 anchor (${baseline.offset.toFixed(4)} → ${finalAnchor.offset.toFixed(4)})`,
+    )
+    assert.deepEqual(await page.evaluate(() => window.__RD_TEST__.snapshot().errors), [])
+    console.log(
+      `[R02-keyboard] items=2 Arrow/Home/End/Enter=ok EscMenuFocus=trigger AiStays=1 EscAiFocus=trigger ToolsDialog=modal Trap=ok EscToolsFocus=trigger anchor=${baseline.offset.toFixed(3)}→${finalAnchor.offset.toFixed(3)}`,
+    )
+  })
+})
+
+test('R12 list view: filter-empty state renders real no-match copy and 清除条件 restores rows', async () => {
+  await withPage('r12-list-filter-empty', async (page) => {
+    await openD02Library(page)
+    const search = page.locator('input[aria-label="搜索论文"]')
+    await search.fill('r12-definitely-no-such-paper')
+    await search.press('Enter')
+    const empty = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        const list = document.getElementById('lib-paper-list')
+        if (!snapshot || !list) return null
+        const text = list.innerText
+        if (!text.includes('没有匹配的论文') || !text.includes('清除筛选或调整搜索条件。'))
+          return null
+        if (snapshot.rows !== 0) return null
+        const clear = [...list.querySelectorAll('button')].find(
+          (button) => button.textContent === '清除条件',
+        )
+        return clear ? { queries: snapshot.queryCalls.length } : null
+      },
+      undefined,
+      { message: 'R12 filter-empty copy and clear action visible', timeout: 8000 },
+    )
+    const headerText = await page.locator('.lib-root h2').first().innerText()
+    assert.equal(headerText, '论文')
+    const clear = page.locator('#lib-paper-list button').filter({ hasText: '清除条件' })
+    await clear.click()
+    const restored = await poll(
+      page,
+      () => {
+        const snapshot = window.__RD_LIB_TEST__?.snapshot()
+        if (!snapshot || snapshot.rows !== 50) return null
+        const list = document.getElementById('lib-paper-list')
+        if (!list || list.innerText.includes('没有匹配的论文')) return null
+        const calls = snapshot.queryCalls
+        if (calls.length <= 2) return null
+        return {
+          queries: calls.length,
+          input: document.querySelector('input[aria-label="搜索论文"]')?.value ?? null,
+        }
+      },
+      undefined,
+      { message: 'R12 clearing filter-empty restores 50 rows', timeout: 8000 },
+    )
+    assert.equal(empty.queries, 2)
+    assert.ok(restored.queries >= 3)
     assert.deepEqual(await page.evaluate(() => window.__RD_LIB_TEST__.snapshot().errors), [])
   })
 })

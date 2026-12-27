@@ -173,12 +173,40 @@ function pageTwoContent() {
   return `${ops.join('\n')}\n`
 }
 
+/** Additional deterministic prose pages for the opt-in multi-page fixture. */
+function extraPageContent(pageNumber) {
+  const ops = []
+  ops.push(text('F2', 14, 54, 84, `Multi-page Fixture — Page ${pageNumber}`))
+  const lines = [
+    `This is page ${pageNumber} of the generated multi-page reading`,
+    'fixture. It exists only to exercise scrolling, anchoring and',
+    'reader chrome beyond the default two-page fixture.',
+    '',
+    'Each page repeats a known heading and a stable paragraph so',
+    'real PDF.js rendering and selectable text can be observed at',
+    'first, middle and final positions in a long document.',
+    '',
+    `Page ${pageNumber} continuation: layout changes must keep the`,
+    'material point under the reader viewport stable, including',
+    'while a zoom preview, a resize, or an asynchronous reflow',
+    'arrives in a different order than the initiating gesture.',
+    '',
+    `Generated marker: MULTI-PAGE-${pageNumber}. No external paper`,
+    'or user file is read by this fixture.',
+  ]
+  for (const [index, line] of lines.entries()) {
+    if (line.length > 0) ops.push(text('F1', 10, 54, 124 + index * 15, line))
+  }
+  return `${ops.join('\n')}\n`
+}
+
 function streamObject(content) {
   return `<< /Length ${Buffer.byteLength(content, 'latin1')} >>\nstream\n${content}endstream`
 }
 
 /** Build the complete PDF as a Buffer (also a Uint8Array). */
-export function buildMiniPdf() {
+export function buildMiniPdf(pageCount = 2) {
+  const count = Number.isInteger(pageCount) && pageCount >= 2 ? Math.min(pageCount, 64) : 2
   const objects = []
   const addObject = (body) => {
     objects.push(body)
@@ -196,6 +224,7 @@ export function buildMiniPdf() {
   }
   const fontResources = FONT_DICTS.map(([name]) => `/${name} ${fontIds[name]} 0 R`).join(' ')
   const contents = [pageOneContent(), pageTwoContent()]
+  for (let page = 3; page <= count; page += 1) contents.push(extraPageContent(page))
   const pageIds = []
   for (const content of contents) {
     const contentId = addObject(streamObject(content))

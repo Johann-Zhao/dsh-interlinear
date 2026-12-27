@@ -33,7 +33,6 @@ import {
 import { BatchPanel, BatchReport, type BatchReportItem } from './library/batch-panel.js'
 import { Banners, Topbar } from './library/chrome.js'
 import { copyTextToClipboard } from './library/clipboard.js'
-import { classifyListView, type ListViewState } from './library/detail.js'
 import { DetailPane, ResetDialog, RowMenu } from './library/detail-overlays.js'
 import { HighlightsTab, NotesTab } from './library/detail-tabs.js'
 import { ActiveFilterChips, FilterDrawer, FilterSidebar } from './library/filters-sidebar.js'
@@ -41,21 +40,14 @@ import {
   formatHighlightBlockRef,
   formatPaperWikiLink,
   formatPdfPageLink,
-  ORDER_LABELS,
   PROPERTY_LABELS,
   projectLabel,
-  SORT_OPTIONS,
   STATUS_VALUES,
   sanitizeWikiAlias,
 } from './library/format.js'
 import { ImportPanel, ImportResult } from './library/import-panel.js'
-import {
-  formatMatchCount,
-  libraryListEmptyCopy,
-  planLibraryColumns,
-  planLibraryFooter,
-} from './library/layout.js'
-import { PaperRows, rowDomId } from './library/list-rows.js'
+import { planLibraryColumns } from './library/layout.js'
+import { rowDomId } from './library/list-rows.js'
 import {
   type AuthoritativePaperMutation,
   detailAfterAcceptedDeltas,
@@ -68,6 +60,7 @@ import {
   paperFromDetail,
   removeSelectedIds,
 } from './library/list-sync.js'
+import { ListPane } from './library/list-view.js'
 import {
   addProjectDelta,
   addTagDelta,
@@ -105,8 +98,6 @@ import {
   commitSearch,
   createDefaultQueryState,
   createRequestTracker,
-  effectiveQuery,
-  hasActiveCriteria,
   LIBRARY_PAGE_SIZE,
   type LibraryQueryState,
   queryStateKey,
@@ -3054,103 +3045,6 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     })
   }
 
-  function renderListHeader(listState: ListViewState): React.ReactElement {
-    const target = session
-    const result = target.result
-    const query = target.query
-    return h(
-      'div',
-      {
-        key: 'list-header',
-        style: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 },
-      },
-      h(
-        'div',
-        { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
-        !layout.wide
-          ? h(
-              'button',
-              {
-                ref: filterButtonRef,
-                type: 'button',
-                className: 'lib-btn',
-                'aria-haspopup': 'dialog',
-                'aria-expanded': ui.drawerOpen,
-                'aria-controls': 'lib-filter-drawer',
-                onClick: toggleDrawer,
-                title: '打开工作清单、课题与标签筛选',
-              },
-              `筛选${hasActiveCriteria(effectiveQuery(query)) ? `（${[query.statuses.length, query.flags.length, query.tags.length, query.projects.length, query.q.trim().length > 0 ? 1 : 0].reduce((a, b) => a + b, 0)}）` : ''}`,
-            )
-          : null,
-        h('h2', { style: { margin: 0, fontSize: 14, lineHeight: 1.4 } }, '论文'),
-        h(
-          'span',
-          {
-            role: 'status',
-            'aria-live': 'polite',
-            style: { fontSize: 12, color: COLORS.muted, lineHeight: 1.5 },
-          },
-          result === null
-            ? listState === 'no-connection'
-              ? '尚未连接服务'
-              : listState === 'error'
-                ? '读取失败'
-                : '正在读取…'
-            : formatMatchCount(result.totalMatched),
-        ),
-        h('span', { style: { flex: '1 1 auto' } }),
-        h(
-          'label',
-          {
-            style: {
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 4,
-              fontSize: 12,
-              color: COLORS.muted,
-            },
-          },
-          '排序',
-          h(
-            'select',
-            {
-              className: 'lib-input',
-              'aria-label': '排序方式',
-              value: query.sort,
-              disabled: connection === undefined,
-              onChange: (event: React.ChangeEvent<HTMLSelectElement>) => {
-                const current = sessionRef.current.query
-                const next = setLibrarySort(
-                  current,
-                  event.target.value as LibraryQueryState['sort'],
-                )
-                if (next !== current) commitQuery(next)
-              },
-              style: { padding: '3px 6px' },
-            },
-            ...SORT_OPTIONS.map((option) =>
-              h('option', { key: option.value, value: option.value }, option.label),
-            ),
-          ),
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'lib-btn',
-            'aria-label': `切换排序方向（当前${ORDER_LABELS[query.order]}）`,
-            title: '切换升序 / 降序（会重置到第一页）',
-            disabled: connection === undefined,
-            onClick: () => commitQuery(toggleLibraryOrder(sessionRef.current.query)),
-          },
-          query.order === 'desc' ? '降序 ↓' : '升序 ↑',
-        ),
-      ),
-      renderFilterChips(),
-    )
-  }
-
   function renderBatchReport(): React.ReactElement | null {
     return h(BatchReport, {
       report: ui.batchReport,
@@ -3185,257 +3079,45 @@ export function LibraryWorkspace(props: LibraryWorkspaceProps): React.ReactEleme
     })
   }
 
-  function renderListEmpty(state: ListViewState): React.ReactNode {
-    const box = (
-      copy: { title: string; hint: string },
-      actions?: React.ReactNode,
-    ): React.ReactElement =>
-      h(
-        'div',
-        {
-          style: {
-            padding: layout.compact ? '22px 12px' : '28px 18px',
-            textAlign: 'center',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6,
-            alignItems: 'center',
-            minWidth: 0,
-          },
-        },
-        h('strong', { style: { fontSize: 14, color: COLORS.fg } }, copy.title),
-        copy.hint.length > 0
-          ? h(
-              'div',
-              {
-                style: {
-                  fontSize: 12,
-                  color: COLORS.muted,
-                  lineHeight: 1.55,
-                  maxWidth: 420,
-                  overflowWrap: 'anywhere',
-                },
-              },
-              copy.hint,
-            )
-          : null,
-        actions === undefined
-          ? null
-          : h(
-              'div',
-              {
-                style: {
-                  display: 'flex',
-                  gap: 8,
-                  flexWrap: 'wrap',
-                  justifyContent: 'center',
-                  marginTop: 2,
-                },
-              },
-              actions,
-            ),
-      )
-    const retry = (text = '重试'): React.ReactElement =>
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'lib-btn',
-          disabled: ui.queryLoading || connection === undefined,
-          onClick: () => void loadFirstPage(sessionRef.current),
-        },
-        text,
-      )
-    switch (state) {
-      case 'no-connection':
-        return box(libraryListEmptyCopy('no-connection'))
-      case 'loading': {
-        const copy = libraryListEmptyCopy('loading')
-        return h(
-          'div',
-          {
-            role: 'status',
-            'aria-live': 'polite',
-            style: {
-              padding: layout.compact ? '22px 12px' : '28px 18px',
-              textAlign: 'center',
-              fontSize: 12,
-              color: COLORS.muted,
-            },
-          },
-          copy.title,
-        )
-      }
-      case 'error':
-        return box(libraryListEmptyCopy('error', ui.queryError), retry())
-      case 'empty-library':
-        return box(
-          libraryListEmptyCopy('empty-library'),
-          h(
-            React.Fragment,
-            null,
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'lib-btn lib-btn-primary',
-                disabled: ui.importBusy,
-                onClick: () =>
-                  updateUi({ importOpen: true, infoOpen: false, rowMenu: null, importError: null }),
-              },
-              '导入论文',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'lib-btn',
-                disabled: ui.importBusy,
-                onClick: pickPdfFiles,
-              },
-              '选择 PDF 文件…',
-            ),
-          ),
-        )
-      case 'filter-empty':
-        return box(
-          libraryListEmptyCopy('filter-empty'),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'lib-btn lib-btn-primary',
-              onClick: () => commitQuery(clearAllCriteria(sessionRef.current.query)),
-            },
-            '清除条件',
-          ),
-        )
-      case 'no-results':
-        return box(libraryListEmptyCopy('no-results'), retry('重试'))
-      case 'ready':
-        return null
-    }
-  }
-
-  function renderFooter(): React.ReactNode {
-    const result = session.result
-    if (result === null) return null
-    const loaded = session.items.length
-    const footer = planLibraryFooter(
-      loaded,
-      result.totalMatched,
-      session.query.cursor !== undefined,
-    )
-    if (!footer.show) return null
-    return h(
-      'div',
-      {
-        style: {
-          padding: '6px 10px',
-          borderTop: `1px solid ${COLORS.border}`,
-          display: 'flex',
-          gap: 10,
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          fontSize: 12,
-          color: COLORS.muted,
-          minWidth: 0,
-        },
-      },
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'lib-btn',
-          disabled: ui.loadingMore || ui.queryLoading,
-          onClick: () => void loadMore(),
-        },
-        ui.loadingMore ? '正在加载更多…' : '加载更多',
-      ),
-      h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, footer.text),
-    )
-  }
-
-  function renderListPane(): React.ReactElement {
-    const result = session.result
-    const items = session.items
-    const query = session.query
-    const filtersActive = hasActiveCriteria(effectiveQuery(query))
-    const listState = classifyListView({
-      hasConnection: props.connection !== undefined,
-      result,
-      loading: ui.queryLoading,
-      error: ui.queryError,
-      hasFilters: filtersActive,
-    })
-    const multi = isMultiSelected(session.selection)
-    const showInlineBatch = layout.narrow && !ui.narrowDetailOpen && multi
-    return h(
-      'div',
-      {
-        key: 'list-pane',
-        style: {
-          display: 'flex',
-          flexDirection: 'column',
-          gap: layout.compact ? 6 : 8,
-          minWidth: 0,
-          maxWidth: '100%',
-        },
-      },
-      renderListHeader(listState),
-      showInlineBatch ? renderBatchPanel(false) : null,
-      ui.batchReport !== null && !multi ? renderBatchReport() : null,
-      h(
-        'div',
-        {
-          style: {
-            border: `1px solid ${COLORS.border}`,
-            borderRadius: 10,
-            overflow: 'hidden',
-            minWidth: 0,
-            display: 'flex',
-            flexDirection: 'column',
-            background: 'transparent',
-          },
-        },
-        h(
-          'div',
-          {
-            ref: scrollRef,
-            id: 'lib-paper-list',
-            className: 'lib-scroll',
-            role: 'listbox',
-            'aria-label': '论文列表',
-            'aria-multiselectable': true,
-            onScroll: handleListScroll,
-            style: {
-              overflowY: 'auto',
-              maxHeight: 'calc(100vh - 220px)',
-              minHeight: 200,
-              position: 'relative',
-              minWidth: 0,
-            },
-          },
-          listState === 'ready'
-            ? h(PaperRows, {
-                items,
-                selection: session.selection,
-                openMenuPaperId: ui.rowMenu?.paperId,
-                onRowClick: handleRowClick,
-                onOpen: (id) => propsRef.current.onOpen(id),
-                onRowKeyDown: handleRowKeyDown,
-                onRowContextMenu: openRowMenuFromContext,
-                onRowMenuButton: openRowMenuFromButton,
-              })
-            : renderListEmpty(listState),
-        ),
-        renderFooter(),
-      ),
-    )
-  }
-
   // --- render: right detail pane -------------------------------------------
+  function renderListPane(): React.ReactElement {
+    return h(ListPane, {
+      session: {
+        result: session.result,
+        items: session.items,
+        query: session.query,
+        selection: session.selection,
+      },
+      ui,
+      layout,
+      hasConnection: props.connection !== undefined,
+      scrollRef,
+      filterButtonRef,
+      filterChips: renderFilterChips(),
+      onToggleDrawer: toggleDrawer,
+      onSortChange: (sort) => {
+        const current = sessionRef.current.query
+        const next = setLibrarySort(current, sort)
+        if (next !== current) commitQuery(next)
+      },
+      onToggleOrder: () => commitQuery(toggleLibraryOrder(sessionRef.current.query)),
+      onListScroll: handleListScroll,
+      onLoadMore: () => void loadMore(),
+      onRetryLoad: () => void loadFirstPage(sessionRef.current),
+      onOpenImport: () =>
+        updateUi({ importOpen: true, infoOpen: false, rowMenu: null, importError: null }),
+      onPickFiles: pickPdfFiles,
+      onClearCriteria: () => commitQuery(clearAllCriteria(sessionRef.current.query)),
+      onRowClick: handleRowClick,
+      onRowOpen: (id) => propsRef.current.onOpen(id),
+      onRowKeyDown: handleRowKeyDown,
+      onRowContextMenu: openRowMenuFromContext,
+      onRowMenuButton: openRowMenuFromButton,
+      renderInlineBatch: () => renderBatchPanel(false),
+      renderBatchReport: () => renderBatchReport(),
+    })
+  }
+
   function renderRowMenu(): React.ReactNode {
     return h(RowMenu, {
       ui,

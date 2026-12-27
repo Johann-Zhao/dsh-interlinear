@@ -838,6 +838,16 @@ export function invalidateWorkspaceSnapshot(root?: string): void {
   }
 }
 
+/**
+ * Synchronous workspace teardown: cancel the pending debounced cache write
+ * for this exact vault root and drop its warm snapshot. Notes are already
+ * durable; the derived index is disposable and rebuilt on a later cold read.
+ */
+export function disposeWorkspaceSnapshot(root: string): void {
+  discardPendingWorkspaceIndex(root)
+  if (warmSnapshot !== undefined && warmSnapshot.root === root) warmSnapshot = undefined
+}
+
 /** Best-effort atomic refresh of the disposable persistent index. */
 function writeStoredWorkspaceIndex(root: string, snapshot: Snapshot, fingerprint: string): void {
   const cacheDir = vaultPaths(root).cacheDir
@@ -1333,6 +1343,14 @@ export function createWorkspace(options: WorkspaceOptions) {
   const snapshotScopes = new Map<string, string>()
   /** Query cursors are only valid for the vault root that created the snapshot. */
   const snapshotRoots = new Map<string, string>()
+  const touchedRoots = new Set<string>()
+  let disposed = false
+  const activeRoot = (): string => {
+    if (disposed) throw appError('ERR_NOT_FOUND', '工作区已释放，请重新打开工作台。')
+    const root = options.vaultRoot()
+    touchedRoots.add(root)
+    return root
+  }
 
   const deleteScope = (token: string): void => {
     selectionScopes.delete(token)
@@ -2197,9 +2215,9 @@ export function createWorkspace(options: WorkspaceOptions) {
   }
 
   return {
-    query: (query: WorkspaceQuery) => list(options.vaultRoot(), query),
-    detail: (id: string) => detail(options.vaultRoot(), id),
-    all: () => readWorkspaceSnapshot(options.vaultRoot()).papers.map((paper) => paper.paper),
+    query: (query: WorkspaceQuery) => list(activeRoot(), query),
+    detail: (id: string) => detail(activeRoot(), id),
+    all: () => readWorkspaceSnapshot(activeRoot()).papers.map((paper) => paper.paper),
     recordReadingPosition: (
       id: string,
       page: number,
@@ -2208,14 +2226,13 @@ export function createWorkspace(options: WorkspaceOptions) {
         expectedLastPage?: number | null
         hasExpectedLastPage?: boolean
       },
-    ) => recordReadingPosition(options.vaultRoot(), id, page, baseline),
-    highlights: (id: string) => highlights(options.vaultRoot(), id),
-    addHighlight: (id: string, input: AddHighlightInput) =>
-      addHighlight(options.vaultRoot(), id, input),
+    ) => recordReadingPosition(activeRoot(), id, page, baseline),
+    highlights: (id: string) => highlights(activeRoot(), id),
+    addHighlight: (id: string, input: AddHighlightInput) => addHighlight(activeRoot(), id, input),
     removeHighlight: (id: string, highlightId: string) =>
-      removeHighlight(options.vaultRoot(), id, highlightId),
+      removeHighlight(activeRoot(), id, highlightId),
     saveAiExcerpt: (id: string, input: AiExcerptInput): { created: boolean; marker: string } => {
-      const root = options.vaultRoot()
+      const root = activeRoot()
       const { loaded } = unique(root, id)
       let created = false
       let marker = ''
@@ -2228,16 +2245,26 @@ export function createWorkspace(options: WorkspaceOptions) {
       if (created) syncWorkspaceSnapshotNote(root, loaded.paper.notePath)
       return { created, marker }
     },
-    updateProperties: (request: PropertyUpdateRequest) =>
-      updateProperties(options.vaultRoot(), request),
+    updateProperties: (request: PropertyUpdateRequest) => updateProperties(activeRoot(), request),
     updatePropertiesBatch: (
       request: WorkspaceBatchUpdateRequest,
       batchOptions?: { signal?: AbortSignal },
-    ) => updatePropertiesBatch(options.vaultRoot(), request, batchOptions),
+    ) => updatePropertiesBatch(activeRoot(), request, batchOptions),
     createProject: (name: string, template: ProjectNoteTemplate = 'blank') =>
-      createProject(options.vaultRoot(), name, template),
-    obsidianBaseStatus: () => getBaseAssetStatus(options.vaultRoot()),
-    installObsidianBase: () => installBaseAsset(options.vaultRoot()),
+      createProject(activeRoot(), name, template),
+    obsidianBaseStatus: () => getBaseAssetStatus(activeRoot()),
+    installObsidianBase: () => installBaseAsset(activeRoot()),
+    /** Idempotent teardown: cancel cache timers and release all held handles. */
+    dispose: (): void => {
+      if (disposed) return
+      disposed = true
+      for (const root of touchedRoots) disposeWorkspaceSnapshot(root)
+      touchedRoots.clear()
+      snapshots.clear()
+      selectionScopes.clear()
+      snapshotScopes.clear()
+      snapshotRoots.clear()
+    },
   }
 }
 

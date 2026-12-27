@@ -39,4 +39,61 @@ describe('R01/R02 anchored scroll restoration', () => {
       }),
     ).toBe(0)
   })
+
+  it('keeps first/middle/last-page fractions when the surrounding page geometry changes', () => {
+    // First page: no pages above; offset 0.16 of a 1700 px page.
+    expect(
+      restoreAnchorScrollTop({
+        scrollTop: 0,
+        pageTop: 24,
+        paneTop: 8,
+        offset: 0.16,
+        pageHeight: 1700,
+      }),
+    ).toBeCloseTo(24 - 8 + 0.16 * 1700, 5)
+
+    // Middle page 5 after pages above grew: same page appears 420 px lower
+    // in the scroll content and is then 1724 px tall.
+    const middle = restoreAnchorScrollTop({
+      scrollTop: 12900,
+      pageTop: -420,
+      paneTop: 0,
+      offset: 0.305,
+      pageHeight: 1724,
+    })
+    expect(middle).toBeCloseTo(12900 - 420 + 0.305 * 1724, 5)
+
+    // Last page 8 after compare made it shorter (854 px): the same .325
+    // fraction remains reachable when the trailing range is large enough.
+    const last = restoreAnchorScrollTop({
+      scrollTop: 6531,
+      pageTop: -269,
+      paneTop: 0,
+      offset: 0.325,
+      pageHeight: 854,
+    })
+    expect(last).toBeCloseTo(6531 - 269 + 0.325 * 854, 5)
+    expect(last).toBeGreaterThan(6000)
+  })
+
+  it('treats a collapsed page height as at least one pixel without changing offset zero', () => {
+    expect(
+      restoreAnchorScrollTop({
+        scrollTop: 120,
+        pageTop: -30,
+        paneTop: 10,
+        offset: 0,
+        pageHeight: 0,
+      }),
+    ).toBe(80)
+    expect(
+      restoreAnchorScrollTop({
+        scrollTop: 120,
+        pageTop: -30,
+        paneTop: 10,
+        offset: 0.5,
+        pageHeight: 0,
+      }),
+    ).toBe(80.5)
+  })
 })

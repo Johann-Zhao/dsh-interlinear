@@ -22,6 +22,7 @@ const FULL_ANSWER = '完整回答：这篇论文讲的是三遍阅读法。'
 
 let root: string
 let vault: string
+const liveGateways: Array<ReturnType<typeof createGateway>> = []
 
 async function* chunks(items: readonly Record<string, unknown>[]) {
   for (const item of items) yield item
@@ -61,6 +62,7 @@ function makeGateway(
     },
     { dataRoot: path.join(root, 'data'), vaultPath: vault, model: 'probe-model' },
   )
+  liveGateways.push(gateway)
   return gateway
 }
 
@@ -129,6 +131,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.restoreAllMocks()
+  for (const gateway of liveGateways.splice(0)) gateway.dispose()
   // saveAiExcerpt synchronously updates the warm workspace snapshot and
   // schedules its disposable index flush on a 100 ms unref'd debounce timer.
   // Flush/cancel that work before deleting the temp vault; otherwise a slow

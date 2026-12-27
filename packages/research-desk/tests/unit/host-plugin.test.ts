@@ -1,4 +1,4 @@
-﻿import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -8,11 +8,13 @@ import type { ConnectionRpcHandler } from '../../src/host/rpc'
 type FakeContext = PluginContext & {
   handlers: Map<string, ConnectionRpcHandler>
   disposed: () => number
+  teardown: () => void
 }
 
 function createFakeContext(options: { withConnection: boolean }): FakeContext {
   const handlers = new Map<string, ConnectionRpcHandler>()
   let disposedCount = 0
+  const effectDisposers: Array<() => void> = []
   const connection = {
     rpc: {
       handle(channel: string, handler: ConnectionRpcHandler) {
@@ -26,6 +28,9 @@ function createFakeContext(options: { withConnection: boolean }): FakeContext {
   const context: FakeContext = {
     handlers,
     disposed: () => disposedCount,
+    teardown: () => {
+      for (const dispose of effectDisposers.splice(0)) dispose()
+    },
     get() {
       return undefined
     },
@@ -36,9 +41,14 @@ function createFakeContext(options: { withConnection: boolean }): FakeContext {
     },
     effect(create) {
       const disposer = create()
-      return () => {
+      let tornDown = false
+      const teardown = (): void => {
+        if (tornDown) return
+        tornDown = true
         if (typeof disposer === 'function') disposer()
       }
+      effectDisposers.push(teardown)
+      return teardown
     },
     logger: { info: () => undefined, warn: () => undefined },
   }
@@ -97,8 +107,18 @@ describe('host plugin registration', () => {
   it('disposes the RPC channel when the effect is torn down', async () => {
     const ctx = createFakeContext({ withConnection: true })
     apply(ctx, { dataRoot: root, vaultPath: path.join(root, 'vault') })
-    // The fake context returns no disposer to us; plugin teardown is exercised by Cordis in production.
     expect(ctx.handlers.size).toBe(1)
     expect(ctx.disposed()).toBe(0)
+    const handler = ctx.handlers.get('/research-desk')
+    const query = await handler?.('library.query', {}, new AbortController().signal)
+    expect(query?.ok).toBe(true)
+
+    ctx.teardown()
+    expect(ctx.disposed()).toBe(1)
+    // The gateway itself is disposed by the same effect cleanup: a stale
+    // handler reference can no longer reach workspace/public API.
+    const afterDispose = await handler?.('library.query', {}, new AbortController().signal)
+    expect(afterDispose?.ok).toBe(false)
+    if (afterDispose?.ok === false) expect(afterDispose.error.code).toBe('ERR_NOT_FOUND')
   })
 })
