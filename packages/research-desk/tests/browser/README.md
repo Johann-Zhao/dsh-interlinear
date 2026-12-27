@@ -51,7 +51,7 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 - `entry-library.tsx`：真实 `LibraryWorkspace` + 120 篇 mock 库与确定性 mock RPC；通过卸载/重挂模拟从
   阅读器返回并断言恢复多页、滚动、选中与属性草稿。
 
-## 已覆盖用例（115 项；2026-12-27 第十一批续作后）
+## 已覆盖用例（120 项；2026-12-27 第十二批续作后）
 
 | 序号 | 用例名（`run.mjs` 注册名） | 入口 | 断言重点 |
 |---:|---|---|---|
@@ -165,11 +165,16 @@ PDF.js chunk（`src/client/pdf/entry.ts`，内含内联的 pdf.js worker/wasm �
 | 108 | `L01: empty vault shows the real empty state with one query and zero detail/PDF requests` | workbench（?empty=1） | 空态“论文库还是空的”可见；library.query=1、detail=0、vault.get=0、library.page=0、paper.open/page/pdfChunk=0、rows=0、errors=[] |
 | 109 | `L01: offline startup shows bridge and library failures, manual bridge retry recovers and reloads once` | workbench（?offline=1） | 离线：bridge+库错误可见、300ms 零 RPC；上线点真实“重新检查连接”→ping=1、library.query=1、detail=1、rows=1、vault.get=0、library.page=0，250ms 后 query 仍 1 无风暴 |
 | 110 | `L01: a transient library.query failure keeps cached rows and manual Retry restores without legacy scans` | workbench/library | 刷新 query 失败保留旧行/论文与错误 banner，300ms 不自动增 query；点重试恢复：query 1→失败1→重试1、vault.get=0、library.page=0、paper.open=0 |
-| 111 | `L01: delayed PDF module prewarm and reader open share one load and one chunk without scans` | workbench（?loaderDelay=450） | idle 预热进行中真实打开：canvas painted；pdfModuleLoads=1、paper.open=1、lastPage.get=1、pdfChunk=1、page=0、library.query=0、vault.get=0、无失败重试 |
+| 111 | `L01: delayed PDF module prewarm and reader open share one load and one chunk without scans` | workbench（?loaderDelay=450） | 同一测试顺序覆盖 loaderDelay=120/450/900ms：canvas painted 并等待邻页预取完成；pdfModuleLoads=1、paper.open=1、lastPage.get=1、pdfChunk=1、page1 的 paper.page 请求=0、恰好 1 条 page2 邻页预热请求 ok、library.query=0、vault.get=0、无失败重试 |
 | 112 | `L01: warm library remount keeps cached rows with one validation query and no legacy scans` | workbench（同连接 session 重挂） | 懒挂载→首查1→unmount→mount：50 行保留、library.query 1→2、validationLimit=50、cursor undefined、legacyScans=0、errors=[] |
 | 113 | `R11 chrome: topbar IME composition Enter does not submit library search; composition end + Enter submits once` | library（真实键盘+合成 composition） | fill ni+compositionstart 后 Playwright Enter：query 仍 1、草稿 ni 保留（修 composing Enter preventDefault）；compositionend 后填机器学习+真实 Enter：query=2、payload.q 正确一次、errors=[] |
 | 114 | `R11 chrome: InfoPopover opens real nested Base status, recovers via 重新检查, installs via mock, closes notice/panel/backdrop` | library（Base hooks） | 真实打开 #lib-vault-info/aria-expanded；首次 Base status 失败显示错误→重新检查恢复 canInstall→安装成功 success notice/按钮消失→关 notice/panel、重开 installed、backdrop 点击关闭、aria 回落、errors=[] |
 | 115 | `R11 chrome Banners: query-error retry, focus notice dismiss, and notice error role/close work through real UI` | library（fail query/update） | 刷新失败保50行 alert→重试恢复；删聚焦行触发 focusNotice→知道了消失；quick status 写入失败 error notice role=alert→关闭清除且行状态未伪成功、errors=[] |
+| 116 | `R01: multi-page material-point zoom keeps the anchored page fraction through in/out zoom and resize interleave` | workbench（?pages=8） | 8页真实 PDF page5 页内材料点 fx/fy：100→125→100→75%，in .7200/.6200→.7201/.6199、back .7200/.6200、out fy .6202（页面完全容纳居中 scrollLeft=0 导致 fx clamp .7933 如实记录）；缩放预览期间 Win resize−160 仍 page5、125%、fy .6200→.6413（2.1%页高≤2.5%容差）、无跳页/状态丢失 |
+| 117 | `R01/R02 multi-page: first, middle and last pages keep their anchor through AI, compare, focus, thumbnails and Esc` | workbench（?pages=8） | 8页首/中/末（page1 .165/page5 .305/page8 .325）真实 AI 开合、对照开合、page5 缩略图开/Esc、专注进出，全程 currentPage 保持且 page offset 变化≤0.025，errors=[] |
+| 118 | `R01/R02 multi-page: opening directly at the saved final page paints and reports page 8 of 8` | workbench（?pages=8&lastPage=8） | 从保存末页直接恢复，真实绘制第8页、显示“第 8 / 8 页”、offset 0；验证末页 padding 余量与直开路径 |
+| 119 | `R02: reader menu Arrow/Home/End/Enter navigation, tools focus trap and Escape focus return at depth` | workbench | 真实菜单 trigger aria-haspopup/expanded、2 menuitem；ArrowDown/Up/Home/End 循环/边界、Enter 打开真实 role=dialog aria-modal=true 笔记与摘要、Tab/Shift+Tab 焦点陷阱、Esc 先只关菜单 AI 仍开焦点回 trigger/第二次关 AI 焦点 trigger、tools Esc 单层回 trigger、锚点 .305→.305 |
+| 120 | `R12 list view: filter-empty state renders real no-match copy and 清除条件 restores rows` | library（mock，真实抽取组件） | 搜索无匹配：显示“没有匹配的论文”/调整条件提示、rows=0、清除条件按钮；真实点击清除恢复50行、空态消失、queryCalls≥3、errors=[] |
 
 ## 边界
 

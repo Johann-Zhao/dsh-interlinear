@@ -1,6 +1,6 @@
 # 科研工作台 2026-12-25 审计后整改实施记录
 
-> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）；第九批 E01 零 UUID/点击阶段、T03/T07 brief 快照收口、E06 filters-sidebar 与 E04 扩展旧败见第 20 节（代码/测试截至 `e6939d3`，最终干净复验见第 21 节）；第十批 E01 收尾、ReaderTopbar/library chrome、旧 RPC 退役与 chat 清理根因见第 22 节（代码/测试截至 `1b07d38`，最终干净复验见第 23 节）；第十一批 L01 自动验收完成、E06 detail-overlays/IME 修复与 chrome 回放见第 24 节（代码/测试截至 `c545bae`，最终干净复验见第 25 节）。
+> 基线：`feat/professional-translation` 的 `34747a4`（只读审计与文档纠偏见 [35 项闭环状态矩阵](2026-12-25-closure-matrix.md)）。本文件记录审计之后真正落盘的修复、自动证据、独立复核、仍未闭环项与真实验收边界。第一批代码提交截至 `f0361f7`；第二批续作与模型路由见第 6 节（代码/测试截至 `499e7d3`，最终干净复验见第 7 节）；第三批 D01/D03、T01/T05 与独立复核见第 8 节（代码/测试截至 `e4858d1`，最终干净复验见第 9 节）；第四批 D02、R03、R06 见第 10 节（代码/测试截至 `f1e202e`，最终干净复验见第 11 节）；第五批 A03/R04/T09/L04/E06 见第 12 节（代码/测试截至 `28866d8`，最终干净复验见第 13 节）；第六批 L05b/T07/L03/E03 与 T05 父级预取见第 14 节（代码/测试截至 `4965736`，最终干净复验见第 15 节）；第七批 T03/L04 与 L01/E01/L03 S4/E06 推进见第 16 节（代码/测试截至 `9dbd272`，最终干净复验见第 17 节）；第八批 R01/R02 证据、E02 统计、E06/S4 与 T03/T07 打磨见第 18 节（代码/测试截至 `3ec1bef`，最终干净复验见第 19 节）；第九批 E01 零 UUID/点击阶段、T03/T07 brief 快照收口、E06 filters-sidebar 与 E04 扩展旧败见第 20 节（代码/测试截至 `e6939d3`，最终干净复验见第 21 节）；第十批 E01 收尾、ReaderTopbar/library chrome、旧 RPC 退役与 chat 清理根因见第 22 节（代码/测试截至 `1b07d38`，最终干净复验见第 23 节）；第十一批 L01 自动验收完成、E06 detail-overlays/IME 修复与 chrome 回放见第 24 节（代码/测试截至 `c545bae`，最终干净复验见第 25 节）；第十二批 R01/R02 自动验收完成、E06 list-view 与 workspace/gateway dispose 见第 26 节（代码/测试截至 `c1587cc`，最终干净复验见第 27 节）。
 
 ## 1. 这轮先发现了什么
 
@@ -484,3 +484,38 @@
 - `npm run -w @local/research-desk build`：通过；`lib/index.js` **503.6 KB**、`lib/client.js` **1158.7 KB**、`lib/client.pdf.js` **2762.0 KB**。
 - `npm run verify:clean`：在 `c545bae` 干净克隆中 **exit 0**（`.tmp/audit/b11-clean-verify.log`）：克隆 **392 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（115/115）全部成功并清理临时检出。
 - **最终状态**：35 项 = **26 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01）、8 项部分完成（T05/E01/E02/A01/E04/R01/R02/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。
+
+
+## 26. 第十二批：R01/R02 自动验收完成、E06 list-view、workspace/gateway dispose（代码/测试 `c1587cc`）
+
+本轮：audit-reader 做 R01/R02 缩放/末页余量/8页矩阵/键盘焦点；audit-library 再拆 list-view；audit-safety 实现 workspace/gateway dispose；audit-translation/audit-safety 交叉复核；主代理清死 imports、合 R12 回放、验证。**R01/R02 按矩阵 fixture/≤0.025 页高容差口径自动验收完成**，状态 **28/6/1**。（会话 05:16 左右被运行时重启中断，audit-reader 在第 13:21 后从现有工作树续完并验证；无丢改动。）
+
+### 26.1 R01/R02 落盘
+
+- `index.tsx` +13/−1（8617→8702）：zoom layout effect 恢复 scroll 后 `captureReadingAnchor()` 更新 readingAnchorRef；阅读态 page root paddingBottom max(64px,100vh)、focus root opened?max(0px,100vh):0；修复末页开对照 clamp .3248→.0410（修后 .3244 scrollTop6531）；zoom 仍独立指针事务、旧35% fallback 初次 resume 仍需保留。
+- `mini-pdf.mjs` buildMiniPdf(pageCount=2) 默认2页4730B SHA不变，可3..32页；`entry-workbench ?pages=N&lastPage=8` 真实多页；run 新4 browser（+2 unit reader-anchor-scroll）：8页 page5 缩放 in/out/back/75%及 resize interleave（2.1%页高漂移）、8页首/中/末矩阵 offset变化≤0.025、末页直开 offset0、R02 菜单 Arrow/Home/End/Enter/模态 trap/Esc 焦点回 trigger；作者全量后 browser 119，主代理合 library R12 1条→120。
+- 复核 [review-wave12-r01r02](2026-12-27-review-wave12-r01r02.md)：无 must-fix；独立70 unit、21+3 browser；R02 可自动验收完成、R01 fixture/容差口径可完成；残余如 §26.3。
+
+### 26.2 E06 与 dispose
+
+- `library/list-view.tsx` 470 行纯 props（ListHeader/ListEmpty/ListFooter/ListPane），main 实搬343 +薄转发35；主代理按复核删除10行死 imports（classifyListView/ListViewState/ORDER_LABELS/SORT_OPTIONS/formatMatchCount/libraryListEmptyCopy/planLibraryFooter/PaperRows/effectiveQuery/hasActiveCriteria）→ main 3687→3369（−318），本轮合计 +152；新单测7、library 16文件169、R12 filter-empty 回放合主树 1/1（总120）；复核 [review-wave12-listview](2026-12-27-review-wave12-listview.md) 无 must-fix。
+- `workspace.ts` dispose：disposeWorkspaceSnapshot(root) cancel pending timer+清warm；createWorkspace.dispose() touchedRoots 全释放/清 maps/幂等同步/activeRoot 拒新调用/在途 batch 下一 setImmediate scope-changed 停止；`host/index.ts` gateway.dispose：abort chat/清 brief outcomes/summaryDrafts/importers/selection cache/workspace dispose；disposed 防护；ctx.effect cleanup 先注销 RPC 再 gateway.dispose；workspace-dispose.test 6、host-plugin 5、chat afterEach dispose；复核 [review-wave12-dispose](2026-12-27-review-wave12-dispose.md) 无 must-fix、91条/5轮6/6。
+
+### 26.3 残余与状态
+
+- **自动验收完成 28**：T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01/**R01/R02**。
+- **部分完成 6**：T05/E01/E02/A01/E04/E06；**未开始 1**：T10。
+- **R01 残余边界**：zoom 独立事务未统一、zoom+resize 2.1% 页高非零漂移（2.5%容差内）、旧35% fallback 保留、锚点页框比例非正文段落、末页一屏空白尾滚极端 UX、多页×延迟译文/媒体增高组合未测、真实桌面/DPI/模型；测试名 `R01/R02 multi-page:` 需 special filter。
+- **R02 残余**：搜索/抓手未折叠进菜单、reader menu roving Arrow 非 Tab trap、真实桌面/Obsidian/真实模型延迟。
+- **E06**：main3369/index8702仍大；Import/Batches/Properties/DetailBody 未拆；本轮总 +152；R12 只 filter-empty browser，其余既有回归。
+- **dispose**：同 root 多实例模块级 warm/pending 共享；未取消已开始异步动作/UploadStore/已授权 translate/context/模型可能 post-dispose 写派生缓存；同步 throw 直接调用者需注意；cleanup 异常/重复引用可 try/finally；无 ctx.effect 宿主手动 dispose；reader 15s geometry timer 留内存；无首项已写后 partial-prefix 断言/在途 native import。
+- **E01/E02/E04/T05/A01/T10** 残余沿用并暂停真实桌面/模型；E04 真实并发/模型、T05 样本缺、A01/T10 授权。
+
+## 27. 第十二批最终自动验证（代码/测试 `c1587cc`）
+
+- `npm run -w @local/research-desk check`：**exit 0**；Vitest **132 测试文件通过 / 3 skipped（135）**，**1298 条通过 / 10 skipped（1308）**；TypeScript 通过；Biome **263 files，0 error、189 warnings、128 infos**（`.tmp/audit/b12-check-final.log`）。
+- `npm run -w @local/research-desk test:browser`：**120/120 通过**（reader 119；主代理合 R12 filter-empty 1 条 `.tmp/audit/b12-browser-library.log`；clean verify 复跑120/120）。
+- `npm run -w @local/research-desk build`：通过；`lib/index.js` **505.9 KB**、`lib/client.js` **1160.7 KB**、`lib/client.pdf.js` **2762.0 KB**。
+- `npm run verify:clean`：在 `c1587cc` 干净克隆中 **exit 0**（`.tmp/audit/b12-clean-verify-2.log`）：克隆 **398 个文件**、0 PDF、0 CRLF；`npm ci`、`check`、`build`、`test:browser`（120/120）全部成功并清理临时检出。
+- **首次 clean 失败与修正（`c1587cc`）**：首次在 `2bba7ef` 上 verify:clean 时 check/build 通过但 browser 119/120，唯一失败是 `L01: delayed PDF module prewarm...` 断言 `paper.page===0` 得到 1。根因是测试竞态非产品重复请求：`openPaper` 首屏从 `pageDataRefs` 命中不发 page1 RPC；`updateVisiblePages` 在 `RENDER_IDLE_DELAY_MS=120ms` 后按设计后台预热相邻 page2（`paper.page {page:2}`），clean 冷缓存/较慢时序下 page2 请求先于测试采样完成。修复仅测试 `run.mjs`（`c1587cc`，121+/55−）：同一测试顺序覆盖 loaderDelay=120/450/900ms，等待 page1 painted 且 page2 邻页预热 finished/ok 后采样；断言 page1 的 `paper.page` 请求数=0、恰好一条 page2 请求且 ok/finished、paper.open/lastPage.get/pdfChunk/pdfModuleLoads 各1、无旧扫描/错误。定向压力 8 轮×3 时序=24/24 通过；作者全量 check exit0（132文件/1298条）与 browser 120/120；在 `c1587cc` 重跑 verify:clean 通过（120/120）。产品代码未改。
+- **最终状态**：35 项 = **28 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01/R01/R02）、6 项部分完成（T05/E01/E02/A01/E04/E06）、1 项未开始（T10）**。真实 DSH 桌面/Obsidian 并发及 Research Desk 桌面真实模型质量/费用仍未验收。

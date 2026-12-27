@@ -137,6 +137,16 @@
 > - **其他部分项（8）**：T05/E01/E02/A01/E04/R01/R02/E06 残余沿用 §18–§23；E01 真实桌面/替换稿 first-visible/自动新增 units 无 refresh/retry 沿用旧 attempt；E02 真实首次时长/跨端 requestId；R01/R02 缩放/长文多页/真实桌面/搜索抓手；E04 真实桌面/Obsidian/模型边界；T05 样本缺；A01/T10 授权暂停。真实桌面/模型全局未验收。
 > - **最终自动状态**：**26 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01） / 8 项部分完成（T05/E01/E02/A01/E04/R01/R02/E06） / 1 项未开始（T10）**。
 
+## 第十二批续作（2026-12-27；代码/测试 `c1587cc`）
+
+> 详细证据见 [整改实施记录](2026-12-25-implementation.md) §26–§27 与三份复核：[R01/R02](2026-12-27-review-wave12-r01r02.md)、[E06 list-view](2026-12-27-review-wave12-listview.md)、[workspace dispose](2026-12-27-review-wave12-dispose.md)。本批 **R01/R02 自动验收完成**，状态 **28/6/1**。
+>
+> - **R01（自动验收完成，fixture/≤0.025 页高容差口径）**：`c1587cc` zoom 恢复 scroll 后同步 readingAnchorRef；末页/focus paddingBottom 增加滚动余量修复末页开对照 .3248→.0410 clamp（修后 .3244、scrollTop6531）；真实8页 PDF首/中/末页×AI/对照/专注/缩略图/Esc 全程 offset 变化≤0.025；page5 材料点缩放 100→125→100→75% 纵向 .6200→.6199/back .6200/out .6202，fx in .7201/back .7200/75% 居中 clamp .7933；zoom+resize 交错 fy .6200→.6413（2.1% 页高≈40px）在2.5%容差内；直接末页 offset0。新增 4 browser+2 unit；复核无 must-fix、70 unit/21+3 browser、独立建议自动验收完成。明确残余：zoom 仍独立指针事务未真正统一、2.1% 非零漂移/容差余量小、旧35% fallback 仍有初次 resume 职责、锚点为页框比例非正文段落、末页一屏空白尾滚极端UX未测、多页×延迟译文/媒体增高组合未测、真实桌面/DPI/模型未验。测试名 `R01/R02 multi-page:` 无冒号，需 `multi-page` 过滤。
+> - **R02（自动验收完成，fixture/mock）**：真实菜单 ArrowDown/Up/Home/End/Enter、`aria-haspopup/expanded`、真实 `笔记与摘要` dialog `role=dialog aria-modal=true`、Tab/Shift+Tab 焦点陷阱、Esc 先只关菜单（AI 仍开、焦点回 trigger、锚点 .305→.305）、第二次只关 AI 焦点仍 trigger、tools 模态 Esc 单层回 trigger；残：次要搜索/抓手未折叠进菜单、reader menu 为 roving Arrow 非 Tab trap、真实桌面/Obsidian/DPI/模型延迟未验（全局环境残余）。
+> - **E06（仍部分）**：`c1587cc` 新 list-view 470 行纯 props（ListHeader/ListEmpty/ListFooter/ListPane）；main 3687→3369（−318：搬出343/薄转发35/主代理清死imports 10），本轮 +152；library 16 文件 169、新单测7；主树合 R12 filter-empty 真实回放（120）；复核无 must-fix，死 imports 已修；残 Import/Batches/Properties/DetailBody 等，main3369/index8702仍大，不能称 E06 完成/总 LOC 净减。
+> - **workspace/gateway dispose（长期 should-fix 收口）**：`c1587cc` workspace.dispose/gateway.dispose 幂等：cancel pending index timer/清 warm/清 maps/abort chat/拒绝新调用；在途 batch 下一个 setImmediate scope-changed abort 写盘前；ctx.effect cleanup 调 gateway.dispose；新 workspace-dispose 6 测试、host-plugin 5 生命周期验证、chat afterEach dispose；复核无 must-fix、定向91/5轮6/6。残余：同root多实例共享模块级缓存、未取消已开始异步动作/UploadStore、同步 throw 直接调用、cleanup 异常/重复引用、无 ctx.effect 宿主手动 dispose、reader 15s geometry timer 保留。
+> - **最终自动状态**：**28 项自动验收完成（T02/T04/T06/T08/A02/A04/R05/L02/E05/D04/D01/D03/T01/D02/R03/R06/A03/R04/T09/L05/T07/L03/E03/T03/L04/L01/R01/R02） / 6 项部分完成（T05/E01/E02/A01/E04/E06） / 1 项未开始（T10）**。真实桌面/模型全局未验收。
+
 ## 1. 翻译与诊断（T01–T10、E01–E02）
 
 | 项目 | 判定 | 已落盘实现与代码证据 | 已有自动证据 | 主要验收缺口 / 风险 | 建议批次 |
