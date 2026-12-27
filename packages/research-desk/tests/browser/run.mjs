@@ -12705,61 +12705,127 @@ test('L01: a transient library.query failure keeps cached rows and manual Retry 
 test('L01: delayed PDF module prewarm and reader open share one load and one chunk without scans', async () => {
   await withPage('l01-pdf-open-warm', async (page) => {
     await page.setViewportSize({ width: 1280, height: 900 })
-    await page.goto(`${origin}/workbench.html?loaderDelay=450`, { waitUntil: 'domcontentloaded' })
-    const warm = await poll(
-      page,
-      () => {
-        const snapshot = window.__RD_TEST__?.snapshot()
-        if (!snapshot?.ready || snapshot.pdfModuleLoads !== 1) return null
-        if (document.querySelector('button[title="打开阅读器继续阅读"]') === null) return null
-        const query = snapshot.logs.find((log) => log.method === 'library.query')
-        if (!query || query.finishedAt === undefined || !query.ok) return null
-        return { logs: snapshot.logs, pdfModuleLoads: snapshot.pdfModuleLoads }
-      },
-      undefined,
-      { message: 'L01 idle PDF renderer prewarm started', timeout: 10000 },
-    )
-    const beforeOpen = warm.logs.length
-    await page.locator('button[title="打开阅读器继续阅读"]').first().click()
-    const opened = await poll(
-      page,
-      () => {
-        const snapshot = window.__RD_TEST__?.snapshot()
-        if (!snapshot?.ready || snapshot.pdfModuleLoads !== 1) return null
-        if (document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') === null)
-          return null
-        const openLog = snapshot.logs.find((log) => log.method === 'paper.open')
-        if (!openLog || openLog.finishedAt === undefined || !openLog.ok) return null
-        return {
-          logs: snapshot.logs,
-          errors: snapshot.errors,
-          pdfModuleLoads: snapshot.pdfModuleLoads,
-        }
-      },
-      undefined,
-      { message: 'L01 reader opened after shared PDF renderer load', timeout: 30000 },
-    )
-    const openLogs = opened.logs.slice(beforeOpen)
-    const count = (method) => openLogs.filter((log) => log.method === method).length
-    assert.equal(opened.pdfModuleLoads, 1, 'prewarm and first read share one renderer module load')
-    assert.equal(count('paper.open'), 1, 'opening sends one paper.open')
-    assert.equal(count('paper.lastPage.get'), 1, 'opening reads saved progress once')
-    assert.equal(count('paper.pdfChunk'), 1, 'the small fixture PDF is read in one chunk')
-    assert.equal(count('paper.page'), 0, 'the opened first page is used without an extra page RPC')
-    assert.equal(count('paper.lastPage.set'), 0, 'opening does not write progress')
-    assert.equal(count('library.query'), 0, 'opening does not re-query the library')
-    assert.equal(count('vault.get'), 0, 'opening does not use vault.get')
-    assert.equal(count('library.page'), 0, 'opening does not use legacy library.page')
-    const openEntry = openLogs.find((log) => log.method === 'paper.open')
-    assert.equal(openEntry.payload.id, 'fixture-paper')
-    assert.ok(
-      opened.logs.filter((log) => log.method === 'paper.pdfChunk').every((log) => log.ok === true),
-      'no PDF chunk failed or restarted',
-    )
-    assert.deepEqual(opened.errors, [])
-    console.log(
-      `[L01-pdf-open] pdfModuleLoads=${opened.pdfModuleLoads} paper.open=${count('paper.open')} lastPage.get=${count('paper.lastPage.get')} pdfChunk=${count('paper.pdfChunk')} paper.page=${count('paper.page')} library.query=${count('library.query')} vault.get=${count('vault.get')}`,
-    )
+    // Cover three prewarm timings. With loaderDelay 120 the renderer is ready
+    // before open; 450/900 keep the shared import in flight when the reader is
+    // opened. The 120 ms idle neighbour timer can legitimately issue one
+    // background page-2 request before the test observes the first canvas on a
+    // slower machine, so wait for that settled state and assert its exact
+    // identity/count instead of racing "paper.page === 0" against it.
+    for (const loaderDelay of [120, 450, 900]) {
+      await page.goto(`${origin}/workbench.html?loaderDelay=${loaderDelay}`, {
+        waitUntil: 'domcontentloaded',
+      })
+      const warm = await poll(
+        page,
+        () => {
+          const snapshot = window.__RD_TEST__?.snapshot()
+          if (!snapshot?.ready || snapshot.pdfModuleLoads !== 1) return null
+          if (document.querySelector('button[title="打开阅读器继续阅读"]') === null) return null
+          const query = snapshot.logs.find((log) => log.method === 'library.query')
+          if (!query || query.finishedAt === undefined || !query.ok) return null
+          return { logs: snapshot.logs, pdfModuleLoads: snapshot.pdfModuleLoads }
+        },
+        undefined,
+        {
+          message: `L01 idle PDF renderer prewarm started (loaderDelay=${loaderDelay})`,
+          timeout: 10000,
+        },
+      )
+      const beforeOpen = warm.logs.length
+      await page.locator('button[title="打开阅读器继续阅读"]').first().click()
+      const opened = await poll(
+        page,
+        () => {
+          const snapshot = window.__RD_TEST__?.snapshot()
+          if (!snapshot?.ready || snapshot.pdfModuleLoads !== 1) return null
+          if (document.querySelector('[data-rd-page="1"] canvas[data-painted="1"]') === null)
+            return null
+          const openLog = snapshot.logs.find((log) => log.method === 'paper.open')
+          if (!openLog || openLog.finishedAt === undefined || !openLog.ok) return null
+          return {
+            logs: snapshot.logs,
+            errors: snapshot.errors,
+            pdfModuleLoads: snapshot.pdfModuleLoads,
+          }
+        },
+        undefined,
+        {
+          message: `L01 reader opened after shared PDF renderer load (loaderDelay=${loaderDelay})`,
+          timeout: 30000,
+        },
+      )
+      // The idle scheduler may prefetch the adjacent page after 120 ms, before
+      // or after the canvas-painted poll above. Wait until its request has
+      // settled so every timing yields the same observable request set.
+      const settled = await poll(
+        page,
+        () => {
+          const snapshot = window.__RD_TEST__?.snapshot()
+          if (!snapshot) return null
+          const neighbor = snapshot.logs.find(
+            (log) =>
+              log.method === 'paper.page' &&
+              log.payload.page === 2 &&
+              log.finishedAt !== undefined &&
+              log.ok === true,
+          )
+          if (!neighbor) return null
+          return {
+            logs: snapshot.logs,
+            errors: snapshot.errors,
+            pdfModuleLoads: snapshot.pdfModuleLoads,
+          }
+        },
+        undefined,
+        {
+          message: `L01 idle neighbor page-2 prefetch settled (loaderDelay=${loaderDelay})`,
+          timeout: 5000,
+        },
+      )
+      const openLogs = settled.logs.slice(beforeOpen)
+      const count = (method) => openLogs.filter((log) => log.method === method).length
+      const pageRequests = openLogs.filter((log) => log.method === 'paper.page')
+      const pageRequestSummary = pageRequests.map((log) => ({
+        id: log.payload.id,
+        page: log.payload.page,
+        ok: log.ok,
+        finished: log.finishedAt !== undefined,
+      }))
+      assert.equal(
+        opened.pdfModuleLoads,
+        1,
+        `prewarm and first read share one renderer module load (loaderDelay=${loaderDelay})`,
+      )
+      assert.equal(settled.pdfModuleLoads, 1)
+      assert.equal(count('paper.open'), 1, 'opening sends one paper.open')
+      assert.equal(count('paper.lastPage.get'), 1, 'opening reads saved progress once')
+      assert.equal(count('paper.pdfChunk'), 1, 'the small fixture PDF is read in one chunk')
+      assert.deepEqual(
+        pageRequestSummary,
+        [{ id: 'fixture-paper', page: 2, ok: true, finished: true }],
+        'first page uses the paper.open payload; only one idle neighbor page-2 prefetch is issued',
+      )
+      assert.equal(
+        openLogs.filter((log) => log.method === 'paper.page' && log.payload.page === 1).length,
+        0,
+        'the opened first page is never re-requested after cache hit',
+      )
+      assert.equal(count('paper.lastPage.set'), 0, 'opening does not write progress')
+      assert.equal(count('library.query'), 0, 'opening does not re-query the library')
+      assert.equal(count('vault.get'), 0, 'opening does not use vault.get')
+      assert.equal(count('library.page'), 0, 'opening does not use legacy library.page')
+      const openEntry = openLogs.find((log) => log.method === 'paper.open')
+      assert.equal(openEntry.payload.id, 'fixture-paper')
+      assert.ok(
+        openLogs.filter((log) => log.method === 'paper.pdfChunk').every((log) => log.ok === true),
+        'no PDF chunk failed or restarted',
+      )
+      assert.deepEqual(opened.errors, [])
+      assert.deepEqual(settled.errors, [])
+      console.log(
+        `[L01-pdf-open] loaderDelay=${loaderDelay} pdfModuleLoads=${settled.pdfModuleLoads} paper.open=${count('paper.open')} lastPage.get=${count('paper.lastPage.get')} pdfChunk=${count('paper.pdfChunk')} page1RPC=0 neighborPage2=${count('paper.page')} library.query=${count('library.query')} vault.get=${count('vault.get')}`,
+      )
+    }
   })
 })
 test('L01: warm library remount keeps cached rows with one validation query and no legacy scans', async () => {
