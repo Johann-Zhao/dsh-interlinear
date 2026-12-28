@@ -958,7 +958,7 @@ export function SettingsPage(props: SettingsPageProps): React.ReactElement | nul
     h(
       'div',
       { className: 'rd-note', style: { marginTop: 2 } },
-      `未指定时自动探测：已保存的选择 → Obsidian 当前打开的库 → 注册的第一个库 → 默认归档目录（${config.defaultVaultRoot}）。首次导入论文时才创建目录；本机没有 Obsidian 库时，默认使用该默认归档目录。`,
+      `未指定时自动探测：已保存的选择 → Obsidian 当前打开的库 → 注册的第一个库 → 默认归档目录（${config.defaultVaultRoot}）。插件启动或选定归档库时会准备好 Research/ 目录；本机没有 Obsidian 库时默认使用该默认归档目录。`,
     ),
   )
 
