@@ -1,6 +1,6 @@
 # Third-party notices
 
-Research Desk is licensed under the [MIT License](LICENSE). The release also includes or depends on the third-party components below. Their own licenses govern those components.
+Interlinear is licensed under the [MIT License](LICENSE). The release also includes or depends on the third-party components below. Their own licenses govern those components.
 
 ## Bundled resources and assets
 

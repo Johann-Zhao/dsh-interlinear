@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="icon.svg" width="72" height="72" alt="科研工作台图标">
+<img src="icon.svg" width="72" height="72" alt="Interlinear 图标">
 
-# 科研工作台 · Research Desk
+# Interlinear
 
 **把一篇论文真正读懂，而不是囤五十篇。**
 
-面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的本地优先论文阅读工作台。
+面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的本地优先论文阅读工具。
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -16,20 +16,22 @@
 
 </div>
 
-![科研工作台在 DeepSeek Harness 桌面版中的中英对照阅读界面](docs/assets/readme/bilingual.webp)
+![Interlinear 在 DeepSeek Harness 桌面版中的中英对照阅读界面](docs/assets/readme/bilingual.webp)
 
-> 本文截图全部来自本机 DeepSeek Harness 桌面版中运行的真实科研工作台界面，使用真实论文与真实翻译/问答结果；截图不包含 API Key。
+> 本文截图全部来自本机 DeepSeek Harness 桌面版中运行的真实 Interlinear 界面，使用真实论文与真实翻译/问答结果；截图不包含 API Key。
 
-科研工作台把一篇 PDF 变成一条能留下来的学习轨迹：导入论文、读原文、中英对照、划词高亮与翻译、向“读过这篇论文”的 AI 提问、生成结构化摘要，并把笔记和 PDF 一起保存到 Obsidian。论文和笔记始终是本地文件。
+Interlinear 把一篇 PDF 变成一条能留下来的学习轨迹：导入论文、读原文、中英对照、划词高亮与翻译、向“读过这篇论文”的 AI 提问、生成结构化摘要，并把笔记和 PDF 一起保存到 Obsidian。论文和笔记始终是本地文件。
+
+**关于这个名字：** 在西文书籍里，*interlinear* 指“行间对照译本”——译文逐行排在原文旁边或行间；中文里我们常说“字里行间”。Interlinear 做的正是这件事：让原文与中文并排，让批注、高亮和追问发生在字句之间，而原文始终保留在眼前。
 
 ## 功能亮点
 
 | | |
 |---|---|
-| **论文库** — 拖拽或选择 PDF 导入，按阅读状态、标签、课题集中管理；自动续读上次页码。 | ![科研工作台的筛选侧栏、论文列表与详情面板](docs/assets/readme/library.webp) |
-| **专注阅读** — 连续滚动、缩放、专注模式、缩略图、文内搜索、划词高亮。 | ![科研工作台阅读器与顶部工具栏](docs/assets/readme/reader.webp) |
-| **中英对照** — 左侧英文原页、右侧排版整齐的中文阅读页；图片、表格和独立公式保留原图；逐页翻译并缓存，可停止、重试或重译。 | ![科研工作台中英对照阅读界面](docs/assets/readme/bilingual.webp) |
-| **问论文 AI** — 基于论文内容回答，支持“讲解”和“原文依据”两种方式；原文依据会逐条标出引文所在页码。 | ![科研工作台 AI 侧栏回答关于论文的问题](docs/assets/readme/ai-assistant.webp) |
+| **论文库** — 拖拽或选择 PDF 导入，按阅读状态、标签、课题集中管理；自动续读上次页码。 | ![Interlinear 的筛选侧栏、论文列表与详情面板](docs/assets/readme/library.webp) |
+| **专注阅读** — 连续滚动、缩放、专注模式、缩略图、文内搜索、划词高亮。 | ![Interlinear 阅读器与顶部工具栏](docs/assets/readme/reader.webp) |
+| **中英对照** — 左侧英文原页、右侧排版整齐的中文阅读页；图片、表格和独立公式保留原图；逐页翻译并缓存，可停止、重试或重译。 | ![Interlinear 中英对照阅读界面](docs/assets/readme/bilingual.webp) |
+| **问论文 AI** — 基于论文内容回答，支持“讲解”和“原文依据”两种方式；原文依据会逐条标出引文所在页码。 | ![Interlinear AI 侧栏回答关于论文的问题](docs/assets/readme/ai-assistant.webp) |
 
 - **划词工具**：选一段文字即可高亮、查离线词典、翻译句子，或直接问 AI。
 - **结构化摘要**：一键生成“一句话 / 问题 / 方法 / 实验 / 贡献 / 局限”六部分草稿，确认后才写入笔记。
@@ -49,23 +51,25 @@
 1. 打开 DSH，点击左侧栏的 **插件**。
 2. 点击 **添加插件**，把下面这行粘贴到输入框：
    ```text
-   github:Johann-Zhao/research-desk
+   github:Johann-Zhao/dsh-interlinear
    ```
 3. 按提示确认安装。仓库已经自带构建好的 `lib/`，**不需要 Node.js、不需要编译**。
-4. 确认 **科研工作台** 处于启用状态；在左侧栏点击 **科研工作台** 打开。
+4. 确认 **Interlinear** 处于启用状态；在左侧栏点击 **Interlinear** 打开。
 
 ### 方法 B：命令行安装
 
 ```sh
 # profile 不叫 desktop 时，换成你的 profile 名
-dsh plugin --profile desktop add github:Johann-Zhao/research-desk
+dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 ```
 
-> 插件的 npm 包名是 `@johann-zhao/dsh-research-desk`（`dsh-research-desk` 已被另一位作者的插件占用，所以按 DSH 社区惯例放在作者命名空间下）。用上面的 GitHub 地址安装即可，不需要手动输入包名。
+> 插件的 npm 包名是 `dsh-interlinear`（遵循 DSH 社区 `dsh-` 命名惯例；npm 新包名只允许小写，所以展示名是 **Interlinear**，包名是 **dsh-interlinear**）。用上面的 GitHub 地址安装即可，不需要手动输入包名。
+
+> **从旧版升级：** 如果你装过旧名字（科研工作台 / Research Desk，包名 `@johann-zhao/dsh-research-desk` 或本机的 `@local/research-desk`），请先在 DSH 的「插件」里移除它，再按上面的地址安装 **Interlinear**，避免两个版本同时启用。笔记、PDF 和论文库不受影响。
 
 ## 首次使用：只需填入 API Key
 
-1. 第一次打开 **科研工作台**。如果没有检测到可用的密钥，页面顶部会显示：**“最后一步：填入 DeepSeek API Key，开启 AI 阅读”**。如果 DSH 里已经配置过 `DEEPSEEK_API_KEY`，会直接显示 **“● AI 已就绪”**，可以跳到第 3 步。
+1. 第一次打开 **Interlinear**。如果没有检测到可用的密钥，页面顶部会显示：**“最后一步：填入 DeepSeek API Key，开启 AI 阅读”**。如果 DSH 里已经配置过 `DEEPSEEK_API_KEY`，会直接显示 **“● AI 已就绪”**，可以跳到第 3 步。
 2. 粘贴你的 DeepSeek API Key，点击 **保存密钥**（或直接按回车）。
 3. 顶部出现 **“● AI 已就绪 · DeepSeek 官方 API · deepseek-flash”** 就可以开始了。以后想换密钥，点右上角 **更换密钥**。
 
@@ -118,12 +122,12 @@ dsh plugin --profile desktop add github:Johann-Zhao/research-desk
 **Q：卸载插件会删掉我的笔记吗？**
 不会。笔记和 PDF 都是普通文件，保存在你的 Obsidian 库里，卸载插件后仍可直接打开。
 
-**Q：为什么包名有 `@johann-zhao/`？**
-`dsh-research-desk` 已被另一位作者发布到 npm。为避免冲突，并遵守 DSH 社区对第三方插件“使用发布者命名空间、不冒充官方”的惯例，本插件使用 `@johann-zhao/dsh-research-desk`。它不代表 DeepSeek 官方。
+**Q：Interlinear 这个名字是什么意思？**
+它来自书籍文化中的“行间对照”：西文把译文排在原文行间或旁边的版本叫 *interlinear*，中文则常说“字里行间”。插件希望在原文与译文之间、在提问与批注之间，帮你把一篇论文真正读进去。展示名保留首字母大写 `Interlinear`，npm 包名按规范使用全小写 `dsh-interlinear`。它是社区项目，不代表 DeepSeek 官方。
 
 ## 当前状态与限制
 
-这是 **0.2.0** 开源版本：
+这是 **0.3.0** 开源版本：
 
 - **已验证环境**：Windows + DSH 桌面版 0.4.0-rc.1。尚未在其它 DSH 版本、Linux/macOS 或真实 Obsidian 并发编辑下完整验收。
 - **界面语言**：界面目前以中文为主；英文 locale 覆盖插件元数据，界面文字尚未全部翻译。
@@ -166,8 +170,8 @@ lib/           预构建的 DSH bundle 产物
 ## 参与贡献 · 安全 · 许可证
 
 - 欢迎贡献，请先读 [CONTRIBUTING.md](CONTRIBUTING.md)；大改动建议先开 Issue 讨论。
-- 安全或隐私问题请通过 [GitHub 私密漏洞报告](https://github.com/Johann-Zhao/research-desk/security/advisories/new) 提交，不要公开提 Issue。详见 [SECURITY.md](SECURITY.md)。
+- 安全或隐私问题请通过 [GitHub 私密漏洞报告](https://github.com/Johann-Zhao/dsh-interlinear/security/advisories/new) 提交，不要公开提 Issue。详见 [SECURITY.md](SECURITY.md)。
 - **许可证：** [MIT](LICENSE) © 2026 Johann-Zhao。
-- 第三方组件与资源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。科研工作台是社区项目，不是 DeepSeek 官方产品。
+- 第三方组件与资源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。Interlinear 是社区项目，不是 DeepSeek 官方产品。
 
 <div align="center"><sub>为认真读论文而做。请让原文一直可查。</sub></div>

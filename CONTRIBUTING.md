@@ -1,6 +1,6 @@
-# Contributing to Research Desk
+# Contributing to Interlinear
 
-Thanks for taking a look! Research Desk is a community DSH plugin for careful paper reading. Small, well-tested improvements are welcome.
+Thanks for taking a look! Interlinear is a community DSH plugin for careful paper reading. Small, well-tested improvements are welcome.
 
 ## Before you start
 

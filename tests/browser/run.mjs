@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Reproducible browser-layer tests for Research Desk.
+ * Reproducible browser-layer tests for Interlinear.
  *
  * Bundles small test entries (real React 18 + real components + real PDF.js)
  * with esbuild into an isolated OS temp directory, serves them from a local
@@ -104,7 +104,7 @@ function htmlDocument(suite) {
     '<head>',
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    '<title>Research Desk browser fixture</title>',
+    '<title>Interlinear browser fixture</title>',
     '<style>',
     'html,body{margin:0;padding:0;background:#eef0f3;color:#1f2937;font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}',
     '*,*::before,*::after{box-sizing:border-box}',

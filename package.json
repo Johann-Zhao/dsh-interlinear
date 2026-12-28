@@ -1,20 +1,22 @@
 {
-  "name": "@johann-zhao/dsh-research-desk",
-  "version": "0.2.0",
-  "description": "Local-first paper reading workbench for DeepSeek Harness: ingest PDFs, read with layout-preserving Chinese translation, ask cited questions, and keep notes in Obsidian.",
+  "name": "dsh-interlinear",
+  "version": "0.3.0",
+  "description": "Interlinear: local-first paper reading workbench for DeepSeek Harness. Read original PDFs beside a reflowed Chinese translation, highlight, ask the paper questions, and keep notes in Obsidian.",
   "license": "MIT",
   "author": "Johann-Zhao",
-  "homepage": "https://github.com/Johann-Zhao/research-desk#readme",
+  "homepage": "https://github.com/Johann-Zhao/dsh-interlinear#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Johann-Zhao/research-desk.git"
+    "url": "git+https://github.com/Johann-Zhao/dsh-interlinear.git"
   },
   "bugs": {
-    "url": "https://github.com/Johann-Zhao/research-desk/issues"
+    "url": "https://github.com/Johann-Zhao/dsh-interlinear/issues"
   },
   "keywords": [
     "deepseek-harness",
     "dsh-plugin",
+    "interlinear",
+    "bilingual-reading",
     "research",
     "paper-reading",
     "pdf",

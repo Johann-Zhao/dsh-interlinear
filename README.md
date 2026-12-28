@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="icon.svg" width="72" height="72" alt="Research Desk icon">
+<img src="icon.svg" width="72" height="72" alt="Interlinear icon">
 
-# Research Desk
+# Interlinear
 
 **Read one paper properly, not fifty badly.**
 
@@ -16,20 +16,22 @@ A local-first paper reading workspace for [DeepSeek Harness](https://github.com/
 
 </div>
 
-![Research Desk bilingual reading inside DeepSeek Harness Desktop](docs/assets/readme/bilingual.webp)
+![Interlinear bilingual reading inside DeepSeek Harness Desktop](docs/assets/readme/bilingual.webp)
 
-> All screenshots in this README are captured from the real Research Desk plugin running in DeepSeek Harness Desktop on Windows, using real papers and real translation / Q&A output. No API key is shown.
+> All screenshots in this README are captured from the real Interlinear plugin running in DeepSeek Harness Desktop on Windows, using real papers and real translation / Q&A output. No API key is shown.
 
-Research Desk turns a PDF into a study trail you can keep: import papers, read the original, view a Chinese bilingual page beside it, highlight and translate selections, ask an AI that has read the paper, generate a structured summary, and keep notes with the PDF in Obsidian. Papers and notes stay as ordinary local files.
+Interlinear turns a PDF into a study trail you can keep: import papers, read the original, view a Chinese bilingual page beside it, highlight and translate selections, ask an AI that has read the paper, generate a structured summary, and keep notes with the PDF in Obsidian. Papers and notes stay as ordinary local files.
+
+**About the name:** in Western book culture, an *interlinear* edition prints a translation between or beside the lines of the original text — and the Chinese idiom *字里行间* means "between the lines". Interlinear works in that space: original and Chinese side by side, highlights and notes in the margins, and questions you can ask while the text stays in front of you.
 
 ## Highlights
 
 | | |
 |---|---|
-| **Paper library** — import by drag and drop, file picker or path; organise with reading status, tags and projects; resume where you stopped. | ![Research Desk library with filters, paper list and detail pane](docs/assets/readme/library.webp) |
-| **Focused reading** — continuous pages, zoom, focus mode, thumbnails, in-document search, selection highlights. | ![Research Desk reader with its toolbar](docs/assets/readme/reader.webp) |
-| **Bilingual reading** — English original on the left, a reflowed Chinese reading page on the right. Figures, tables and display formulas stay as original crops. Translation runs page by page and is cached; stop, retry or re-translate as needed. | ![Research Desk bilingual reading view](docs/assets/readme/bilingual.webp) |
-| **Ask the paper** — answers grounded in the paper, in two modes: **Explain** (plain-language tutoring) or **Evidence** (quote cards located on their original pages). | ![Research Desk AI panel answering a question about the paper](docs/assets/readme/ai-assistant.webp) |
+| **Paper library** — import by drag and drop, file picker or path; organise with reading status, tags and projects; resume where you stopped. | ![Interlinear library with filters, paper list and detail pane](docs/assets/readme/library.webp) |
+| **Focused reading** — continuous pages, zoom, focus mode, thumbnails, in-document search, selection highlights. | ![Interlinear reader with its toolbar](docs/assets/readme/reader.webp) |
+| **Bilingual reading** — English original on the left, a reflowed Chinese reading page on the right. Figures, tables and display formulas stay as original crops. Translation runs page by page and is cached; stop, retry or re-translate as needed. | ![Interlinear bilingual reading view](docs/assets/readme/bilingual.webp) |
+| **Ask the paper** — answers grounded in the paper, in two modes: **Explain** (plain-language tutoring) or **Evidence** (quote cards located on their original pages). | ![Interlinear AI panel answering a question about the paper](docs/assets/readme/ai-assistant.webp) |
 
 - **Selection tools** — highlight a passage, look up a word in the bundled offline dictionary, translate a sentence, or send the selection to the AI panel.
 - **Structured summaries** — generate a six-part draft (one-liner, problem, method, experiment, contribution, limitations) and save it only when you approve.
@@ -42,32 +44,34 @@ Research Desk turns a PDF into a study trail you can keep: import papers, read t
 
 - **DeepSeek Harness Desktop** with the `desktop` profile (tested on **0.4.0-rc.1**; supported range `>=0.4.0-rc.1 <0.5.0`).
 - **One DeepSeek API key** from [platform.deepseek.com](https://platform.deepseek.com). Translation, Q&A and summaries share this key.
-- **Obsidian is optional.** Without it Research Desk archives papers to a default folder; with it, the plugin prefers your currently open vault.
+- **Obsidian is optional.** Without it Interlinear archives papers to a default folder; with it, the plugin prefers your currently open vault.
 
 ### Option A: install from the DSH UI (recommended)
 
 1. Open DSH and click **Plugins** in the left sidebar.
 2. Click **Add plugin** and paste:
    ```text
-   github:Johann-Zhao/research-desk
+   github:Johann-Zhao/dsh-interlinear
    ```
 3. Confirm the install. The repository already ships the built `lib/` folder, so **no Node.js or build step is required**.
-4. Make sure **Research Desk** is enabled, then open it from the left sidebar.
+4. Make sure **Interlinear** is enabled, then open it from the left sidebar.
 
 ### Option B: install from the command line
 
 ```sh
 # Replace "desktop" if your DSH profile has a different name.
-dsh plugin --profile desktop add github:Johann-Zhao/research-desk
+dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 ```
 
-> The npm package name is `@johann-zhao/dsh-research-desk`. Another author already publishes `dsh-research-desk` on npm, so this plugin is scoped under its publisher namespace, following DSH's community convention of avoiding collisions and not imitating official packages. Install from the GitHub address above; you do not need to type the package name.
+> The npm package name is `dsh-interlinear` (following DSH's community `dsh-` convention). npm requires new package names to be lowercase, so the display name is **Interlinear** while the package name is **dsh-interlinear**. Install from the GitHub address above; you do not need to type the package name.
+
+> **Upgrading from an older version:** if you installed an earlier name (Research Desk / 科研工作台, package `@johann-zhao/dsh-research-desk` or a local `@local/research-desk`), remove it in DSH's **Plugins** page first, then install **Interlinear** from the address above so both versions are never enabled together. Notes, PDFs and your library are unaffected.
 
 ## First run: only fill in the API key
 
 The in-app UI is currently in Chinese; the exact labels you will see are quoted below.
 
-1. Open **科研工作台** (Research Desk). If no key is detected yet, the top of the page shows a setup card: **“最后一步：填入 DeepSeek API Key，开启 AI 阅读”** (*One last step: add your DeepSeek API key to unlock AI reading*). If DSH already has `DEEPSEEK_API_KEY`, you will see **“AI 已就绪”** (*AI ready*) directly and can skip to step 3.
+1. Open **Interlinear**. If no key is detected yet, the top of the page shows a setup card: **“最后一步：填入 DeepSeek API Key，开启 AI 阅读”** (*One last step: add your DeepSeek API key to unlock AI reading*). If DSH already has `DEEPSEEK_API_KEY`, you will see **“AI 已就绪”** (*AI ready*) directly and can skip to step 3.
 2. Paste your DeepSeek API key and click **“保存密钥”** (*Save key*), or press Enter.
 3. When the top bar shows **“AI 已就绪 · DeepSeek 官方 API · deepseek-flash”**, you are done. Click **“更换密钥”** (*Change key*) in the top-right corner whenever you need to replace it.
 
@@ -118,12 +122,12 @@ No. PDFs without a text layer cannot be translated, searched or asked about, tho
 **Will uninstalling delete my notes?**
 No. Notes and PDFs are plain local files in your vault and stay usable after the plugin is removed.
 
-**Why `@johann-zhao/` in the package name?**
-`dsh-research-desk` is already published on npm by another author. To avoid collisions and follow the DSH community convention of publisher-scoped names (and never pretending to be an official DeepSeek package), this plugin is published as `@johann-zhao/dsh-research-desk`. It is a community project, not an official DeepSeek product.
+**What does the name Interlinear mean?**
+It comes from book culture: an *interlinear* edition places a translation between or beside the lines of the original, and the Chinese idiom *字里行间* means "between the lines". The plugin tries to work in that space — original text, translation, questions and notes side by side. The display name keeps the capital I as **Interlinear**; npm package names must be lowercase, so the package is **dsh-interlinear**. It is a community project, not an official DeepSeek product.
 
 ## Status and limitations
 
-This is the **0.2.0** open-source release:
+This is the **0.3.0** open-source release:
 
 - **Verified on:** Windows + DSH Desktop 0.4.0-rc.1. Other DSH versions, Linux/macOS and concurrent real Obsidian editing have not been fully validated.
 - **UI language:** the interface is mostly Chinese; the English locale covers plugin metadata, not the whole UI.
@@ -166,8 +170,8 @@ lib/           prebuilt DSH bundle outputs
 ## Contributing · Security · License
 
 - Contributions are welcome — read [CONTRIBUTING.md](CONTRIBUTING.md) first and open an issue before large changes.
-- Report security or privacy problems privately via [GitHub security advisories](https://github.com/Johann-Zhao/research-desk/security/advisories/new), not a public issue. See [SECURITY.md](SECURITY.md).
+- Report security or privacy problems privately via [GitHub security advisories](https://github.com/Johann-Zhao/dsh-interlinear/security/advisories/new), not a public issue. See [SECURITY.md](SECURITY.md).
 - **License:** [MIT](LICENSE) © 2026 Johann-Zhao.
-- Third-party components and resources are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Research Desk is a community project and not an official DeepSeek product.
+- Third-party components and resources are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Interlinear is a community project and not an official DeepSeek product.
 
 <div align="center"><sub>Built for careful reading. Keep the original open.</sub></div>

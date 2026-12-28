@@ -1465,8 +1465,8 @@ const connection = createRecoverableConnection(
 ) as unknown as WorkbenchConnection
 
 const MESSAGES: Record<string, string> = {
-  'tab.label': '科研工作台',
-  'page.title': '科研工作台',
+  'tab.label': 'Interlinear',
+  'page.title': 'Interlinear',
   'page.subtitle': '把一篇论文真正读懂，而不是囤五十篇。',
   'bridge.ok': '插件桥接正常',
   'bridge.loading': '正在连接 Host…',

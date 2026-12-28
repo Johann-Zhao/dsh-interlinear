@@ -2,6 +2,13 @@
 
 All notable public changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use semantic versioning.
 
+## [0.3.0] — 2026-12-28
+
+### Changed
+
+- **New name: Interlinear** — the plugin, npm/bundle package and documentation are now **Interlinear** / `dsh-interlinear`. The name comes from *interlinear* editions in book culture (a translation printed between or beside the lines of the original text) and the Chinese idiom “字里行间” (*between the lines*). The DSH sidebar title, plugin metadata, UI error messages, READMEs, detail pages and icon label use the new name; the display name keeps the capital I while npm requires the lowercase package name.
+- **Compatibility kept** — the internal RPC channel (`/research-desk`), bundle row id (`research-desk`) and default `dataRoot` folder (`~/Documents/ResearchDesk`) are unchanged so existing local data remains usable. Users upgrading from 0.2.0 should install `dsh-interlinear` (for example `dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear`) and remove the old `@johann-zhao/dsh-research-desk` or `@local/research-desk` entry.
+
 ## [0.2.0] — 2026-12-28
 
 ### Added
@@ -13,7 +20,7 @@ All notable public changes are recorded here. The format follows [Keep a Changel
 ### Changed
 
 - **Unique package name** — renamed the npm/bundle package from `dsh-research-desk` (already taken on npm by another publisher) to `@johann-zhao/dsh-research-desk`. The bundle patch, client module id and prebuilt `lib/` bundles use the scoped name; the GitHub install address is unchanged.
-- **Clearer setup guidance** — model-authentication and missing-model messages now point to the API-key field at the top of Research Desk.
+- **Clearer setup guidance** — model-authentication and missing-model messages now point to the API-key field at the top of the plugin.
 - **Docs and screenshots** — rewrote README.md and README.zh-CN.md around a "install → paste key → read" flow, updated plugin descriptions in both locales, and replaced harness/mock screenshots with real screenshots of DSH Desktop running the plugin (including the detail-page preview).
 
 ## [0.1.0] — 2026-12-28
@@ -38,5 +45,6 @@ Initial open-source release for DeepSeek Harness Desktop.
 - Windows + DSH Desktop 0.4.0-rc.1 is the tested environment; other desktops/DPI settings and real Obsidian concurrent editing need further validation.
 - No cloud sync, multi-user collaboration or mobile client.
 
-[0.2.0]: https://github.com/Johann-Zhao/research-desk/releases/tag/v0.2.0
-[0.1.0]: https://github.com/Johann-Zhao/research-desk/releases/tag/v0.1.0
+[0.3.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.3.0
+[0.2.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.2.0
+[0.1.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.1.0

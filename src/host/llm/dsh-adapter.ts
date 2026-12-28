@@ -21,7 +21,7 @@ export interface DshLlmAdapterOptions {
 }
 
 export const MODEL_AUTH_ERROR_MESSAGE =
-  '模型鉴权失败：请在「科研工作台」顶部检查或更换 DeepSeek API 密钥'
+  '模型鉴权失败：请在 Interlinear 顶部检查或更换 DeepSeek API 密钥'
 export const MODEL_CONFIG_ERROR_MESSAGE = '模型配置有误：请检查模型、provider 或接口配置'
 export const MODEL_RETRYABLE_ERROR_MESSAGE = '模型调用暂时失败，请稍后重试'
 export const MODEL_CANCELLED_ERROR_MESSAGE = '模型调用已取消或中断，请稍后重试'
