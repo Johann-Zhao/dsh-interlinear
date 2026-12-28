@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Reproducible browser-layer tests for Research Desk.
+ * Reproducible browser-layer tests for Interlinear.
  *
  * Bundles small test entries (real React 18 + real components + real PDF.js)
  * with esbuild into an isolated OS temp directory, serves them from a local
@@ -8,7 +8,7 @@
  * and their latency are mocked in-page; no Host, vault, model or real user
  * PDF is involved.
  *
- * Usage: npm run test:browser -w @local/research-desk
+ * Usage: npm run test:browser
  * Env:   RD_BROWSER_CHANNEL=chrome|msedge|chromium  force a browser channel
  */
 import assert from 'node:assert/strict'
@@ -104,7 +104,7 @@ function htmlDocument(suite) {
     '<head>',
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    '<title>Research Desk browser fixture</title>',
+    '<title>Interlinear browser fixture</title>',
     '<style>',
     'html,body{margin:0;padding:0;background:#eef0f3;color:#1f2937;font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}',
     '*,*::before,*::after{box-sizing:border-box}',
@@ -209,7 +209,13 @@ async function buildSuites() {
       jsx: 'transform',
       jsxFactory: 'React.createElement',
       jsxFragment: 'React.Fragment',
-      define: { 'process.env.NODE_ENV': '"production"' },
+      define: {
+        'process.env.NODE_ENV': '"production"',
+        __RD_PACKAGE_NAME__: '"dsh-interlinear"',
+      },
+      alias: {
+        '@deepseek-ai/dsh-client-ui-primitives': path.join(here, 'primitives-stub.tsx'),
+      },
       logLevel: 'warning',
       sourcemap: false,
       plugins: [generatedAssetsPlugin],

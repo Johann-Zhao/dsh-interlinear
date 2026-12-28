@@ -49,6 +49,8 @@ import type {
 } from '../shared/workspace.js'
 import { diag, diagnosticsEnabled } from './diagnostics.js'
 import type { ModelCredentialManager } from './model-credentials.js'
+import type { PreferencesGateway } from './preferences.js'
+import type { RuntimeConfigGateway } from './runtime-config.js'
 import type { WorkspaceService } from './vault/workspace.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
@@ -210,6 +212,8 @@ export interface HostDeps {
   dataRoot: string
   model: string
   modelCredentials?: ModelCredentialManager
+  preferences?: PreferencesGateway
+  runtimeConfig?: RuntimeConfigGateway
   now?: () => Date
   library?: LibraryGateway
   vault?: VaultGateway
@@ -257,6 +261,20 @@ function requireModelCredentials(deps: HostDeps): ModelCredentialManager {
     throw appError('ERR_MODEL_CONFIG', 'AI 配置服务尚未就绪，请稍后重试')
   }
   return deps.modelCredentials
+}
+
+function requirePreferences(deps: HostDeps): PreferencesGateway {
+  if (deps.preferences === undefined) {
+    throw appError('ERR_NOT_FOUND', '偏好设置尚未就绪')
+  }
+  return deps.preferences
+}
+
+function requireRuntimeConfig(deps: HostDeps): RuntimeConfigGateway {
+  if (deps.runtimeConfig === undefined) {
+    throw appError('ERR_MODEL_CONFIG', '插件配置服务尚未就绪，请稍后重试')
+  }
+  return deps.runtimeConfig
 }
 
 function optionalStringList(value: unknown): string[] | undefined {
@@ -826,6 +844,14 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
             ok: true,
             value: (await requireModelCredentials(deps).clearApiKey()) satisfies ModelSetupStatus,
           }
+        case 'prefs.get':
+          return { ok: true, value: await requirePreferences(deps).get() }
+        case 'prefs.set':
+          return { ok: true, value: await requirePreferences(deps).update(params) }
+        case 'config.get':
+          return { ok: true, value: await requireRuntimeConfig(deps).get() }
+        case 'config.update':
+          return { ok: true, value: await requireRuntimeConfig(deps).update(params) }
         case 'library.list':
           return { ok: true, value: await requireLibrary(deps).list() }
         case 'library.get': {

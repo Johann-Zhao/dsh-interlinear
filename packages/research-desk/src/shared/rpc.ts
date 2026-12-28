@@ -1,5 +1,7 @@
 /** Channel + endpoint names and payload types shared by Host and Client. */
 import type { PaperRecord, PaperSummary } from './library.js'
+import type { UserPreferences } from './preferences.js'
+import type { RuntimeConfigSnapshot } from './runtime-config.js'
 import type {
   InlineTranslationAttemptResult,
   InlineTranslationRepairResult,
@@ -37,6 +39,10 @@ export const RPC_CHANNEL = '/research-desk'
 export const RPC_METHODS = [
   'ping',
   'settings.get',
+  'prefs.get',
+  'prefs.set',
+  'config.get',
+  'config.update',
   'model.status',
   'model.setApiKey',
   'model.clearApiKey',
@@ -138,6 +144,10 @@ export interface UploadAbortResult {
 export interface RpcResults {
   ping: PingResult
   'settings.get': SettingsSnapshot
+  'prefs.get': UserPreferences
+  'prefs.set': UserPreferences
+  'config.get': RuntimeConfigSnapshot
+  'config.update': RuntimeConfigSnapshot
   'model.status': ModelSetupStatus
   'model.setApiKey': ModelSetupStatus
   'model.clearApiKey': ModelSetupStatus

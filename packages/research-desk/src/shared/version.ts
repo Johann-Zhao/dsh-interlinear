@@ -1,5 +1,5 @@
 /** Version surfaced by ping; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.3.0'
+export const PLUGIN_VERSION = '0.4.0'
 
 /** Default model used for all Interlinear calls (DeepSeek official API catalog). */
 export const DEFAULT_MODEL = 'deepseek-flash'

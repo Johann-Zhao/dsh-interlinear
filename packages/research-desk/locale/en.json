@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Interlinear",
-    "description": "Read, ask and keep your papers. The name comes from 'reading between the lines' and the interlinear editions of classic texts, where a translation sits beside the original. After installing, open Interlinear from the sidebar and paste your DeepSeek API key at the top to import PDFs, read the original, use the Chinese bilingual view, translate selections, ask the paper questions, generate structured summaries, and keep notes with the PDFs in an Obsidian vault. Papers and notes stay on your computer; translation, Q&A and summaries send the relevant paper text to the DeepSeek official API, while plain reading works offline.",
+    "description": "Read, ask and keep your papers. The name comes from 'reading between the lines' and the interlinear editions of classic texts, where a translation sits beside the original. After installing, open Interlinear from the sidebar and paste your DeepSeek API key at the top to import PDFs, read the original, use the Chinese bilingual view, translate selections, ask the paper questions, generate structured summaries, and keep notes with the PDFs in an Obsidian vault. Open Plugins → Interlinear → Settings to change the key, default answer mode, automatic resume/bilingual reading, or the archive vault and models. Papers and notes stay on your computer; translation, Q&A and summaries send the relevant paper text to the DeepSeek official API, while plain reading works offline.",
     "detail": "docs/DETAIL.md"
   },
   "page": {

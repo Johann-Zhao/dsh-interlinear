@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Interlinear",
-    "description": "把论文读懂、问明白并留下来。安装后从左侧栏打开「Interlinear」，在顶部填入 DeepSeek API Key 即可导入 PDF、阅读原文、使用中英对照、划词翻译、问 AI、生成结构化摘要，并把笔记和 PDF 归档到 Obsidian。名字取意“字里行间”与西文书籍的行间对照译本（interlinear）。论文与笔记保存在本机；翻译、问 AI 和摘要会把相关论文文本发送给 DeepSeek 官方 API，普通阅读不需要联网。",
+    "description": "把论文读懂、问明白并留下来。安装后从左侧栏打开「Interlinear」，在顶部填入 DeepSeek API Key 即可导入 PDF、阅读原文、使用中英对照、划词翻译、问 AI、生成结构化摘要，并把笔记和 PDF 归档到 Obsidian。在「插件 → Interlinear → 设置」中可以更换密钥、选择默认回答方式、开关自动续读与自动中英对照，以及修改归档库与模型。名字取意“字里行间”与西文书籍的行间对照译本（interlinear）。论文与笔记保存在本机；翻译、问 AI 和摘要会把相关论文文本发送给 DeepSeek 官方 API，普通阅读不需要联网。",
     "detail": "docs/DETAIL.zh.md"
   },
   "page": {

@@ -10,10 +10,11 @@
  *
  * The plugin only ever writes inside `<vault>/Research/`.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { appError } from '../../shared/errors.js'
+import type { UserPreferences } from '../../shared/preferences.js'
 
 export type VaultSource = 'config' | 'setting' | 'obsidian-open' | 'obsidian-first' | 'fallback'
 
@@ -56,7 +57,7 @@ export function readObsidianVaults(configPath = defaultObsidianConfigPath()): Ob
   }
 }
 
-export interface SettingsFile {
+export interface SettingsFile extends Partial<UserPreferences> {
   vaultPath?: string
 }
 
@@ -73,9 +74,38 @@ export function readSettings(dataRoot: string): SettingsFile {
 }
 
 export function writeSettings(dataRoot: string, patch: SettingsFile): SettingsFile {
-  const next = { ...readSettings(dataRoot), ...patch }
+  const file = settingsPath(dataRoot)
+  let current: SettingsFile = {}
+  if (existsSync(file)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error()
+      current = parsed as SettingsFile
+    } catch {
+      throw appError(
+        'ERR_WRITE_CONFLICT',
+        '设置文件损坏，未写入以避免覆盖已有设置',
+        '请先修复或备份 settings.json，再重新保存。',
+      )
+    }
+  }
+  const next = { ...current, ...patch }
   mkdirSync(dataRoot, { recursive: true })
-  writeFileSync(settingsPath(dataRoot), `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+  const temp = path.join(
+    dataRoot,
+    `.settings.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
+  )
+  try {
+    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+    renameSync(temp, file)
+  } catch (error) {
+    try {
+      unlinkSync(temp)
+    } catch {
+      // Best-effort cleanup of the temporary file.
+    }
+    throw error
+  }
   return next
 }
 

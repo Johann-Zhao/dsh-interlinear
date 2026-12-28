@@ -4,6 +4,11 @@ import remarkGfm from 'remark-gfm'
 import { newDiagnosticRequestId } from '../shared/diagnostics.js'
 import type { ParsedPage } from '../shared/documents.js'
 import {
+  DEFAULT_USER_PREFERENCES,
+  normalizePreferences,
+  type UserPreferences,
+} from '../shared/preferences.js'
+import {
   type ClientConnection,
   ClientRpcError,
   type ClientRpcResult,
@@ -119,6 +124,7 @@ import {
   resetSearchNavigation,
   searchGenerationCurrent,
 } from './search-navigation.js'
+import { SettingsPage } from './settings-page.js'
 import { type SummaryEditDraft, SummaryEditDraftStore } from './summary-edit-draft.js'
 import { ThumbnailScheduler } from './thumbnail-queue.js'
 
@@ -2067,6 +2073,28 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     [props.connection],
   )
 
+  // Reader defaults come from `<dataRoot>/settings.json`. Loading is
+  // best-effort: before it arrives (or on any failure) the historical
+  // defaults apply; an early open waits at most briefly for this read.
+  const prefsRef = React.useRef<UserPreferences>(DEFAULT_USER_PREFERENCES)
+  const prefsReadyRef = React.useRef(false)
+  const prefsReadyPromiseRef = React.useRef<Promise<void>>(Promise.resolve())
+  React.useEffect(() => {
+    let cancelled = false
+    prefsReadyRef.current = false
+    prefsReadyPromiseRef.current = rpc<UserPreferences>('prefs.get', {})
+      .then((loaded) => {
+        if (!cancelled && loaded !== undefined) prefsRef.current = normalizePreferences(loaded)
+      })
+      .catch(() => undefined)
+      .then(() => {
+        if (!cancelled) prefsReadyRef.current = true
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [rpc])
+
   const cancelHostChatJob = React.useCallback(
     (jobId: string | undefined): void => {
       if (jobId === undefined) return
@@ -2100,7 +2128,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
     setChatMessages([])
     chatDraftRef.current = ''
     setChatDraftResetToken((token) => token + 1)
-    setChatMode('explain')
+    setChatMode(prefsRef.current.defaultChatMode)
     setQuoteChip(undefined)
     setChatStatus('')
     setContextSummary(undefined)
@@ -3270,6 +3298,17 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
 
   const openPaper = React.useCallback(
     async (id: string, target?: { page: number; highlightId?: string }) => {
+      // If the user opens a paper immediately after mount, wait briefly for
+      // the preference read so persisted defaults are not skipped. Failure or
+      // a slow Host falls through to the historical defaults.
+      if (!prefsReadyRef.current) {
+        await Promise.race([
+          prefsReadyPromiseRef.current,
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 800)
+          }),
+        ])
+      }
       openTargetRef.current = target
       // A04: a new open gets a fresh generation before the first await. All
       // paper-scoped view state is detached here, before any B UI can render.
@@ -3372,7 +3411,7 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         setSpacePan(false)
         setPanning(false)
         panDragRef.current = null
-        setInlineMode(false)
+        setInlineMode(prefsRef.current.autoBilingual)
         setInlineHeights({})
         setInlineStatuses({})
         setInlineForceTokens({})
@@ -3396,11 +3435,11 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
         try {
           last = await rpc<number | null>('paper.lastPage.get', { id: result.record.id })
           if (!isCurrentOpen()) return
-          resumePageRef.current = target?.page ?? last ?? null
+          resumePageRef.current = target?.page ?? (prefsRef.current.autoResume ? (last ?? null) : 1)
         } catch {
           last = undefined
           if (!isCurrentOpen()) return
-          resumePageRef.current = target?.page ?? null
+          resumePageRef.current = target?.page ?? (prefsRef.current.autoResume ? null : 1)
         }
         setLibraryStatus(`正在读取 PDF 字节（${Math.round(result.pdfSize / 1024)} KB）…`)
         // Bytes transfer and lazy renderer import are independent: overlap
@@ -8702,5 +8741,23 @@ export function apply(ctx: ClientPluginContext): void {
         if (typeof stopMain === 'function') stopMain()
       }
     }),
+  )
+
+  // Custom Settings tab on this bundle's Plugins detail page. The page owner
+  // keys the configuration slot by bundle package name; the build injects the
+  // current package name so both the published bundle and the local dev link
+  // match their own registration.
+  const packageName =
+    typeof __RD_PACKAGE_NAME__ === 'string' ? __RD_PACKAGE_NAME__ : 'dsh-interlinear'
+  slots.inject('plugins.bundle.config', () =>
+    slots.register(
+      {
+        name: 'plugins.bundle.config',
+        key: packageName,
+        locale: NS,
+        inject: () => ({ connection }),
+      },
+      SettingsPage as React.ComponentType<Record<string, unknown>>,
+    ),
   )
 }

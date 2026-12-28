@@ -38,8 +38,9 @@ Here `this.file` refers to the current project note. Keep the snippet inside a `
 
 ## Data locations
 
-- **Vault:** resolved automatically from the currently open Obsidian vault (or the first registered vault); without Obsidian it falls back to `~/Documents/Obsidian Vault`. An optional `vaultPath` in the plugin row config overrides detection. The plugin never scans or rewrites unrelated vault folders.
+- **Vault:** resolved automatically from the currently open Obsidian vault (or the first registered vault); without Obsidian it falls back to `~/Documents/Obsidian Vault`. An optional `vaultPath` in the plugin row config — editable from **Plugins → Interlinear → 设置 → 数据与关于 → 高级设置** or in the profile YAML — overrides detection. Clearing the row value returns to a previously saved `vaultPath` in `settings.json` and then to auto-detection. The plugin never scans or rewrites unrelated vault folders.
 - **Plugin data:** defaults to `~/Documents/ResearchDesk` on your machine (configurable with `dataRoot`). It stores caches, backups, and downloaded/imported upload staging; it is not a cloud service and contains no account passwords.
+- **Reading and AI defaults:** the default answer mode, auto-resume and auto-bilingual preferences live in `<dataRoot>/settings.json` (alongside any saved `vaultPath`). They contain no API key.
 - **AI provider:** model calls are routed through DeepSeek Harness to the `deepseek-official` provider using the model configured for Interlinear (default `deepseek-flash`). The DeepSeek API key you paste into Interlinear is stored only in DSH's credential store (`DEEPSEEK_API_KEY`); Interlinear does not keep a copy in its config, vault, data folder or logs.
 
 To move or restore a vault, stop the plugin first, back up the entire `<vault>/Research/` directory (or use [the provided scripts](../scripts/backup-vault.mjs)), and copy it back before reopening the vault. Do not edit `.research-desk` cache files by hand.
