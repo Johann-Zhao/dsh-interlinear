@@ -60,8 +60,32 @@ function walkFiles(root) {
 
 function inspectCheckout(checkout, ref) {
   const files = walkFiles(checkout)
-  const textExtensions = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs', '.json', '.md', '.yml', '.yaml', '.css', '.html', '.txt', '.sh', '.ps1'])
-  const binaryExtensions = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.woff', '.woff2'])
+  const textExtensions = new Set([
+    '.ts',
+    '.tsx',
+    '.js',
+    '.mjs',
+    '.cjs',
+    '.json',
+    '.md',
+    '.yml',
+    '.yaml',
+    '.css',
+    '.html',
+    '.txt',
+    '.sh',
+    '.ps1',
+  ])
+  const binaryExtensions = new Set([
+    '.pdf',
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.gif',
+    '.ico',
+    '.woff',
+    '.woff2',
+  ])
   let crlf = 0
   let pdf = 0
   for (const file of files) {
@@ -75,9 +99,10 @@ function inspectCheckout(checkout, ref) {
     if (readFileSync(file).includes(Buffer.from('\r\n'))) crlf += 1
   }
   console.log(`[clean] 已克隆 ${ref}：${files.length} 个文件，${pdf} 个 PDF，${crlf} 个 CRLF 文本`)
-  if (crlf > 0) throw new Error(`干净检出仍有 ${crlf} 个 CRLF 文本文件（检查 .gitattributes / core.autocrlf）`)
+  if (crlf > 0)
+    throw new Error(`干净检出仍有 ${crlf} 个 CRLF 文本文件（检查 .gitattributes / core.autocrlf）`)
   if (pdf > 0) throw new Error('干净检出中出现 PDF 文件（不得携带本机样本）')
-  if (existsSync(path.join(checkout, 'packages/research-desk/src/client/generated/sample-pdf.js'))) {
+  if (existsSync(path.join(checkout, 'src/client/generated/sample-pdf.js'))) {
     throw new Error('干净检出中出现历史 sample-pdf.js')
   }
   return files.length
@@ -90,13 +115,17 @@ function main() {
     if (existsSync(options.dir)) throw new Error(`--dir 必须是不存在的路径：${options.dir}`)
   }
   const parent = options.dir === null ? tmpdir() : path.dirname(options.dir)
-  const checkout = options.dir === null ? mkdtempSync(path.join(parent, 'research-desk-clean-')) : options.dir
+  const checkout =
+    options.dir === null ? mkdtempSync(path.join(parent, 'research-desk-clean-')) : options.dir
   // git clone 允许目标为空目录（mkdtempSync 刚创建）或尚未存在（--dir）。
   run('git', ['clone', '--quiet', '--no-hardlinks', '--local', repoRoot, checkout], repoRoot)
   let ok = false
   try {
     if (options.ref !== 'HEAD') run('git', ['checkout', '--quiet', options.ref], checkout)
-    const resolved = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: checkout, encoding: 'utf8' })
+    const resolved = spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: checkout,
+      encoding: 'utf8',
+    })
     const commit = resolved.status === 0 ? resolved.stdout.trim() : options.ref
     const fileCount = inspectCheckout(checkout, commit)
     run('npm', ['ci', '--prefer-offline'], checkout)
@@ -104,7 +133,9 @@ function main() {
     run('npm', ['run', 'build'], checkout)
     if (!options.skipBrowser) run('npm', ['run', 'test:browser'], checkout)
     ok = true
-    console.log(`\n[clean] 通过：${commit}，${fileCount} 个文件，npm ci / check / build${options.skipBrowser ? '' : ' / test:browser'} 全部成功。`)
+    console.log(
+      `\n[clean] 通过：${commit}，${fileCount} 个文件，npm ci / check / build${options.skipBrowser ? '' : ' / test:browser'} 全部成功。`,
+    )
   } finally {
     if (ok && !options.keep) {
       rmSync(checkout, { recursive: true, force: true, maxRetries: 3 })

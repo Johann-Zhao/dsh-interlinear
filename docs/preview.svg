@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360" role="img" aria-label="Research Desk illustration: a paper beside its layout-preserving Chinese reading view">
+  <defs>
+    <linearGradient id="rd-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#EEF5FF"/>
+      <stop offset=".55" stop-color="#F4F8FD"/>
+      <stop offset="1" stop-color="#E9F6F1"/>
+    </linearGradient>
+    <linearGradient id="rd-page" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#F9FBFF"/>
+    </linearGradient>
+    <linearGradient id="rd-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2F6FED"/>
+      <stop offset="1" stop-color="#2A9D8F"/>
+    </linearGradient>
+    <clipPath id="rd-card-left"><rect x="40" y="38" width="258" height="284" rx="18"/></clipPath>
+    <clipPath id="rd-card-right"><rect x="342" y="38" width="258" height="284" rx="18"/></clipPath>
+  </defs>
+  <rect width="640" height="360" rx="24" fill="url(#rd-bg)"/>
+  <circle cx="588" cy="62" r="46" fill="#D9ECE5" opacity=".7"/>
+  <circle cx="54" cy="322" r="62" fill="#DCE8FB" opacity=".65"/>
+  <g opacity=".5" fill="#A8BED9">
+    <circle cx="316" cy="70" r="2.3"/><circle cx="316" cy="86" r="2.3"/><circle cx="316" cy="102" r="2.3"/>
+    <circle cx="316" cy="258" r="2.3"/><circle cx="316" cy="274" r="2.3"/><circle cx="316" cy="290" r="2.3"/>
+  </g>
+
+  <!-- Source paper -->
+  <g>
+    <rect x="40" y="38" width="258" height="284" rx="18" fill="#29446F" opacity=".10"/>
+    <rect x="38" y="34" width="258" height="284" rx="18" fill="url(#rd-page)" stroke="#D5E0EE" stroke-width="1.5"/>
+    <g clip-path="url(#rd-card-left)">
+      <rect x="38" y="34" width="258" height="20" fill="#EAF0F8"/>
+      <circle cx="55" cy="44" r="3" fill="#F3A65A"/><circle cx="66" cy="44" r="3" fill="#8BC6E8"/><circle cx="77" cy="44" r="3" fill="#9AD6BC"/>
+      <rect x="58" y="72" width="148" height="11" rx="5.5" fill="#1C2E4A"/>
+      <rect x="76" y="91" width="112" height="6" rx="3" fill="#9CB0CA"/>
+      <rect x="58" y="116" width="72" height="8" rx="4" fill="#2F6FED" opacity=".85"/>
+
+      <!-- two-column source layout -->
+      <rect x="58" y="138" width="94" height="5" rx="2.5" fill="#34475F"/>
+      <rect x="58" y="149" width="100" height="5" rx="2.5" fill="#7E91AA"/>
+      <rect x="58" y="160" width="86" height="5" rx="2.5" fill="#7E91AA"/>
+      <rect x="58" y="171" width="97" height="5" rx="2.5" fill="#A1B2C7"/>
+      <rect x="58" y="188" width="64" height="22" rx="5" fill="#FFF1D8" stroke="#F1C67A" stroke-width="1.2"/>
+      <path d="M69 201h16m6-5-4 5 4 5" fill="none" stroke="#C08426" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="58" y="224" width="94" height="5" rx="2.5" fill="#7E91AA"/>
+      <rect x="58" y="235" width="83" height="5" rx="2.5" fill="#7E91AA"/>
+      <rect x="58" y="246" width="72" height="5" rx="2.5" fill="#A1B2C7"/>
+
+      <rect x="170" y="138" width="66" height="5" rx="2.5" fill="#34475F"/>
+      <rect x="170" y="150" width="96" height="5" rx="2.5" fill="#7E91AA"/>
+      <rect x="170" y="161" width="90" height="5" rx="2.5" fill="#7E91AA"/>
+      <rect x="170" y="172" width="82" height="5" rx="2.5" fill="#A1B2C7"/>
+      <!-- original figure: orange dot + signal line -->
+      <rect x="170" y="194" width="96" height="46" rx="6" fill="#EAF1FA" stroke="#9BB2D0" stroke-width="1.5"/>
+      <circle cx="196" cy="217" r="13" fill="#F2A65A"/>
+      <path d="M222 217h28" stroke="#2F6FED" stroke-width="4" stroke-linecap="round"/>
+      <path d="M246 209v16" stroke="#9BB2D0" stroke-width="2" stroke-linecap="round"/>
+      <rect x="170" y="250" width="94" height="5" rx="2.5" fill="#9CB0CA"/>
+      <rect x="178" y="260" width="78" height="5" rx="2.5" fill="#C0CDDB"/>
+      <!-- bookmark -->
+      <path d="M270 34h14v34l-7-5-7 5V34Z" fill="#F2A93B"/>
+    </g>
+  </g>
+
+  <!-- translation bridge arrow -->
+  <circle cx="319" cy="174" r="22" fill="#2F6FED"/>
+  <path d="M308 174h22m-7-7 7 7-7 7" fill="none" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- translated reading view -->
+  <g>
+    <rect x="344" y="38" width="258" height="284" rx="18" fill="#225A67" opacity=".10"/>
+    <rect x="342" y="34" width="258" height="284" rx="18" fill="url(#rd-page)" stroke="#CDE0DA" stroke-width="1.5"/>
+    <g clip-path="url(#rd-card-right)">
+      <rect x="342" y="34" width="258" height="20" fill="#E9F4F0"/>
+      <circle cx="359" cy="44" r="3" fill="#2A9D8F"/><circle cx="370" cy="44" r="3" fill="#8BC6E8"/><circle cx="381" cy="44" r="3" fill="#F3A65A"/>
+      <!-- translated title block -->
+      <rect x="362" y="72" width="182" height="11" rx="5.5" fill="#154C48"/>
+      <rect x="388" y="91" width="130" height="6" rx="3" fill="#8FBEB2"/>
+      <rect x="362" y="116" width="92" height="8" rx="4" fill="#2A9D8F"/>
+
+      <!-- two-column Chinese-like glyph bars -->
+      <g fill="#566D68">
+        <rect x="362" y="138" width="38" height="5" rx="2.5"/><rect x="404" y="138" width="50" height="5" rx="2.5"/>
+        <rect x="362" y="150" width="64" height="5" rx="2.5"/><rect x="430" y="150" width="38" height="5" rx="2.5"/>
+        <rect x="362" y="162" width="88" height="5" rx="2.5"/>
+        <rect x="362" y="174" width="55" height="5" rx="2.5"/><rect x="421" y="174" width="44" height="5" rx="2.5" fill="#A5C4BB"/>
+      </g>
+      <!-- preserved equation as artwork -->
+      <rect x="366" y="190" width="96" height="26" rx="5" fill="#FFF6E2" stroke="#F0CD8B" stroke-width="1.2"/>
+      <path d="M378 204h9m3-5h10m3 10h14m3-8h14m3 9h11" fill="none" stroke="#B58027" stroke-width="2.2" stroke-linecap="round"/>
+      <g fill="#566D68">
+        <rect x="366" y="228" width="76" height="5" rx="2.5"/><rect x="446" y="228" width="40" height="5" rx="2.5" fill="#A5C4BB"/>
+        <rect x="366" y="240" width="84" height="5" rx="2.5"/><rect x="366" y="252" width="52" height="5" rx="2.5"/>
+      </g>
+
+      <!-- neatly reflowed right column: preserved figure repeated as image -->
+      <rect x="472" y="138" width="108" height="5" rx="2.5" fill="#154C48"/>
+      <g fill="#566D68">
+        <rect x="472" y="150" width="98" height="5" rx="2.5"/><rect x="472" y="162" width="104" height="5" rx="2.5"/>
+        <rect x="472" y="174" width="82" height="5" rx="2.5"/>
+      </g>
+      <rect x="472" y="190" width="104" height="46" rx="6" fill="#EAF1FA" stroke="#9BB2D0" stroke-width="1.5"/>
+      <circle cx="499" cy="213" r="13" fill="#F2A65A"/>
+      <path d="M525 213h28" stroke="#2F6FED" stroke-width="4" stroke-linecap="round"/>
+      <path d="M549 205v16" stroke="#9BB2D0" stroke-width="2" stroke-linecap="round"/>
+      <g fill="#A5C4BB">
+        <rect x="472" y="248" width="72" height="5" rx="2.5"/><rect x="472" y="260" width="94" height="5" rx="2.5"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- highlight lens and signal accents -->
+  <g>
+    <circle cx="565" cy="286" r="25" fill="#FFF9E9" fill-opacity=".86" stroke="#E7A63D" stroke-width="6"/>
+    <path d="m583 304 17 17" fill="none" stroke="#B8791B" stroke-width="7" stroke-linecap="round"/>
+    <path d="M555 286c6-8 14-8 20 0" fill="none" stroke="#E7A63D" stroke-width="4" stroke-linecap="round" opacity=".7"/>
+  </g>
+  <g fill="#2A9D8F">
+    <path d="m76 313 3 7 7 3-7 3-3 7-3-7-7-3 7-3 3-7Z" opacity=".78"/>
+    <circle cx="96" cy="334" r="3" opacity=".55"/>
+    <circle cx="593" cy="214" r="4" fill="#2F6FED" opacity=".55"/>
+    <path d="m606 230 2.5 5.5 5.5 2.5-5.5 2.5-2.5 5.5-2.5-5.5-5.5-2.5 5.5-2.5 2.5-5.5Z" fill="#F2A93B" opacity=".84"/>
+  </g>
+</svg>

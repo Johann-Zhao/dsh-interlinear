@@ -2,10 +2,10 @@
   "$schema": "https://biomejs.dev/schemas/2.5.15/schema.json",
   "files": {
     "includes": [
-      "packages/research-desk/src/**",
-      "!packages/research-desk/src/client/generated/**",
-      "packages/research-desk/tests/**",
-      "packages/research-desk/scripts/**"
+      "src/**",
+      "!src/client/generated/**",
+      "tests/**",
+      "scripts/**"
     ]
   },
   "formatter": {

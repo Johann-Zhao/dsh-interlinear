@@ -28,9 +28,9 @@
  */
 import { createHash } from 'node:crypto'
 import {
-  constants as fsConstants,
   copyFileSync,
   createReadStream,
+  constants as fsConstants,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -97,7 +97,9 @@ function parseArgs(argv) {
 
   if (help) return { help: true }
   if (vaultArg === undefined || vaultArg === '') {
-    throw new BackupError('缺少当前 vault 的绝对路径。不会猜测或读取个人库，请显式传入，例如：npm run backup:vault -- "D:\\path\\to\\vault"')
+    throw new BackupError(
+      '缺少当前 vault 的绝对路径。不会猜测或读取个人库，请显式传入，例如：npm run backup:vault -- "D:\\path\\to\\vault"',
+    )
   }
   if (!path.isAbsolute(vaultArg)) {
     throw new BackupError(`vault 必须是绝对路径：${vaultArg}`)
@@ -117,7 +119,10 @@ async function hashFile(filePath) {
 
 function isPathInsideOrEqual(parent, child) {
   const relative = path.relative(parent, child)
-  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  )
 }
 
 function statDirectoryOrThrow(target, missingMessage, notDirectoryMessage) {
@@ -125,7 +130,8 @@ function statDirectoryOrThrow(target, missingMessage, notDirectoryMessage) {
   try {
     stats = statSync(target)
   } catch (error) {
-    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) throw new BackupError(missingMessage)
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR'))
+      throw new BackupError(missingMessage)
     throw error
   }
   if (!stats.isDirectory()) throw new BackupError(notDirectoryMessage)
@@ -160,7 +166,9 @@ function resolveLegacy(dataRoot, legacyArg) {
     throw error
   }
   if (!stats.isDirectory()) {
-    throw new BackupError(`旧库候选路径存在但不是目录，拒绝继续：${candidate}（可用 --legacy 显式指定）`)
+    throw new BackupError(
+      `旧库候选路径存在但不是目录，拒绝继续：${candidate}（可用 --legacy 显式指定）`,
+    )
   }
   return { status: 'copied', sourceRoot: candidate, relativePath: LEGACY_DIR }
 }
@@ -179,6 +187,7 @@ async function snapshotTree({ sourceDir, sourceRoot, backupDir, backupPrefix, ki
         name.includes('\\') ||
         name.includes(':') ||
         name.includes('\0') ||
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: reject control characters in untrusted file names
         /[\u0000-\u001f\u007f]/.test(name)
       ) {
         throw new BackupError(`源文件名包含不受支持的字符，拒绝备份：${fullPath}`)
@@ -206,7 +215,9 @@ async function snapshotTree({ sourceDir, sourceRoot, backupDir, backupPrefix, ki
       try {
         sourceHash = await hashFile(fullPath)
       } catch (error) {
-        throw new BackupError(`读取源文件失败：${fullPath}（${error instanceof Error ? error.message : String(error)}）`)
+        throw new BackupError(
+          `读取源文件失败：${fullPath}（${error instanceof Error ? error.message : String(error)}）`,
+        )
       }
 
       // 复制前再次确认源仍是普通文件（期间可能被替换为链接或移除）。
@@ -229,7 +240,9 @@ async function snapshotTree({ sourceDir, sourceRoot, backupDir, backupPrefix, ki
       try {
         copiedHash = await hashFile(targetPath)
       } catch (error) {
-        throw new BackupError(`复制后读取失败：${targetPath}（${error instanceof Error ? error.message : String(error)}）`)
+        throw new BackupError(
+          `复制后读取失败：${targetPath}（${error instanceof Error ? error.message : String(error)}）`,
+        )
       }
       if (sourceHash.size !== copiedHash.size || sourceHash.sha256 !== copiedHash.sha256) {
         throw new BackupError(
@@ -293,7 +306,10 @@ async function run() {
 
   // 用不带 recursive 的 mkdir 原子占位；毫秒时间戳撞名时只递增后缀，绝不复用已有目录。
   for (let attempt = 1; attempt <= 1000; attempt += 1) {
-    const candidate = path.join(backupsRoot, `research-${stamp}${attempt === 1 ? '' : `-${attempt}`}`)
+    const candidate = path.join(
+      backupsRoot,
+      `research-${stamp}${attempt === 1 ? '' : `-${attempt}`}`,
+    )
     try {
       mkdirSync(candidate)
       destination = candidate
@@ -374,13 +390,18 @@ async function run() {
     entries,
   }
   const manifestPath = path.join(destination, MANIFEST_FILE)
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
+    encoding: 'utf8',
+    flag: 'wx',
+  })
   manifestWritten = true
 
   const counts = countByKind(entries)
   const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0)
   if (legacy.status === 'copied') {
-    console.log(`[backup] legacy: copied（来源 ${legacy.sourceRoot}，${counts['legacy-papers']} 个文件 -> ${LEGACY_DIR}/）`)
+    console.log(
+      `[backup] legacy: copied（来源 ${legacy.sourceRoot}，${counts['legacy-papers']} 个文件 -> ${LEGACY_DIR}/）`,
+    )
   } else {
     console.log(`[backup] legacy: skipped（未发现旧库 Papers，未创建 ${LEGACY_DIR}/）`)
   }
@@ -402,7 +423,9 @@ try {
     if (manifestWritten) {
       console.error(`[backup] 备份目录: ${destination}`)
     } else {
-      console.error(`[backup] 未完成；已创建/已复制的内容保留供排查，且未生成 manifest.json（不能作为有效备份）: ${destination}`)
+      console.error(
+        `[backup] 未完成；已创建/已复制的内容保留供排查，且未生成 manifest.json（不能作为有效备份）: ${destination}`,
+      )
     }
   }
   process.exitCode = 1

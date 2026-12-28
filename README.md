@@ -1,230 +1,177 @@
-# 科研工作台 Research Desk
+<div align="center">
 
-DeepSeek Harness 插件（DSH Host + Client）：**导入论文 → 连续滚动阅读与按页中文对照 → 划高亮 → 随时问一个「读过全文」的 AI（默认用自己的话讲解术语与技术；需要出处时切「原文依据」，逐字定位到原文页码）→ 生成带原文定位的结构化摘要 → 归档进 Obsidian**。
+<img src="icon.svg" width="72" height="72" alt="Research Desk icon">
 
-> **2026-12-25 审计后整改至第十二批（当前口径，代码/测试提交至 `c1587cc`）**：仓库内真实 React 18 + PDF.js 无头浏览器回放 `npm run test:browser` **120/120 通过**；`npm run check` 为 **132 测试文件通过 / 3 skipped（135）、1298 条通过 / 10 skipped（1308）**，TypeScript 通过，Biome 263 files **0 error / 189 warnings / 128 infos**；`npm run build` 为 **Host 505.9 KB / Client 1160.7 KB / PDF chunk 2762.0 KB**；`npm run verify:clean` 在 `c1587cc` 干净克隆复验（见[整改实施记录](docs/verification/2026-12-25-implementation.md) §27）。审计基线 4/29/2 → 第一批 9/24/2 → 第二批 10/24/1 → 第三批 13/21/1 → 第四批 16/18/1 → 第五批 19/15/1 → 第六批 23/11/1 → 第七批 25/9/1 → 第十一批 26/8/1 → 第十二批 **28/6/1**。第十二批（`c1587cc`，三份交叉复核无 must-fix）**R01/R02 自动验收完成（fixture/≤0.025 页高容差口径，真实桌面/DPI/模型仍全局暂停）**：R01 缩放后同步阅读锚点、末页滚动余量修复真实 clamp 缺陷（.3248→.041 修为 .3244，scrollTop6531）、真实 8 页首/中/末页矩阵与 100→125→100→75% 材料点缩放、缩放预览+resize 交错 2.1% 页高漂移在 2.5% 容差内；R02 真实菜单 Arrow/Home/End/Enter、模态 Tab 焦点陷阱、Esc 单层关菜单/AI 且焦点回 trigger；新增 4 browser+2 unit。**E06**：新 `list-view.tsx` 470 行纯 props（ListHeader/ListEmpty/ListFooter/ListPane），main 3687→3369（−318，含清死 imports；本轮 +152），R12 filter-empty 真实回放已合主树（120），仍部分。**workspace/gateway 显式 dispose** 落地：取消 pending index timer/清暖缓存/abort chat/拒绝 disposed 新调用、插件 ctx.effect cleanup 调 dispose；6 条确定性 dispose 单测+host-plugin 清理验证，长期 should-fix 关闭（残余见 §26）。最终 **自动验收完成 28 项、部分完成 6 项（T05/E01/E02/A01/E04/E06）、未开始 1 项（T10）**。**真实 DSH 桌面/Obsidian 并发写入与 Research Desk 桌面真实模型质量/费用仍未验收**（官方 API 最小 smoke 见模型路由条与实施记录 §6）。证据与残余见[35 项矩阵](docs/verification/2026-12-25-closure-matrix.md)与[实施记录](docs/verification/2026-12-25-implementation.md) §8–§27。
+# Research Desk
 
-> **模型路由（2026-12-25 用户要求）**：科研工作台所有模型调用（整页/划词翻译、简报、聊天、摘要、术语兜底等）统一默认 **`deepseek-flash`**，provider 改为 DSH 的 **`deepseek-official`**（DeepSeek 官方 API-key 路由，需在 DSH 凭据库或启动环境提供 `DEEPSEEK_API_KEY`），不再使用 `deepseek-account` 账号路由与 `deepseek-v4-pro`。代码默认值见 `packages/research-desk/src/shared/version.ts` 与 `src/host/index.ts`；`model`/`translationModel` 配置仍可显式覆盖，但当前 desktop profile 未配置 Research Desk 覆盖。提交 `13f0576`（默认值/单测）、`aee2e3b`（provider 与 D04）、`ed1153b`（文档）；新构建已重建并经 `plugin_manager` 重载 `include:research-desk`。**已用 DSH headless 的 `deepseek-official`/`deepseek-flash` 实际调用官方 API 做最小 smoke（最终返回「可用」；usage 9,571 in / 2 out tokens；见实施记录 §6），证明该官方路由、模型与密钥可用；未在 Research Desk 桌面 UI 或真实 vault 中发出真实模型调用，译文质量、费用与延迟仍未验收。**
+**Read one paper properly, not fifty badly.**
 
-> **2026-12-23 版本记录（历史，当前状态见顶部摘要 · 公式原图保真、双语选区问 AI、中文字号与选区高亮）**：在 2026-12-22 的左右对照可读中文页上补全四项体验。① **独立公式不再当文字翻**：在段落成组前按数学字体/符号占比、关系符、编号与上下留白识别整组公式区域，把分子/分母、上下标、求和、编号与分行的 sin/cos 作为**一张原页裁剪图**按阅读顺序放入右页，不送翻译、不重排成散字。Fast-RUA 第 5 页公式 (2)/(3) 已实测完整；表格与图内公式样字符随原图保留，不重复成卡；正文夹带的零散行内公式仍是普通文本，未做 LaTeX/OCR。② **选中文字直接问 AI**：左页英文工具条为「高亮 / 翻译 / 问 AI」，右页中文工具条为「高亮 / 问 AI」；点「问 AI」打开右侧原问答栏、附上所选 p.N 引用并把输入框聚焦，可直接输入回车。③ **中文字号适当下调**：740 px 页宽下正文 14 px、标题 23 px、节标题 18 px、图注 13 px（原为 16 / 25 / 20 / 约14.4），宽度增大仍连续缩放，保留清晰的标题/正文层级和约 1.7 行高。④ **中文选区可持久高亮**：保存实际中文 `zhQuote`、所属译文块 `zhBlockId` 和块内 `zhStart/zhEnd`；右页用原生 CSS Custom Highlight API 标色，不包裹/改写 React 文本节点，缩放重绘与重译后恢复；再选同一处显示「取消高亮」，同块不同中文句可并存。方案、开源检索依据与实现边界见 [docs/29](docs/29-公式原图保真与双语划词改进方案.md)，读数见 [2026-12-23 验收记录](docs/verification/2026-12-23-formula-selection-zh-highlights.md)。
->
-> **验证范围要说清（2026-12-23 当时记录，历史；当前基线见文首）**：`npm run check` 通过（Vitest **66 个测试文件通过 / 2 个 manual 文件跳过，682 条通过 / 3 条跳过**；lint 0 error，保留 57 条既有 warnings）；`npm run build` 通过并已更新 `lib/`（Host 307.9 KB、Client 849.4 KB、PDF chunk 2820.8 KB）。真实 React 18 + 无头 Chrome + 真实 PDF.js 组件 harness 验证 Fast-RUA 第 5 页公式、Attention 第 6 页两行公式/原表保护、字号层级、中文选区/高亮；另用真实 `Workbench` 组件 + 隔离 mock RPC 验证左/右划词工具条、中文/英文 `chat.start.quoteText`、输入框焦点、中文高亮 add/取消全链路。**均为确定性占位译文与 mock RPC，未做真实模型质量/费用评测，未在用户真实 DSH 桌面会话中写入测试高亮**；完整重建后若桌面仍缓存旧脚本，刷新页面/重载 DSH 即可加载新界面。下一条及后文标历史的 16 px 字号、旧原位叠字/整页缓存等描述以本轮为准；公开基线以本轮验收记录为准。
->
-> **前一版记录（2026-12-22 晚 · 近似保版可读中文页）**：左右同宽、右页独立重排、双栏网格/窄页单栏、图/表原像素裁剪、每页独立渐进翻译缓存（`paper-layout-v1`）、失败只重试未完成块。正文当时为 16 px 起、标题 25 px 起；独立公式尚会被误并入正文（已由本轮原图方案取代），中文选区高亮与浮条问 AI 尚未接通（本轮完成）。原始读数和旧字号见 [2026-12-22 验收记录](docs/verification/2026-12-22-bilingual-readable-mirror.md)。
->
-> **历史实验状态（2026-12-22 上午 · 原位叠字，已被近似保版重排取代；保留供回退对照）**：右侧同一页原位中文译页，保持原栏与相对字号；放不下局部回退原文点「译」。模型结果写 `paper-inline-v1`。当时仅第 1 页真实模型目视，后续审计发现高度回调循环、缩放几何回退、双栏交错和缓存语义问题，不能当作当前行为。详见 [旧验收记录](docs/verification/2026-12-22-bilingual-inline-rendering.md)。
+A local-first paper reading workspace for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH).
 
-> **历史实现状态（2026-12-19 晚；以下是当时状态，不代表当前界面）**：论文库当时已升级为 Obsidian Vault 工作区；翻译界面其后先后经历单页原位、图文阅读与 2026-12-22 的左右对照收敛。以下保留接口与验收沿革，不再重复当时的长段操作说明；当前论文库能力与测试基线以下文、源码和现行 [ADR-0011](docs/adr/0011-vault-workspace-contracts.md) 为准。
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-> **上一轮状态（2026-12-19 早先轮次，历史记录）**：在 2026-12-17 阶段基础上，本轮修复四类用户反馈：① **问 AI 默认「讲解」**——用自己的话解释术语/技术，不强制引用、不显示证据卡；需要核对原文时切「原文依据」保留旧严格逐字定位与证据卡，「自动」按问题措辞选择（客户端默认是讲解，不是自动）；② **译文缩放稳定**——已接受的断行/字号随新几何复用，放大重绘期间保留中文墨迹，Fast-RUA 125% 预览中/停稳均未观察到英文闪回；③ **整篇后台预热与缓存复用**——普通阅读打开约 1.2 秒后，客户端按“当前页→后续→此前”低优先级预热未缓存页，单次模型调用超过 60 秒停止本批并保留成功块；完成页持久缓存，重开零重译。同时修复冷 Host 未缓存页拿不到懒加载模型的 P0；④ **模型路由**——本机 desktop profile 修复退役键告警并把全局默认改为 `deepseek-account`/`deepseek-flash`（用户机器状态，不在仓库提交内），工作台显式走官方账号路由。详见 [docs/21](docs/21-论文讲解翻译稳定性与后台预热模型路由修复.md) 与 [docs/19 §14.5](docs/19-科研工作台完整体验评审与改进清单.md)。**仍未完成**：P1-3 的整页翻译默认可读版式、模式开关常驻（本轮只修译文缩放稳定与后台预热，不等于整项完成）；P1-2 余下的模式切换/缩略图等待反馈；真实模型质量黄金集与主张级语义核验。
->
-> **阶段状态（2026-12-17，历史记录）**：导入、三栏论文库、连续滚动阅读、整页中文对照/中文单页、离线词典与划词翻译、高亮（含中英锚点）、右侧流式问 AI、引文原文定位、结构化摘要、Obsidian vault 归档已落地并可用。2026-12-17 落地 P0 体验修正与 P1-1、P2 核心项，P1-4/P1-5 为部分完成（评审见 [docs/19](docs/19-科研工作台完整体验评审与改进清单.md)，实施状态见其 §14）：引文与摘要统一改用「原文已定位 / 未在原文定位」的**文本定位**口径；阅读页头部收为单行省略标题 + 不换行按钮 +「笔记与摘要 ▾」菜单，AI 停靠栏从 DSH 面板顶边下方开始；正常界面隐藏开发者外壳与旧的悬浮「阅读工具」气泡（仅开发者模式保留）；论文库整理详情主操作、作者折叠、路径披露、友好标签，阅读状态按进度派生；摘要只留卡片内一个生成入口，编辑只留单个取消。**P1-2 的冷打开首屏卡顿已由同日 perf 迭代修复**：文字层固定 2 条/批让出主线程 + 首屏 canvas 先显示 + 渲染模块空闲预热并与字节读取并行（单次真机实测首屏位图约 0.69s、主线程长任务阻塞总量降约 98%，详见 [docs/20](docs/20-打开原文加载卡顿定位与修复.md)）；P1-2 余下的模式切换/缩略图等待反馈与 P1-3 仍未处理。此前的缩放/平移、连续滚动渲染调度等能力保持不变。其中引文/证据卡相关展示自 2026-12-19 起仅用于显式「原文依据」模式，默认改走「讲解」，见上段与 docs/21。
->
-> **历史测试基线（2026-12-19）**：`npm run check`（tsc + biome lint + vitest）全通过：Vitest **54 个测试文件通过 / 1 个跳过，554 条通过 / 2 条跳过**（上一基线 51/508；本轮 +3 文件 / +46 条：新增 `chat-modes.test.ts` 28、`translation-background.test.ts` 5、`translation-stability.test.ts` 9，另扩展 rpc/chat-pipeline/paper-translate/gateway-lazy-llm）；`npm run build` 最终洁净构建通过：`lib/index.js 238.5 KB`、`lib/client.js 666.8 KB`、`lib/client.pdf.js 2799.1 KB`，不含临时探针。**真机验证（单机单次现场观察，非正式基准/SLA）**：真实 DSH 窗口默认讲解问 SFT/RL 成功返回（约 <14 秒，非耗时基准），显示 `讲解完成 · 附上 13/13 页`、无证据卡/`[p.N]`；Fast-RUA 切中文对照后从缓存页 1 放大到 125%，约 450ms 中间重绘与约 3s 停稳右页均保持中文墨迹，未观察到英文闪回；后台翻译在普通阅读时把 Fast-RUA 从已缓存 1–2 页自动补齐到 **13 页 / 115 块 / 0 missing**，最终重建重开显示 `译文缓存 13/13 · 已完成`，缓存 `updatedAt`/`mtime_ns` 前后相同（已完成页零重译）。**边界**：本轮真实模型只走了默认讲解；原文依据/自动由单测/fake 覆盖，证据真实模型未重跑；讲解/缩放/后台耗时与缓存读数不是统计基准，真实模型质量黄金集、完整 E2E/CI、语义支持核验仍未完成（详见 [docs/21](docs/21-论文讲解翻译稳定性与后台预热模型路由修复.md)）。
->
-> **历史测试基线（2026-12-17）**：`npm run check`（tsc + biome lint + vitest）全通过：Vitest **51 个测试文件通过 / 1 个跳过，508 通过 / 2 跳过**（上一基线 50 个文件 / 505 条；本次 perf 迭代新增 `tests/unit/text-layer-pacing.test.ts` 3 条）；`npm run build` 通过（`lib/index.js 227.8 KB`、`lib/client.js 653.2 KB`、`lib/client.pdf.js 2799.1 KB`；最终洁净构建不含临时探针）。新增/更新了论文库展示、派生阅读状态、引文定位文案与文字层分批等离线单测与 gateway 集成测试。**真机验证边界**：插件重载后的真实 DSH 窗口已看到新论文库（桥接卡/调试日志/诊断入口消失、路径导入折叠、vault 标签友好、派生计数「待读 4 / 在读 5」、标题无方框字符）；详情主操作置顶、作者折叠与摘要/阅读器/AI 的完整交互走查受本机 CUA 前台输入限制未完成，相关行为由离线单测覆盖，不冒充已逐项目视验收。**2026-12-17 perf 迭代真机验证**：冷打开改前/改后均在真实 DSH 窗口通过 CUA 完成（单次墙钟观察，非正式基准，见 [docs/20](docs/20-打开原文加载卡顿定位与修复.md)）。**真实 DeepSeek 模型的黄金集评测、完整 E2E/CI 仍未完成**；历史证据见 [docs/16](docs/16-可信AI与数据安全改进.md)、[docs/17](docs/17-连续滚动快速翻页性能优化.md)、[docs/18](docs/18-文档阅读器缩放平移体验优化.md)。
->
-> **Obsidian vault 位置（已决策）**：自动探测 Obsidian 当前打开的库（读 `%APPDATA%/obsidian/obsidian.json`）；本机为 `<vault-path>`，可在设置/配置中改。插件只写 `<vault>/Research/` 命名空间，不碰你其他笔记；笔记与 PDF 副本是用户资产，删除插件不影响它们。
+[![License: MIT](https://img.shields.io/badge/license-MIT-2a9d8f.svg)](LICENSE)
+[![DSH](https://img.shields.io/badge/DSH-0.4.0--rc.1-2f6fed.svg)](https://github.com/deepseek-ai/deepseek-harness)
+[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-3c873a.svg)](package.json)
 
-## 这是什么
+</div>
 
-把一篇论文**读进去、问明白、留下来**：
+![Research Desk bilingual reading: the original paper on the left and a reflowed Chinese reading page on the right](docs/assets/readme/bilingual.webp)
 
-1. **导入**：拖拽 PDF、文件选择器多选、「导入 PDF」按钮、按绝对路径或文件夹导入；解析文本层、抓元数据、去重、关键词分类，发布到 `<vault>/Research/Papers/<id>/`（笔记 + PDF）。
-2. **论文库**：Zotero 风格三栏——左侧智能集合（全部/待读/在读/已读/有摘要/有高亮，计数为全库口径）+ 标签云；中间可排序、即输即筛的列表（底部有摘要/有高亮按当前显示条目统计）；右侧详情把「打开阅读」（深色主按钮）与「在 Obsidian 打开」放在标题下，作者默认前 3 位可展开，摘要状态用「还没有摘要 / AI 草稿 / 你已修改」，原始路径收在折叠的「文件位置」里，阅读状态按进度派生。
-3. **阅读**：Word 式连续滚动（可见页 ±1 懒渲染）、缩放/平移、专注阅读、页面缩略图、PDF 内部链接、全文搜索逐处跳转（带「清除」）、自动续读上次页码；右侧有拖动滚动条。普通阅读头部是单条吸顶栏（`data-rd-reader-topbar`）：`← 论文库`、单行省略标题、页码/缩放与适配/滑块、`专注阅读`、`中英对照`（开启后为 `退出对照`）、窄窗对照时的`原文/中文`切换、`问 AI`（打开后为 `关闭 AI`）、`笔记与摘要 ▾`；搜索与抓手在次要行；普通阅读不再显示悬浮「阅读工具」气泡（仅开发者模式保留旧气泡做自检）。缩放按钮/滑块/Ctrl+滚轮/Ctrl+±0 即时预览、不等重光栅化，以鼠标或视口中心为锚点，停稳后才高清重绘；放大后可用抓手、空格或中键拖动，Shift+滚轮/触控板/滚动条横向浏览，适配可回到居中完整宽度；工具条吸顶。**译文随缩放保持稳定（2026-12-19）**：已显示过中文的译文页在缩放重绘时复用先前接受的断行/字号，中文墨迹随旧位图一起保留到新光栅就绪，不因重建图层闪回英文（见 [docs/21](docs/21-论文讲解翻译稳定性与后台预热模型路由修复.md)）。
-4. **中文阅读辅助**：顶部「中英对照」打开左右两页：左侧是可正常选择、高亮和问 AI 的原始 PDF；右侧是独立重排的近似保版中文页。标题、节标题、正文、图注按正确阅读顺序变成自然流；原图、表与公式以原 PDF 像素保留在正文相应的先后位置，不裁成纯文字，也不再往英文原字上叠中文。双栏源页在足够宽时保留左右栏（窄时切线性单栏），整宽图/题注横跨；重启、重排或失败不伪造中文，用清晰占位与「重试未完成译文」表示。顶部对照状态按真实阶段显示（如「正在准备翻译 · 共 N 段」「正在翻译 1 段 · 已完成 0/N 段」「正在核对 1 段 · 已通过 N/N 段」「已停止 · 已保留 N 段 · 还有 M 段」「重译失败 · 已保留旧稿 N/N 段」「右页已译 N/N 段 · 可读中文版式」），并按当前快照提供「停止」「补译剩余」「重译本页」及有参考文献时才出现的选项。不再有中文单页、旧图文阅读、原版对照、连续译文、原位白块/局部小「译」回退或后台整篇预热；切回「退出对照」恢复单页原文。普通划词查词/译句仍是独立功能。当前实现与边界见 [改版计划](docs/28-保版中文对照改版实施计划.md) 和 [验收记录](docs/verification/2026-12-22-bilingual-readable-mirror.md)。
-5. **高亮**：选中文字点「高亮」写入笔记 `## 高亮`（`> 原文（p.N） ^hl-NN` + 可选字符区间 `<!-- span: … -->` + 可选中文锚点 `<!-- zh: … -->`）；再次选中**同一选区**（或双向覆盖 ≥0.9）才显示「取消高亮」，在已高亮句内选一个词/子串是新增一条高亮而不是误删。
-6. **问 AI**：右侧 420px 停靠栏（顶边取工作台根元素实测 `top`，位于 DSH 面板标题栏下方），`chat.start` + 400ms 轮询流式显示；问答前预读整篇论文。**默认「讲解」（2026-12-19 起）**：用自己的话讲术语/技术是什么、为什么需要、怎样工作及在论文里的作用，允许标明为补充背景的通用知识，禁止编造论文的公式/数据/结果/作者动机；不强制引用、不显示证据卡或引文计数，完成状态如 `讲解完成 · 附上 13/13 页`。需要出处时手动切 **「原文依据」**：保留旧严格引文契约与 `finalizeChatAnswer` 本地原文定位——绿色 `✓ 原文已定位 · 第 N 页` / 橙色 `⚠ 未在原文定位` 卡片，**定位只证明引文文本在原文该页出现，不证明引文支持模型的结论**；也可选 **「自动」** 按问题措辞在两者间选择（每次打开论文默认回到「讲解」，不是自动）。多轮追问带最近 6 条历史（只取当前对话面板的消息列表；切换/重新打开论文会重置对话与模式）。摘要生成仍走独立的结构化原文定位流程。
-7. **摘要**：六字段（一句话/问题/方法/实验/贡献/局限）结构化生成，逐字段 evidence 经原文文本定位后只给已定位项追加 `[p.真实页]`；超预算长文整页分块 map-reduce，不静默截断。唯一生成入口在展开的「笔记与摘要」摘要卡片内。
-8. **归档**：笔记为 schema 2 的 Markdown + YAML frontmatter；插件只改约定区块与字段，保留用户自有内容；标签（最多 5 个）与显式阅读状态在「笔记与摘要」中保存。阅读状态默认由 `status` 与进度派生：`last_page>1` 显示为在读，**已读仍需手动标记**；读第 2 页起会在同一次笔记更新里把待读提升为在读。
+> **About the screenshots:** they are captured from the real React 18 + PDF.js UI in the repository's browser harness, using a self-authored synthetic paper and deterministic mock RPC replies. The translated and assistant text is demo content, not output from a paid model run.
 
-> **范围说明（2026-12-16 更新）**：v2.0 起初写过「不做段落中英对照」；**自 2026-11-28 起已实际交付整页中文对照与中文单页**，该能力现属当前范围并取代旧表述（见 [docs/00 范围更新](docs/00-总规划.md)、[docs/14](docs/14-连续滚动与按页对照翻译.md)、[docs/15](docs/15-中英对照原位排版与渐进翻译计划.md)、[docs/16](docs/16-可信AI与数据安全改进.md) 与 ADR-0009/0010）。它不等同于 v1 的三遍精读或逐段句对齐双语精排；**中英句级 source span 的真正语义对齐仍是下一步**。
->
-> **当前明确不做/尚未做**：三遍精读法、5C 卡、人写门禁、计时、图表卡、自建知识图谱/向量库；真实模型黄金集与语义支持核验；独立公式 OCR/LaTeX、句级中英 source-span 语义对齐、跨块/跨页选区、组件完全拆分、真实 DSH 桌面 E2E/CI、vault 完全单源迁移、PDF 丢失重定位、inbox 自动导入、卡片视图、DOI/arXiv 粘贴导入、可访问性/真实输入法与窄窗系统打磨。**已落地但尚有验收缺口或缺陷的项**（包括 Playwright 浏览器层、引文搜索分离 A03、AI 摘录、阅读器与论文库各项）不列入“未做”，逐项状态/缺陷/批次以 [35 项状态矩阵](docs/verification/2026-12-25-closure-matrix.md) 为准；历史背景见 [docs/16](docs/16-可信AI与数据安全改进.md)、[docs/19](docs/19-科研工作台完整体验评审与改进清单.md) 与 [docs/21](docs/21-论文讲解翻译稳定性与后台预热模型路由修复.md)。
+Research Desk turns a PDF into a study trail you can keep: an Obsidian note and archived PDF, reading progress, highlights, a layout-preserving Chinese reading view, evidence-aware summaries, and an AI you can ask about the paper. Your papers and notes stay in local files.
 
-## 交互约定（现行，以源码为准）
+## Highlights
 
-| 场景 | 行为 |
+| | |
 |---|---|
-| 普通阅读选中英文 PDF 文本 | 浮条显示「高亮 / 取消高亮」+「翻译」+「问 AI」；选中 1–3 个词先查离线词典命中即不调模型，句子走模型翻译，译文显示在页面空白区（四边太窄时回退紧凑浮层），点空白或 Esc 关闭 |
-| 选中文字恰为已保存高亮的同一选区（同页、offset 双向覆盖 ≥0.9；无 offset 的旧高亮用规范化文本/词多重集回退） | 第一个按钮变橙色「取消高亮」，点击删除该条；也始终可在展开的高亮列表点「删除」 |
-| 在已高亮句内选一个词、短语、部分重叠或另一处重复句 | 视为**新增**一条高亮（保留原高亮），不显示「取消高亮」；offset 存在时完全以区间为准，不靠文本相似度猜 |
-| 中文译文页选中文本（AI 面板未开） | 仅同一译文块内选区：浮条显示「高亮 / 取消高亮」+「问 AI」，没有「翻译」；保存 `zhQuote/zhBlockId/zhStart/zhEnd` 精确锚定右页，原英文块 `quote` 仅作左页来源锚（块级近似、非逐句对齐）。右页高亮由 CSS Custom Highlight API 绘制，缩放/重译后按块文本重建；同块不同中文句可并存。跨块不生成浮条 |
-| 缩放/拖动 | `−`/`+` 按档位、百分比右侧滑块 50–300% 连续拖；`适配` 回适配宽度居中。`Ctrl/Cmd + =`、`-`、`0` 或 `Ctrl+滚轮`（指针为锚）；`✋ 抓手` 开启后左键拖，或随时按住空格/鼠标中键拖；`Shift+滚轮` 横向滚。缩放按上次光栅 bitmap 即时 CSS 预览、停稳后只重绘可见页，旧图保留到新图替换；**译文页**：预览中不重新量字，已接受的中文断行/字号按较紧的宽高比复用，旧中文墨迹随位图保留到新光栅/TextLayer 就绪，不闪回英文（2026-12-19，见 docs/21） |
-| 按页翻译与缓存（当前） | 仅进入「中英对照」后由当前活动页按小批次请求（客户端每批 6 块/约 1,600 字符为默认上线策略）；Host 只收纯文本块，不接触坐标、字号、图或断行。当前缓存目录 **`<vault>/Research/.research-desk/translations/paper-quality-v1/`**：页面文件为 `<idHash>[-docTag]-p<page>.json`，`CACHE_VERSION=3`，条目存 `sourceHash/qualityKey/zh`，每页独立、临时文件+rename 原子写，源文哈希/模型/提示词/简报/相关术语变化即失效；篇级简报在 `paper-quality-v1/briefs/…-brief.json`。通过检查的块渐进合并并落盘，失败/缺失块按阶段返修或补译；`force:true` 只作用当次「重译本页」。旧 `paper-layout-v1`、`paper-translate-v2`、`paper-inline-v1` 目录**不删除、不读取、不迁移**。当前不请求整篇未打开页；T07/T09 等仍存缺口见矩阵。 |
-| 问 AI | 阅读头部始终有独立按钮，选区浮条也提供「问 AI」（英文/中文均可）；点浮条按钮打开停靠栏、带所选文本与页码并自动聚焦输入框，不自动发送，不需要返回论文库首页。普通阅读不再有悬浮「阅读工具」气泡（仅开发者模式保留旧气泡做自检）。面板是工作台右侧 420px 停靠栏，`top` 取工作台根元素实测 `top`（在 DSH 面板标题栏下方），阅读区自动让出宽度 |
-| 对话面板打开时选中文本 | 左页英文或右页中文选区直接成为输入框底部「引用 p.X：…」chip（不自动发送）；先选中再点「问 AI」也会带入所选文字（中文选区发送中文，而不是对应英文整块）。引用上限 12,000 字符，chip 可滚动查看完整内容；删除 chip 点 × |
-| 模式选择与发送/追问 | 输入区上方 `讲解（默认）/ 原文依据 / 自动`；每次打开论文 `chatMode` 重置为 `讲解`（不持久化）。Enter 发送、Shift+Enter 换行；生成中页面显示「停止」可取消本次生成（A02 校验缺陷见矩阵，修复前半截/中断回答也可能被误判完成并保存为 AI 摘录）；`chat.start` 带 `mode`、当前面板最近 6 条对话消息（prompt 内每条再截到 4,000 字符）；关闭再打开同篇保留消息，切换/重新打开论文时面板消息与模式重置，历史只随当前消息列表携带。回答带解析后的模式小标：`讲解 · 用自己的话帮你理解` 或 `原文依据 · 逐字定位`；`auto` 由 Host `resolveChatMode` 按措辞解析，历史/旧回答缺 mode 按 `evidence` 兼容 |
-| AI 回答完成：讲解（默认） | 按 `CHAT_EXPLAIN_SYSTEM_PROMPT` 用自己的话讲术语/技术（是什么→为什么需要→如何工作/在论文里的作用→类比与边界）；可补充标为“补充背景/一般来说”的通用知识，禁止编造论文公式、数据、结果、作者动机；区分论文明确用法、一般知识、教学推断；论文只用未定义的术语要说明，未附页时说明目前看到的部分。收尾 `finalizeExplainAnswer` 保留正文，仅防御性清理误模仿的 `[p.N]「…」`/`[p.N]`，`citations: []`；**不显示证据卡/引文计数**，状态如 `讲解完成 · 附上 13/13 页`。这是讲解契约不是事实核验 |
-| AI 回答完成：原文依据（显式） | 模型按旧严格契约输出 `[p.N]「原文逐字短引文」`，收尾 `finalizeChatAnswer` 经 `QuoteBinder` 本地原文定位：正文中已定位的引用为 `[p.真实页]`，未定位的标记为 `[未在原文定位]`；消息下方证据栏显示绿色「✓ 原文已定位 · 第 N 页」卡片（附原文短引文，点击跳真实页并高亮原文）或橙色「⚠ 未在原文定位」卡片（原因 + 模型声称引文预览，不呈现为正常引用，仅按模型标注提供纯跳页链接，标题写明「仅按模型标注跳转，该引文未在原文定位」）；证据栏头显示「已定位引文 X 条 · 未定位 Y 条」。这只表示引文文本在原文中被找到，**不表示模型的主张被引文支持** |
-| 上下文状态 | 预读卡/状态行只在完整覆盖时写「已读入全文 N 页」；超预算时写实际可附范围与省略页数/估算 tokens；原文依据模式回答完成写「回答完成 · 附上 x/y 页（受限） · 已定位引文 X 条 · 未定位 Y 条」；讲解模式写「讲解完成 · 附上 x/y 页（受限）」或完整覆盖如 `讲解完成 · 附上 13/13 页`，不报零引文计数。两种模式的上下文预算与覆盖口径相同 |
-| 摘要 | 顶部不再有「生成摘要」；先点顶部 `笔记与摘要 ▾` → `展开笔记与摘要`，摘要卡片内是唯一生成入口：空摘要=`生成摘要`、已有摘要=`重新生成`、生成中=`生成中…`（禁用）→ 写入 `## 摘要`（`summary: ai`）。状态用「还没有摘要 / AI 草稿 / 你已修改」。点「编辑」：空摘要不把占位文字载入编辑框（空白草稿）；编辑态隐藏编辑/生成按钮，只留底部「保存到笔记」与单个「取消」；保存写 `summary: edited` 并提示「已保存你的修改」。再次生成若已手改先确认覆盖（「当前摘要你手动修改过，重新生成会覆盖你的修改，继续？」）；「无高亮继续生成」不阻断；生成状态行/卡片显示 `notice`（全文单次或分 K 段、`引文原文定位 M/N 条成功`、未定位数、缺失字段等） |
-| Esc | 只关最上层：顶部 `笔记与摘要 ▾` 菜单由自身监听在 Esc/点外部时关闭；主链为 选区浮条 → 翻译浮层 → 笔记预览 → 缩略图 →（仅开发者模式的旧气泡）→ 中文对照 → AI 面板（按当前打开者取先）。普通阅读没有悬浮气泡这一层 |
-| 论文库搜索与计数 | 搜索即输即筛（约 220ms 防抖），Enter/「搜索」立即执行；清空后恢复全量。中栏底部「共 X 篇 · 有摘要 Y · 有高亮 Z」按当前显示的 `items` 计算（前端单次显示上限 200 条），不是全库总数；左侧智能集合计数仍为全库口径 |
-| 论文库详情与导入 | 右侧标题下紧跟「打开阅读」（深色主按钮）与「在 Obsidian 打开」；作者默认前 3 位 + `等 N 位 · 展开全部` / `收起作者`；原始笔记绝对路径收在默认折叠的「文件位置」里；摘要状态显示「还没有摘要 / AI 草稿 / 你已修改」，vault 来源显示友好标签（如「已连接 Obsidian 库 · N 篇」）。工具栏主入口为「导入 PDF」+ 拖拽；「刷新」在折叠的「更多」里；「按路径 / 文件夹导入」是折叠区，路径输入框初始为空、占位「粘贴 PDF 或文件夹路径」 |
-| 阅读状态 | 库列表/详情/筛选/计数/排序与 `getNoteMeta` 使用派生状态：显式 `已读` 保持、显式 `在读` 保持，否则 `last_page>1` 显示 `在读`、其余 `待读`。读第 2 页起时 `paper.lastPage.set` 在同一次笔记更新里把 `待读`（或无效值）提升为 `在读`；不覆盖显式 `已读`，翻回第 1 页也不把 `在读` 降级。仅显示派生不写笔记；`已读` 仍需在 `笔记与摘要` 中手动选择并保存。旧 vault 中 `last_page>1` 但仍写 `待读` 的笔记会直接显示在读，不做批量迁移 |
+| **Paper library** — import PDFs by file picker, drop, path, or folder; track reading status, tags, projects, and notes in a worklist. | ![Research Desk library with filters, paper list, and detail pane](docs/assets/readme/library.webp) |
+| **Focused reader** — PDF.js continuous scrolling, zoom, focus mode, thumbnails, in-document search, selection highlights, and saved reading position. | ![Research Desk reader showing a paper with its toolbar](docs/assets/readme/reader.webp) |
+| **Bilingual reading** — a layout-preserving Chinese reading page beside the original, with progressive page translation, cache, stop/retry, and re-translation. | ![Research Desk bilingual reading view](docs/assets/readme/bilingual.webp) |
+| **Ask the paper** — whole-paper context, streaming answers, and two answer modes: **Explain** in plain language, or **Evidence** with quotes located on the original pages. | ![Research Desk AI side panel answering a question about the paper](docs/assets/readme/ai-assistant.webp) |
 
-### 2026-12-17 P0 体验修正（摘要）
+### What is inside
 
-> 注（2026-12-19）：以下为当日实施的历史记录。其中“每条结论附逐字引文、证据卡计数”的引文展示现在只用于用户显式选择的 **「原文依据」** 模式；问 AI 默认改为「讲解」，无证据卡/引文计数，详见 [docs/21](docs/21-论文讲解翻译稳定性与后台预热模型路由修复.md)。摘要的结构化 evidence 口径不变。
+- **Ingest & archive** — parse the PDF text layer, look up metadata through Crossref when needed, classify, de-duplicate, and publish the note + PDF into `<vault>/Research/Papers/<id>/`.
+- **Library** — worklists (all / reading / pending / read / with summary / with highlights), project links, tags, search, sorting, paged loading, and a paper detail pane with Notes, Highlights, and Properties tabs.
+- **Reader** — lazy-rendered continuous pages, zoom preview with anchoring, pan mode, thumbnails, in-document search, original-highlight restoration, and automatic resume at the last page.
+- **Selection tools** — highlight a passage, look up a word or phrase in the bundled offline dictionary, translate a sentence, or send the selection to the AI panel.
+- **Chinese bilingual view** — original page on the left; on the right, headings, paragraphs, and captions are reflowed into readable Chinese. Figures, tables, and display formulas remain raster crops from the original PDF, in reading order. Translation is progressive and cached per page; cancelling or a network failure keeps already accepted blocks.
+- **AI Q&A** — ask from the reader dock. Chats use the paper text as context and keep the last few turns; the **Explain** mode is for understanding, while **Evidence** mode adds quote cards located by matching against the original page text.
+- **Summaries & notes** — generate a six-part structured summary (one-liner, problem, method, experiment, contribution, limitations) into a draft before saving. Notes use Markdown + YAML, with automatic backups and conflict-aware writes.
+- **Obsidian-ready** — notes and PDFs stay readable and editable in Obsidian. Highlights use ordinary Markdown block IDs; an optional Obsidian Base gives table views of reading progress and projects. See [Obsidian integration](docs/OBSIDIAN.md).
 
-- **可信文案（P0-2）**：引文卡改绿色 `✓ 原文已定位 · 第 N 页` / 橙色 `⚠ 未在原文定位`，计数改 `已定位引文 X 条 · 未定位 Y 条`，正文标记改 `[未在原文定位]`，原因改「引文未在原文中定位」等；摘要 notice 改 `引文原文定位 M/N 条成功`（部分时追加 `K 条未定位`）、`（有 N 条引文未在原文定位）`、旧格式 `引文未做结构化定位`。Prompt 要求每个实质结论/分点各自附逐字短引文，不能用笼统句支撑多条无引文细节，找不到逐字依据就说原文中没有找到相关表述；**仍只做文本存在/位置匹配，没有语义支持核验**。
-- **阅读页头部与 AI 停靠（P0-1，代码与单测；互动真机走查待复核）**：标题单行省略，按钮 `nowrap`，放不下整组换行、不拆成竖排单字；`中文对照` 开启后的按钮文案改为 `退出中文翻译`；`笔记与摘要 ▾` 菜单收纳「展开/收起笔记与摘要」和「预览笔记（只读 Markdown）」，点外部/Esc 关闭；AI 停靠栏 `top` 用工作台根元素实测 `top`，不再固定窗口 `0`。
-- **开发者外壳（P0-3）**：正常界面只显示标题/口号 + 论文库；健康的「插件桥接正常」卡、`调试日志（N）`、底部「诊断」+「运行界面自检」、自检结果、`Ctrl+Alt+Shift+D` 热键与旧悬浮「阅读工具」气泡都只在 opt-in 开发者模式出现（DevTools 执行 `localStorage.setItem('research-desk.developerMode','1')` 后重载插件/页面）。桥接真正出错时普通界面仍显示紧凑错误区（状态/消息）。「路径兜底」的仓库 fixture 默认值已移除，路径/文件夹导入与刷新折叠收纳，重复拖入提示已删，拖拽与文件选择器仍可用。
-- **论文库（P1-4 / P1-5 部分）**：底部有摘要/有高亮按当前显示条目统计（上限 200）；左栏智能集合仍为全库；Host 生成展示标题时去掉私用区/格式/孤立代理/控制字符并合并空白，标题方框字符显示正常，**只影响显示、不回写笔记或 id**。
-- **阅读状态（P1-1）**：新增共享 `effectiveReadingStatus(stored,lastPage)`；`pending→在读` 由进度自动提升并随 `last_page` 同次写回；`已读` 仍是显式手动；生成摘要/高亮不自动推进状态。
-- **摘要与笔记（P2-1 / P2-2 核心）**：去掉顶部「生成摘要」与重复的取消；摘要状态只用「还没有摘要 / AI 草稿 / 你已修改」；手动保存按钮改「保存标签和状态」、toast「已保存标签和状态」；`summary: edited` 等内部枚举不再直接展示；只读笔记预览从顶栏移入「笔记与摘要 ▾」菜单。
-- **搜索（P1-4 部分）**：论文库即输即筛（约 220ms 防抖，Enter/搜索立即）；阅读器全文搜索新增 `清除`，空查询会清空输入、结果计数、状态与橙色命中。**引文跳转仍复用同一搜索状态**，点证据卡后搜索框可能被写入引文并显示定位状态（可点 `清除`），尚未拆成独立 chip。
-- **后续 perf 迭代（2026-12-17，见 [docs/20](docs/20-打开原文加载卡顿定位与修复.md)）**：P1-2 的冷打开首屏卡顿已修复——pdf.js 官方 `TextLayer` 改为固定 2 条/批让出主线程，首屏 canvas 先于完整文字层显示，渲染模块空闲预热并与字节读取并行，分块 512KiB→1MiB；单次真机实测首屏位图约 0.69s（改前约 2.97s）、完整可选首页约 1.94s（改前约 2.97s）、主线程 >50ms 长任务总量约 5888ms→115ms（仍有 2 个 50ms 出头的小长任务，不宣称零开销）。**仍未处理**：P1-2 余下的模式切换/缩略图等待反馈、P1-3 整页翻译默认可读性与模式开关常驻；旧 vault 笔记的初代段落与旧摘要未迁移；其余 P2 为可选。P0 的逻辑由离线单测/gateway 集成测试覆盖，未完成的真机互动项不宣称已验收；perf 冷打开改前/改后已在真实 DSH 窗口用 CUA 实测（单次墙钟观察，非 SLA）。
+## Installation
 
-## 已实现能力与证据（2026-12-19 更新；各行标注所属轮次）
+### Requirements
 
-| 能力 | 状态 | 要点/入口 |
+- **DeepSeek Harness Desktop** with the `desktop` profile (tested on **0.4.0-rc.1**; supported range `>=0.4.0-rc.1 <0.5.0`).
+- **Node.js 22+** if you build from source or run the checks.
+- **DeepSeek official API key** configured in DSH as the `deepseek-official` provider for translation, chat, and summaries. The DSH profile stores the credential; Research Desk does not copy or bundle it.
+- **Obsidian** is optional for trying the reader, but recommended for the archive/library workflow. The plugin writes only under `<vault>/Research/`.
+
+### Install from GitHub
+
+Research Desk is a DSH **bundle**. The built `lib/` entry points are included in the repository, so installing from GitHub does not require a build-script permission prompt.
+
+```sh
+# Replace "desktop" with your DSH profile name if it differs.
+dsh plugin --profile desktop add github:Johann-Zhao/research-desk
+```
+
+Then open **Plugins** in DSH, make sure **Research Desk** is enabled, and open **Research Desk** from the sidebar (or open **科研工作台** when the UI language is Chinese). If the profile was already open, reload or restart DSH when asked.
+
+Release tarballs are also attached to [GitHub Releases](https://github.com/Johann-Zhao/research-desk/releases):
+
+```sh
+dsh plugin --profile desktop add ./dsh-research-desk-0.1.0.tgz
+```
+
+> The package is distributed through GitHub. It is not published to the npm registry yet.
+
+### Configure
+
+Plugin row configuration read by the Host:
+
+| Key | Default | Purpose |
 |---|---|---|
-| 论文库与导入 | ✅ | 三栏库、智能集合（全库计数）/标签/即输即筛（约 220ms 防抖，Enter 立即）/排序；底部有摘要、有高亮只统计当前显示的条目（上限 200）；详情主操作在标题下、作者默认前 3 位可展开、路径收在「文件位置」、摘要与 vault 来源用友好文案；拖拽、文件选择器多选（4MB 分块上传）为主入口，「按路径 / 文件夹导入」与「更多 → 刷新」折叠收纳，路径输入默认空、无仓库 fixture 默认值；文件夹导入不递归；入库与发布串行化；重复不覆盖 note，但补缺 PDF/缺 note；vault 发布成功才报 `created`；显示标题清洗私用区/格式/控制字符并合并空白，只影响展示、不回写 |
-| vault 数据层 | ✅ | 自动探测当前打开的库（本机审计时点 `<vault-path>`）；只写 `<vault>/Research/`；schema 2 frontmatter；`## 摘要` / `## 高亮` / `## AI 摘录` 区块。AI 摘录由已完成且匹配当前论文的回答经用户点击保存入口写入（仍存在 A02 半截回答误判缺口，见矩阵）；`npm run backup:vault` 整库手动备份、写前自动备份每篇最近 10 份（见下）。 |
-| 连续滚动阅读 | ✅ | 全部页纵向排列、离屏卸载；**单并发优先级渲染调度**：快速滚动只紧急画当前页/当前实际可见页并 Abort 旧页 RenderTask/TextLayer，停稳 120ms 才预取邻页；RPC 取页文本不占渲染槽；非翻译模式关闭 graphics 记录；单页 8M 像素上限；稳定页 ref 避免全量重绑；滚动条 mutation 合并 rAF；缩放 50%–300% + 适配；专注阅读吸顶、页脚翻页；当前页防抖写 `last_page`，重开续读（实现说明见 [docs/17](docs/17-连续滚动快速翻页性能优化.md)） |
-| 冷打开首屏与文字层响应 | ✅（2026-12-17 perf 迭代，真实窗口改前/改后单次测量，非 SLA） | 根因：pdf.js 官方 `TextLayer` 对普通 `TextContent` 在单个同步任务里处理整页全部 items（每页约 1–2.6s 主线程阻塞），并非真实 PDF worker 解析或 canvas 绘制慢（worker 为真实 `Worker`，canvas 约 30–60ms）。新增 `text-layer-pacing.ts` 把同一份 `TextContent` 包装为固定 2 条/批的 `ReadableStream` 交给官方 `TextLayer`，批间用 `scheduler.yield()`（回退 `setTimeout(0)`）让出主线程并响应取消，选区/高亮/引文的 DOM 几何口径不变；`pdf/entry.ts` 在 canvas 画完即回调 `onCanvasPainted`，`index.tsx` 首次渲染先撤占位显示位图，高亮/搜索/引文/`renderedPagesRef` 仍等完整 `renderPage`，缩放重渲染仍保留旧位图到 staging 就绪；`ensurePdfChunk` 共享单个加载 Promise + 论文库空闲预热（`requestIdleCallback` timeout 1200ms，回退 300ms），`openPaper` 用 `Promise.all` 并行取字节与加载渲染模块；`loadPdfBytes` 分块 512KiB→1MiB（11.6MB 论文 23→12 次 RPC）。实测（Fast-RUA 13 页、11,601,370 字节，续读第 9 页）：首屏可视图约 2.97s→约 0.69s（约 4.3×），完整可选首页约 2.97s→约 1.94s（约 1.53×）；`PerformanceObserver` >50ms 长任务 3 次/合计 5888ms/最长 2617ms → 2 次/合计 115ms/最长 61ms（阻塞总量约 −98%，仍有 54/61ms 两个小长任务）；邻页第 8/10 页完整就绪 4502/7527ms（改前 5351/8113ms）。**边界**：单次墙钟观察，受机器状态影响，不是正式基准/SLA；文字层总 CPU 仍在，只是合作式调度；改后读数含论文库空闲预热红利，首次启动后预热未完成时仍要等懒加载模块；模式切换/缩略图等待反馈不在本轮范围。详见 [docs/20](docs/20-打开原文加载卡顿定位与修复.md) |
-| 阅读器头部与菜单 | 普通阅读头部是单条吸顶栏：`← 论文库`、单行省略标题、页码/缩放 −/百分比/+/适配/滑块、`专注阅读`、`中英对照`（开启后 `退出对照`）、窄窗对照时 `原文/中文`、`问 AI`（开启后 `关闭 AI`）、`笔记与摘要 ▾`。对照状态区按当前快照在可用时提供停止、补译剩余、重译本页及参考文献选项；状态/按钮变化可能改变顶栏高度的缺陷见矩阵 R02。搜索与抓手位于次要行；正文中线、公式、图表不因翻译模式变化。 |
-| 导航与搜索 | ✅ | 页码/缩略图侧栏（每批 4 页、约 24 张有界保留；>24 页循环缺陷见矩阵 R05）；PDF 内置目录链接覆盖层跳页/外链；全文搜索跨页命中、逐处 `◀ n/N ▶` 跳转、当前命中橙色；新增 `清除` 按钮，空查询会清空输入、结果、状态与橙色高亮；右侧拖动滚动条。**限制**：点 AI 证据卡定位引文采用临时引文标记并可返回原搜索（A03 主流程已实现，但仍有旧搜索跳转绘制竞态与回放缺口，见矩阵）；普通阅读不再有悬浮气泡 |
-| 左右中英对照／右页近似保版中文页 | **当前唯一整页译文界面（2026-12-23 增强）**。左原页保持可读可选；右页独立白底再排标题/节标题/正文/图注，740 px 页宽下正文 14 px、标题 23 px、节标题 18 px、图注 13 px，宽度连续缩放并自然换行。双栏源页在足够宽时显式左右栏，窄页单栏；图/表从左侧原 canvas 裁剪、插入题注前/后。独立公式按整组公式区域裁成一张原图，居中、不送翻译，保留分式/上下标/编号；表内公式样文字由原表图覆盖、不重复。正文行内公式仍按普通文字排版。文字和原图各占自己的流位置，无叠放框、无小字回退；缩放只重排轻量 HTML，不重新光栅化 PDF/抽取/调模型。证据见 [2026-12-22 组件验收](docs/verification/2026-12-22-bilingual-readable-mirror.md) 与 [2026-12-23 验收](docs/verification/2026-12-23-formula-selection-zh-highlights.md)。 |
-| 后台整篇预热与缓存复用（2026-12-19 历史能力，**现已移除**） | ❌ 已移除 | 该能力曾由 `client/translation-background.ts`/`warmPaperTranslations` 在普通阅读约 1.2s 后预热整篇未缓存页并显示 `译文缓存 n/N`。当前 `src/` 已无此文件、函数、顺序/状态与相关文案（0 命中），不再后台整篇预热、不再缓存未打开页；当前仅在进入「中英对照」后按当前页/活动页分批请求，缓存为 `paper-quality-v1`。以下旧实现说明仅作历史，不得当作现行功能。 |
-| 划词翻译/离线词典 | ✅ | 1–3 词先查 ECDICT 离线词典（4 万词，MIT，构建时复制进 lib/resources），命中不调模型；整句/段落走模型并带术语一致性；译文可展开「完整译文」对话框（合并碎片、1.85 行高）；缓存按文本/上下文/提示词版本 |
-| 高亮 | ✅（2026-12-23 补齐中文选区） | 笔记区块 + `^hl-NN`；英文精确 `span` 区分重复词；旧高亮 quote 回退；高亮层独立重绘不重渲染页面；点列表跳页；删除/取消后即时更新。右页中文选区保存实际 `zhQuote/zhBlockId/zhStart/zhEnd`（旧条目允许无偏移，按精确中文文本定位），同源英文块里不同中文句/不同位置可并存并幂等取消；右页原生 Range 标色，不改 DOM 文本节点。高亮列表优先显示中文选区。`zhBlockId/偏移` 验证失败不画错位高亮；此映射是块级近似，非句级对齐 |
-| 问 AI | ✅（2026-12-19 默认改讲解） | 打开论文自动预读（`context.prepare` 缓存 + UI 状态）；右侧 420px 全高停靠栏；`chat.start/poll` 流式；`parseChatQuestion` 透传 `quoteText`（≤12,000 字符）/`quotePage`/最近 6 条历史，并白名单解析 `mode:'auto'|'explain'|'evidence'`（未知报 `ERR_VALIDATION`，省略兼容旧行为、缺 mode 的历史按 evidence）。`client/index.tsx` 输入区选 `讲解（默认）/ 原文依据 / 自动`，每次打开论文重置讲解，发送带 mode；助手消息显示 `讲解 · 用自己的话帮你理解` / `原文依据 · 逐字定位`。讲解走 `CHAT_EXPLAIN_SYSTEM_PROMPT` + `finalizeExplainAnswer`（自己的话、不强制引文、`citations: []`、状态 `讲解完成 · 附上 N/N 页`、不显示证据卡/计数）；原文依据走旧 `CHAT_SYSTEM_PROMPT` + `finalizeChatAnswer`；`auto` 由 `resolveChatMode` 按措辞选，其他学习型默认讲解。`askPaper` 非流式同样按模式分流（温度讲解 0.5/证据 0.3），`startChat`/`poll` 返回解析后的 mode。`createGateway` 懒获取 LLM，provider 固定 `deepseek-account`（仅账号授权，未登录不会回退 API key）；整页/划词/简报显式用 `translationModel`（默认 `deepseek-v4-pro`），聊天/摘要用 `config.model`（默认 `deepseek-flash`）；真实模型可用性与质量尚未验收；多轮、Markdown 渲染、关闭 AI；模型不可用给明确错误。**真实模型本轮只验证默认讲解一次**；讲解质量/真实黄金集未做（见 docs/21） |
-| 引文原文定位 | ✅（仅显式「原文依据」模式；离线文本定位，**不是语义核验**） | 在原文依据模式下，模型按 `[p.N]「原文逐字短引文」` 输出，系统提示要求每个实质结论、每个分点/技术细节各自附逐字短引文，不能用笼统句支撑多条无引文细节，找不到逐字依据要说明原文中没有找到相关表述；`finalizeChatAnswer` 用 `QuoteBinder`（exact → normalized → substring）在真实页文本定位，最小 4 个归一化字符、含省略号拒绝、substring 档需覆盖 ≥80%；错页纠正为真实页并标 `claimedPage/pageMismatch`；未定位在回答中清成 `[未在原文定位]` 并移除伪造引文，结构化 `EvidenceCitation[]` 保留原因（如「引文未在原文中定位（可能被改写或编造）」）；UI 绿色 `✓ 原文已定位 · 第 N 页` 卡（点击跳页+高亮原文）/橙色 `⚠ 未在原文定位` 卡（原因、仅模型标注跳页）；状态显示 `已定位引文 X 条 · 未定位 Y 条`。内部字段仍叫 `verified`，但只表示逐字文本找到，不判断主张是否被支持。**默认「讲解」不输出这些卡片/计数，也不代表经过原文定位核验**；原文依据模式真实模型本轮未重跑，旧证据 golden 与单测保持 |
-| 上下文预算与透明 | ✅ | `CONTEXT_CHAR_BUDGET = 600_000`、`CONTEXT_TOKEN_BUDGET = 180_000`；`estimateTokens`（CJK≈1 token/字符，其余≈4 字符/token，另加 8）；`buildContextSelection` 整页顺序装入、超任一预算停止、不发送半页，返回 `ContextCoverage`（totalPages/includedPages/omittedPages/sentChars/totalChars/estimatedTokens/truncated）；prompt 末尾列出未附页提示；79 页约 324k 字符英文论文可整篇进入一次问答；`context.prepare` 的 `ContextSummary.coverage` 与 `ChatAnswer.context` 让 UI 区分「已读入全文」与「附上 x/y 页（受限）/省略了哪些页」 |
-| 结构化摘要 | ✅ | 六字段 `{text, evidence:[{quote,page}]}`；`renderStructuredSummaryFields` 清除模型自写页码，只给已定位 evidence 追加 `[p.真实页]`；无证据且非「未明确说明」字段加 `（未附原文引文）`，未定位 evidence 加 `（有 N 条引文未在原文定位）`；整篇 prompt 超预算时 `generateSummary` 按连续整页分块 map → reduce（超大单页拆分不丢页），最终 evidence 用整篇真实页做文本定位；返回并展示 `notice`（单次/分 K 段及覆盖页、缺失字段、`引文原文定位 M/N 条成功`、部分时 `，K 条未定位`；无结构化引文时 `模型未提供结构化原文引文（已定位 0/0 条）`；旧格式写 `引文未做结构化定位`）；模型旧版扁平字符串仍兼容但标 `legacy` 且不冒充已定位。生成入口只在展开的「笔记与摘要」卡片里 |
-| 标签/状态/笔记预览 | ✅ | `笔记与摘要 ▾` 菜单选「展开/收起笔记与摘要」后，可见摘要卡片、标签输入（逗号分隔，最多 5 个）、状态下拉（待读/在读/已读）、「保存标签和状态」（toast「已保存标签和状态」，写回 frontmatter）及高亮列表；「预览笔记（只读 Markdown）」在菜单里，打开只读弹层。摘要状态显示「还没有摘要 / AI 草稿 / 你已修改」；保存编辑提示「已保存你的修改」，不再显示 `summary: edited`。**阅读状态**：显示按 `effectiveReadingStatus(stored,lastPage)` 派生（显式已读/在读保持，否则 `last_page>1` 为在读、其余待读）；翻到第 2 页起会随 `last_page` 同次把待读（或无效值）提升为在读，不覆盖显式已读、翻回第 1 页不降级；派生本身不写笔记、不批量迁移旧笔记；生成摘要/高亮不自动改状态；`已读` 始终是显式手动选择 |
-| 数据安全 | ✅（本轮重点） | 坏/缺失 YAML 自动写入一律拒绝并抛 `ERR_NOTE_CORRUPT`，原文件字节不动；每次实际覆盖前自动备份旧字节到 `<vault>/Research/.research-desk/backups/notes/<id>/<timestamp>-<随机>.md`，每篇保留最近 10 份，备份失败则拒绝写；`updateNoteFile` 每轮重读最新内容并 CAS，函数 patch（高亮）按最新内容重新计算，持续外部修改时报结构化错误不覆盖；笔记临时文件 + rename（Windows 短暂锁重试 5 次）；发布要求真实绝对源 PDF（否则 `ERR_FILE_MISSING` 不写半成品）、PDF 原子复制、已有 note 不覆盖但补缺 PDF、失败抛 `ERR_VAULT_PUBLISH` 可重试补发、duplicate 也补发布、`created` 仅以 vault 成功为准；导入串行化；id 白名单、`pdf_path` 必须落在 `Research/` 内（含 realpath 防符号链接逃逸，越界忽略回退约定路径）；上下文缓存键含 parser 版本/标题/作者并原子写、并发预读合并 |
-| 开发者模式与自检 | 🛠 仅 opt-in 开发者模式 | 普通界面只有标题/口号 + 论文库；健康的「插件桥接正常」卡、`调试日志（N）`、阅读页底部「诊断」+「运行界面自检」、自检结果面板、`Ctrl+Alt+Shift+D` 与旧悬浮「阅读工具」气泡均只在开发者模式出现。开启：DevTools 控制台执行 `localStorage.setItem('research-desk.developerMode','1')` 后重载插件/页面（清除该键或设 `'0'` 后重载即关闭）。桥接真的出错时普通界面仍显示紧凑错误区（状态 + 消息）。自检用 DOM 事件驱动旧气泡展开/拖动/收起与 AI 开关，不注入系统鼠标键盘、不写笔记、不调模型；**是开发验收工具，不是日常阅读按钮** |
+| `vaultPath` | auto-detected Obsidian vault | Explicit vault path. Only `<vault>/Research/` is written. |
+| `dataRoot` | `~/Documents/ResearchDesk` | Local caches, uploads, logs, and automatic backups. Not the paper library itself. |
+| `model` | `deepseek-flash` | Model used for chat, summaries, translation briefing, and lookup fallback through DSH's `deepseek-official` provider. |
+| `translationModel` | `deepseek-flash` | Optional dedicated translation model; falls back to `model` if omitted. |
 
-### 引文与摘要的原文定位怎么读（仅「原文依据」模式与摘要；2026-12-19 更新）
+Set these in your DSH plugin row configuration or profile layer, for example:
 
-> 2026-12-17 起界面不再用「已核验 / 未核验」描述引文，统一改称「原文已定位 / 未在原文定位」。原因是旧称把“这段文字在原文里找得到”说得像“模型结论已被证实”。本文件与历史变更记录中保留的旧称只代表当时文案；当前行为以本节为准。**2026-12-19 起问 AI 默认是「讲解」**：用自己的话讲明白，不要求逐字引文、不返回/显示证据卡，也不做原文定位计数；下面关于绿色/橙色卡片、`[p.N]`、逐字短引文 Prompt 的说明只适用于你显式选择的「原文依据」模式。摘要的结构化证据口径照旧，不受聊天默认模式影响。
-
-- **绿色「✓ 原文已定位 · 第 N 页」**：模型给出的短引文在论文真实页提取文本中被逐字找到（exact → normalized → substring；最小 4 个归一化字符、含省略号拒绝、substring 档须覆盖 ≥80%）。卡片显示原文短引文；点击跳到真实页并用搜索高亮原文。若模型写错页但引文真实存在，卡片注「模型标注为第 M 页，原文实际在第 N 页」，并按真实页跳转。
-- **橙色「⚠ 未在原文定位」**：原因可能是未提供引文、引文过短、含省略号（不是连续原文）、与原文仅部分重合（覆盖 <80%）、或原文中找不到（可能被改写/编造）。界面原因为「未提供原文引文，无法定位原文」「引文过短，无法在原文中逐字定位」「引文含省略号，不是连续的逐字原文」「引文与原文仅部分重合，不是逐字连续的原文」「引文未在原文中定位（可能被改写或编造）」等。回答正文对应标记为 `[未在原文定位]`，模型伪造/改写的引文文本已从正文移除；橙色卡片展示原因与模型声称的引文供排查，它不是正常引用，不触发原文高亮。模型所标页越界时只保留 `[未在原文定位]`，不生成可点卡片；卡片上的「查看所标第 N 页」只是按模型标注纯跳页，标题写明「仅按模型标注跳转，该引文未在原文定位」。
-- **Prompt 已加强，但仍只是对模型的指令约束**：原文依据模式的系统提示要求每个实质结论、每个分点/每项技术细节都各带属于自己的逐字短引文，不能用一句笼统的话支撑多条没有引文的细节；找不到能逐字对应的原文依据时，要直接说明原文中没有找到相关表述，不能用只标页码、没有逐字引文的断言作答。模型是否遵守取决于模型本身，程序不会判断「引文是否支持该主张」。讲解模式走另一套 `CHAT_EXPLAIN_SYSTEM_PROMPT`：不要求引文，只防御性去除误模仿的 `[p.N]` 标记，更不代表讲解内容已被原文核验。
-- **摘要**：`[p.N]` 只由程序根据已定位 evidence 的真实页追加；模型自写页码先被清除。字段末尾的 `（未附原文引文）`、`（有 N 条引文未在原文定位）` 是显式提醒；`notice` 用「引文原文定位 M/N 条成功」（有未定位时追加「，K 条未定位」）、「模型未提供结构化原文引文（已定位 0/0 条）」；模型退回旧版扁平格式时写「引文未做结构化定位」，该情况下不做结构化定位，也不冒充已定位。
-- **边界**：以上全部只证明「这段文字确实出现在原文该页」，**不证明模型的结论在逻辑上必然由引文推出，也不判断语义支持/蕴含，更不保证推理正确**。多个细节共用一条泛泛引文、数字/因果被改写等问题，字符串定位发现不了；真实模型在诱导问题、长文、多轮下的编造率尚无黄金集评测。扫描版/无文字层页面、公式与多栏解析错误可能让真实引文定位失败。`notice` 只随本次生成返回，不写入笔记；重新打开后只剩字段内的页码与行内标注。
-
-### 当前局限（如实清单）
-
-- **模型质量未经真实黄金集验收**：离线测试用 fake LLM；2026-12-19 真实窗口只观察到**一次默认讲解回答**成功返回、显示 `讲解完成 · 附上 13/13 页` 且无证据卡/`[p.N]`，这是存在性与文案观察，不是准确率、类比恰当度、首字延迟或成本评测。2026-12-25 官方 API 最小 smoke 返回「可用」也只证明 `deepseek-official`/`deepseek-flash` 路由与密钥可用，不构成译文/回答质量证据。讲解合同只靠提示词约束，收尾只清理残留引用标记并置 `citations: []`，不保证模型不越界编造论文细节；真实模型在长文、多轮、诱导问题下的表现未量化。原文依据模式与摘要仍只做字面定位，不应把「原文已定位」理解为「回答一定正确」；本轮未重跑证据模式真实模型，系统也没有主张级/语义支持核验。
-- **体验与数据遗留（以 2026-12-25 矩阵与实施记录为准）**：冷打开首屏与文字层卡顿已由 2026-12-17 perf 迭代修复（见 [docs/20](docs/20-打开原文加载卡顿定位与修复.md)；文字层总 CPU 成本仍在，单次读数非 SLA）。前七批闭环 L05、D01–D04、T01、A03、R03/R04/R06、T07、T09、L03、E03、T03、L04 等（见矩阵与 §8–§17）。第八至十二批：E02 运行期统计与真实 PDF 解析计数；E01 零 UUID/点击阶段/pendingClick 清理/getter 锁存/timing bounds/ReaderTopbar；T03/T07 brief 快照 hardening 与死代码删除；E06 再拆 detail-header/list-rows/filters-sidebar/reader-topbar/library-chrome/detail-overlays/list-view，并修库搜索 composing Enter 隐式提交真实缺陷；E04 补 E01/L01/E03/T07/L03-S4 旧败新成；L01 RPC 退役+内部 backing 清理+可恢复连接/空库/热启/PDF 共享后自动验收完成；**R01/R02** 8 页首/中/末页、缩放材料点/末页余量/真实键盘焦点/模态陷阱与 Esc 焦点回归，按矩阵 fixture/容差口径自动验收完成；workspace/gateway 显式 dispose 关闭长期 should-fix。**仍部分**：T05 真实样本；E01 真实桌面/模型时序、替换稿独立 first-visible、自动新增 units 无新 refresh/retry 沿用旧 attempt；E02 真实首次阅读时长未采集/跨端 requestId 不串联；E04 真实桌面/Obsidian/模型与旧败边界；E06 index 8702、library-workspace 3369 行仍大；A01 真实输入法、T10 同页并发暂停。R01/R02 残余边界：缩放仍独立指针事务（2.1% 页高漂移在 2.5% 容差内，非像素级零漂移）、旧35% fallback 保留有初次 resume 职责、末页后约一屏空白尾滚未做极端 UX、多页×延迟译文组合未测、真实桌面/DPI；R02 次要搜索/抓手仍未折叠进菜单、真实桌面。逐项证据见 [状态矩阵](docs/verification/2026-12-25-closure-matrix.md)。
-- **翻译与高亮（2026-12-23 当前口径）**：右页中文选区保存实际 `zhQuote/zhBlockId/zhStart/zhEnd`，高亮与问 AI 都使用用户实际所选中文，不再把英文整块当 AI 引用；`quote` 仅保留为左页英文来源锚，属于块级近似而非逐句语义对齐。中文选区仅限同一译文块内，旧条目无偏移时按完整精确中文文本定位（重复词可能取首个）。独立公式用原图像素，不做 OCR/LaTeX/公式语义翻译，正文行内上下标仍可能退化为普通文本；公式识别是启发式，复杂矩阵、无文本扫描页、旋转/重排公式不保证，不冒充比原图更“语义化”的译文。若运行环境无 CSS Custom Highlight API，中文选区与问 AI 仍可用，但持久化底色降级。
-- **翻译缓存与模型边界**：进入「中英对照」后对当前活动页小批次渐进请求 `translate.inlineAttempt` / `translate.inlineRepair`（兼容协议名保留），不自动翻译未打开的其它页。页面缓存位于 `<vault>/Research/.research-desk/translations/paper-quality-v1/<idHash>[-docTag]-p<page>.json`，`CACHE_VERSION=3`，条目含 `sourceHash/qualityKey/zh`；`qualityKey` 绑定提示词版本、模型、简报领域/关注点与该块相关术语，篇级简报按模型+内容身份校验；旧 `paper-layout-v1`/`paper-inline-v1` 不读取、不迁移；当前默认 `deepseek-flash`/`deepseek-official`，旧 `deepseek-v4-pro` 缓存不误用。T07 部分命中先展示已缓存块（显式 `acceptDeferredPartial` opt-in，旧客户端保持旧式完整返回）、T09 真取消/串行/离页不返修/超时/错误码分类、T03 idle/empty 误报与错误原因已修。第三批 **T01** 完成媒体未就绪安全降级：正常媒体就绪时仍只送最终可见块；缺图形/画布超过 800 ms 宽限先译可确定正文，工具条标注“图像未就绪，先译正文”且不显示正常可读版式，晚到图形隐藏已覆盖块、保留未覆盖译文且不追加请求；两表 11 块/4 批真实组件回放通过（合成夹具）。**T05** 接入当前会话 `memoCache` 已挂载上页的跨页续表关联与“续表”徽标，首表不改写；**第六批 T05** 已增加父级/会话层上页表格模型预取（仅本地解析、不发翻译 RPC、身份 paperId+documentKey+bytes+page、LRU2、失败安全无徽标、切篇/换文档清理）：直接跳第 9 页只挂载后页时，先显示正文、预取到达后出现唯一续表徽标，返回第 8 页首表无徽标；组件回放使用合成 continuation 模型，**真实 K1/Fast-RUA/仅靠图形覆盖识别的逐行样本仍未验**。会话层已修 repair 中移除块假失败与同 id 源文改写旧回包污染。**第五批 T09 补齐**：preparePaperBrief 父 AbortSignal 已接（共享 waiter 单取消不影响其他 waiter，全部取消才 abort 底层，timer 清理、取消不写缓存/不触发冷却）；Host 为 provider 鉴权/配置错误产出 `ERR_MODEL_AUTH`/`ERR_MODEL_CONFIG` 与固定安全文案并通过选句/内联/查词/聊天状态透传；新增真实 A/B 乱序划词 2 条回放（慢 A 成功/晚到失败均不覆盖快 B、无旧重试）。**第六批 T07**：部分命中先回已接受块沿用 opt-in pending 协议（浏览器 partial-pending 回放验证首段先出、仅补第二段一次且无循环）；相同 provider 调用按 `LlmTextPort` 对象身份 + exact scope/prompt in-flight 合并，逐 waiter 取消/超时隔离、最后 waiter 才 abort，缓存合并写回；glossary 内容指纹加入划词 cache key；已验证 DocumentRef 的新格式 brief 快命中免重读全文/identify（标题/contentKey/模型/prompt/版本/篡改仍校验，旧格式回退）。**第七批 T03**：opt-in `acceptWaitingPhases/acknowledgedWaitingPhase` 分阶段 cache→brief→first-batch→结果，工具栏固定“正在读取缓存…/正在准备简报…/正在生成首批…”；`ERR_MODEL_AUTH`/`ERR_MODEL_CONFIG`/`ERR_MODEL_UNAVAILABLE` 在 session retry/refresh、mirror 横幅、工具栏与选句弹层一致不可重试且不泄 raw；无 token missing 改为缺译文说明、补译/重译失败独立文案并保留旧稿；复核强制重译 waiting 循环/UNAVAILABLE 守卫/协议违例卡死三项 must-fix 均修复并回归。**第八批 T03/T07 打磨**：ack brief 成功/显式失败 outcome 暂存为一次消费（30s TTL、最多8、按解析 root+id+documentKey+model+title 隔离），ack first-batch 复用不再 load/resolve/冷却，ack cache/brief 清旧，abort 直接退出不存；waiting 诊断改为 `stage:waiting`+status cache/brief/first-batch 且无 duration，仅真实结果/失败/取消 complete。复核无 must-fix（独立探针验证跨 PDF/标题/TTL/上限/冷却不绕过）；should-fix：瞬态未冷却失败与 missing 不应缓存、30s 内磁盘缓存外部删除/改动不重验。**残余**：未接线 legacy paper-service 确认未调用死代码、旧划词缓存因 key 变更首次 cold、真实 provider 错误形状/真实模型与桌面等待时长未验、聊天单次 RPC 无超时、断网/限流/真实模型质量未验；mock missingIds 与真实 Host 形状边界仅测试夹具。**第九批 T03/T07 收口**：outcome 仅保留 ready（必须磁盘快照 `ok`）与仍在原 5 分钟冷却的明确失败；瞬态/未冷却失败与 missing 不缓存、后续可恢复；快照用 `lstat` 拒 symlink/非普通/空/>1MiB，记录大小+SHA-256 并在 first-batch 复用前重验删除/外部改写（含同大小同 mtime），不重读 PDF；brief 捕获失败/无磁盘 backing 均保守不复用。删除 242 行未接线 `services/paper-service.ts`（无 import/export/测试/构建引用）；hot-cache 30、新 snapshot 6 条。复核无 must-fix（should-fix 1/2 resolved）；残余：本地 brief 缓存视为非恶意，合法缓存重算 digest 改写仍由正常 loader 接受，snapshot 不是防篡改/认证，lstat→read 极小 TOCTOU 窗口，内存 custom reader 无快照会走正常负载。**第十批 E01/R02 收尾**：pendingClick 新增 3s TTL timer 与身份校验（新点击先清旧 timer），关闭诊断/退出对照/切篇停止/卸载主动清，保留 5s 兜底；`diagnosticsEnabled` getter 首次抛错后 page-session/MirrorPage 双端锁存静默不生成 UUID/不抛错不中断翻译；E01 回放加 timing bounds（finite/非负/duration<=elapsed+2/request-start<=page-end/与实际 wall delta 对齐）并将零 UUID 自动化扩展为 inline→redo→retry→失败→banner retry；mid-run off→on 仍旧 run 无 id、下一 refresh run 完整 UUID。新增 `reader-topbar.tsx` 319 行纯 props 搬迁原 412 行 sticky 顶栏 JSX，普通/专注/菜单/内联槽/refs/回调一致性经 3 单测+真实 R02/R06/E01 回放复核；index 8828→8617（−211；主+新 8936，+108），E06 仍部分。残余：自动新增 units 后续 run 无 refresh/retry 沿用旧/空 attempt、真实桌面/模型时长、替换稿无独立 first-visible。
-- **选区范围**：跨块/跨页中文选区当前不生成浮条，不保存成单条高亮；英文跨页选区只取起始页。重叠选区以字符偏移区分，但旧无 offset 高亮仍可能有歧义或「未定位」提示。
-- **性能/组件**：按完整行计 `client/index.tsx` 约 8,702 行（R01/R02 锚点/末页余量 +12；另 `reader-topbar.tsx` 319 行），`library-workspace.ts` 约 3,369 行（3687→3369，−318；本轮新 `list-view.tsx` 470 行，主+新合计 +152），另有 `chrome.tsx` 593、`detail-tabs.tsx` 516、`filters-sidebar.tsx` 469、`detail-overlays.tsx` 466、`detail-header.tsx` 371、`list-rows.tsx` 164 等纯视图；E06 仍部分而 LOC 仍大。仍为大型单体；浏览器套件 `npm run test:browser`（Playwright 无头、**120 项**，最新 120/120 通过）；仍**没有真实 DSH 桌面 E2E、Obsidian 并发写入或 CI**。R04 聊天输入/Markdown 隔离保留（输入 20 字均值 8.62–9.46→0.05ms/键 headless 相对读数，rAF max 16.8ms）；滚动/页槽全量遍历未优化。T07 模型调用合并/缓存快命中、T03 分阶段 waiting、E01 阶段诊断/零 UUID/redo click、R01/R02 8 页锚点/缩放/键盘焦点、L01 恢复/空库/热启/PDF 共享、E06 抽取均有真实组件回放，但合成延迟/mock 不等于真实 DSH 服务/模型/桌面时长；L04 9 MiB 真实上传为 Host/RPC 单元/集成层，未跑 UI 大文件端到端。
-- **数据层**：vault 已是用户可见的真相源，但入库仍先写旧 `LibraryStore` 做去重、id 分配与元数据；`paper.updateMeta`/部分旧服务仍读旧库；旧库完全下线与 vault 单源迁移未完成。没有自动恢复备份的 UI；备份保留最近 10 份自动快照且不含整库手动快照的历史；失败/放弃上传已自动 abort 并清扫陈旧临时文件（`d977d96`/`31885ae`/`273997c`），仍无后台重试队列。D04 已为 PDF 派生读取、聊天、摘要、高亮与阅读进度加文档身份校验（`aee2e3b`）；D01 的摘要写入强制完整 `writeIntent`、确认后二次改写重新冲突；D03 状态/进度必须显式 `expectedStatus/expectedLastPage`，600ms 进度单飞只写最新页；旧 `summary.save/generate`、`note.meta.set`、`library.update` 全量 RPC 已封存。**D02** 新路径由 Host 签发选择作用域 token（TTL 30 分钟、最多 32、绑定 root+规范化 criteriaHash+完整 matchedIds），`paper.properties.batch` 强制 token/hash/ids 校验与逐项 `itemDeltas` 基线；非法/越界/过期零写入，外部移出项 `skipped(scope-changed)`，部分失败不影响其他项，批中每项让出事件循环并检查 AbortSignal/token；客户端 scope/epoch/AbortController 取消旧批次，无 scope/旧 Host fail closed，原生 details 列出所选（含未加载）。残余：旧单条 `paper.properties.update` 仍兼容可逐篇写；批内外部移出项只在批次入口做一次 fresh membership，单条写入仍有正文基线/CAS；同 membership 排序/刷新旧 token 服务端仍有效（客户端已切新 token）；token 非多用户鉴权；单批上限 500，未做自动分批；Abort 依赖传输送达信号；非 PDF 派生接口未加 expected；空闲期变更不主动推送；旧客户端无新保护；PDF 与笔记跨文件非原子 CAS；返回库按钮绕过进度单飞；库冲突不自动重载其他行。第五批 **L04**：native-import 按 importer 实例缓存增量论文索引（目录/note/父目录签名变化/顶层条目集合变化才重建，成功发布增量 upsert 且发布后并发新增窗口已验证不冻结漏项），500 篇库 10 文件全库 scan 10→1 次、hashFile 仍 500 次，测试用时约 17.2s→4.6s；残余为缓存仅进程内、重启/新 gateway 首次仍全量哈希/扫描、真实字节与内存峰值及 >4MiB 多块上传流式测试仍缺。**E06**：拆出 library props 视图（properties-tab/batch-panel/import-panel/view-theme，主体第五批 6213→5213；第六批 L03/root 加固后约 5526 行），仍为部分。**第六批 E03**：热保存/进度改用 `uniqueForWrite` 仅重读目标、指纹只替换目标条目并设 validationPending，修复“外部先改 B 再保存 A 固化旧 B”P1；索引按 root 100ms 合并落盘（保留最早截止，查询/失效 flush，原子 rename 失败保留旧完整索引）；项目 link/create 改 `scanProjects` 不再全库 parse，外部项目 catalog 变化置 projectGraphDirty 下次普通/fresh 重建诊断、不落盘脏 hybrid。500 篇真实临时 vault 连续 5 次单篇保存：stat 5025→60、readdir 10035→5、索引写 5→1（615,749 bytes，约 2.97MB→0.62MB）、热保存 parse 20 且无索引即时写；项目 patch parse 6/scanWorkspace 0。残余：保存后首次读取仍一次全库指纹（0 parse）、项目图变化下次全量重建、warm 后外部新增同 id 副本非立即 duplicate 报警、pending 合并窗强杀只丢缓存优化不影响笔记、无 fsync 持久化屏障、索引仍 v1 文件名。**第六批 L03**：已加载 100 行保存属性/快捷状态不再截回 50、本地合并 + 范围刷新、校验所有已加载页、过期 cursor 自动重建、同连接切 root 清全部旧状态并以 rootEpoch 拦截在途保存/导入/批量回包、Host cursor 快照绑定 root 拒绝跨库透出；新增 8 条 L03 + 3 条 L03fix 真实回放及 13 条单测。残余：Host 8 内存快照/TTL、逐候选 focus 核实可能挤占快照、批量成功只范围刷新不本地合并、旧 root 已发出的服务端写不能撤回、路径别名/同 root 重建不可区分。**第七批 L03 S4**：批量逐项 saved/unchanged（共享 delta/逐项 itemDeltas）在 report/busy 完成前本地合并到已加载行/详情/表单（accepted 才合，conflict/failed/skipped 不碰），刷新失败仍保留已保存行/草稿/report、后续权威刷新纠偏；delayed reload 期间挂载行即时更新但 facets/筛选集合仍待权威刷新。**第七批 L04**：`UploadStore` 大 base64 正则换成线性严格校验，修复 4 MiB 分块 RangeError；真实 9,449,529 B PDF 经 3 chunk 增量落盘→发布逐字节一致→临时清理，5 MiB+ 两 chunk/同名并发/abort/重复 finish/base64 边界测试；500 篇库首批 scan1/hash500/parse1000、第二批均 0，新 importer 冷启动仍 scan+1/hash+506。缓存仅进程内、无浏览器 >4 MiB 端到端；内存为整测试进程参考值无 SLA。**第七批 L01**：阅读器保存标签/状态/进度不再调用 `vault.get`（原仅 refreshVault 调用，删除未渲染 vault 状态），返回库重新查询显示最新行/facets；旧协议路由/断连/空库/热启动残余。**第七批 E01**：PageAttemptTracker/阶段埋点与 rAF+可视容器 first-visible，隐私白名单与关闭零诊断 RPC；缓存重挂/旧 extract/多页 rAF/源 canvas 校验已修；真实桌面时间/redo click/引擎 attemptId 仍残余。**第八批 E02**：reader 新增运行期只读统计 seam（parsePdf/pdfRead/parseCache读命中写/geometry hit miss/snapshot hit/inflight join/pdfChunk 等 19 字段，无路径/id/正文）与 5 条真实 PDF 测试，证明冷 open parse1/read1 后几何/文本/身份/上下文/brief/lookup/inline/repair 热路径不增；跨论文/重置模块缓存仍读盘 JSON 不重 parse/PDF；E01 first-visible 与 Host text-read/context-prepare 计时可观测但缺跨端共同 requestId，真实首次时长未采集，E02 仍部分。**第八批 R01/R02**：既有锚点事务/门控等已覆盖矩阵核心并补 3 条深层真实回放，R01/R02 fixture 核心可验收但长文多页/真实桌面/缩放统一捕获/折叠工具残余，整项仍部分。**第八批 E06/S4**：拆 detail-header(371)+list-rows(164)，library-workspace 5269→4856（−413；新文件535，合计+122）；S4 accepted title 本地合并；E06 仍部分。**第九批 E02/E06/S4**：E02 仍部分（统计/解析路径已证，真实时长未采）；E06 再抽 `filters-sidebar.tsx` 469 行（FilterSidebar/FilterDrawer/ActiveFilterChips 纯 props，main 4856→4446，−410；本轮合计 +59，非净减）；S4 accepted title 浏览器主路径（saved/unchanged 更新/conflict/failed 不写/dirty 草稿保护）+ title-only 空 delta + dirty tag/title reconcile 测试补齐，detail-header 复用 canCreateProject；E06 仍部分。E04 第九批证据见 `2026-12-27-oldfail-newpass-e03-t07.md`（`c359f70`）。**第十批 E06/L01**：library 再抽 `chrome.tsx` 593 行（BaseAssetSection/InfoPopover/Topbar/Banners；main 4446→3993，−453；本轮 +140，非净减），E06 仍部分；`library.page`/`vault.get` 从 `RPC_METHODS`/类型/Host gateway/handlers 退役（51 方法一致；旧调用 ERR_NOT_FOUND 且不触 backing；旧内部 backing 和 browser mock 保留但不暴露），L01 仍部分（连接恢复/空库/热启动/PDF 打开计时未验）。chat-completion teardown 修正 `invalidateWorkspaceSnapshot(vault)`（真实 vault root）并压力 15/15、独立探针 3/3；产品 workspace/gateway 尚无 dispose 仍为 should-fix。**第十一批 L01/E06**：`connection-recovery.ts` 稳定适配器懒解析 `ctx.get(connection)`、手动 bridge 重试只 ping1 并重挂库只 query1、离线零风暴/空库/热重挂/PDF 预热打开共享单加载单 chunk、`lastPage.get` 1 次去重；Host 删未暴露 backing 及 `host/vault/library.ts` 182 行/旧类型/专属测试，reading-progress 迁 workspace 等价测试，L01 Host 证据提升为常驻 unit；L01 自动验收完成（兼容 RPC/真实 DSH 生命周期/毫秒 SLA 残余明确）。E06 新 detail-overlays 466 行纯 props，main 3993→3687（−306；本轮 +160），修 composing Enter 未 preventDefault 的库搜索真实 bug；chrome 3 真实交互回放（IME/InfoPopover/Banners）入主树；E06 仍部分，真实桌面/模型暂停。**第十二批 R01/R02/E06/workspace**：R01 缩放后同步 readingAnchor、末页 paddingBottom 给足滚动余量（修末页开对照 .3248→.0410 的 clamp，实测 .3244 scrollTop6531）、8 页真实 PDF 矩阵/直接末页恢复/缩放 in/out/resize 交错（2.1% 页高漂移≤2.5%容差）；R02 菜单 Arrow/Home/End/Enter、模态焦点陷阱、Esc 单层后焦点回 trigger，新增 4 browser+2 unit；R01/R02 自动验收完成（fixture/容差口径，残余见体验条）。E06 再抽 `list-view.tsx` 470 行纯 props（ListHeader/ListEmpty/ListFooter/ListPane），main 3687→3369（−318，含清死 imports；本轮 +152），R12 filter-empty 真实回放合主树；E06 仍部分。`workspace.dispose()/gateway.dispose()` 幂等释放取消 pending index timer/清 warm、abort chat、拒绝 disposed 新调用，`ctx.effect` cleanup 调 gateway.dispose；6 条真实临时 vault dispose 测试+host-plugin 卸载验证，chat afterEach 也 dispose；残余：未取消已开始异步动作/UploadStore/同 root 多实例共享缓存/同步 throw 口径。
-- **模型调用与路由**：工作台所有模型调用默认使用 **`deepseek-flash`**，provider 为 DSH 的 **`deepseek-official`**（`@deepseek-ai/dsh-llm-deepseek-api-key` 注册的 DeepSeek 官方 API-key 路由，使用凭据库/启动环境 `DEEPSEEK_API_KEY`；不再使用 `deepseek-account` 账号授权路由）。`model`、`translationModel` 默认均为 `deepseek-flash`，聊天、摘要、整页/划词翻译与简报统一同一模型；配置项仍可显式覆盖，当前 desktop profile 未配置 Research Desk 覆盖；此前 `deepseek-v4-pro` 的说明仅历史。官方 API 已通过 DSH headless 最小 smoke 实际返回「可用」（见实施记录 §6），未在 Research Desk 桌面 UI/真实 vault 中调用。页级停止/刷新/重试真正 abort 并串行等待旧请求结束，离页不自动返修；划词/释义有 60s/30s 超时。T09b 对 `ERR_MODEL_UNAVAILABLE` 与鉴权/配置模式码不再给可点击重试/补译/重译并显示固定安全文案，超时/格式非法/未知码仍可重试；第五批 Host/provider 已产生专门 `ERR_MODEL_AUTH`/`ERR_MODEL_CONFIG` 并安全分类（合成 DSH 错误/错误 finish/fake stream 覆盖，真实 provider 形状未验），brief 准备阶段已接父取消信号并共享 waiter。仍**没有**全局取消所有翻译、通用传输超时/重试队列，聊天单次 RPC 无超时；官方 API 的真实译文质量、费用、延迟与真实 DSH 桌面验收仍待执行。
-- **覆盖范围**：问答上下文超预算时只附前缀整页，省略页只给提示但不做检索召回；摘要 map-reduce 会增加调用次数与等待。`notice` 不落盘。
-
-## 文档地图（先读这个）
-
-| 文档 | 作用 |
-|---|---|
-| [`docs/00-总规划.md`](docs/00-总规划.md) | **项目宪法 v2.0** + 2026-12-16 范围更新：范围、核心流程、Obsidian 契约、AI 策略、成功定义 |
-| [`docs/01-需求规格.md`](docs/01-需求规格.md) | 需求基线 v2：FR/NFR + 验收标准 + v1 废弃映射（历史基线；现状以 docs/16/README 为准） |
-| [`docs/02-架构设计.md`](docs/02-架构设计.md) | 架构 v2：vault 数据层、高亮、上下文预读、对话、摘要、RPC |
-| [`docs/03-开源复用矩阵.md`](docs/03-开源复用矩阵.md) | 能力 ↔ 开源件 ↔ 许可证 ↔ 复用方式 |
-| [`docs/04-开发流程与规范.md`](docs/04-开发流程与规范.md) | 分支/提交（含小步提交）/测试/发布 |
-| [`docs/05-路线图与WBS.md`](docs/05-路线图与WBS.md) | WBS v2：M1–M7 + 文末「2026-12-16 进展快照」 |
-| [`docs/06-测试与质量计划.md`](docs/06-测试与质量计划.md) | 测试层级、黄金集、v2 测试重点 |
-| [`docs/07-使用手册.md`](docs/07-使用手册.md) | 使用手册（2026-12-25 按审计纠偏：现行入口/缓存/模型/停止与历史废弃段分栏；历史图文阅读/原版对照/后台预热已标废）。 |
-| [`docs/25-参考Edge网页翻译的论文图文对照改造计划.md`](docs/25-参考Edge网页翻译的论文图文对照改造计划.md) | 2026-12-21 的图文阅读方案与实施记录；其中默认布局、独立字号/视图、裁图和旁注已于 2026-12-22 移除，仅作历史证据保留。 |
-| [`docs/28-保版中文对照改版实施计划.md`](docs/28-保版中文对照改版实施计划.md) / [2026-12-22 验收](docs/verification/2026-12-22-bilingual-readable-mirror.md) | 近似保版中文页、逐栏模型、图/表裁剪、渐进缓存的上一轮基线。 |
-| [`docs/29-公式原图保真与双语划词改进方案.md`](docs/29-公式原图保真与双语划词改进方案.md) / [2026-12-23 验收](docs/verification/2026-12-23-formula-selection-zh-highlights.md) | **2026-12-23 历史轮次**：GitHub 开源检索取舍、公式整组原图、字号下调、选区问 AI、中文选区持久高亮、测试与浏览器实测边界。 |
-| [`docs/08-v0.1发布说明.md`](docs/08-v0.1发布说明.md) | v0.1 发布口径与检查单（历史开发版说明） |
-| [`docs/09-范围变更-v2.md`](docs/09-范围变更-v2.md) | 2026-10-20 v2 范围重写的历史变更记录 |
-| [`docs/10-开源方案对照.md`](docs/10-开源方案对照.md) | 功能 ↔ 开源方案（pdf.js/remark/react-markdown…）与采纳顺序 |
-| [`docs/11-论文库与导入重设计.md`](docs/11-论文库与导入重设计.md) | 参考 Zotero 的三栏论文库 + 导入方式设计（**已实施（M7）**，保留历史设计与决策） |
-| [`docs/12-科研工作台阅读体验改进计划.md`](docs/12-科研工作台阅读体验改进计划.md) | T0–T7 阅读体验改进计划 + 实施状态与冲突吸收 |
-| [`docs/13-阅读基线-T0.md`](docs/13-阅读基线-T0.md) | 阅读回归样本、诊断计数与 T1/T3 验收用法 |
-| [`docs/14-连续滚动与按页对照翻译.md`](docs/14-连续滚动与按页对照翻译.md) | 连续滚动 + 按页实时中文对照、中英锚点、AI 停靠与自检入口的实现记录与缓存/token 口径 |
-| [`docs/15-中英对照原位排版与渐进翻译计划.md`](docs/15-中英对照原位排版与渐进翻译计划.md) | 截图驱动的原位排版计划、中文单页、中文论文式排版与未完成项 |
-| [`docs/16-可信AI与数据安全改进.md`](docs/16-可信AI与数据安全改进.md) | **2026-12-16 本轮收口**：优先级计划、每项架构/符号、验收与测试证据、已知限制与下一步 |
-| [`docs/17-连续滚动快速翻页性能优化.md`](docs/17-连续滚动快速翻页性能优化.md) | 快速滚动卡顿/白页的根因、渲染调度/取消/像素预算/React 提交优化、测试与手工验收项 |
-| [`docs/19-科研工作台完整体验评审与改进清单.md`](docs/19-科研工作台完整体验评审与改进清单.md) | 2026-12-17 完整体验评审（原始评审保留）+ §14 当轮实施进展（历史保留）+ **§14.5 2026-12-19 用户反馈修复的历史记录追加**：默认讲解、译文缩放稳定/历史后台预热、模型路由及仍未做项 |
-| [`docs/20-打开原文加载卡顿定位与修复.md`](docs/20-打开原文加载卡顿定位与修复.md) | **2026-12-17 perf 迭代**：打开原文首屏慢/文字层数秒阻塞的根因证据、改前/改后时间线、流式分批与 canvas 先行实现、测试构建与局限 |
-| [`docs/21-论文讲解翻译稳定性与后台预热模型路由修复.md`](docs/21-论文讲解翻译稳定性与后台预热模型路由修复.md) | **2026-12-19 历史记录**：默认讲解/原文依据模式契约、译文缩放稳定、冷 Host 懒模型修复、60 秒调用超时、当时后台整篇预热与缓存复用、当时本机 profile 配置记载、真实窗口观察、当时 54/554 基线与边界（其中后台预热已移除，机器配置不可依赖） |
-| [`docs/adr/`](docs/adr/) | 架构决策：0001 插件形态、0002 复用优先、0003 数据形态、0004 引用绑定器自研、0005 pdfjs-dist、0006 Host RPC 调试、0007 Obsidian 数据层、0008 全文预读、[0009 上下文预算与引用核验](docs/adr/0009-context-budget-and-evidence-verification.md)、[0010 vault 持久化安全](docs/adr/0010-vault-persistence-safety.md) |
-| [`CHANGELOG.md`](CHANGELOG.md) | 版本变更（顶部 2026-12-25 审计口径纠偏；其下按日期保留各轮历史并带撤回/更正说明） |
-
-## 开发命令
-
-环境：Node.js ≥ 22 + npm（`package.json` engines）；不需要 Python、全局构建工具或额外运行时依赖。首次用 `npm install` 安装工作区依赖。
-
-```bash
-npm install
-
-npm run check      # 类型检查（tsc）+ lint（biome check）+ 全部 Vitest 单测
-npm run test       # 只跑 Vitest 单测
-npm run lint       # biome check src tests scripts
-npm run typecheck  # tsc -p tsconfig.json --noEmit
-npm run build      # esbuild 构建 Host / Client / PDF chunk 到 packages/research-desk/lib，并复制离线词典
-npm run backup:vault  # 把 <vault>/Research 整目录复制到 <dataRoot>/backups/research-<UTC时间戳>/
+```yaml
+- id: research-desk
+  config:
+    vaultPath: /path/to/your/ObsidianVault
+    model: deepseek-flash
 ```
 
-- **当前基线（2026-12-25 整改后，代码提交 `f0361f7`）**：`npm run check` 通过，Vitest **100 测试文件通过 / 3 skipped（103）、1011 条通过 / 10 skipped（1021）**；typecheck 通过，Biome 检查 211 files、**0 error、95 warnings / 137 infos**；`npm run test:browser` **29/29**；`npm run build` 产出 `lib/index.js 435.1 KB`、`lib/client.js 1014.5 KB`、`lib/client.pdf.js 2762.0 KB`；`npm run verify:clean` 在无本机样本的干净克隆中通过 `npm ci / check / build / test:browser`。审计基线与整改后的逐项状态见 [状态矩阵](docs/verification/2026-12-25-closure-matrix.md) 与 [整改实施记录](docs/verification/2026-12-25-implementation.md)。2026-12-23 的 66 文件/682 条、2026-12-19 的 54/554、审计基线 97/908 等只是各轮历史基线。真实模型黄金集与真实 Electron/DSH 桌面 E2E/CI 未做。
-- 离线单测不需要真实模型/网络；常规 `npm run check` 中 **3 个 manual 测试文件共 10 条**默认跳过：`real-paper-bilingual.test.ts`（7 条，需 `RD_REAL_PAPERS=1` 与本地 PDF）、`corpus.test.ts`（2 条，需 `RD_CORPUS`）、`workspace-benchmark.test.ts`（1 条，需 `RD_BENCHMARK=1`）。真实论文样本默认路径在本机 `tests/fixtures/`，其中 PDF 被 `.gitignore` 忽略、不入库；当前本机只有 Keshav 与 Attention 两个忽略样本，Fast-RUA 缺失（4 条跳过）；无样本时设 `RD_REAL_PAPERS=1` 会明确失败而非伪装通过。干净导出中 `tests/fixtures/` 仅有 README，核心测试仍全部通过。
-- `npm run backup:vault` 无第三方依赖，只复制不删除；可传显式 vault 路径：`node scripts/backup-vault.mjs "<vaultRoot>"`。默认 dataRoot 为 `%USERPROFILE%\Documents\ResearchDesk`（脚本可用 `RESEARCH_DESK_DATA_ROOT` 覆盖）；脚本优先读 `<dataRoot>/settings.json` 的 `vaultPath`，回退 `Documents/Obsidian Vault` 或本机已知库。目标已存在时会报错退出，不覆盖旧备份。
+## How it works
 
-## 安装 / 更新到 DSH desktop profile
-
-本机 profile：`<local-path>`。当前安装方式是**本地链接**：`profile/package.json` 的 `dependencies` 里有 `"@local/research-desk": "link:<local-path>"`，`dsh.profile.bundles` 含 `@local/research-desk`，`profile/node_modules/@local/research-desk` 是指向本仓库 `packages/research-desk` 的 Junction；仓库 `packages/research-desk/cordis.patch.yml` 注册 Host 行 `research-desk`，Client 半由 `package.json` 的 `dsh.client` 声明。插件没有独立服务/数据库。
-
-更新步骤（改代码/拉取后）：
-
-```powershell
-cd "<local-path>"
-npm install        # 仅依赖变化时需要
-npm run check      # 类型检查 + lint + 测试
-npm run build      # 产出 packages/research-desk/lib/{index.js,client.js,client.pdf.js,resources/dict.json}
+```mermaid
+flowchart LR
+  subgraph DSH["DeepSeek Harness Desktop"]
+    UI["Client UI<br/>React 18 · PDF.js"]
+    HOST["Host plugin · /research-desk RPC"]
+    LLM["DSH LLM port<br/>deepseek-official"]
+  end
+  VAULT[("Obsidian vault<br/>Research/ notes + PDFs")]
+  DATA[("Local dataRoot<br/>caches · uploads · backups")]
+  WEB["Crossref API<br/>metadata only"]
+  UI <-->|RPC| HOST
+  HOST <--> VAULT
+  HOST <--> DATA
+  HOST <--> LLM
+  HOST -.->|import metadata lookup| WEB
 ```
 
-然后用 DSH 的 `plugin_manager` 对 `include:research-desk` 先关再开（`set_plugin(..., enabled:false)` 再 `enabled:true`）：**不需要重启 Harness**，Host 会重新 import bundle，页面自动重载使用新客户端。若页面未刷新，手动刷新当前 DSH 页面；若改了 profile 配置，重新开关插件或重启 DSH。换机/重装时：在目标 profile 中把 `@local/research-desk` 以本地路径链接加入 `dependencies`、加入 `dsh.profile.bundles`（即本机 `profile/package.json` 的现状），`npm install` 使 `node_modules/@local/research-desk` 指向本仓库包，再启用插件；本仓库不修改你的 profile 配置。
+- **Host** (`src/host/`) owns filesystem access, PDF parsing, Obsidian note operations, the workspace index, translation/chat/summary orchestration, and all model calls.
+- **Client** (`src/client/`) is a React 18 slot plugin. PDF rendering is lazy-loaded from `lib/client.pdf.js`; PDF.js workers and WASM decoders are bundled locally.
+- **Storage** is file-based: ordinary Markdown + PDF files in the vault, with derived caches and metadata under `dataRoot`. There is no separate database or cloud account.
+- **Model access** is delegated to DSH's LLM service; no API key is embedded in this repository or its build output.
 
-**模型路由（2026-12-19 当时机器状态，历史记录；当前口径见顶部“模型路由（2026-12-25 用户要求）”与 §当前局限）**：当时工作台 provider 为 `deepseek-account`（账号授权路由），默认 `translationModel=deepseek-v4-pro`、`model=deepseek-flash`；2026-12-19 记录曾把本机 `desktop` profile 的全局 `agent-default-model` 改成 `deepseek-account/deepseek-flash`，2026-12-25 审计时实际仍为 `provider: opencode-go`、`model: deepseek-v4.1-flash`，说明用户机器状态会独立漂移。**2026-12-25 后续变更**：科研工作台已改为 `deepseek-official`/`deepseek-flash` 全模型约定（见顶部与 `docs/07-使用手册.md` §1）；该约定只涉及 Research Desk 插件，不改全局默认模型。
+### Network and privacy
 
-## 目录结构
+- **Leaves your machine:** selected paper text and prompts sent through DSH to the configured model provider for translation, Q&A, summaries, and lookup fallback; Crossref requests for bibliographic metadata when importing a PDF.
+- **Stays local:** the vault, notes, PDFs, caches, backups, diagnostics logs, and the bundled dictionary (`resources/dict.json`, derived from the MIT-licensed ECDICT).
+- **No telemetry or analytics are included.** Diagnostics are local and opt-in; see [SECURITY.md](SECURITY.md) for reporting vulnerabilities and handling private data.
 
-```
-packages/research-desk/
-├── src/host/                    # Host（Node，ESM）
-│   ├── index.ts                 # 插件入口、createGateway（LLM 懒获取/chat.start/摘要/导入串行化）
-│   ├── rpc.ts                   # RPC 分发、parseChatQuestion、id 白名单
-│   ├── vault/                   # config/note/publish/highlight/reader/context/chat/summary/library/search/upload/migrate/index-store
-│   ├── evidence/binder.ts       # QuoteBinder（ADR-0004；问答/摘要的原文逐字定位复用）
-│   ├── ingest/                  # PDF 解析、元数据处理、去重入库
-│   ├── llm/                     # LlmTextPort、DSH 适配器、prompts、JSON 解析
-│   ├── translate/               # 划词/整页翻译服务与缓存
-│   ├── lookup/                  # 分层查词（离线词典等）
-│   ├── services/ store/ notes/  # 旧库兼容、元数据与历史笔记服务
-│   └── content/ read/ classify/ # PHM 术语包、5C（deprecated 不暴露入口）、分类
-├── src/client/                  # Client（React 18 页面；构建为 __ModuleLoader__ chunk）
-│   ├── index.tsx                # 工作台页面：论文库/阅读器/选区/中文对照/问 AI/摘要/开发者模式诊断
-│   ├── chat-evidence.ts         # 引文「原文已定位/未在原文定位」卡片、计数、覆盖范围与状态的纯展示模型
-│   ├── highlight-match.ts       # 高亮 toggle 判定（同选区/双向≥0.9/文本回退）
-│   ├── library-view.ts          # 三栏论文库（显示范围计数、作者折叠、路径披露、友好标签）
-│   ├── reader-chrome.tsx / reader-scroll.ts / reader-layout.ts
-│   ├── translation-*.ts         # 中文选区映射、布局、覆盖层、fallback
-│   └── pdf/entry.ts             # PDF chunk：pdf.js 文本层/渲染/高亮/搜索绘制/内链
-├── src/shared/                  # 共享类型与纯函数（vault 含 effectiveReadingStatus 派生状态、rpc、errors、selection…）
-├── resources/dict.json          # 离线词典（ECDICT，MIT）
-├── scripts/build.mjs            # esbuild 构建 + worker/wasm 内联 + 词典复制
-├── cordis.patch.yml / locale / icon.svg
-├── lib/                         # 构建产物（index.js / client.js / client.pdf.js / resources）
-└── tests/                       # unit / integration / golden / manual / fixtures
-docs/                            # 规划、需求、架构、ADR、WBS、测试、手册、16 收口
-docs/adr/                        # 0001–0010
-scripts/backup-vault.mjs         # 手动整库备份（Node 内置模块）
+## Current status and limitations
+
+This is an early **0.1.0** open-source release. Be aware of the following:
+
+- **Tested environment:** Windows + DSH Desktop 0.4.0-rc.1. Other DSH versions, Linux/macOS desktops, DPI settings, and real Obsidian concurrent editing have not been fully validated.
+- **UI language:** the interface is primarily Chinese. The English locale covers plugin metadata; the full UI is not yet translated.
+- **Model quality:** automated checks use deterministic mocks and browser fixtures. Real-provider translation accuracy, citation semantics, costs, first-token latency, and long-paper performance have **not** been benchmarked. Treat generated answers and summaries as assistance, not as verified scholarship.
+- **Evidence mode locates quoted text** on a page; it does not prove that the quote supports the answer's claim. Check the original PDF for important decisions.
+- **Bilingual layout is approximate.** It preserves figures/tables/formulas as raster crops and reflows prose; it is not a PDF round-trip, OCR pipeline, LaTeX renderer, or sentence-level semantic aligner. Scanned PDFs without a text layer are not supported for translation/search.
+- **Local-first, single-user.** There is no sync service, multi-user collaboration, or mobile app. Review the MIT license and the third-party notices before redistribution.
+
+## Development
+
+```sh
+npm ci                       # install dependencies (Node.js 22+)
+npm run check                # TypeScript + Biome lint + Vitest unit tests
+npm run build                # build Host + Client + PDF chunk into lib/
+npm run test:browser         # 120 headless browser replays (install Chromium once if needed)
+npm run verify:clean         # clone HEAD into a temp dir, npm ci, check, build, browser tests
 ```
 
-## 备份与恢复（摘要）
+For browser tests on a fresh machine:
 
-- **自动备份（本轮新增）**：每次插件实际覆盖已有笔记前，旧字节自动保存到 `<vault>/Research/.research-desk/backups/notes/<id>/<timestamp>-<随机>.md`，每篇笔记只保留最近 **10** 份；备份写不成功则该次覆盖不会发生。新建文件不产生备份；无变化的保存不写也不备份。恢复：退出/暂停插件写入，把目标时间点的备份文件复制回 `<vault>/Research/Papers/<id>/<id>.md`（先另存当前文件），在 Obsidian 确认内容。无自动恢复 UI/命令。
-- **整库手动备份**：`npm run backup:vault` 将 `<vault>/Research`（笔记 + PDF + 缓存）复制到 `<dataRoot>/backups/research-<UTC时间戳>/`，只复制不删除；已有同名目标会报错退出。定期执行并根据需要把备份目录另行保存到安全位置。自动备份只有最近 10 份且仅笔记 `.md`，不能替代整库手动备份。
-- 坏 YAML：插件拒绝自动写入并报 `ERR_NOTE_CORRUPT`（原文件不动）；请手修 `<id>.md` 开头的 YAML frontmatter 或从备份复制恢复后再操作。详见 [docs/07](docs/07-使用手册.md) 与 [ADR-0010](docs/adr/0010-vault-persistence-safety.md)。
+```sh
+npx playwright install chromium
+```
+
+At the time of the 0.1.0 release, `npm run check` runs **132 test files / 1298 tests** (3 files / 10 tests skipped by design) and `npm run test:browser` runs **120** real-browser replays. `lib/` is generated by `npm run build`; commit the rebuilt output together with source changes. See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and [docs/DETAIL.md](docs/DETAIL.md) for the DSH plugin detail page.
+
+### Repository layout
+
+```text
+src/
+  host/        DSH Host plugin: RPC, vault, PDF reader, translation, LLM calls
+  client/      React 18 client UI: library, reader, mirror, chat, settings
+  shared/      RPC schemas, workspace/note types, version constants
+tests/
+  unit/        Vitest suites (132 files, 1298 tests)
+  integration/ Host/gateway integration checks
+  browser/     Playwright + real React/PDF.js harness (120 replays)
+  helpers/     Deterministic synthetic PDF builder and utilities
+scripts/       build, clean verification, vault backup/restore, dictionary builder
+docs/          detail pages, screenshots, Obsidian integration, examples
+locale/        DSH plugin metadata (English / 简体中文)
+lib/           prebuilt DSH bundle outputs (Host, Client, PDF chunk)
+```
+
+## Contributing · Security · License
+
+- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Please open an issue before a large change.
+- Report security or privacy problems through [GitHub private vulnerability reporting](https://github.com/Johann-Zhao/research-desk/security/advisories/new), not a public issue. See [SECURITY.md](SECURITY.md).
+- **License:** [MIT](LICENSE) © 2026 Johann-Zhao.
+- Third-party components and resources are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Research Desk is a community project and is not an official DeepSeek product.
+
+<div align="center"><sub>Built for careful reading. Keep the original open.</sub></div>
