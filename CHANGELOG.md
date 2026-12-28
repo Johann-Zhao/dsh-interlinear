@@ -2,6 +2,21 @@
 
 All notable public changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use semantic versioning.
 
+## [0.4.0] — 2026-12-28
+
+### Added
+
+- **Mnemon-style settings page** — the Interlinear bundle page under **Plugins → Interlinear → 设置** now registers a custom tabbed settings view (AI 与密钥 / 阅读与翻译 / 数据与关于) using DSH's shared UI primitives (`SegmentedTabs`, `SegmentedControl`, `Switch`, `Input`, `Button`, `Tag`). The registration is keyed by the build-injected package name, so both `dsh-interlinear` and local link installs match their own bundle.
+- **AI and key management in settings** — check the DeepSeek API-key state, save/replace/remove the stored key through DSH's credential store, and choose the default answer mode (讲解 / 原文依据 / 自动).
+- **Reading preferences** — toggle "auto-resume last page" (default on) and "enter bilingual reading automatically when opening a paper" (default off, translates the active page on demand). Defaults exactly preserve the previous read/answer behaviour; manual choices in the reader still override them per paper.
+- **Advanced settings** — view the effective vault, data folder, models and version; edit the archive vault path, main model and translation model. Changes are written to the active DSH profile's plugin row config through `ctx.configEditor`, and the plugin reloads once. `dataRoot` remains manual-only.
+- **Host RPC surface** — `prefs.get`, `prefs.set` (validated partial updates stored in `<dataRoot>/settings.json`), `config.get` and `config.update`, with unit tests. API keys remain only in DSH's credential store and never enter preferences or config files.
+
+### Changed
+
+- The first-run API-key card, settings page and model error messages share the same server-side validation and never echo a stored key back to the browser.
+- READMEs, plugin descriptions, Obsidian integration notes and tests document the new settings and preference defaults.
+
 ## [0.3.0] — 2026-12-28
 
 ### Changed
@@ -45,6 +60,7 @@ Initial open-source release for DeepSeek Harness Desktop.
 - Windows + DSH Desktop 0.4.0-rc.1 is the tested environment; other desktops/DPI settings and real Obsidian concurrent editing need further validation.
 - No cloud sync, multi-user collaboration or mobile client.
 
+[0.4.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.1.0

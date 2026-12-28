@@ -134,7 +134,10 @@ const client = await build({
   jsx: 'transform',
   jsxFactory: 'h',
   jsxFragment: 'Fragment',
-  external: ['react'],
+  define: {
+    __RD_PACKAGE_NAME__: JSON.stringify(pkg.name),
+  },
+  external: ['react', '@deepseek-ai/dsh-client-ui-primitives'],
   logLevel: 'warning',
 })
 

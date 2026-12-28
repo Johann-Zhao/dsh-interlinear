@@ -1,6 +1,6 @@
 {
   "name": "dsh-interlinear",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Interlinear: local-first paper reading workbench for DeepSeek Harness. Read original PDFs beside a reflowed Chinese translation, highlight, ask the paper questions, and keep notes in Obsidian.",
   "license": "MIT",
   "author": "Johann-Zhao",

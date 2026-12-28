@@ -43,7 +43,9 @@ import { collectCompleteStreamText } from './llm/stream-answer.js'
 import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
 import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type CredentialsServiceLike, createModelCredentialManager } from './model-credentials.js'
+import { createPreferencesGateway } from './preferences.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
+import { type ConfigEditorLike, createRuntimeConfigGateway } from './runtime-config.js'
 import {
   isPaperBriefCacheSnapshotCurrent,
   loadCachedPaperBrief,
@@ -127,6 +129,7 @@ type Disposer = () => void | Promise<void>
 
 export interface PluginContext {
   get(name: string): unknown
+  fiber?: { entry?: unknown }
   /** Cordis scoped injection: runs the callback once the listed services exist. */
   inject(names: string[], callback: (scoped: Record<string, unknown>) => void | Disposer): unknown
   effect?(create: () => void | Disposer, label?: string): unknown
@@ -2137,6 +2140,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   }
   return {
     ...guardGatewayMethods(gatewayCore, () => disposed),
+    vaultLocation: () => ({ root: vaultState.vaultRoot, source: vaultState.source }),
     dispose: disposeGateway,
   }
 }
@@ -2161,10 +2165,34 @@ export function apply(ctx: PluginContext, config: HostConfig = {}): void {
     },
     model: resolved.model,
   })
+  const preferences = createPreferencesGateway(resolved.dataRoot)
+  const runtimeConfig = createRuntimeConfigGateway({
+    version: PLUGIN_VERSION,
+    provider: 'deepseek-official',
+    dataRoot: resolved.dataRoot,
+    model: resolved.model,
+    translationModel: resolved.translationModel ?? resolved.model,
+    ...(config.model?.trim() ? { configuredModel: config.model.trim() } : {}),
+    ...(config.translationModel?.trim()
+      ? { configuredTranslationModel: config.translationModel.trim() }
+      : {}),
+    ...(resolved.vaultPath === undefined ? {} : { configuredVaultPath: resolved.vaultPath }),
+    getVaultLocation: () => gateway.vaultLocation(),
+    getEditor: () => {
+      try {
+        return ctx.get('configEditor') as ConfigEditorLike | undefined
+      } catch {
+        return undefined
+      }
+    },
+    getEntry: () => ctx.fiber?.entry,
+  })
   const handler = createRpcHandler({
     version: PLUGIN_VERSION,
     ...resolved,
     modelCredentials,
+    preferences,
+    runtimeConfig,
     library: gateway,
     vault: gateway.vault,
     workspace: gateway.workspace,

@@ -83,16 +83,26 @@ The in-app UI is currently in Chinese; the exact labels you will see are quoted 
 
 **Nothing else needs configuring**: the Obsidian vault, data folder and default `deepseek-flash` model are detected or defaulted for you.
 
+### Settings page (AI, reading preferences and advanced options)
+
+Open **Plugins** in DSH → select **Interlinear** → **设置** (*Settings*) to:
+
+- **AI 与密钥** (*AI & key*): view, add, replace or remove the DeepSeek API key; choose the default answer mode (Explain / Evidence / Auto).
+- **阅读与翻译** (*Reading & translation*): toggle "resume the last page when opening a paper" (on by default) and "enter bilingual reading automatically when opening a paper" (off by default; when on, the current page is translated on demand and may incur API usage).
+- **数据与关于** (*Data & about*): view the current vault, data folder, models and version; expand advanced settings to change the archive vault path or models.
+
+Reading preferences live in the local `<dataRoot>/settings.json`. Advanced settings are written through DSH into the active profile's plugin config; saving reloads Interlinear once (an open reading page returns to the library). The API key stays only in DSH's credential store, never in either file. The answer mode and bilingual view can still be changed manually in the reader at any time without changing your defaults.
+
 ### Optional advanced configuration
 
-Only needed if you want to override locations or models in the DSH profile's plugin row config:
+Only needed if you want to override locations or models manually in the DSH profile's plugin row config (`dataRoot` is manual-only):
 
 | Key | Default | Purpose |
 |---|---|---|
 | `vaultPath` | auto-detected Obsidian vault | Vault used for the archive; the plugin writes only under `<vault>/Research/`. |
 | `dataRoot` | `~/Documents/ResearchDesk` | Cache, upload staging and automatic backups; not the paper library itself. |
 | `model` | `deepseek-flash` | Model for Q&A, summaries and translation through DSH's `deepseek-official` provider. |
-| `translationModel` | same as `model` | Optional dedicated translation model. |
+| `translationModel` | `deepseek-flash` | Optional dedicated translation model, independent of `model`. |
 
 ## How to use it
 
@@ -104,7 +114,7 @@ Only needed if you want to override locations or models in the DSH profile's plu
 
 ## Data and privacy
 
-- **Stays local:** notes and PDFs in the vault, reading progress and highlights, caches and backups under `dataRoot`, and the bundled offline dictionary.
+- **Stays local:** notes and PDFs in the vault, reading progress and highlights, caches/backups and reading preferences (`settings.json`) under `dataRoot`, advanced plugin settings in the DSH profile, and the bundled offline dictionary.
 - **Leaves your machine:** only when you translate, ask, summarise or use dictionary fallback, the relevant paper text and prompt go through DSH to the configured model provider (DeepSeek official API by default). Import may query Crossref for bibliographic metadata.
 - **No telemetry or analytics.** Diagnostics are off by default and local only. See [SECURITY.md](SECURITY.md) for reporting and data handling.
 
@@ -127,7 +137,7 @@ It comes from book culture: an *interlinear* edition places a translation betwee
 
 ## Status and limitations
 
-This is the **0.3.0** open-source release:
+This is the **0.4.0** open-source release:
 
 - **Verified on:** Windows + DSH Desktop 0.4.0-rc.1. Other DSH versions, Linux/macOS and concurrent real Obsidian editing have not been fully validated.
 - **UI language:** the interface is mostly Chinese; the English locale covers plugin metadata, not the whole UI.

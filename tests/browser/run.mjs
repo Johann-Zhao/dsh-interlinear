@@ -209,7 +209,13 @@ async function buildSuites() {
       jsx: 'transform',
       jsxFactory: 'React.createElement',
       jsxFragment: 'React.Fragment',
-      define: { 'process.env.NODE_ENV': '"production"' },
+      define: {
+        'process.env.NODE_ENV': '"production"',
+        __RD_PACKAGE_NAME__: '"dsh-interlinear"',
+      },
+      alias: {
+        '@deepseek-ai/dsh-client-ui-primitives': path.join(here, 'primitives-stub.tsx'),
+      },
       logLevel: 'warning',
       sourcemap: false,
       plugins: [generatedAssetsPlugin],

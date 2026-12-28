@@ -21,7 +21,7 @@ afterEach(() => {
 })
 
 describe('L01 host internal backing retirement evidence', () => {
-  it('hides retired backing methods, keeps the 51 public RPC methods, and serves empty vault via workspace only', async () => {
+  it('hides retired backing methods, keeps the public RPC methods, and serves empty vault via workspace only', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'rd-l01-evidence-'))
     roots.push(root)
     const vaultPath = path.join(root, 'vault')
@@ -48,10 +48,18 @@ describe('L01 host internal backing retirement evidence', () => {
       code: 'ERR_LEGACY_RPC_DISABLED',
     })
 
-    // 51 retired-backing baseline methods + model.status/setApiKey/clearApiKey.
-    expect(RPC_METHODS).toHaveLength(54)
-    for (const modelSetup of ['model.status', 'model.setApiKey', 'model.clearApiKey'] as const) {
-      expect(RPC_METHODS).toContain(modelSetup)
+    // 51 retired-backing baseline methods + model/key/configuration setup.
+    expect(RPC_METHODS).toHaveLength(58)
+    for (const added of [
+      'model.status',
+      'model.setApiKey',
+      'model.clearApiKey',
+      'prefs.get',
+      'prefs.set',
+      'config.get',
+      'config.update',
+    ] as const) {
+      expect(RPC_METHODS).toContain(added)
     }
     expect(RPC_METHODS).not.toContain('vault.get')
     expect(RPC_METHODS).not.toContain('library.page')

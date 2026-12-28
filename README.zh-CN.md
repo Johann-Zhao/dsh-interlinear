@@ -82,16 +82,26 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 
 **除此之外不需要任何配置**：Obsidian 库、数据目录和默认模型 `deepseek-flash` 都会自动选好。
 
+### 设置页（AI、阅读偏好与高级项）
+
+打开 DSH 左侧 **插件** → 选中 **Interlinear** → **设置**，可以：
+
+- **AI 与密钥**：查看、填入、更换或移除 DeepSeek API Key；选择默认回答方式（讲解 / 原文依据 / 自动）。
+- **阅读与翻译**：开启或关闭「打开论文时自动续读上次页码」（默认开启）与「打开论文时自动进入中英对照」（默认关闭；开启后会按需翻译当前页，可能产生少量调用费用）。
+- **数据与关于**：查看当前归档库、数据目录、模型与版本；展开「高级设置」可修改归档库路径和模型。
+
+阅读偏好保存在本机 `<dataRoot>/settings.json`；高级设置通过 DSH 写入当前 profile 的插件配置，保存后 Interlinear 会自动重新加载一次（正在阅读的页面会回到论文库）。API Key 仍只保存在 DSH 凭据库中，不在这两个文件里。阅读页里的回答方式、中英对照开关仍可随时手动覆盖，不会修改你的默认偏好。
+
 ### 可选的高级配置
 
-普通使用不需要改；只有想自定义位置或模型时才需要在 DSH profile 的插件配置里覆盖：
+普通使用不需要改；可以直接用上面的设置页，或在 DSH profile 的插件配置里手动覆盖（`dataRoot` 仅支持手动配置）：
 
 | 配置项 | 默认值 | 作用 |
 |---|---|---|
 | `vaultPath` | 自动探测 Obsidian 当前库 | 指定归档用的 Obsidian 库；插件只写入 `<vault>/Research/`。 |
 | `dataRoot` | `~/Documents/ResearchDesk` | 缓存、上传暂存与自动备份的位置，不是论文库本身。 |
 | `model` | `deepseek-flash` | 问答、摘要和翻译使用的模型（经 DSH 的 `deepseek-official` 提供方调用）。 |
-| `translationModel` | 同 `model` | 可选的独立翻译模型。 |
+| `translationModel` | `deepseek-flash` | 可选的独立翻译模型，与主模型相互独立。 |
 
 ## 怎么用
 
@@ -103,7 +113,7 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 
 ## 数据与隐私
 
-- **保留在本机**：Obsidian 库中的笔记和 PDF、阅读进度与高亮、`dataRoot` 中的缓存与备份、随包的离线词典。
+- **保留在本机**：Obsidian 库中的笔记和 PDF、阅读进度与高亮、`dataRoot` 中的缓存/备份与阅读偏好（`settings.json`）、DSH profile 中的高级插件配置、随包的离线词典。
 - **会发送到外部**：仅在翻译、问 AI、生成摘要和词典兜底时，经 DSH 将相关论文文本与提示词发送给所配置的模型提供方（默认 DeepSeek 官方 API）；导入 PDF 时可能向 Crossref 查询文献元数据。
 - **不包含遥测或统计上报**；诊断日志默认关闭且只写在本机。
 - 漏洞报告与更完整的隐私说明见 [SECURITY.md](SECURITY.md)。
@@ -127,7 +137,7 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 
 ## 当前状态与限制
 
-这是 **0.3.0** 开源版本：
+这是 **0.4.0** 开源版本：
 
 - **已验证环境**：Windows + DSH 桌面版 0.4.0-rc.1。尚未在其它 DSH 版本、Linux/macOS 或真实 Obsidian 并发编辑下完整验收。
 - **界面语言**：界面目前以中文为主；英文 locale 覆盖插件元数据，界面文字尚未全部翻译。
