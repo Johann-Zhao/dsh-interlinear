@@ -2,6 +2,20 @@
 
 All notable public changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use semantic versioning.
 
+## [0.2.0] — 2026-12-28
+
+### Added
+
+- **In-plugin API-key setup** — the library now shows a setup card when DSH has no DeepSeek key. Pasting a key stores it in DSH's own credential store (`ctx.credentials`, reference `DEEPSEEK_API_KEY`); the UI then shows only presence/source and a "Change key" action. The key is never written to the vault, notes, plugin config, repository or logs, and is never echoed back to the browser.
+- **Zero-config defaults** — vault auto-detection, `~/Documents/ResearchDesk` data folder and the `deepseek-flash` model work without editing profile YAML. A key supplied through the launch environment is detected automatically.
+- **Model setup RPC** — `model.status`, `model.setApiKey` and `model.clearApiKey`, with unit tests for validation, storage and no-secret-in-response guarantees.
+
+### Changed
+
+- **Unique package name** — renamed the npm/bundle package from `dsh-research-desk` (already taken on npm by another publisher) to `@johann-zhao/dsh-research-desk`. The bundle patch, client module id and prebuilt `lib/` bundles use the scoped name; the GitHub install address is unchanged.
+- **Clearer setup guidance** — model-authentication and missing-model messages now point to the API-key field at the top of Research Desk.
+- **Docs and screenshots** — rewrote README.md and README.zh-CN.md around a "install → paste key → read" flow, updated plugin descriptions in both locales, and replaced harness/mock screenshots with real screenshots of DSH Desktop running the plugin (including the detail-page preview).
+
 ## [0.1.0] — 2026-12-28
 
 Initial open-source release for DeepSeek Harness Desktop.
@@ -24,4 +38,5 @@ Initial open-source release for DeepSeek Harness Desktop.
 - Windows + DSH Desktop 0.4.0-rc.1 is the tested environment; other desktops/DPI settings and real Obsidian concurrent editing need further validation.
 - No cloud sync, multi-user collaboration or mobile client.
 
+[0.2.0]: https://github.com/Johann-Zhao/research-desk/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Johann-Zhao/research-desk/releases/tag/v0.1.0

@@ -16,13 +16,13 @@ This is a volunteer project and no response SLA is promised. We will acknowledge
 
 | Version | Support |
 |---|---|
-| 0.1.x | Current initial release; security fixes target this line. |
+| 0.2.x | Current release; security fixes target this line. |
 | Older/unpublished builds | Not supported. |
 
 ## Data and trust boundaries
 
 - **Local assets:** Research Desk reads and writes the configured Obsidian vault under `Research/`, and stores caches/backups/uploads under `dataRoot` (default `~/Documents/ResearchDesk`). Keep the vault and data directory protected with normal operating-system file permissions.
-- **Model provider:** AI features send selected paper text, questions and prompts through DSH's LLM service to the configured provider (`deepseek-official` by default). DSH stores the API credential; Research Desk does not read, bundle, log or copy it. Do not use the plugin on confidential papers unless you are allowed to send excerpts to that provider under its terms.
+- **Model provider:** AI features send selected paper text, questions and prompts through DSH's LLM service to the configured provider (`deepseek-official` by default). A key pasted into Research Desk is handed to DSH's credential service (`ctx.credentials`) as the `DEEPSEEK_API_KEY` reference and is stored by DSH on this machine; the plugin keeps no copy in its config, vault, `dataRoot`, repository or logs and only shows presence/source metadata afterwards. Do not use the plugin on confidential papers unless you are allowed to send excerpts to that provider under its terms.
 - **Metadata lookup:** PDF imports may query the Crossref API for bibliographic metadata (title/authors/year/DOI queries). PDF contents are not uploaded for metadata lookup.
 - **No telemetry:** Research Desk includes no analytics, crash reporting or remote logs. Opt-in diagnostics are written locally only; use `RESEARCH_DESK_DIAGNOSTICS=1` only while troubleshooting and remove any gathered diagnostic files before sharing them publicly.
 - **Model output:** Generated text is untrusted content. “Evidence” cards verify that a quoted string appears on the referenced PDF page; they do not prove that the quote supports the claim. Do not execute instructions embedded in model output or paper text.

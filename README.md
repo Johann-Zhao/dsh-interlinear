@@ -16,147 +16,156 @@ A local-first paper reading workspace for [DeepSeek Harness](https://github.com/
 
 </div>
 
-![Research Desk bilingual reading: the original paper on the left and a reflowed Chinese reading page on the right](docs/assets/readme/bilingual.webp)
+![Research Desk bilingual reading inside DeepSeek Harness Desktop](docs/assets/readme/bilingual.webp)
 
-> **About the screenshots:** they are captured from the real React 18 + PDF.js UI in the repository's browser harness, using a self-authored synthetic paper and deterministic mock RPC replies. The translated and assistant text is demo content, not output from a paid model run.
+> All screenshots in this README are captured from the real Research Desk plugin running in DeepSeek Harness Desktop on Windows, using real papers and real translation / Q&A output. No API key is shown.
 
-Research Desk turns a PDF into a study trail you can keep: an Obsidian note and archived PDF, reading progress, highlights, a layout-preserving Chinese reading view, evidence-aware summaries, and an AI you can ask about the paper. Your papers and notes stay in local files.
+Research Desk turns a PDF into a study trail you can keep: import papers, read the original, view a Chinese bilingual page beside it, highlight and translate selections, ask an AI that has read the paper, generate a structured summary, and keep notes with the PDF in Obsidian. Papers and notes stay as ordinary local files.
 
 ## Highlights
 
 | | |
 |---|---|
-| **Paper library** — import PDFs by file picker, drop, path, or folder; track reading status, tags, projects, and notes in a worklist. | ![Research Desk library with filters, paper list, and detail pane](docs/assets/readme/library.webp) |
-| **Focused reader** — PDF.js continuous scrolling, zoom, focus mode, thumbnails, in-document search, selection highlights, and saved reading position. | ![Research Desk reader showing a paper with its toolbar](docs/assets/readme/reader.webp) |
-| **Bilingual reading** — a layout-preserving Chinese reading page beside the original, with progressive page translation, cache, stop/retry, and re-translation. | ![Research Desk bilingual reading view](docs/assets/readme/bilingual.webp) |
-| **Ask the paper** — whole-paper context, streaming answers, and two answer modes: **Explain** in plain language, or **Evidence** with quotes located on the original pages. | ![Research Desk AI side panel answering a question about the paper](docs/assets/readme/ai-assistant.webp) |
+| **Paper library** — import by drag and drop, file picker or path; organise with reading status, tags and projects; resume where you stopped. | ![Research Desk library with filters, paper list and detail pane](docs/assets/readme/library.webp) |
+| **Focused reading** — continuous pages, zoom, focus mode, thumbnails, in-document search, selection highlights. | ![Research Desk reader with its toolbar](docs/assets/readme/reader.webp) |
+| **Bilingual reading** — English original on the left, a reflowed Chinese reading page on the right. Figures, tables and display formulas stay as original crops. Translation runs page by page and is cached; stop, retry or re-translate as needed. | ![Research Desk bilingual reading view](docs/assets/readme/bilingual.webp) |
+| **Ask the paper** — answers grounded in the paper, in two modes: **Explain** (plain-language tutoring) or **Evidence** (quote cards located on their original pages). | ![Research Desk AI panel answering a question about the paper](docs/assets/readme/ai-assistant.webp) |
 
-### What is inside
+- **Selection tools** — highlight a passage, look up a word in the bundled offline dictionary, translate a sentence, or send the selection to the AI panel.
+- **Structured summaries** — generate a six-part draft (one-liner, problem, method, experiment, contribution, limitations) and save it only when you approve.
+- **Obsidian-friendly** — notes are plain Markdown + YAML, archived with their PDF under `<vault>/Research/Papers/<id>/`. Optional Obsidian Bases views are described in [docs/OBSIDIAN.md](docs/OBSIDIAN.md).
+- **Local-first** — no separate database and no telemetry. Your notes and PDFs remain readable in Obsidian or any editor.
 
-- **Ingest & archive** — parse the PDF text layer, look up metadata through Crossref when needed, classify, de-duplicate, and publish the note + PDF into `<vault>/Research/Papers/<id>/`.
-- **Library** — worklists (all / reading / pending / read / with summary / with highlights), project links, tags, search, sorting, paged loading, and a paper detail pane with Notes, Highlights, and Properties tabs.
-- **Reader** — lazy-rendered continuous pages, zoom preview with anchoring, pan mode, thumbnails, in-document search, original-highlight restoration, and automatic resume at the last page.
-- **Selection tools** — highlight a passage, look up a word or phrase in the bundled offline dictionary, translate a sentence, or send the selection to the AI panel.
-- **Chinese bilingual view** — original page on the left; on the right, headings, paragraphs, and captions are reflowed into readable Chinese. Figures, tables, and display formulas remain raster crops from the original PDF, in reading order. Translation is progressive and cached per page; cancelling or a network failure keeps already accepted blocks.
-- **AI Q&A** — ask from the reader dock. Chats use the paper text as context and keep the last few turns; the **Explain** mode is for understanding, while **Evidence** mode adds quote cards located by matching against the original page text.
-- **Summaries & notes** — generate a six-part structured summary (one-liner, problem, method, experiment, contribution, limitations) into a draft before saving. Notes use Markdown + YAML, with automatic backups and conflict-aware writes.
-- **Obsidian-ready** — notes and PDFs stay readable and editable in Obsidian. Highlights use ordinary Markdown block IDs; an optional Obsidian Base gives table views of reading progress and projects. See [Obsidian integration](docs/OBSIDIAN.md).
+## Install
 
-## Installation
-
-### Requirements
+### What you need
 
 - **DeepSeek Harness Desktop** with the `desktop` profile (tested on **0.4.0-rc.1**; supported range `>=0.4.0-rc.1 <0.5.0`).
-- **Node.js 22+** if you build from source or run the checks.
-- **DeepSeek official API key** configured in DSH as the `deepseek-official` provider for translation, chat, and summaries. The DSH profile stores the credential; Research Desk does not copy or bundle it.
-- **Obsidian** is optional for trying the reader, but recommended for the archive/library workflow. The plugin writes only under `<vault>/Research/`.
+- **One DeepSeek API key** from [platform.deepseek.com](https://platform.deepseek.com). Translation, Q&A and summaries share this key.
+- **Obsidian is optional.** Without it Research Desk archives papers to a default folder; with it, the plugin prefers your currently open vault.
 
-### Install from GitHub
+### Option A: install from the DSH UI (recommended)
 
-Research Desk is a DSH **bundle**. The built `lib/` entry points are included in the repository, so installing from GitHub does not require a build-script permission prompt.
+1. Open DSH and click **Plugins** in the left sidebar.
+2. Click **Add plugin** and paste:
+   ```text
+   github:Johann-Zhao/research-desk
+   ```
+3. Confirm the install. The repository already ships the built `lib/` folder, so **no Node.js or build step is required**.
+4. Make sure **Research Desk** is enabled, then open it from the left sidebar.
+
+### Option B: install from the command line
 
 ```sh
-# Replace "desktop" with your DSH profile name if it differs.
+# Replace "desktop" if your DSH profile has a different name.
 dsh plugin --profile desktop add github:Johann-Zhao/research-desk
 ```
 
-Then open **Plugins** in DSH, make sure **Research Desk** is enabled, and open **Research Desk** from the sidebar (or open **科研工作台** when the UI language is Chinese). If the profile was already open, reload or restart DSH when asked.
+> The npm package name is `@johann-zhao/dsh-research-desk`. Another author already publishes `dsh-research-desk` on npm, so this plugin is scoped under its publisher namespace, following DSH's community convention of avoiding collisions and not imitating official packages. Install from the GitHub address above; you do not need to type the package name.
 
-Release tarballs are also attached to [GitHub Releases](https://github.com/Johann-Zhao/research-desk/releases):
+## First run: only fill in the API key
 
-```sh
-dsh plugin --profile desktop add ./dsh-research-desk-0.1.0.tgz
-```
+1. Open **Research Desk**. On first use, the top of the page shows: **"One last step: add your DeepSeek API key to unlock AI reading."**
+2. Paste your DeepSeek API key and click **Save key** (or press Enter).
+3. When the top bar shows **"AI ready · DeepSeek official API · deepseek-flash"**, you are done. Click **Change key** in the top-right corner whenever you need to replace it.
 
-> The package is distributed through GitHub. It is not published to the npm registry yet.
+**About the key:**
 
-### Configure
+- It is stored only in DSH's local credential store. It is **never written to your vault, your notes, or the plugin repository**, and it will not be shown again after saving.
+- The plugin sends relevant paper text to the official DeepSeek API when you translate, ask the AI or generate a summary. Plain reading, highlights and notes work offline.
+- Alternatively, provide `DEEPSEEK_API_KEY` in DSH's launch environment; the plugin detects it automatically.
 
-Plugin row configuration read by the Host:
+**Nothing else needs configuring**: the Obsidian vault, data folder and default `deepseek-flash` model are detected or defaulted for you.
+
+### Optional advanced configuration
+
+Only needed if you want to override locations or models in the DSH profile's plugin row config:
 
 | Key | Default | Purpose |
 |---|---|---|
-| `vaultPath` | auto-detected Obsidian vault | Explicit vault path. Only `<vault>/Research/` is written. |
-| `dataRoot` | `~/Documents/ResearchDesk` | Local caches, uploads, logs, and automatic backups. Not the paper library itself. |
-| `model` | `deepseek-flash` | Model used for chat, summaries, translation briefing, and lookup fallback through DSH's `deepseek-official` provider. |
-| `translationModel` | `deepseek-flash` | Optional dedicated translation model; falls back to `model` if omitted. |
+| `vaultPath` | auto-detected Obsidian vault | Vault used for the archive; the plugin writes only under `<vault>/Research/`. |
+| `dataRoot` | `~/Documents/ResearchDesk` | Cache, upload staging and automatic backups; not the paper library itself. |
+| `model` | `deepseek-flash` | Model for Q&A, summaries and translation through DSH's `deepseek-official` provider. |
+| `translationModel` | same as `model` | Optional dedicated translation model. |
 
-Set these in your DSH plugin row configuration or profile layer, for example:
+## How to use it
 
-```yaml
-- id: research-desk
-  config:
-    vaultPath: /path/to/your/ObsidianVault
-    model: deepseek-flash
-```
+1. **Import** — click **Import** at the top of the library, or drag PDFs onto the window. Imported papers appear under "All papers".
+2. **Read** — select a paper on the right and click **Continue reading** (or double-click it). The reader supports continuous scrolling, zoom, page thumbnails and in-document search.
+3. **Chinese help** — click **Bilingual** at the top of the reader. The English page stays on the left and a reflowed Chinese reading page appears on the right. The first visit to a page translates it on demand; later visits are served from cache.
+4. **Highlight and ask** — select text in the English or Chinese page to get **Highlight / Translate (English only) / Ask AI**. The dock offers **Explain** (default, plain-language tutoring) and **Evidence** (per-quote page locations).
+5. **Keep notes** — open **Notes & summary** at the top of the reader to generate the six-part summary, edit tags and reading status, or preview the note. Everything is saved under `Research/` in your Obsidian vault.
 
-## How it works
+## Data and privacy
 
-![Research Desk architecture: Client UI and Host plugin inside DeepSeek Harness, with the Obsidian vault, local dataRoot, Crossref metadata lookup, and the configured model provider via DSH](docs/assets/readme/architecture-en.webp)
+- **Stays local:** notes and PDFs in the vault, reading progress and highlights, caches and backups under `dataRoot`, and the bundled offline dictionary.
+- **Leaves your machine:** only when you translate, ask, summarise or use dictionary fallback, the relevant paper text and prompt go through DSH to the configured model provider (DeepSeek official API by default). Import may query Crossref for bibliographic metadata.
+- **No telemetry or analytics.** Diagnostics are off by default and local only. See [SECURITY.md](SECURITY.md) for reporting and data handling.
 
-- **Host** (`src/host/`) owns filesystem access, PDF parsing, Obsidian note operations, the workspace index, translation/chat/summary orchestration, and all model calls.
-- **Client** (`src/client/`) is a React 18 slot plugin. PDF rendering is lazy-loaded from `lib/client.pdf.js`; PDF.js workers and WASM decoders are bundled locally.
-- **Storage** is file-based: ordinary Markdown + PDF files in the vault, with derived caches and metadata under `dataRoot`. There is no separate database or cloud account.
-- **Model access** is delegated to DSH's LLM service; no API key is embedded in this repository or its build output.
+## FAQ
 
-### Network and privacy
+**The app says "Model authentication failed" or AI actions do nothing.**
+Check the AI status at the top of the library. If no key is configured, paste your DeepSeek API key; if one is configured, click **Change key** and paste it again. Make sure the key is still valid and the account has credit on platform.deepseek.com.
 
-- **Leaves your machine:** selected paper text and prompts sent through DSH to the configured model provider for translation, Q&A, summaries, and lookup fallback; Crossref requests for bibliographic metadata when importing a PDF.
-- **Stays local:** the vault, notes, PDFs, caches, backups, diagnostics logs, and the bundled dictionary (`resources/dict.json`, derived from the MIT-licensed ECDICT).
-- **No telemetry or analytics are included.** Diagnostics are local and opt-in; see [SECURITY.md](SECURITY.md) for reporting vulnerabilities and handling private data.
+**Can I use it without Obsidian?**
+Yes. Reading, translation, highlights, Q&A and summaries do not depend on Obsidian. Without a detected vault, archived papers go to `~/Documents/Obsidian Vault/Research/`. If Obsidian is running, its currently open vault is used.
 
-## Current status and limitations
+**Does it work with scanned PDFs?**
+No. PDFs without a text layer cannot be translated, searched or asked about, though you can import and view their pages.
 
-This is an early **0.1.0** open-source release. Be aware of the following:
+**Will uninstalling delete my notes?**
+No. Notes and PDFs are plain local files in your vault and stay usable after the plugin is removed.
 
-- **Tested environment:** Windows + DSH Desktop 0.4.0-rc.1. Other DSH versions, Linux/macOS desktops, DPI settings, and real Obsidian concurrent editing have not been fully validated.
-- **UI language:** the interface is primarily Chinese. The English locale covers plugin metadata; the full UI is not yet translated.
-- **Model quality:** automated checks use deterministic mocks and browser fixtures. Real-provider translation accuracy, citation semantics, costs, first-token latency, and long-paper performance have **not** been benchmarked. Treat generated answers and summaries as assistance, not as verified scholarship.
-- **Evidence mode locates quoted text** on a page; it does not prove that the quote supports the answer's claim. Check the original PDF for important decisions.
-- **Bilingual layout is approximate.** It preserves figures/tables/formulas as raster crops and reflows prose; it is not a PDF round-trip, OCR pipeline, LaTeX renderer, or sentence-level semantic aligner. Scanned PDFs without a text layer are not supported for translation/search.
-- **Local-first, single-user.** There is no sync service, multi-user collaboration, or mobile app. Review the MIT license and the third-party notices before redistribution.
+**Why `@johann-zhao/` in the package name?**
+`dsh-research-desk` is already published on npm by another author. To avoid collisions and follow the DSH community convention of publisher-scoped names (and never pretending to be an official DeepSeek package), this plugin is published as `@johann-zhao/dsh-research-desk`. It is a community project, not an official DeepSeek product.
 
-## Development
+## Status and limitations
+
+This is the **0.2.0** open-source release:
+
+- **Verified on:** Windows + DSH Desktop 0.4.0-rc.1. Other DSH versions, Linux/macOS and concurrent real Obsidian editing have not been fully validated.
+- **UI language:** the interface is mostly Chinese; the English locale covers plugin metadata, not the whole UI.
+- **Check AI output.** Translations, answers and summaries are model-generated and can be wrong. "Evidence" only locates quoted text on a page; it does not prove the quote supports the claim. Keep the original PDF open for important decisions.
+- **Bilingual pages are approximate.** Prose is reflowed and figures/tables/formulas remain raster crops. This is not sentence-level semantic alignment, OCR or a LaTeX renderer.
+- **Local-first, single-user.** No sync service, collaboration or mobile app.
+
+## Development and verification
 
 ```sh
 npm ci                       # install dependencies (Node.js 22+)
-npm run check                # TypeScript + Biome lint + Vitest unit tests
-npm run build                # build Host + Client + PDF chunk into lib/
-npm run test:browser         # 120 headless browser replays (install Chromium once if needed)
-npm run verify:clean         # clone HEAD into a temp dir, npm ci, check, build, browser tests
+npm run check                # TypeScript + Biome + Vitest unit tests
+npm run build                # build Host / Client / PDF chunk into lib/
+npm run test:browser         # headless real-component browser replays (install Chromium once)
+npm run verify:clean         # clone current commit into a temp dir and run the full pipeline
 ```
 
-For browser tests on a fresh machine:
+First browser test on a new machine:
 
 ```sh
 npx playwright install chromium
 ```
 
-At the time of the 0.1.0 release, `npm run check` runs **132 test files / 1298 tests** (3 files / 10 tests skipped by design) and `npm run test:browser` runs **120** real-browser replays. `lib/` is generated by `npm run build`; commit the rebuilt output together with source changes. See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and [docs/DETAIL.md](docs/DETAIL.md) for the DSH plugin detail page.
+`lib/` is generated by `npm run build`; commit the rebuilt output with source changes. See [CONTRIBUTING.md](CONTRIBUTING.md) for workflow and [docs/DETAIL.md](docs/DETAIL.md) for the DSH plugin detail page.
 
 ### Repository layout
 
 ```text
 src/
-  host/        DSH Host plugin: RPC, vault, PDF reader, translation, LLM calls
-  client/      React 18 client UI: library, reader, mirror, chat, settings
-  shared/      RPC schemas, workspace/note types, version constants
-tests/
-  unit/        Vitest suites (132 passing files / 1298 tests; 3 skipped files)
-  integration/ Host/gateway integration checks
-  browser/     Playwright + real React/PDF.js harness (120 replays)
-  helpers/     Deterministic synthetic PDF builder and utilities
-scripts/       build, clean verification, vault backup/restore, dictionary builder
-docs/          detail pages, screenshots, Obsidian integration, examples
-locale/        DSH plugin metadata (English / 简体中文)
-lib/           prebuilt DSH bundle outputs (Host, Client, PDF chunk)
+  host/        DSH Host plugin: RPC, credential setup, vault, PDF parsing, translation, model calls
+  client/      React 18 UI: library, reader, bilingual page, AI dock, API key setup
+  shared/      RPC protocol, note/library types, version constants
+tests/         unit / integration / browser suites and helpers
+scripts/       build, clean-checkout verification, vault backup/restore
+docs/          plugin detail pages, real screenshots, Obsidian integration
+locale/        DSH plugin metadata (English / Simplified Chinese)
+lib/           prebuilt DSH bundle outputs
 ```
 
 ## Contributing · Security · License
 
-- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Please open an issue before a large change.
-- Report security or privacy problems through [GitHub private vulnerability reporting](https://github.com/Johann-Zhao/research-desk/security/advisories/new), not a public issue. See [SECURITY.md](SECURITY.md).
+- Contributions are welcome — read [CONTRIBUTING.md](CONTRIBUTING.md) first and open an issue before large changes.
+- Report security or privacy problems privately via [GitHub security advisories](https://github.com/Johann-Zhao/research-desk/security/advisories/new), not a public issue. See [SECURITY.md](SECURITY.md).
 - **License:** [MIT](LICENSE) © 2026 Johann-Zhao.
-- Third-party components and resources are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Research Desk is a community project and is not an official DeepSeek product.
+- Third-party components and resources are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Research Desk is a community project and not an official DeepSeek product.
 
 <div align="center"><sub>Built for careful reading. Keep the original open.</sub></div>

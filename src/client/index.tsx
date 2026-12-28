@@ -74,6 +74,7 @@ import {
 } from './import-feedback.js'
 import { inlineStatusBar } from './inline-status-bar.js'
 import { LibraryWorkspace } from './library-workspace.js'
+import { ModelSetup } from './model-setup.js'
 import { placeSelectionToolbar, placeTranslationPopover } from './popover-placement.js'
 import { FloatingReaderTools, ReaderScrollRail } from './reader-chrome.js'
 import {
@@ -6259,6 +6260,9 @@ export function Workbench(props: WorkbenchProps): React.ReactElement {
           )
         : null,
     ),
+    opened === undefined
+      ? h(ModelSetup, { key: 'model-setup', connection: props.connection })
+      : null,
     opened === undefined
       ? h(LibraryWorkspace, {
           key: `library-recovery-${libraryRecovery}`,

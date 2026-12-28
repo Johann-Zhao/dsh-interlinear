@@ -30,11 +30,11 @@ npm run build                     # rebuild lib/ (Host, Client, PDF chunk)
 ## What to keep in mind
 
 1. **Local-first and safe writes.** Notes, PDFs and user-authored Obsidian content are user assets. Preserve unknown content, use atomic writes/backups, and never overwrite a changed note or PDF without an explicit conflict path.
-2. **Model access goes through DSH.** Do not add direct API-key storage or model HTTP calls to the plugin; use the DSH LLM service and the `deepseek-official` provider.
+2. **Model access goes through DSH.** Use the DSH LLM service and the `deepseek-official` provider; do not add model HTTP calls to the plugin. Credentials belong in DSH: write a user-pasted key only through `ctx.credentials.set('DEEPSEEK_API_KEY', …)` and read only `describe()` metadata. Never persist a key in plugin config, the vault, `dataRoot`, logs or fixtures.
 3. **No secrets in tracked files or fixtures.** Tests may use obviously fake placeholder strings; never a real credential.
 4. **Regenerate built output.** `lib/` is committed so `dsh plugin add github:...` works without lifecycle scripts. Run `npm run build` after changing files that affect Host/Client bundles and include `lib/` in the same pull request.
 5. **Keep the two READMEs in sync.** Update both `README.md` and `README.zh-CN.md` for user-visible changes, and both `docs/DETAIL.md` / `docs/DETAIL.zh.md` when plugin-detail metadata changes. DSH detail documents intentionally contain one feature image line.
-6. **Screenshots are evidence, not marketing fiction.** Capture them from the real UI harness with synthetic data; label mock/demo model content clearly if it appears.
+6. **Screenshots are evidence, not marketing fiction.** Capture them from the real DSH Desktop UI running the plugin (or label mock/demo content clearly if a harness is used for a specific test). Screenshots must never show an API key, credential content or private personal notes.
 7. **Test behavior, not just helpers.** Add focused unit tests for pure logic and a browser replay when a change affects layout, focus, input methods, caching or async ordering.
 
 ## Pull requests

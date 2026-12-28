@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "科研工作台",
-    "description": "面向 DeepSeek Harness 的本地优先论文阅读工作台。从侧栏打开“科研工作台”，可将 PDF 导入 Obsidian 知识库，阅读原页并使用尽量保留版式的中英对照，保存高亮与笔记，就论文内容提问，并生成带页码依据的结构化摘要。AI 功能需要在 DSH 中配置 DeepSeek 官方 API 密钥，并将所选论文文本发送给所配置的模型。界面以中文为主；PDF 与笔记保存在本机。尚未对真实模型的回答质量做基准评测。",
+    "description": "把论文读懂、问明白并留下来。安装后从左侧栏打开「科研工作台」，在顶部填入 DeepSeek API Key 即可导入 PDF、阅读原文、使用中英对照、划词翻译、问 AI、生成结构化摘要，并把笔记和 PDF 归档到 Obsidian。论文与笔记保存在本机；翻译、问 AI 和摘要会把相关论文文本发送给 DeepSeek 官方 API，普通阅读不需要联网。",
     "detail": "docs/DETAIL.zh.md"
   },
   "page": {

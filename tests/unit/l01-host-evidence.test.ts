@@ -48,7 +48,11 @@ describe('L01 host internal backing retirement evidence', () => {
       code: 'ERR_LEGACY_RPC_DISABLED',
     })
 
-    expect(RPC_METHODS).toHaveLength(51)
+    // 51 retired-backing baseline methods + model.status/setApiKey/clearApiKey.
+    expect(RPC_METHODS).toHaveLength(54)
+    for (const modelSetup of ['model.status', 'model.setApiKey', 'model.clearApiKey'] as const) {
+      expect(RPC_METHODS).toContain(modelSetup)
+    }
     expect(RPC_METHODS).not.toContain('vault.get')
     expect(RPC_METHODS).not.toContain('library.page')
     for (const stillPublic of [

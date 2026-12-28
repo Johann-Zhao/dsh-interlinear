@@ -17,6 +17,9 @@ tmp/
 # Local data, credentials, and environment files
 .env
 .env.*
+.credentials.yaml
+.credentials*.yaml
+.credentials*.yml
 *.key
 *.pem
 data/

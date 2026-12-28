@@ -42,6 +42,7 @@ import { buildLookupUserPrompt, LOOKUP_SYSTEM } from './llm/prompts.js'
 import { collectCompleteStreamText } from './llm/stream-answer.js'
 import { type LookupPorts, lookupTerm } from './lookup/dictionary.js'
 import { lookupOfflineDictionary } from './lookup/offline-dict.js'
+import { type CredentialsServiceLike, createModelCredentialManager } from './model-credentials.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
 import {
   isPaperBriefCacheSnapshotCurrent,
@@ -200,7 +201,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   }
   let selectionCache = createMemoryCache()
   const unavailableModel = () =>
-    appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+    appError(
+      'ERR_MODEL_TIMEOUT',
+      '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+    )
   const selectionLlm = (activeLlm: ReturnType<typeof getLlm>) =>
     activeLlm ?? {
       async complete(): Promise<string> {
@@ -1228,7 +1232,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     askPaper: async (id: string, question: ChatQuestion, expectedDocumentKey?: string) => {
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
-        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+        throw appError(
+          'ERR_MODEL_TIMEOUT',
+          '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+        )
       }
       await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
@@ -1246,7 +1253,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       pruneChatJobs()
       const service = getLlmService()
       if (service === undefined) {
-        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+        throw appError(
+          'ERR_MODEL_TIMEOUT',
+          '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+        )
       }
       await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
@@ -1425,7 +1435,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       await assertExpectedDocument(id, expectedDocumentKey)
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
-        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+        throw appError(
+          'ERR_MODEL_TIMEOUT',
+          '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+        )
       }
       await healVaultPdf(id)
       const root = vaultState.vaultRoot
@@ -1555,7 +1568,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
-        throw appError('ERR_MODEL_TIMEOUT', '模型不可用：请检查 Harness 的模型配置')
+        throw appError(
+          'ERR_MODEL_TIMEOUT',
+          '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+        )
       }
       const noteFile = selected.notePath
       const baseSignature = summarySignature(readFileSync(noteFile, 'utf8'))
@@ -2135,9 +2151,20 @@ export function apply(ctx: PluginContext, config: HostConfig = {}): void {
     ...resolved,
     ...(config.vaultPath === undefined ? {} : { vaultPath: config.vaultPath }),
   })
+  const modelCredentials = createModelCredentialManager({
+    getCredentials: () => {
+      try {
+        return ctx.get('credentials') as unknown as CredentialsServiceLike | undefined
+      } catch {
+        return undefined
+      }
+    },
+    model: resolved.model,
+  })
   const handler = createRpcHandler({
     version: PLUGIN_VERSION,
     ...resolved,
+    modelCredentials,
     library: gateway,
     vault: gateway.vault,
     workspace: gateway.workspace,

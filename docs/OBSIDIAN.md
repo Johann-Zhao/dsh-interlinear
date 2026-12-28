@@ -38,8 +38,8 @@ Here `this.file` refers to the current project note. Keep the snippet inside a `
 
 ## Data locations
 
-- **Vault:** chosen in plugin settings or resolved from the currently open Obsidian vault. The plugin never scans or rewrites unrelated vault folders.
+- **Vault:** resolved automatically from the currently open Obsidian vault (or the first registered vault); without Obsidian it falls back to `~/Documents/Obsidian Vault`. An optional `vaultPath` in the plugin row config overrides detection. The plugin never scans or rewrites unrelated vault folders.
 - **Plugin data:** defaults to `~/Documents/ResearchDesk` on your machine (configurable with `dataRoot`). It stores caches, backups, and downloaded/imported upload staging; it is not a cloud service and contains no account passwords.
-- **AI provider:** model calls are routed through DeepSeek Harness to the `deepseek-official` provider using the model configured for Research Desk (default `deepseek-flash`). The DSH profile stores the API credential; Research Desk does not duplicate it on disk.
+- **AI provider:** model calls are routed through DeepSeek Harness to the `deepseek-official` provider using the model configured for Research Desk (default `deepseek-flash`). The DeepSeek API key you paste into Research Desk is stored only in DSH's credential store (`DEEPSEEK_API_KEY`); Research Desk does not keep a copy in its config, vault, data folder or logs.
 
 To move or restore a vault, stop the plugin first, back up the entire `<vault>/Research/` directory (or use [the provided scripts](../scripts/backup-vault.mjs)), and copy it back before reopening the vault. Do not edit `.research-desk` cache files by hand.

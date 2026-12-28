@@ -10,120 +10,135 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/许可证-MIT-2a9d8f.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2a9d8f.svg)](LICENSE)
 [![DSH](https://img.shields.io/badge/DSH-0.4.0--rc.1-2f6fed.svg)](https://github.com/deepseek-ai/deepseek-harness)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-3c873a.svg)](package.json)
 
 </div>
 
-![科研工作台双语阅读：左侧为英文原页，右侧为尽量保留版式的中文阅读页](docs/assets/readme/bilingual.webp)
+![科研工作台在 DeepSeek Harness 桌面版中的中英对照阅读界面](docs/assets/readme/bilingual.webp)
 
-> **关于截图：** 画面来自本仓库浏览器测试夹具中真实的 React 18 + PDF.js 界面，论文是为测试自撰的合成样张，RPC 回复为确定性模拟数据。截图里的译文和 AI 回答是演示文案，不是付费真实模型的运行结果。
+> 本文截图全部来自本机 DeepSeek Harness 桌面版中运行的真实科研工作台界面，使用真实论文与真实翻译/问答结果；截图不包含 API Key。
 
-科研工作台把一篇 PDF 变成一条能留下来的学习轨迹：Obsidian 笔记与归档 PDF、阅读进度、高亮、尽量保留版式的中文阅读页、带原文定位依据的摘要，以及一个可以就论文提问的 AI。论文和笔记始终是本地文件。
+科研工作台把一篇 PDF 变成一条能留下来的学习轨迹：导入论文、读原文、中英对照、划词高亮与翻译、向“读过这篇论文”的 AI 提问、生成结构化摘要，并把笔记和 PDF 一起保存到 Obsidian。论文和笔记始终是本地文件。
 
 ## 功能亮点
 
 | | |
 |---|---|
-| **论文库** — 支持文件选择、拖拽、路径和文件夹导入；按阅读状态、标签、课题和笔记集中管理。 | ![科研工作台的筛选侧栏、论文列表与详情面板](docs/assets/readme/library.webp) |
-| **专注阅读** — PDF.js 连续滚动、缩放、专注模式、缩略图、文内搜索、划词高亮和阅读进度续读。 | ![科研工作台阅读器与顶部工具栏](docs/assets/readme/reader.webp) |
-| **中英对照** — 左侧原文、右侧中文阅读页；逐页渐进翻译、缓存、停止/重试与重译。 | ![科研工作台中英对照阅读界面](docs/assets/readme/bilingual.webp) |
-| **问论文 AI** — 基于论文上下文流式回答，提供“讲解”和“原文依据”两种方式；证据卡通过原文页码定位引文。 | ![科研工作台 AI 侧栏回答关于论文的问题](docs/assets/readme/ai-assistant.webp) |
+| **论文库** — 拖拽或选择 PDF 导入，按阅读状态、标签、课题集中管理；自动续读上次页码。 | ![科研工作台的筛选侧栏、论文列表与详情面板](docs/assets/readme/library.webp) |
+| **专注阅读** — 连续滚动、缩放、专注模式、缩略图、文内搜索、划词高亮。 | ![科研工作台阅读器与顶部工具栏](docs/assets/readme/reader.webp) |
+| **中英对照** — 左侧英文原页、右侧排版整齐的中文阅读页；图片、表格和独立公式保留原图；逐页翻译并缓存，可停止、重试或重译。 | ![科研工作台中英对照阅读界面](docs/assets/readme/bilingual.webp) |
+| **问论文 AI** — 基于论文内容回答，支持“讲解”和“原文依据”两种方式；原文依据会逐条标出引文所在页码。 | ![科研工作台 AI 侧栏回答关于论文的问题](docs/assets/readme/ai-assistant.webp) |
 
-### 具体能力
-
-- **导入与归档** — 解析 PDF 文本层，需要时经 Crossref 补全文献元数据，分类与去重后，把笔记和 PDF 一起发布到 `<vault>/Research/Papers/<id>/`。
-- **论文库** — 工作清单（全部 / 在读 / 待读 / 已读 / 有摘要 / 有高亮）、课题关联、标签、搜索、排序、分页加载；右侧详情包含“笔记 / 高亮 / 属性”三个标签页。
-- **阅读器** — 懒渲染连续滚动、带锚点的缩放预览、抓手平移、页面缩略图、文内搜索、原页高亮恢复，并从上次页码自动续读。
-- **划词工具** — 高亮一段文字、在离线词典里查词/短语、翻译句子，或把选中内容发给 AI 面板。
-- **中文对照页** — 保留原始英文页，同时把标题、正文、图注按阅读顺序重排为中文。图片、表格和独立公式以原 PDF 像素裁剪保留在相应位置。译文按页缓存、渐进返回；停止或失败时保留已接受的译文块。
-- **论文问答** — 在阅读器停靠栏提问，以论文文本为上下文并保留最近几轮对话；“讲解”偏重通俗解释，“原文依据”会给出经原页文本定位的引文卡片。
-- **结构化摘要** — 生成“一句话 / 问题 / 方法 / 实验 / 贡献 / 局限”六部分草稿，再决定是否写入；笔记为 Markdown + YAML，带自动备份与冲突保护。
-- **Obsidian 友好** — 笔记和 PDF 在 Obsidian 中保持可读、可编辑；高亮使用普通 Markdown 块 ID，另可选安装 Bases 表格查看阅读进度与课题。详见 [Obsidian 集成说明（英文）](docs/OBSIDIAN.md)。
+- **划词工具**：选一段文字即可高亮、查离线词典、翻译句子，或直接问 AI。
+- **结构化摘要**：一键生成“一句话 / 问题 / 方法 / 实验 / 贡献 / 局限”六部分草稿，确认后才写入笔记。
+- **Obsidian 友好**：笔记是普通 Markdown + YAML，PDF 一起归档在 `<vault>/Research/Papers/<id>/`；可选安装 Bases 表格查看进度。详见 [Obsidian 集成说明](docs/OBSIDIAN.md)。
+- **本地优先**：没有独立数据库、没有遥测；笔记和 PDF 随时可用 Obsidian 或其他编辑器打开。
 
 ## 安装
 
-### 环境要求
+### 你需要
 
 - **DeepSeek Harness 桌面版**，使用 `desktop` profile（已在 **0.4.0-rc.1** 上测试；支持范围 `>=0.4.0-rc.1 <0.5.0`）。
-- 如果从源码构建或运行测试，需要 **Node.js 22+**。
-- 要在 DSH 中配置 **DeepSeek 官方 API 密钥**（`deepseek-official` 提供方），供翻译、问答、摘要使用。凭据由 DSH profile 保存，科研工作台不会复制或打包密钥。
-- **Obsidian** 对单纯试用阅读器不是必需的，但推荐用于归档与论文库工作流。插件只写入 `<vault>/Research/`。
+- **一个 DeepSeek API Key**，在 [platform.deepseek.com](https://platform.deepseek.com) 创建。翻译、问 AI、摘要共用这一把密钥。
+- **Obsidian 可选**：不装也能用，论文会归档到默认文件夹；装了 Obsidian 会优先使用你当前打开的库。
 
-### 从 GitHub 安装
+### 方法 A：在 DSH 里点几下安装（推荐）
 
-科研工作台是一个 DSH **bundle**。仓库已包含预构建的 `lib/` 入口，因此从 GitHub 安装不需要额外授予构建脚本权限。
+1. 打开 DSH，点击左侧栏的 **插件**。
+2. 点击 **添加插件**，把下面这行粘贴到输入框：
+   ```text
+   github:Johann-Zhao/research-desk
+   ```
+3. 按提示确认安装。仓库已经自带构建好的 `lib/`，**不需要 Node.js、不需要编译**。
+4. 确认 **科研工作台** 处于启用状态；在左侧栏点击 **科研工作台** 打开。
+
+### 方法 B：命令行安装
 
 ```sh
-# 如果你的 DSH profile 不叫 desktop，请替换成实际名称。
+# profile 不叫 desktop 时，换成你的 profile 名
 dsh plugin --profile desktop add github:Johann-Zhao/research-desk
 ```
 
-然后在 DSH 中打开 **Plugins（插件）**，确认 **Research Desk / 科研工作台** 已启用，再从侧栏打开它。如果 profile 原先已打开，请按提示重新加载或重启 DSH。
+> 插件的 npm 包名是 `@johann-zhao/dsh-research-desk`（`dsh-research-desk` 已被另一位作者的插件占用，所以按 DSH 社区惯例放在作者命名空间下）。用上面的 GitHub 地址安装即可，不需要手动输入包名。
 
-[GitHub Releases](https://github.com/Johann-Zhao/research-desk/releases) 也提供打包好的 tarball：
+## 首次使用：只需填入 API Key
 
-```sh
-dsh plugin --profile desktop add ./dsh-research-desk-0.1.0.tgz
-```
+1. 第一次打开 **科研工作台**，页面顶部会显示：**“最后一步：填入 DeepSeek API Key，开启 AI 阅读”**。
+2. 粘贴你的 DeepSeek API Key，点击 **保存密钥**（或直接按回车）。
+3. 顶部出现 **“● AI 已就绪 · DeepSeek 官方 API · deepseek-flash”** 就可以开始了。以后想换密钥，点右上角 **更换密钥**。
 
-> 当前通过 GitHub 分发，尚未发布到 npm registry。
+**关于密钥：**
 
-### 配置项
+- 密钥只保存在本机 DSH 的凭据库中，**不会写入论文库或笔记，也不会随插件上传**。
+- 保存后界面只显示“已就绪”，不会再显示密钥内容。
+- 翻译、问 AI 和生成摘要时，相关论文文本会发送给 DeepSeek 官方 API。普通阅读、高亮、笔记不需要联网。
+- 也可以在启动环境里提供 `DEEPSEEK_API_KEY`；插件会自动识别，无需再输入。
 
-Host 插件行读取的配置：
+**除此之外不需要任何配置**：Obsidian 库、数据目录和默认模型 `deepseek-flash` 都会自动选好。
 
-| 键 | 默认值 | 作用 |
+### 可选的高级配置
+
+普通使用不需要改；只有想自定义位置或模型时才需要在 DSH profile 的插件配置里覆盖：
+
+| 配置项 | 默认值 | 作用 |
 |---|---|---|
-| `vaultPath` | 自动探测 Obsidian 当前库 | 显式指定 vault 路径；只写入 `<vault>/Research/`。 |
-| `dataRoot` | `~/Documents/ResearchDesk` | 本地缓存、上传暂存、日志、自动备份；不是论文库本身。 |
-| `model` | `deepseek-flash` | 问答、摘要、翻译简报、词典兜底使用的模型，经 DSH 的 `deepseek-official` 提供方调用。 |
-| `translationModel` | `deepseek-flash` | 可选的独立翻译模型；省略时使用 `model`。 |
+| `vaultPath` | 自动探测 Obsidian 当前库 | 指定归档用的 Obsidian 库；插件只写入 `<vault>/Research/`。 |
+| `dataRoot` | `~/Documents/ResearchDesk` | 缓存、上传暂存与自动备份的位置，不是论文库本身。 |
+| `model` | `deepseek-flash` | 问答、摘要和翻译使用的模型（经 DSH 的 `deepseek-official` 提供方调用）。 |
+| `translationModel` | 同 `model` | 可选的独立翻译模型。 |
 
-在 DSH 的插件行配置或 profile 层里设置，例如：
+## 怎么用
 
-```yaml
-- id: research-desk
-  config:
-    vaultPath: /path/to/your/ObsidianVault
-    model: deepseek-flash
-```
+1. **导入**：在论文库顶部点击 **导入**，或直接把 PDF 拖进窗口。解析出的论文会进入左侧“全部论文”。
+2. **阅读**：点论文条目，在右侧点 **继续阅读**（或双击条目）。阅读页支持连续滚动、缩放、页面缩略图和全文搜索。
+3. **中文辅助**：在阅读页顶部点 **中英对照**，左边保持英文原页，右边出现中文阅读页。第一次打开某页会按需翻译，之后从缓存秒开。
+4. **划词与提问**：在英文或中文正文中选中文字，会出现 **高亮 / 翻译（仅英文）/ 问 AI**；右侧问答栏支持“讲解”（默认，通俗解释）和“原文依据”（逐条标页码）。
+5. **留下笔记**：在阅读页顶部点 **笔记与摘要**，可以生成六部分摘要、编辑标签和阅读状态、预览只读笔记。所有内容都会保存到 Obsidian 的 `Research/` 文件夹。
 
-## 工作原理
+## 数据与隐私
 
-![科研工作台架构：DeepSeek Harness 内的客户端界面与 Host 插件，以及 Obsidian 知识库、本地 dataRoot、Crossref 元数据查询和经 DSH 访问的模型提供方](docs/assets/readme/architecture-zh.webp)
+- **保留在本机**：Obsidian 库中的笔记和 PDF、阅读进度与高亮、`dataRoot` 中的缓存与备份、随包的离线词典。
+- **会发送到外部**：仅在翻译、问 AI、生成摘要和词典兜底时，经 DSH 将相关论文文本与提示词发送给所配置的模型提供方（默认 DeepSeek 官方 API）；导入 PDF 时可能向 Crossref 查询文献元数据。
+- **不包含遥测或统计上报**；诊断日志默认关闭且只写在本机。
+- 漏洞报告与更完整的隐私说明见 [SECURITY.md](SECURITY.md)。
 
-- **Host**（`src/host/`）：负责文件访问、PDF 解析、Obsidian 笔记读写、论文库索引、翻译/问答/摘要编排，以及所有模型调用。
-- **Client**（`src/client/`）：注册为 DSH 面板的 React 18 客户端插件。PDF 渲染代码（`lib/client.pdf.js`）懒加载，PDF.js worker 与 WASM 解码器全部随包本地提供。
-- **存储**：按文件组织——知识库中是普通 Markdown 和 PDF；`dataRoot` 中是可丢弃的派生缓存、索引和自动备份，没有独立数据库，也不依赖云端账号。
-- **模型访问**：委托给 DSH 的 LLM 服务；本仓库和构建产物不包含任何 API 密钥。
+## 常见问题
 
-### 网络与隐私
+**Q：提示“模型鉴权失败”或 AI 按钮没反应？**
+回到论文库顶部查看 AI 状态：未配置时填入 DeepSeek API Key；已配置时点 **更换密钥** 重新粘贴。确认密钥在 platform.deepseek.com 仍然有效、账户有可用余额。
 
-- **会发送到外部：** 为翻译、问答、摘要和词典兜底，经 DSH 发送给所配置模型提供方的论文文本与提示词；导入 PDF 时按需向 Crossref 查询文献元数据。
-- **保留在本机：** 知识库、笔记、PDF、缓存、备份、诊断日志，以及随包分发的离线词典（`resources/dict.json`，源自 MIT 许可的 ECDICT）。
-- **不包含遥测或统计上报。** 诊断信息只在本地且需显式开启。漏洞报告与隐私说明见 [SECURITY.md](SECURITY.md)。
+**Q：没装 Obsidian 可以用吗？**
+可以。阅读、翻译、高亮、问 AI 和摘要都不依赖 Obsidian；归档会写到默认文件夹 `~/Documents/Obsidian Vault/Research/`。装了 Obsidian 后，插件会优先使用你当前打开的库。
+
+**Q：扫描版 PDF 能翻译吗？**
+不能。没有文字层的 PDF（扫描件）无法使用翻译、搜索和问 AI；但可以导入并在阅读器里查看原页。
+
+**Q：卸载插件会删掉我的笔记吗？**
+不会。笔记和 PDF 都是普通文件，保存在你的 Obsidian 库里，卸载插件后仍可直接打开。
+
+**Q：为什么包名有 `@johann-zhao/`？**
+`dsh-research-desk` 已被另一位作者发布到 npm。为避免冲突，并遵守 DSH 社区对第三方插件“使用发布者命名空间、不冒充官方”的惯例，本插件使用 `@johann-zhao/dsh-research-desk`。它不代表 DeepSeek 官方。
 
 ## 当前状态与限制
 
-这是一个早期的 **0.1.0** 开源版本，请留意：
+这是 **0.2.0** 开源版本：
 
-- **已验证环境：** Windows + DSH 桌面版 0.4.0-rc.1。尚未在其它 DSH 版本、Linux/macOS 桌面、不同 DPI 或真实 Obsidian 并发编辑下完整验收。
-- **界面语言：** 界面目前以中文为主；英文 locale 覆盖插件元数据，完整界面尚未翻译。
-- **模型质量：** 自动化检查基于确定性 mock 与浏览器夹具。真实模型下的翻译准确性、引文语义、费用、首 token 延迟与长论文性能**尚未做基准评测**。生成式回答与摘要应作为辅助，而不是已核验的学术结论。
-- **“原文依据”只验证引文文本确实出现在对应页**，并不证明该引文支持模型结论；重要判断请回看原始 PDF。
-- **中文对照页是近似保留版式**：图片/表格/公式保留为原页像素裁剪，正文重排；它不等同于 PDF 原样往返、OCR 流程、LaTeX 渲染器或句级语义对齐。没有文本层的扫描版 PDF 无法用于翻译和搜索。
-- **本地优先、单用户。** 不提供同步服务、多人协作或移动端。二次分发前请阅读 MIT 许可证与第三方声明。
+- **已验证环境**：Windows + DSH 桌面版 0.4.0-rc.1。尚未在其它 DSH 版本、Linux/macOS 或真实 Obsidian 并发编辑下完整验收。
+- **界面语言**：界面目前以中文为主；英文 locale 覆盖插件元数据，界面文字尚未全部翻译。
+- **AI 结果需要核对**：翻译、问答和摘要由模型生成，可能有误。“原文依据”只说明引文文字确实出现在该页，并不证明它支持结论；重要判断请回看原始 PDF。
+- **中文对照页是近似保留版式**：正文重新排版，图、表、公式保留为原 PDF 的图片裁剪；不是逐句语义对齐，也没有 OCR 或 LaTeX 重排。
+- **本地优先、单用户**：不含同步服务、多人协作或移动端。
 
 ## 开发与验证
 
 ```sh
 npm ci                       # 安装依赖（Node.js 22+）
-npm run check                # TypeScript + Biome lint + Vitest 单测
+npm run check                # TypeScript + Biome 检查 + Vitest 单测
 npm run build                # 构建 Host / Client / PDF chunk 到 lib/
-npm run test:browser         # 120 条无头浏览器真实组件回放（首次需安装 Chromium）
-npm run verify:clean         # 克隆当前提交到临时目录，依次 npm ci、check、build、浏览器测试
+npm run test:browser         # 无头浏览器真实组件回放（首次需安装 Chromium）
+npm run verify:clean         # 克隆当前提交到临时目录，完整重建并验证
 ```
 
 新机器第一次运行浏览器测试前：
@@ -132,24 +147,20 @@ npm run verify:clean         # 克隆当前提交到临时目录，依次 npm ci
 npx playwright install chromium
 ```
 
-在 0.1.0 发布时，`npm run check` 覆盖 **132 个测试文件 / 1298 条测试**（其中 3 个文件 / 10 条按设计跳过），`npm run test:browser` 为 **120 条**真实浏览器回放。`lib/` 由 `npm run build` 生成；改动源码后请把重新构建的产物一并提交。开发流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，DSH 插件详情页文档见 [docs/DETAIL.zh.md](docs/DETAIL.zh.md)。
+`lib/` 由 `npm run build` 生成；改动源码后请将重建产物一并提交。开发流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，DSH 插件详情页见 [docs/DETAIL.zh.md](docs/DETAIL.zh.md)。
 
 ### 仓库结构
 
 ```text
 src/
-  host/        DSH Host 插件：RPC、知识库、PDF 阅读器、翻译、模型调用
-  client/      React 18 客户端界面：论文库、阅读器、对照页、问答、设置
+  host/        DSH Host 插件：RPC、凭据写入、知识库、PDF 解析、翻译、模型调用
+  client/      React 18 客户端界面：论文库、阅读器、对照页、问答、API Key 设置
   shared/      RPC 协议、论文库/笔记类型、版本常量
-tests/
-  unit/        Vitest 单测（132 个通过文件 / 1298 条；另 3 个文件跳过）
-  integration/ Host/gateway 集成测试
-  browser/     Playwright + 真实 React/PDF.js 夹具（120 条回放）
-  helpers/     自生成合成 PDF 等测试工具
-scripts/       build、洁净克隆验证、vault 备份/恢复、词典构建
-docs/          DSH 插件详情文档、截图、Obsidian 集成与示例
+tests/         unit / integration / browser 测试与 helper
+scripts/       构建、洁净克隆验证、vault 备份/恢复
+docs/          插件详情页、真实截图、Obsidian 集成
 locale/        DSH 插件元数据（英文 / 简体中文）
-lib/           预构建的 DSH bundle 产物（Host、Client、PDF chunk）
+lib/           预构建的 DSH bundle 产物
 ```
 
 ## 参与贡献 · 安全 · 许可证

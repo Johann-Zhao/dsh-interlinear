@@ -37,6 +37,9 @@ export const RPC_CHANNEL = '/research-desk'
 export const RPC_METHODS = [
   'ping',
   'settings.get',
+  'model.status',
+  'model.setApiKey',
+  'model.clearApiKey',
   'library.list',
   'library.get',
   'library.import',
@@ -95,6 +98,22 @@ export interface SettingsSnapshot {
   model: string
 }
 
+/**
+ * Safe, never-secret view of the model setup. The API key itself is written
+ * only through `model.setApiKey` and stored in DSH's credential store; this
+ * status carries just presence, source layer and whether saving is possible.
+ */
+export interface ModelSetupStatus {
+  provider: string
+  model: string
+  configured: boolean
+  /** DSH credential source layer: `file`, `env`, `project-env` or `user-env`. */
+  source?: string
+  writable: boolean
+  /** Whether the Host can persist a key into DSH's credential store. */
+  canSave: boolean
+}
+
 export interface PingResult {
   ok: true
   version: string
@@ -119,6 +138,9 @@ export interface UploadAbortResult {
 export interface RpcResults {
   ping: PingResult
   'settings.get': SettingsSnapshot
+  'model.status': ModelSetupStatus
+  'model.setApiKey': ModelSetupStatus
+  'model.clearApiKey': ModelSetupStatus
   'library.list': PaperSummary[]
   'library.get': PaperRecord | null
   'library.import': LibraryImportResult

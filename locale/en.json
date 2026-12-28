@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Research Desk",
-    "description": "A local-first paper reading workspace for DeepSeek Harness. Open Research Desk from the sidebar to import PDFs into an Obsidian vault, read original pages, use layout-preserving Chinese bilingual reading, keep highlights and notes, ask the paper questions, and generate structured summaries with page references. AI features require a DeepSeek official API key configured in DSH and send selected paper text to the configured model. The UI is primarily Chinese; PDFs and notes stay on your machine. Real-model answer quality has not been benchmarked.",
+    "description": "Read, ask and keep your papers. After installing, open Research Desk from the sidebar and paste your DeepSeek API key at the top to import PDFs, read the original, use the Chinese bilingual view, translate selections, ask the paper questions, generate structured summaries, and keep notes with the PDFs in an Obsidian vault. Papers and notes stay on your computer; translation, Q&A and summaries send the relevant paper text to the DeepSeek official API, while plain reading works offline.",
     "detail": "docs/DETAIL.md"
   },
   "page": {

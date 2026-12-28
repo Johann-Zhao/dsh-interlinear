@@ -1,5 +1,7 @@
 # Research Desk bundle: one Host row. The Client half is declared in
 # package.json (dsh.client) and discovered by the web client module loader.
+# The package name is scoped under the publisher so it cannot collide with
+# another community plugin already published as `dsh-research-desk` on npm.
 - insert:
     - id: research-desk
-      name: 'dsh-research-desk'
+      name: '@johann-zhao/dsh-research-desk'
