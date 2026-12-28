@@ -1,5 +1,5 @@
 /** Version surfaced by ping; keep in sync with package.json. */
-export const PLUGIN_VERSION = '0.1.0'
+export const PLUGIN_VERSION = '0.2.0'
 
 /** Default model used for all Research Desk calls (DeepSeek official API catalog). */
 export const DEFAULT_MODEL = 'deepseek-flash'

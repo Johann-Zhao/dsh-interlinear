@@ -8,6 +8,7 @@ import type { PaperRecord, PaperSummary } from '../shared/library.js'
 import {
   type HostRpcResult,
   type LibraryImportResult,
+  type ModelSetupStatus,
   type PingResult,
   RPC_METHODS,
   type RpcMethod,
@@ -47,6 +48,7 @@ import type {
   WorkspaceQuery,
 } from '../shared/workspace.js'
 import { diag, diagnosticsEnabled } from './diagnostics.js'
+import type { ModelCredentialManager } from './model-credentials.js'
 import type { WorkspaceService } from './vault/workspace.js'
 
 /** Paper operations the RPC layer needs; implemented in host/index.ts. */
@@ -207,6 +209,7 @@ export interface HostDeps {
   version: string
   dataRoot: string
   model: string
+  modelCredentials?: ModelCredentialManager
   now?: () => Date
   library?: LibraryGateway
   vault?: VaultGateway
@@ -247,6 +250,13 @@ function requireWorkspace(deps: HostDeps): WorkspaceService {
     throw appError('ERR_NOT_FOUND', '论文库工作区尚未就绪')
   }
   return deps.workspace
+}
+
+function requireModelCredentials(deps: HostDeps): ModelCredentialManager {
+  if (deps.modelCredentials === undefined) {
+    throw appError('ERR_MODEL_CONFIG', 'AI 配置服务尚未就绪，请稍后重试')
+  }
+  return deps.modelCredentials
 }
 
 function optionalStringList(value: unknown): string[] | undefined {
@@ -794,6 +804,27 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return {
             ok: true,
             value: { dataRoot: deps.dataRoot, model: deps.model } satisfies SettingsSnapshot,
+          }
+        case 'model.status':
+          return {
+            ok: true,
+            value: (await requireModelCredentials(deps).status()) satisfies ModelSetupStatus,
+          }
+        case 'model.setApiKey': {
+          if (typeof params.apiKey !== 'string') {
+            throw appError('ERR_VALIDATION', '请粘贴 DeepSeek API 密钥')
+          }
+          return {
+            ok: true,
+            value: (await requireModelCredentials(deps).setApiKey(
+              params.apiKey,
+            )) satisfies ModelSetupStatus,
+          }
+        }
+        case 'model.clearApiKey':
+          return {
+            ok: true,
+            value: (await requireModelCredentials(deps).clearApiKey()) satisfies ModelSetupStatus,
           }
         case 'library.list':
           return { ok: true, value: await requireLibrary(deps).list() }

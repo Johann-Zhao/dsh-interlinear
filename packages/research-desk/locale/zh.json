@@ -1,7 +1,8 @@
 {
   "meta": {
     "title": "科研工作台",
-    "description": "引导式论文精读：入库与归档分类、应用内 PDF 阅读、划词翻译、术语即查、证据可回链的笔记。"
+    "description": "把论文读懂、问明白并留下来。安装后从左侧栏打开「科研工作台」，在顶部填入 DeepSeek API Key 即可导入 PDF、阅读原文、使用中英对照、划词翻译、问 AI、生成结构化摘要，并把笔记和 PDF 归档到 Obsidian。论文与笔记保存在本机；翻译、问 AI 和摘要会把相关论文文本发送给 DeepSeek 官方 API，普通阅读不需要联网。",
+    "detail": "docs/DETAIL.zh.md"
   },
   "page": {
     "title": "科研工作台",
