@@ -28,7 +28,7 @@ async function callSetup<T>(
   payload: Record<string, unknown>,
 ): Promise<T> {
   if (connection === undefined || typeof connection.rpc?.call !== 'function') {
-    throw new Error('当前页面还没有连接到科研工作台，请稍后重试')
+    throw new Error('当前页面还没有连接到 Interlinear，请稍后重试')
   }
   const response = (await connection.rpc.call(RPC_CHANNEL, endpoint, payload)) as ClientRpcResult<T>
   if (response.ok) return response.value

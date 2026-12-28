@@ -225,8 +225,8 @@ type RenderOutcome = 'painted' | 'cancelled' | 'failed' | 'skipped'
 export const inject = ['slots', 'locale', 'connection'] as const
 
 const zh = {
-  'tab.label': '科研工作台',
-  'page.title': '科研工作台',
+  'tab.label': 'Interlinear',
+  'page.title': 'Interlinear',
   'page.subtitle': '把一篇论文真正读懂，而不是囤五十篇。',
   'bridge.ok': '插件桥接正常',
   'bridge.loading': '正在连接 Host…',
@@ -250,8 +250,8 @@ const zh = {
 }
 
 const en = {
-  'tab.label': 'Research Desk',
-  'page.title': 'Research Desk',
+  'tab.label': 'Interlinear',
+  'page.title': 'Interlinear',
   'page.subtitle': 'Read one paper properly, not fifty badly.',
   'bridge.ok': 'Plugin bridge is working',
   'bridge.loading': 'Connecting to Host…',

@@ -227,7 +227,7 @@ export function createNativeImporter(deps: NativeImportDeps) {
 
   // L04: hashes already verified in this importer/batch. Each entry is tied
   // to the exact file identity (size/mtime/ctime/inode) and re-read if the PDF
-  // changes outside Research Desk; a missing/unreadable file simply misses.
+  // changes outside Interlinear; a missing/unreadable file simply misses.
   const verifiedHashes = new Map<string, { signature: string; sha256: string }>()
   const verifiedHash = async (file: string): Promise<string> => {
     for (let attempt = 0; attempt < 2; attempt += 1) {

@@ -153,7 +153,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   let llm: ReturnType<typeof createDshLlmPort> | undefined
   let llmService: DshLlmService | undefined
   let llmModel = ''
-  // User requirement: Research Desk uses the DeepSeek official API route
+  // User requirement: Interlinear uses the DeepSeek official API route
   // (API-key provider registered by DSH `dsh-llm-deepseek-api-key`).
   const provider = 'deepseek-official'
   const model = config.model
@@ -203,7 +203,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const unavailableModel = () =>
     appError(
       'ERR_MODEL_TIMEOUT',
-      '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+      '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
     )
   const selectionLlm = (activeLlm: ReturnType<typeof getLlm>) =>
     activeLlm ?? {
@@ -1234,7 +1234,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (activeLlm === undefined) {
         throw appError(
           'ERR_MODEL_TIMEOUT',
-          '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+          '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
         )
       }
       await healVaultPdf(id)
@@ -1255,7 +1255,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (service === undefined) {
         throw appError(
           'ERR_MODEL_TIMEOUT',
-          '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+          '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
         )
       }
       await healVaultPdf(id)
@@ -1437,7 +1437,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (activeLlm === undefined) {
         throw appError(
           'ERR_MODEL_TIMEOUT',
-          '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+          '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
         )
       }
       await healVaultPdf(id)
@@ -1570,7 +1570,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       if (activeLlm === undefined) {
         throw appError(
           'ERR_MODEL_TIMEOUT',
-          '模型暂不可用：请先在「科研工作台」顶部填入 DeepSeek API 密钥后再试',
+          '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
         )
       }
       const noteFile = selected.notePath

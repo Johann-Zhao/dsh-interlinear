@@ -51,7 +51,7 @@ export const ERROR_HINTS: Record<ErrorCode, string> = {
   ERR_MODEL_RESPONSE_INVALID: '模型返回格式不合法，已自动重试一次；仍失败可换个模型再试。',
   ERR_MODEL_UNAVAILABLE: '翻译模型尚不可用；原文保持可读，稍后重试即可。',
   ERR_MODEL_AUTH:
-    '模型鉴权失败：请在「科研工作台」顶部填入或更换 DeepSeek API 密钥；密钥仅保存在本机。',
+    '模型鉴权失败：请在 Interlinear 顶部填入或更换 DeepSeek API 密钥；密钥仅保存在本机。',
   ERR_MODEL_CONFIG: '模型配置有误；请检查模型、provider 或接口配置后重试。',
   ERR_CLAIM_UNBOUND: '这条结论无法定位到原文，已按规则隐藏。',
   ERR_TEXT_TOO_LONG: '选中内容太长，已按句切分处理。',
