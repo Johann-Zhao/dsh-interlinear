@@ -65,9 +65,11 @@ dsh plugin --profile desktop add github:Johann-Zhao/research-desk
 
 ## First run: only fill in the API key
 
-1. Open **Research Desk**. On first use, the top of the page shows: **"One last step: add your DeepSeek API key to unlock AI reading."**
-2. Paste your DeepSeek API key and click **Save key** (or press Enter).
-3. When the top bar shows **"AI ready · DeepSeek official API · deepseek-flash"**, you are done. Click **Change key** in the top-right corner whenever you need to replace it.
+The in-app UI is currently in Chinese; the exact labels you will see are quoted below.
+
+1. Open **科研工作台** (Research Desk). If no key is detected yet, the top of the page shows a setup card: **“最后一步：填入 DeepSeek API Key，开启 AI 阅读”** (*One last step: add your DeepSeek API key to unlock AI reading*). If DSH already has `DEEPSEEK_API_KEY`, you will see **“AI 已就绪”** (*AI ready*) directly and can skip to step 3.
+2. Paste your DeepSeek API key and click **“保存密钥”** (*Save key*), or press Enter.
+3. When the top bar shows **“AI 已就绪 · DeepSeek 官方 API · deepseek-flash”**, you are done. Click **“更换密钥”** (*Change key*) in the top-right corner whenever you need to replace it.
 
 **About the key:**
 
@@ -90,11 +92,11 @@ Only needed if you want to override locations or models in the DSH profile's plu
 
 ## How to use it
 
-1. **Import** — click **Import** at the top of the library, or drag PDFs onto the window. Imported papers appear under "All papers".
-2. **Read** — select a paper on the right and click **Continue reading** (or double-click it). The reader supports continuous scrolling, zoom, page thumbnails and in-document search.
-3. **Chinese help** — click **Bilingual** at the top of the reader. The English page stays on the left and a reflowed Chinese reading page appears on the right. The first visit to a page translates it on demand; later visits are served from cache.
-4. **Highlight and ask** — select text in the English or Chinese page to get **Highlight / Translate (English only) / Ask AI**. The dock offers **Explain** (default, plain-language tutoring) and **Evidence** (per-quote page locations).
-5. **Keep notes** — open **Notes & summary** at the top of the reader to generate the six-part summary, edit tags and reading status, or preview the note. Everything is saved under `Research/` in your Obsidian vault.
+1. **Import** — click **导入** (*Import*) at the top of the library, or drag PDFs onto the window. Imported papers appear under **全部论文** (*All papers*).
+2. **Read** — select a paper and click **继续阅读** (*Continue reading*), or double-click the row. The reader supports continuous scrolling, zoom, page thumbnails and in-document search.
+3. **Chinese help** — click **中英对照** (*Bilingual*) at the top of the reader. The English page stays on the left and a reflowed Chinese reading page appears on the right. The first visit to a page translates it on demand; later visits are served from cache.
+4. **Highlight and ask** — select text in the English or Chinese page to get **高亮** (*Highlight*), **翻译** (*Translate*, English only) and **问 AI** (*Ask AI*). The dock offers **讲解** (*Explain*, default plain-language tutoring) and **原文依据** (*Evidence*, per-quote page locations).
+5. **Keep notes** — open **笔记与摘要** (*Notes & summary*) at the top of the reader to generate the six-part summary, edit tags and reading status, or preview the note. Everything is saved under `Research/` in your Obsidian vault.
 
 ## Data and privacy
 
@@ -105,7 +107,7 @@ Only needed if you want to override locations or models in the DSH profile's plu
 ## FAQ
 
 **The app says "Model authentication failed" or AI actions do nothing.**
-Check the AI status at the top of the library. If no key is configured, paste your DeepSeek API key; if one is configured, click **Change key** and paste it again. Make sure the key is still valid and the account has credit on platform.deepseek.com.
+Check the AI status at the top of the library. If no key is configured, paste your DeepSeek API key; if one is configured, click **更换密钥** (*Change key*) and paste it again. Make sure the key is still valid and the account has credit on platform.deepseek.com.
 
 **Can I use it without Obsidian?**
 Yes. Reading, translation, highlights, Q&A and summaries do not depend on Obsidian. Without a detected vault, archived papers go to `~/Documents/Obsidian Vault/Research/`. If Obsidian is running, its currently open vault is used.

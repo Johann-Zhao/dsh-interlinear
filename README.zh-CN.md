@@ -65,7 +65,7 @@ dsh plugin --profile desktop add github:Johann-Zhao/research-desk
 
 ## 首次使用：只需填入 API Key
 
-1. 第一次打开 **科研工作台**，页面顶部会显示：**“最后一步：填入 DeepSeek API Key，开启 AI 阅读”**。
+1. 第一次打开 **科研工作台**。如果没有检测到可用的密钥，页面顶部会显示：**“最后一步：填入 DeepSeek API Key，开启 AI 阅读”**。如果 DSH 里已经配置过 `DEEPSEEK_API_KEY`，会直接显示 **“● AI 已就绪”**，可以跳到第 3 步。
 2. 粘贴你的 DeepSeek API Key，点击 **保存密钥**（或直接按回车）。
 3. 顶部出现 **“● AI 已就绪 · DeepSeek 官方 API · deepseek-flash”** 就可以开始了。以后想换密钥，点右上角 **更换密钥**。
 
