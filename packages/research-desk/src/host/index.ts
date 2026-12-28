@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { isDiagnosticRequestId, newDiagnosticRequestId } from '../shared/diagnostics.js'
@@ -31,7 +31,7 @@ import type {
   SummaryWriteIntent,
   SummaryWriteResult,
 } from '../shared/vault.js'
-import { PLUGIN_VERSION } from '../shared/version.js'
+import { DEFAULT_PROVIDER, PLUGIN_VERSION } from '../shared/version.js'
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from './config.js'
 import { DEFAULT_PHM_GLOSSARY } from './content/phm-glossary.js'
 import { configureDiagnostics, diag, diagnosticsEnabled } from './diagnostics.js'
@@ -45,7 +45,11 @@ import { lookupOfflineDictionary } from './lookup/offline-dict.js'
 import { type CredentialsServiceLike, createModelCredentialManager } from './model-credentials.js'
 import { createPreferencesGateway } from './preferences.js'
 import { type ConnectionRpcHandler, createRpcHandler } from './rpc.js'
-import { type ConfigEditorLike, createRuntimeConfigGateway } from './runtime-config.js'
+import {
+  type ConfigEditorLike,
+  createRuntimeConfigGateway,
+  type ModelCatalogLlmLike,
+} from './runtime-config.js'
 import {
   isPaperBriefCacheSnapshotCurrent,
   loadCachedPaperBrief,
@@ -72,7 +76,14 @@ import {
   finalizeChatAnswer,
   finalizeExplainAnswer,
 } from './vault/chat.js'
-import { ensureVaultLayout, resolveVault, writeSettings } from './vault/config.js'
+import {
+  ensureVaultLayout,
+  fallbackVaultRoot,
+  readObsidianVaults,
+  readSettings,
+  resolveVault,
+  writeSettings,
+} from './vault/config.js'
 import { prepareContext, summarizeContext } from './vault/context.js'
 import { type DocumentRef, readCurrentDocument } from './vault/document-identity.js'
 import { buildVaultInfo, scanVault } from './vault/index-store.js'
@@ -154,13 +165,22 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const http = createHttpClient()
   let disposed = false
   let llm: ReturnType<typeof createDshLlmPort> | undefined
+  let translationLlm: ReturnType<typeof createDshLlmPort> | undefined
   let llmService: DshLlmService | undefined
-  let llmModel = ''
-  // User requirement: Interlinear uses the DeepSeek official API route
-  // (API-key provider registered by DSH `dsh-llm-deepseek-api-key`).
-  const provider = 'deepseek-official'
+  let llmRouteKey = ''
+  let translationRouteKey = ''
+  // Both routes default to the DeepSeek official API provider; a row can
+  // select any provider/model pair exposed by DSH's model catalog.
+  const mainProvider = config.modelProvider?.trim() || DEFAULT_PROVIDER
   const model = config.model
+  const reasoningEffort = config.reasoningEffort?.trim() || undefined
+  // DSH providers such as opencode-go route requests by `x-opencode-session`;
+  // Interlinear is not inside a chat session, so it owns a stable synthetic
+  // affinity id for this plugin instance.
+  const llmSessionId = `session-${randomUUID()}`
+  const translationProvider = config.translationProvider?.trim() || DEFAULT_PROVIDER
   const translationModel = config.translationModel?.trim() || config.model
+  const translationReasoningEffort = config.translationReasoningEffort?.trim() || undefined
 
   /**
    * Resolve the LLM service lazily: Cordis may mount `llm` after this plugin's
@@ -172,7 +192,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       const service = ctx.get('llm') as DshLlmService | undefined
       if (service !== undefined) {
         llmService = service
-        diag('llm-port-ready', { provider, model })
+        diag('llm-port-ready', { provider: mainProvider, model })
       }
     } catch (error) {
       diag('llm-port-error', { message: error instanceof Error ? error.message : String(error) })
@@ -182,11 +202,38 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   const getLlm = (): ReturnType<typeof createDshLlmPort> | undefined => {
     const service = getLlmService()
     if (service === undefined) return undefined
-    if (llm === undefined || llmModel !== model) {
-      llm = createDshLlmPort({ llm: service, provider, model })
-      llmModel = model
+    const routeKey = `${mainProvider}\u0000${model}\u0000${reasoningEffort ?? ''}`
+    if (llm === undefined || llmRouteKey !== routeKey) {
+      llm = createDshLlmPort({
+        llm: service,
+        provider: mainProvider,
+        model,
+        sessionId: llmSessionId,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      })
+      llmRouteKey = routeKey
     }
     return llm
+  }
+  const getTranslationLlm = (): ReturnType<typeof createDshLlmPort> | undefined => {
+    const service = getLlmService()
+    if (service === undefined) return undefined
+    const routeKey = `${translationProvider}\u0000${translationModel}\u0000${
+      translationReasoningEffort ?? ''
+    }`
+    if (translationLlm === undefined || translationRouteKey !== routeKey) {
+      translationLlm = createDshLlmPort({
+        llm: service,
+        provider: translationProvider,
+        model: translationModel,
+        sessionId: llmSessionId,
+        ...(translationReasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: translationReasoningEffort }),
+      })
+      translationRouteKey = routeKey
+    }
+    return translationLlm
   }
   getLlmService()
   // Selection translation / lookup fallback must resolve the model lazily too:
@@ -204,10 +251,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
   }
   let selectionCache = createMemoryCache()
   const unavailableModel = () =>
-    appError(
-      'ERR_MODEL_TIMEOUT',
-      '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
-    )
+    appError('ERR_MODEL_TIMEOUT', '模型暂不可用：请先在 Interlinear 设置中检查模型与凭据')
   const selectionLlm = (activeLlm: ReturnType<typeof getLlm>) =>
     activeLlm ?? {
       async complete(): Promise<string> {
@@ -393,7 +437,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }
       if (diagOn) emit({ stage: 'request', chars: input.text.length })
       try {
-        const activeLlm = getLlm()
+        const activeLlm = getTranslationLlm()
         if (input.paperId === undefined) {
           if (activeLlm === undefined) throw unavailableModel()
           const result = await translateSelection(
@@ -693,7 +737,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     const root = vaultState.vaultRoot
     const reader = createVaultReader(root)
     const document = await identifyWith(reader, id)
-    const activeLlm = getLlm()
+    const activeLlm = getTranslationLlm()
     const info = reader.info(id)
     return { root, reader, document, activeLlm, title: info?.title ?? id }
   }
@@ -1235,10 +1279,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
     askPaper: async (id: string, question: ChatQuestion, expectedDocumentKey?: string) => {
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
-        throw appError(
-          'ERR_MODEL_TIMEOUT',
-          '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
-        )
+        throw appError('ERR_MODEL_TIMEOUT', '模型暂不可用：请先在 Interlinear 设置中检查模型与凭据')
       }
       await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
@@ -1256,10 +1297,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       pruneChatJobs()
       const service = getLlmService()
       if (service === undefined) {
-        throw appError(
-          'ERR_MODEL_TIMEOUT',
-          '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
-        )
+        throw appError('ERR_MODEL_TIMEOUT', '模型暂不可用：请先在 Interlinear 设置中检查模型与凭据')
       }
       await healVaultPdf(id)
       const prepared = await prepareContext(vaultState.vaultRoot, id, vaultReader())
@@ -1286,8 +1324,10 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       void (async () => {
         try {
           const stream = service.stream({
-            provider,
+            provider: mainProvider,
             model,
+            sessionId: llmSessionId,
+            ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
             messages: [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }],
             system: prompt.system,
             temperature: prompt.mode === 'explain' ? 0.5 : 0.3,
@@ -1438,10 +1478,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       await assertExpectedDocument(id, expectedDocumentKey)
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
-        throw appError(
-          'ERR_MODEL_TIMEOUT',
-          '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
-        )
+        throw appError('ERR_MODEL_TIMEOUT', '模型暂不可用：请先在 Interlinear 设置中检查模型与凭据')
       }
       await healVaultPdf(id)
       const root = vaultState.vaultRoot
@@ -1571,10 +1608,7 @@ export function createGateway(ctx: PluginContext, config: ResolvedHostConfig) {
       }
       const activeLlm = getLlm()
       if (activeLlm === undefined) {
-        throw appError(
-          'ERR_MODEL_TIMEOUT',
-          '模型暂不可用：请先在 Interlinear 顶部填入 DeepSeek API 密钥后再试',
-        )
+        throw appError('ERR_MODEL_TIMEOUT', '模型暂不可用：请先在 Interlinear 设置中检查模型与凭据')
       }
       const noteFile = selected.notePath
       const baseSignature = summarySignature(readFileSync(noteFile, 'utf8'))
@@ -2164,20 +2198,57 @@ export function apply(ctx: PluginContext, config: HostConfig = {}): void {
       }
     },
     model: resolved.model,
+    activeProvider: resolved.modelProvider ?? DEFAULT_PROVIDER,
   })
   const preferences = createPreferencesGateway(resolved.dataRoot)
   const runtimeConfig = createRuntimeConfigGateway({
     version: PLUGIN_VERSION,
-    provider: 'deepseek-official',
+    provider: resolved.modelProvider ?? DEFAULT_PROVIDER,
     dataRoot: resolved.dataRoot,
     model: resolved.model,
+    ...(resolved.reasoningEffort === undefined
+      ? {}
+      : { reasoningEffort: resolved.reasoningEffort }),
+    translationProvider: resolved.translationProvider ?? DEFAULT_PROVIDER,
     translationModel: resolved.translationModel ?? resolved.model,
+    ...(resolved.translationReasoningEffort === undefined
+      ? {}
+      : { translationReasoningEffort: resolved.translationReasoningEffort }),
+    ...(config.modelProvider?.trim() ? { configuredProvider: config.modelProvider.trim() } : {}),
     ...(config.model?.trim() ? { configuredModel: config.model.trim() } : {}),
+    ...(config.reasoningEffort?.trim()
+      ? { configuredReasoningEffort: config.reasoningEffort.trim() }
+      : {}),
+    ...(config.translationProvider?.trim()
+      ? { configuredTranslationProvider: config.translationProvider.trim() }
+      : {}),
     ...(config.translationModel?.trim()
       ? { configuredTranslationModel: config.translationModel.trim() }
       : {}),
+    ...(config.translationReasoningEffort?.trim()
+      ? {
+          configuredTranslationReasoningEffort: config.translationReasoningEffort.trim(),
+        }
+      : {}),
     ...(resolved.vaultPath === undefined ? {} : { configuredVaultPath: resolved.vaultPath }),
     getVaultLocation: () => gateway.vaultLocation(),
+    getVaultOptions: () => {
+      const saved = readSettings(resolved.dataRoot).vaultPath
+      return {
+        candidates: readObsidianVaults()
+          .filter((entry) => existsSync(entry.path))
+          .map((entry) => ({ path: entry.path, open: entry.open })),
+        fallbackRoot: fallbackVaultRoot(),
+        ...(typeof saved === 'string' && saved.length > 0 ? { savedVaultPath: saved } : {}),
+      }
+    },
+    getLlmCatalog: () => {
+      try {
+        return ctx.get('llm') as unknown as ModelCatalogLlmLike | undefined
+      } catch {
+        return undefined
+      }
+    },
     getEditor: () => {
       try {
         return ctx.get('configEditor') as ConfigEditorLike | undefined

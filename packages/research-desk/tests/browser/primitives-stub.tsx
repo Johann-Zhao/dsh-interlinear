@@ -107,3 +107,54 @@ export function SegmentedControl(props: AnyProps): React.ReactElement {
     ),
   )
 }
+
+type StubMenuEntry =
+  | { id: string; label?: React.ReactNode; disabled?: boolean }
+  | { type: 'label'; id: string; text: string }
+  | { type: 'separator'; id: string }
+
+export function Menu(props: AnyProps): React.ReactElement {
+  const items = (props.items ?? []) as StubMenuEntry[]
+  const open = props.open === true
+  return React.createElement(
+    'span',
+    { className: 'rd-menu-anchor', style: { position: 'relative', display: 'inline-flex' } },
+    props.anchor as React.ReactNode,
+    open
+      ? React.createElement(
+          'div',
+          { role: 'menu', className: 'rd-menu-list' },
+          items.map((item) => {
+            if ('type' in item && item.type === 'separator') {
+              return React.createElement('hr', { key: item.id })
+            }
+            if ('type' in item && item.type === 'label') {
+              return React.createElement(
+                'div',
+                { key: item.id, role: 'presentation', className: 'rd-menu-label' },
+                item.text,
+              )
+            }
+            const entry = item as { id: string; label?: React.ReactNode; disabled?: boolean }
+            return React.createElement(
+              'button',
+              {
+                key: entry.id,
+                type: 'button',
+                role: 'menuitemradio',
+                'aria-checked': props.selectedId === entry.id,
+                'data-selected': props.selectedId === entry.id ? 'true' : undefined,
+                disabled: entry.disabled === true,
+                onClick: () => {
+                  if (typeof props.onSelect === 'function') {
+                    ;(props.onSelect as (id: string) => void)(entry.id)
+                  }
+                },
+              },
+              entry.label as React.ReactNode,
+            )
+          }),
+        )
+      : null,
+  )
+}

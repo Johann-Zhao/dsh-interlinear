@@ -29,6 +29,8 @@ export interface ModelCredentialManagerOptions {
   getCredentials: () => CredentialsServiceLike | undefined
   model: string
   provider?: string
+  /** Active Interlinear main route, reported so the UI does not nag for the DeepSeek key on other providers. */
+  activeProvider?: string
   /** Injectable ambient-environment lookup; tests substitute a plain object. */
   env?: Readonly<Record<string, string | undefined>>
 }
@@ -82,6 +84,7 @@ export function createModelCredentialManager(
         writable: info.writable,
         canSave: info.writable,
         ...(info.configured && info.source !== undefined ? { source: info.source } : {}),
+        ...(options.activeProvider === undefined ? {} : { activeProvider: options.activeProvider }),
       }
     }
     const env = options.env ?? process.env
@@ -93,6 +96,7 @@ export function createModelCredentialManager(
       writable: false,
       canSave: false,
       ...(ambient.length > 0 ? { source: 'env' } : {}),
+      ...(options.activeProvider === undefined ? {} : { activeProvider: options.activeProvider }),
     }
   }
 

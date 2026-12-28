@@ -143,6 +143,23 @@ describe('model credential manager', () => {
     credentials = undefined
     expect(await manager.clearApiKey()).toMatchObject({ configured: false })
   })
+
+  it('reports the active main provider alongside the DeepSeek key status', async () => {
+    const fake = fakeCredentials()
+    const manager = createModelCredentialManager({
+      getCredentials: () => fake.credentials,
+      model: 'deepseek-v4.1-flash',
+      activeProvider: 'opencode-go',
+    })
+    expect(await manager.status()).toEqual({
+      provider: 'deepseek-official',
+      model: 'deepseek-v4.1-flash',
+      activeProvider: 'opencode-go',
+      configured: false,
+      writable: true,
+      canSave: true,
+    })
+  })
 })
 
 describe('model setup RPC', () => {

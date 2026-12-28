@@ -852,6 +852,8 @@ export function createRpcHandler(deps: HostDeps): ConnectionRpcHandler {
           return { ok: true, value: await requireRuntimeConfig(deps).get() }
         case 'config.update':
           return { ok: true, value: await requireRuntimeConfig(deps).update(params) }
+        case 'models.catalog':
+          return { ok: true, value: await requireRuntimeConfig(deps).catalog() }
         case 'library.list':
           return { ok: true, value: await requireLibrary(deps).list() }
         case 'library.get': {

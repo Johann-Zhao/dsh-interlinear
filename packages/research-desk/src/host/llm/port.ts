@@ -4,7 +4,13 @@ import { appError } from '../../shared/errors.js'
 export interface LlmTextRequest {
   system: string
   user: string
+  /** Optional provider route overriding the port's default (e.g. opencode-go). */
+  provider?: string
   model?: string
+  /** Optional DSH reasoning effort id supported by the selected model. */
+  reasoningEffort?: string
+  /** Optional DSH session affinity id, required by providers such as opencode-go. */
+  sessionId?: string
   temperature?: number
   /**
    * In-process observer for opt-in timing diagnostics only. Never forwarded to

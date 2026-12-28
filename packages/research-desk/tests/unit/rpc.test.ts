@@ -336,6 +336,28 @@ describe('host config', () => {
     expect(resolved.model).toBe('deepseek-flash')
     expect(resolved.translationModel).toBe('quality-pro')
   })
+
+  it('resolves provider routes and reasoning efforts independently', () => {
+    const defaults = resolveHostConfig(undefined)
+    expect(defaults.modelProvider).toBe('deepseek-official')
+    expect(defaults.translationProvider).toBe('deepseek-official')
+    expect(defaults.reasoningEffort).toBeUndefined()
+
+    const resolved = resolveHostConfig({
+      modelProvider: ' opencode-go ',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: ' max ',
+      translationProvider: 'deepseek-official',
+      translationReasoningEffort: ' low ',
+    })
+    expect(resolved).toMatchObject({
+      modelProvider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+      translationProvider: 'deepseek-official',
+      translationReasoningEffort: 'low',
+    })
+  })
 })
 
 describe('vault endpoints', () => {
