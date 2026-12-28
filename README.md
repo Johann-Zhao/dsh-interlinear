@@ -81,7 +81,9 @@ The in-app UI is currently in Chinese; the exact labels you will see are quoted 
 - The plugin sends relevant paper text to the official DeepSeek API when you translate, ask the AI or generate a summary. Plain reading, highlights and notes work offline.
 - Alternatively, provide `DEEPSEEK_API_KEY` in DSH's launch environment; the plugin detects it automatically.
 
-**Nothing else needs configuring**: the Obsidian vault, data folder and default `deepseek-flash` model are detected or defaulted for you.
+**Nothing else needs configuring**: the archive vault, data folder and default `deepseek-flash` model are detected or defaulted for you.
+
+**Where are papers stored on first use?** Interlinear resolves the archive vault automatically: the Obsidian vault that is **currently open**; otherwise the first available registered vault; otherwise the default archive folder `~/Documents/Obsidian Vault`. Papers and PDFs are written to `<archive vault>/Research/Papers/<paper>/` (created on the first import) — never inside the plugin installation folder or the data folder. `~/Documents/ResearchDesk` only holds caches, upload staging, backups and settings; it is not the paper library. A previously saved choice (the plugin row's `vaultPath`, or a legacy `vaultPath` in `<dataRoot>/settings.json`) takes precedence over auto-detection. To change the location, pick a discovered vault, the default archive folder or **自定义路径…** (*Custom path…*) from the **归档库** (*Archive vault*) dropdown under **设置 → 数据与关于**.
 
 ### Settings page (AI, reading preferences and advanced options)
 
@@ -89,9 +91,9 @@ Open **Plugins** in DSH → select **Interlinear** → **设置** (*Settings*) t
 
 - **AI 与密钥** (*AI & key*): view, add, replace or remove the DeepSeek API key; choose the default answer mode (Explain / Evidence / Auto).
 - **阅读与翻译** (*Reading & translation*): toggle "resume the last page when opening a paper" (on by default) and "enter bilingual reading automatically when opening a paper" (off by default; when on, the current page is translated on demand and may incur API usage).
-- **数据与关于** (*Data & about*): view the current vault, data folder, models and version; expand advanced settings to change the archive vault path or models.
+- **数据与关于** (*Data & about*): choose the **归档库** (*Archive vault*) from a dropdown — automatic detection, discovered Obsidian vaults, the default archive folder, or **自定义路径…** (*Custom path…*). Under **模型** (*Models*), pick the main model and the translation model from DSH's provider-grouped model catalog, each with its own reasoning effort (Default / Low / Xhigh / Max, or whatever levels the selected model offers). Click **保存并重载插件** (*Save and reload plugin*) to apply.
 
-Reading preferences live in the local `<dataRoot>/settings.json`. Advanced settings are written through DSH into the active profile's plugin config; saving reloads Interlinear once (an open reading page returns to the library). The API key stays only in DSH's credential store, never in either file. The answer mode and bilingual view can still be changed manually in the reader at any time without changing your defaults.
+The main model handles Q&A, term lookup and summaries; the translation model handles selection translation, the bilingual view and paper briefs, independently. Model choices and effort levels come from DSH's live model catalog: the DeepSeek official key lives in **AI 与密钥**, while credentials for other providers are managed in DSH's **Settings → Models**. Saving writes the choices into the active profile's plugin config and reloads Interlinear once (an open reading page returns to the library). Reading preferences still live in the local `<dataRoot>/settings.json`; the API key stays only in DSH's credential store, never in either file. The answer mode and bilingual view can still be changed manually in the reader at any time without changing your defaults.
 
 ### Optional advanced configuration
 
@@ -99,10 +101,14 @@ Only needed if you want to override locations or models manually in the DSH prof
 
 | Key | Default | Purpose |
 |---|---|---|
-| `vaultPath` | auto-detected Obsidian vault | Vault used for the archive; the plugin writes only under `<vault>/Research/`. |
-| `dataRoot` | `~/Documents/ResearchDesk` | Cache, upload staging and automatic backups; not the paper library itself. |
-| `model` | `deepseek-flash` | Model for Q&A, summaries and translation through DSH's `deepseek-official` provider. |
-| `translationModel` | `deepseek-flash` | Optional dedicated translation model, independent of `model`. |
+| `vaultPath` | auto-detected (see above) | Archive vault root. Choosing a path in Settings writes it; choosing automatic detection clears it. The plugin writes only under `<vault>/Research/`. |
+| `dataRoot` | `~/Documents/ResearchDesk` | Cache, upload staging, backups and preferences; not the paper library itself. |
+| `modelProvider` | `deepseek-official` | DSH provider route used for the main model (for example `opencode-go`). |
+| `model` | `deepseek-flash` | Main model: Q&A, term lookup and summaries. |
+| `reasoningEffort` | unset (model default) | Reasoning effort for the main model; must be offered by the selected model (for example `low`, `xhigh` or `max`). |
+| `translationProvider` | `deepseek-official` | DSH provider route used for the translation model. |
+| `translationModel` | `deepseek-flash` | Optional dedicated translation model for selection translation, the bilingual view and paper briefs. |
+| `translationReasoningEffort` | unset (model default) | Reasoning effort for the translation model. |
 
 ## How to use it
 
@@ -121,7 +127,10 @@ Only needed if you want to override locations or models manually in the DSH prof
 ## FAQ
 
 **The app says "Model authentication failed" or AI actions do nothing.**
-Check the AI status at the top of the library. If no key is configured, paste your DeepSeek API key; if one is configured, click **更换密钥** (*Change key*) and paste it again. Make sure the key is still valid and the account has credit on platform.deepseek.com.
+First check which provider is selected. For an official DeepSeek model, check the status at the top of the library or under **Plugins → Interlinear → 设置 → AI 与密钥**, then paste the DeepSeek API key again; make sure it is still valid and the account has credit on platform.deepseek.com. If you selected another provider (for example `opencode-go`), check that provider's credentials and model status under DSH **Settings → Models**, or switch back to an official DeepSeek model under **数据与关于**.
+
+**Where are papers stored on first use?**
+On first use, the archive vault is chosen in this order: the open Obsidian vault → the first available registered Obsidian vault → the default archive folder `~/Documents/Obsidian Vault`. Papers, PDFs and notes live under `<archive vault>/Research/Papers/<paper>/` (created on the first import), never in the plugin installation folder. `~/Documents/ResearchDesk` is only the data folder for caches, backups and settings, not the paper library. If a vault was saved earlier (a plugin `vaultPath`, or a legacy `vaultPath` in `settings.json`), that saved choice wins. You can change your archive vault at any time from **Settings → 数据与关于 → 归档库**.
 
 **Can I use it without Obsidian?**
 Yes. Reading, translation, highlights, Q&A and summaries do not depend on Obsidian. Without a detected vault, archived papers go to `~/Documents/Obsidian Vault/Research/`. If Obsidian is running, its currently open vault is used.
@@ -137,7 +146,7 @@ It comes from book culture: an *interlinear* edition places a translation betwee
 
 ## Status and limitations
 
-This is the **0.4.0** open-source release:
+This is the **0.5.0** open-source release:
 
 - **Verified on:** Windows + DSH Desktop 0.4.0-rc.1. Other DSH versions, Linux/macOS and concurrent real Obsidian editing have not been fully validated.
 - **UI language:** the interface is mostly Chinese; the English locale covers plugin metadata, not the whole UI.

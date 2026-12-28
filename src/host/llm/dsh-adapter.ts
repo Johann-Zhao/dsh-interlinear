@@ -10,6 +10,19 @@ import type { LlmTextPort, LlmTextRequest } from './port.js'
 
 export interface DshLlmService {
   stream(options: Record<string, unknown>): AsyncIterable<Record<string, unknown>>
+  listProviders?(): Array<{ id: string; name?: string }>
+  listModels?(
+    provider: string,
+  ): Promise<Array<{ provider?: string; id: string; name: string; description?: string }>>
+  resolveModelInfo?(
+    provider: string,
+    model: string,
+  ): Promise<{
+    reasoning?: {
+      efforts?: Array<{ id?: string; name?: string; description?: string }>
+      defaultEffort?: string
+    }
+  }>
 }
 
 export interface DshLlmAdapterOptions {
@@ -18,10 +31,13 @@ export interface DshLlmAdapterOptions {
   provider: string
   /** Default model id, e.g. `deepseek-flash`. */
   model: string
+  /** Optional default DSH reasoning effort for this route. */
+  reasoningEffort?: string
+  /** Default DSH session affinity id for providers that route by session. */
+  sessionId?: string
 }
 
-export const MODEL_AUTH_ERROR_MESSAGE =
-  '模型鉴权失败：请在 Interlinear 顶部检查或更换 DeepSeek API 密钥'
+export const MODEL_AUTH_ERROR_MESSAGE = '模型鉴权失败：请检查 Interlinear 设置中的模型与凭据'
 export const MODEL_CONFIG_ERROR_MESSAGE = '模型配置有误：请检查模型、provider 或接口配置'
 export const MODEL_RETRYABLE_ERROR_MESSAGE = '模型调用暂时失败，请稍后重试'
 export const MODEL_CANCELLED_ERROR_MESSAGE = '模型调用已取消或中断，请稍后重试'
@@ -191,9 +207,13 @@ export function createDshLlmPort(options: DshLlmAdapterOptions): LlmTextPort {
   return {
     async complete(request: LlmTextRequest, signal?: AbortSignal): Promise<string> {
       try {
+        const reasoningEffort = request.reasoningEffort ?? options.reasoningEffort
+        const sessionId = request.sessionId ?? options.sessionId
         const stream = options.llm.stream({
-          provider: options.provider,
+          provider: request.provider ?? options.provider,
           model: request.model ?? options.model,
+          ...(reasoningEffort === undefined || reasoningEffort === '' ? {} : { reasoningEffort }),
+          ...(sessionId === undefined || sessionId === '' ? {} : { sessionId }),
           messages: [userMessage(request.user)],
           ...(request.system === undefined ? {} : { system: request.system }),
           ...(request.temperature === undefined ? {} : { temperature: request.temperature }),

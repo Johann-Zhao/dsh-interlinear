@@ -2,6 +2,27 @@
 
 All notable public changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use semantic versioning.
 
+## [0.5.0] — 2026-12-28
+
+### Added
+
+- **Provider-grouped model pickers** — under **Plugins → Interlinear → 设置 → 数据与关于 → 模型**, choose the main model (Q&A, term lookup, summaries) and the translation model (selection translation, bilingual view, paper briefs) from DSH's live model catalog using the same `Menu` primitive as DSH's own auxiliary-model pickers. Models are grouped by provider, and each route has its own reasoning-effort dropdown listing the levels that model advertises (Default plus the model's efforts). Saving writes `modelProvider`/`model`/`reasoningEffort` and `translationProvider`/`translationModel`/`translationReasoningEffort` through `ctx.configEditor` and reloads the plugin once.
+- **Archive-vault picker** — the same tab offers an **归档库** dropdown with automatic detection, every discovered (and currently open) Obsidian vault, the default archive folder, the current effective folder and a **自定义路径…** entry. Picking a path writes `vaultPath`; picking automatic detection clears it. The effective path, its source, the paper directory and the data folder are shown beneath.
+- **`models.catalog` RPC** — reads DSH's provider list, models and reasoning metadata on demand, isolating per-provider failures.
+- **Session affinity for session-routed providers** — model calls now send a stable DSH `sessionId` (`session-<uuid>` per plugin instance), which opencode-go requires through its `x-opencode-session` transport header. Verified end-to-end with `opencode-go` / `deepseek-v4.1-flash` / `xhigh` in the real DSH desktop app.
+- **First-use storage documentation** — both READMEs now explain where papers go on first run (open Obsidian vault → first registered vault → `~/Documents/Obsidian Vault`, always under `Research/`, while `~/Documents/ResearchDesk` is cache/settings only) and how the new pickers relate to manual row config.
+
+### Changed
+
+- **Model and translation routes are independent at runtime** — the main and translation routes now have separate provider, model and reasoning-effort settings and ports; existing `model`/`translationModel` rows keep working with their previous defaults (`deepseek-official` / `deepseek-flash`).
+- **Main-model status on non-DeepSeek routes** — the library status line shows the active main provider/model and stops asking for a DeepSeek key when another provider is selected; the DeepSeek key UI stays unchanged for the default route, and other providers' credentials remain in DSH's model settings.
+- **Generic model error copy** — model-unavailable and authentication messages no longer assume DeepSeek in multi-provider setups.
+- **Settings tests and docs** — pure selection logic extracted to a unit-tested module; adapter, configuration, vault selection, session-affinity and catalog RPC tests added; READMEs, changelog, Obsidian notes and locale descriptions updated.
+
+### Fixed
+
+- **opencode-go requests rejected for missing session affinity** are avoided; provider failures are still surfaced as safe, generic model errors without leaking provider text.
+
 ## [0.4.0] — 2026-12-28
 
 ### Added
@@ -60,6 +81,7 @@ Initial open-source release for DeepSeek Harness Desktop.
 - Windows + DSH Desktop 0.4.0-rc.1 is the tested environment; other desktops/DPI settings and real Obsidian concurrent editing need further validation.
 - No cloud sync, multi-user collaboration or mobile client.
 
+[0.5.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Johann-Zhao/dsh-interlinear/releases/tag/v0.2.0

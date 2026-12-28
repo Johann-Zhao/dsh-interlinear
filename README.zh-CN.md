@@ -80,7 +80,9 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 - 翻译、问 AI 和生成摘要时，相关论文文本会发送给 DeepSeek 官方 API。普通阅读、高亮、笔记不需要联网。
 - 也可以在启动环境里提供 `DEEPSEEK_API_KEY`；插件会自动识别，无需再输入。
 
-**除此之外不需要任何配置**：Obsidian 库、数据目录和默认模型 `deepseek-flash` 都会自动选好。
+**除此之外不需要任何配置**：归档库、数据目录和默认模型 `deepseek-flash` 都会自动选好。
+
+**初次使用时论文存在哪里？** 插件会自动选择归档库：优先使用 Obsidian **当前打开**的库；如果没有，就使用 Obsidian 注册的第一个可用库；都没有检测到时，使用默认归档目录 `~/Documents/Obsidian Vault`。论文与 PDF 写入 `<归档库>/Research/Papers/<论文>/`（第一次导入时才创建），**不会**放进插件安装目录或数据目录。`~/Documents/ResearchDesk` 只是缓存、上传暂存、备份与设置所在的数据目录，不是论文库。想换位置，可在「插件 → Interlinear → 设置 → 数据与关于 → 归档库」下拉里改选已发现的库、默认归档目录或「自定义路径…」。
 
 ### 设置页（AI、阅读偏好与高级项）
 
@@ -88,9 +90,9 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 
 - **AI 与密钥**：查看、填入、更换或移除 DeepSeek API Key；选择默认回答方式（讲解 / 原文依据 / 自动）。
 - **阅读与翻译**：开启或关闭「打开论文时自动续读上次页码」（默认开启）与「打开论文时自动进入中英对照」（默认关闭；开启后会按需翻译当前页，可能产生少量调用费用）。
-- **数据与关于**：查看当前归档库、数据目录、模型与版本；展开「高级设置」可修改归档库路径和模型。
+- **数据与关于**：在「存储位置」的下拉里选择归档库（自动探测、已发现的 Obsidian 库、默认归档目录，或「自定义路径…」）；在「模型」里按 DSH 的提供方分组选择主模型与翻译模型，并分别选择推理强度（默认 / Low / Xhigh / Max 等，选项随所选模型变化）。选择后点「保存并重载插件」生效。
 
-阅读偏好保存在本机 `<dataRoot>/settings.json`；高级设置通过 DSH 写入当前 profile 的插件配置，保存后 Interlinear 会自动重新加载一次（正在阅读的页面会回到论文库）。API Key 仍只保存在 DSH 凭据库中，不在这两个文件里。阅读页里的回答方式、中英对照开关仍可随时手动覆盖，不会修改你的默认偏好。
+主模型用于问 AI、查词与摘要；翻译模型用于划词翻译、中英对照与翻译简报，两者相互独立。模型列表来自 DSH 的模型目录；DeepSeek 官方模型的密钥在「AI 与密钥」里填写，其他提供方的凭据在 DSH「设置 → 模型」中管理。保存后，选择会写入当前 profile 的插件配置并让 Interlinear 自动重新加载一次（正在阅读的页面会回到论文库）；阅读偏好仍保存在本机 `<dataRoot>/settings.json`。API Key 只保存在 DSH 凭据库中，不在这两个文件里。阅读页里的回答方式、中英对照开关仍可随时手动覆盖，不会修改你的默认偏好。
 
 ### 可选的高级配置
 
@@ -98,10 +100,14 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 
 | 配置项 | 默认值 | 作用 |
 |---|---|---|
-| `vaultPath` | 自动探测 Obsidian 当前库 | 指定归档用的 Obsidian 库；插件只写入 `<vault>/Research/`。 |
-| `dataRoot` | `~/Documents/ResearchDesk` | 缓存、上传暂存与自动备份的位置，不是论文库本身。 |
-| `model` | `deepseek-flash` | 问答、摘要和翻译使用的模型（经 DSH 的 `deepseek-official` 提供方调用）。 |
-| `translationModel` | `deepseek-flash` | 可选的独立翻译模型，与主模型相互独立。 |
+| `vaultPath` | 自动探测（见上文） | 指定的归档库根目录；在设置页选择后会写入，选「自动探测」会清除。插件只写入 `<vault>/Research/`。 |
+| `dataRoot` | `~/Documents/ResearchDesk` | 缓存、上传暂存、自动备份与偏好设置的位置，不是论文库本身。 |
+| `modelProvider` | `deepseek-official` | 主模型使用的 DSH 提供方路由（例如 `opencode-go`）。 |
+| `model` | `deepseek-flash` | 主模型：问 AI、查词与摘要。 |
+| `reasoningEffort` | 未设置（使用模型默认） | 主模型的推理强度，需为所选模型支持的等级（如 `low` / `xhigh` / `max`）。 |
+| `translationProvider` | `deepseek-official` | 翻译模型使用的 DSH 提供方路由。 |
+| `translationModel` | `deepseek-flash` | 可选的独立翻译模型：划词翻译、中英对照与翻译简报。 |
+| `translationReasoningEffort` | 未设置（使用模型默认） | 翻译模型的推理强度。 |
 
 ## 怎么用
 
@@ -121,7 +127,10 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 ## 常见问题
 
 **Q：提示“模型鉴权失败”或 AI 按钮没反应？**
-回到论文库顶部查看 AI 状态：未配置时填入 DeepSeek API Key；已配置时点 **更换密钥** 重新粘贴。确认密钥在 platform.deepseek.com 仍然有效、账户有可用余额。
+先确认当前选的是哪个提供方。如果使用 DeepSeek 官方模型：在论文库顶部或「插件 → Interlinear → 设置 → AI 与密钥」检查并重新保存 DeepSeek API Key，确认密钥在 platform.deepseek.com 仍然有效、账户有可用余额。如果选择了其他提供方（例如 `opencode-go`）：到 DSH 的「设置 → 模型」检查对应凭据与模型状态，或回到 Interlinear 的「数据与关于」改回 DeepSeek 官方模型。
+
+**Q：初次使用，论文默认存放在哪里？**
+首次使用时会自动选归档库，顺序是：Obsidian 当前打开的库 → Obsidian 注册的第一个可用库 → 默认归档目录 `~/Documents/Obsidian Vault`。论文、PDF 和笔记保存在 `<归档库>/Research/Papers/<论文>/` 下（第一次导入时才创建目录），不会写进插件安装目录。`~/Documents/ResearchDesk` 是缓存、备份与设置所在的数据目录，不是论文库。若之前保存过归档库选择或插件配置过 `vaultPath`，会优先使用已保存的选择。也可以在「设置 → 数据与关于 → 归档库」下拉里改选。
 
 **Q：没装 Obsidian 可以用吗？**
 可以。阅读、翻译、高亮、问 AI 和摘要都不依赖 Obsidian；归档会写到默认文件夹 `~/Documents/Obsidian Vault/Research/`。装了 Obsidian 后，插件会优先使用你当前打开的库。
@@ -137,7 +146,7 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 
 ## 当前状态与限制
 
-这是 **0.4.0** 开源版本：
+这是 **0.5.0** 开源版本：
 
 - **已验证环境**：Windows + DSH 桌面版 0.4.0-rc.1。尚未在其它 DSH 版本、Linux/macOS 或真实 Obsidian 并发编辑下完整验收。
 - **界面语言**：界面目前以中文为主；英文 locale 覆盖插件元数据，界面文字尚未全部翻译。

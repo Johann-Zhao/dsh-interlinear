@@ -218,6 +218,40 @@ export function ModelSetup(props: ModelSetupProps): React.ReactElement | null {
 
   if (status === undefined) return null
 
+  // Interlinear's main model can use any DSH provider. The DeepSeek key form
+  // only belongs to the deepseek-official route; other providers keep their
+  // credentials in DSH's own model settings.
+  if (status.activeProvider !== undefined && status.activeProvider !== 'deepseek-official') {
+    return h(
+      'div',
+      {
+        'data-rd-model-setup': 'ready',
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '4px 8px',
+          marginBottom: 10,
+          fontSize: 12.5,
+          color: colors.muted,
+        },
+      },
+      h('span', {
+        'aria-hidden': 'true',
+        style: {
+          width: 7,
+          height: 7,
+          borderRadius: '50%',
+          background: '#94a3b8',
+          display: 'inline-block',
+        },
+      }),
+      h('span', { style: { color: colors.fg, fontWeight: 600 } }, '当前主模型'),
+      h('span', null, `${status.activeProvider} · ${status.model}`),
+      h('span', null, '凭据与可用性由 DSH 模型设置管理'),
+    )
+  }
+
   const configured = status.configured
   const showKeyForm = !configured || editing
 

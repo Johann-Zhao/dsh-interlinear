@@ -1,7 +1,7 @@
 /** Channel + endpoint names and payload types shared by Host and Client. */
 import type { PaperRecord, PaperSummary } from './library.js'
 import type { UserPreferences } from './preferences.js'
-import type { RuntimeConfigSnapshot } from './runtime-config.js'
+import type { ModelCatalogSnapshot, RuntimeConfigSnapshot } from './runtime-config.js'
 import type {
   InlineTranslationAttemptResult,
   InlineTranslationRepairResult,
@@ -43,6 +43,7 @@ export const RPC_METHODS = [
   'prefs.set',
   'config.get',
   'config.update',
+  'models.catalog',
   'model.status',
   'model.setApiKey',
   'model.clearApiKey',
@@ -112,6 +113,8 @@ export interface SettingsSnapshot {
 export interface ModelSetupStatus {
   provider: string
   model: string
+  /** Provider route the active Interlinear main model resolves to, when reported. */
+  activeProvider?: string
   configured: boolean
   /** DSH credential source layer: `file`, `env`, `project-env` or `user-env`. */
   source?: string
@@ -148,6 +151,7 @@ export interface RpcResults {
   'prefs.set': UserPreferences
   'config.get': RuntimeConfigSnapshot
   'config.update': RuntimeConfigSnapshot
+  'models.catalog': ModelCatalogSnapshot
   'model.status': ModelSetupStatus
   'model.setApiKey': ModelSetupStatus
   'model.clearApiKey': ModelSetupStatus

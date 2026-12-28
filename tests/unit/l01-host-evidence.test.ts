@@ -49,7 +49,7 @@ describe('L01 host internal backing retirement evidence', () => {
     })
 
     // 51 retired-backing baseline methods + model/key/configuration setup.
-    expect(RPC_METHODS).toHaveLength(58)
+    expect(RPC_METHODS).toHaveLength(59)
     for (const added of [
       'model.status',
       'model.setApiKey',
@@ -58,6 +58,7 @@ describe('L01 host internal backing retirement evidence', () => {
       'prefs.set',
       'config.get',
       'config.update',
+      'models.catalog',
     ] as const) {
       expect(RPC_METHODS).toContain(added)
     }

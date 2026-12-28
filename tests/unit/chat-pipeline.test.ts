@@ -140,6 +140,56 @@ describe('production chat.start → gateway → prompt → verified answer', () 
     expect(status.answer?.context?.truncated).toBe(false)
   })
 
+  it('forwards the configured provider, reasoning effort and a stable session affinity id', async () => {
+    const requests: Array<Record<string, unknown>> = []
+    const ctx = {
+      get(name: string): unknown {
+        if (name !== 'llm') return undefined
+        return {
+          stream(options: Record<string, unknown>) {
+            requests.push(options)
+            return (async function* () {
+              yield { type: 'text-delta', text: '这是回答。 [p.1]' }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            })()
+          },
+        }
+      },
+      inject() {},
+    }
+    const gateway = createGateway(ctx, {
+      dataRoot: path.join(root, 'data'),
+      vaultPath: vault,
+      modelProvider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'xhigh',
+      translationModel: 'deepseek-flash',
+    })
+    const rpc = createRpcHandler({
+      version: 'test',
+      dataRoot: path.join(root, 'data'),
+      model: 'deepseek-v4.1-flash',
+      library: gateway,
+      vault: gateway.vault,
+    })
+    for (const question of ['第一个问题？', '第二个问题？']) {
+      const started = await rpc('chat.start', { id: PAPER_ID, question, mode: 'explain' }, signal)
+      if (!started.ok) throw new Error(started.error.message)
+      const status = await waitForJob(rpc, (started.value as { jobId: string }).jobId)
+      expect(status.error).toBeUndefined()
+    }
+    expect(requests).toHaveLength(2)
+    expect(requests[0]).toMatchObject({
+      provider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'xhigh',
+    })
+    const firstSession = requests[0]?.sessionId
+    expect(typeof firstSession).toBe('string')
+    expect(firstSession).toMatch(/^session-[0-9a-f-]{36}$/)
+    expect(requests[1]?.sessionId).toBe(firstSession)
+  })
+
   it('remembers the previous answer in a second round through the same gateway', async () => {
     const prompts: string[] = []
     let reply = ''

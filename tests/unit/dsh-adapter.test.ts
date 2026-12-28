@@ -384,6 +384,48 @@ describe('createDshLlmPort', () => {
     expect(seen[0]?.model).toBe('custom')
   })
 
+  it('forwards provider routes and reasoning efforts, omitting an empty effort', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const llm: DshLlmService = {
+      stream(options) {
+        seen.push(options)
+        return chunks(
+          { type: 'text-delta', text: 'x' },
+          { type: 'finish', reason: { kind: 'stop' } },
+        )
+      },
+    }
+    const port = createDshLlmPort({ llm, provider: 'deepseek-official', model: 'deepseek-flash' })
+    await port.complete({ system: 's', user: 'u', reasoningEffort: '' })
+    expect(seen[0]).not.toHaveProperty('reasoningEffort')
+
+    await port.complete({
+      system: 's',
+      user: 'u',
+      provider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'xhigh',
+    })
+    expect(seen[1]).toMatchObject({
+      provider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'xhigh',
+    })
+
+    const withDefault = createDshLlmPort({
+      llm,
+      provider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+    })
+    await withDefault.complete({ system: 's', user: 'u' })
+    expect(seen[2]).toMatchObject({
+      provider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+    })
+  })
+
   it('rejects an empty model response', async () => {
     const llm: DshLlmService = {
       stream() {
@@ -394,5 +436,38 @@ describe('createDshLlmPort', () => {
     await expect(port.complete({ system: 's', user: 'u' })).rejects.toMatchObject({
       code: 'ERR_MODEL_RESPONSE_INVALID',
     })
+  })
+
+  it('forwards a session affinity id for providers that route by session', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const llm: DshLlmService = {
+      stream(options) {
+        seen.push(options)
+        return chunks(
+          { type: 'text-delta', text: 'x' },
+          { type: 'finish', reason: { kind: 'stop' } },
+        )
+      },
+    }
+    const port = createDshLlmPort({
+      llm,
+      provider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+      sessionId: 'session-default',
+    })
+    await port.complete({ system: 's', user: 'u' })
+    expect(seen[0]).toMatchObject({
+      provider: 'opencode-go',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+      sessionId: 'session-default',
+    })
+    await port.complete({ system: 's', user: 'u', sessionId: 'session-request' })
+    expect(seen[1]?.sessionId).toBe('session-request')
+
+    const plain = createDshLlmPort({ llm, provider: 'deepseek-official', model: 'deepseek-flash' })
+    await plain.complete({ system: 's', user: 'u' })
+    expect(seen[2]).not.toHaveProperty('sessionId')
   })
 })

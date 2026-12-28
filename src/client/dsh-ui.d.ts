@@ -73,4 +73,49 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
       className?: string
     } & import('react').InputHTMLAttributes<HTMLInputElement>,
   ): import('react').ReactNode
+
+  export interface MenuItem {
+    id: string
+    label: import('react').ReactNode
+    disabled?: boolean
+    danger?: boolean
+    icon?: import('react').ReactNode
+    shortcut?: { keys: readonly string[]; aria?: string }
+    submenu?: readonly MenuEntry[]
+  }
+
+  export interface MenuSeparator {
+    type: 'separator'
+    id: string
+  }
+
+  export interface MenuLabel {
+    type: 'label'
+    id: string
+    text: string
+  }
+
+  export type MenuEntry = MenuItem | MenuSeparator | MenuLabel
+
+  export function Menu(p: {
+    open: boolean
+    anchor: import('react').ReactNode
+    items?: readonly MenuEntry[]
+    children?: import('react').ReactNode
+    selectedId?: string
+    selectedIds?: readonly string[]
+    onSelect?: (id: string) => void
+    onClose: () => void
+    align?: 'start' | 'end'
+    side?: 'bottom' | 'top' | 'right'
+    portal?: boolean
+    autoFocus?: boolean
+    closeOnPointerLeave?: boolean
+    dense?: boolean
+    compact?: boolean
+    selection?: 'check' | 'fill'
+    minWidthFromAnchor?: boolean
+    className?: string
+    listClassName?: string
+  }): import('react').ReactNode
 }
