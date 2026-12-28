@@ -92,22 +92,7 @@ Host 插件行读取的配置：
 
 ## 工作原理
 
-```mermaid
-flowchart LR
-  subgraph DSH["DeepSeek Harness 桌面版"]
-    UI["客户端界面<br/>React 18 · PDF.js"]
-    HOST["Host 插件 · /research-desk RPC"]
-    LLM["DSH LLM 端口<br/>deepseek-official"]
-  end
-  VAULT[("Obsidian 知识库<br/>Research/ 笔记与 PDF")]
-  DATA[("本地 dataRoot<br/>缓存 · 上传 · 备份")]
-  WEB["Crossref API<br/>仅文献元数据"]
-  UI <-->|RPC| HOST
-  HOST <--> VAULT
-  HOST <--> DATA
-  HOST <--> LLM
-  HOST -.->|导入时查询元数据| WEB
-```
+![科研工作台架构：DeepSeek Harness 内的客户端界面与 Host 插件，以及 Obsidian 知识库、本地 dataRoot、Crossref 元数据查询和经 DSH 访问的模型提供方](docs/assets/readme/architecture-zh.webp)
 
 - **Host**（`src/host/`）：负责文件访问、PDF 解析、Obsidian 笔记读写、论文库索引、翻译/问答/摘要编排，以及所有模型调用。
 - **Client**（`src/client/`）：注册为 DSH 面板的 React 18 客户端插件。PDF 渲染代码（`lib/client.pdf.js`）懒加载，PDF.js worker 与 WASM 解码器全部随包本地提供。
@@ -157,7 +142,7 @@ src/
   client/      React 18 客户端界面：论文库、阅读器、对照页、问答、设置
   shared/      RPC 协议、论文库/笔记类型、版本常量
 tests/
-  unit/        Vitest 单测（132 个文件，1298 条）
+  unit/        Vitest 单测（132 个通过文件 / 1298 条；另 3 个文件跳过）
   integration/ Host/gateway 集成测试
   browser/     Playwright + 真实 React/PDF.js 夹具（120 条回放）
   helpers/     自生成合成 PDF 等测试工具

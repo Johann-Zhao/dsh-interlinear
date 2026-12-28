@@ -92,22 +92,7 @@ Set these in your DSH plugin row configuration or profile layer, for example:
 
 ## How it works
 
-```mermaid
-flowchart LR
-  subgraph DSH["DeepSeek Harness Desktop"]
-    UI["Client UI<br/>React 18 · PDF.js"]
-    HOST["Host plugin · /research-desk RPC"]
-    LLM["DSH LLM port<br/>deepseek-official"]
-  end
-  VAULT[("Obsidian vault<br/>Research/ notes + PDFs")]
-  DATA[("Local dataRoot<br/>caches · uploads · backups")]
-  WEB["Crossref API<br/>metadata only"]
-  UI <-->|RPC| HOST
-  HOST <--> VAULT
-  HOST <--> DATA
-  HOST <--> LLM
-  HOST -.->|import metadata lookup| WEB
-```
+![Research Desk architecture: Client UI and Host plugin inside DeepSeek Harness, with the Obsidian vault, local dataRoot, Crossref metadata lookup, and the configured model provider via DSH](docs/assets/readme/architecture-en.webp)
 
 - **Host** (`src/host/`) owns filesystem access, PDF parsing, Obsidian note operations, the workspace index, translation/chat/summary orchestration, and all model calls.
 - **Client** (`src/client/`) is a React 18 slot plugin. PDF rendering is lazy-loaded from `lib/client.pdf.js`; PDF.js workers and WASM decoders are bundled locally.
@@ -157,7 +142,7 @@ src/
   client/      React 18 client UI: library, reader, mirror, chat, settings
   shared/      RPC schemas, workspace/note types, version constants
 tests/
-  unit/        Vitest suites (132 files, 1298 tests)
+  unit/        Vitest suites (132 passing files / 1298 tests; 3 skipped files)
   integration/ Host/gateway integration checks
   browser/     Playwright + real React/PDF.js harness (120 replays)
   helpers/     Deterministic synthetic PDF builder and utilities
