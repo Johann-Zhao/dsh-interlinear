@@ -1,0 +1,72 @@
+filters:
+  and:
+    - 'file.inFolder("Research/Papers")'
+    - 'file.ext == "md"'
+    - 'file.hasProperty("id")'
+    - 'file.hasProperty("title")'
+formulas:
+  paper: 'file.asLink(note.title)'
+  reading: 'if(note.status == "已读", "已读", if(note.status == "在读" || (note.last_page && note.last_page > 1), "在读", "待读"))'
+properties:
+  formula.paper:
+    displayName: 论文
+  formula.reading:
+    displayName: 阅读状态
+  note.authors:
+    displayName: 作者
+  note.year:
+    displayName: 年份
+  note.last_page:
+    displayName: 上次页码
+  note.tags:
+    displayName: 标签
+  note.rd_projects:
+    displayName: 课题
+  note.added:
+    displayName: 入库日期
+views:
+  - type: table
+    name: 全部论文
+    order:
+      - formula.paper
+      - note.year
+      - note.authors
+      - formula.reading
+      - note.last_page
+      - note.tags
+      - note.rd_projects
+      - note.added
+  - type: table
+    name: 继续阅读
+    filters:
+      and:
+        - 'formula.reading == "在读"'
+    order:
+      - formula.paper
+      - note.last_page
+      - note.rd_projects
+      - note.tags
+  - type: table
+    name: 待补信息
+    filters:
+      or:
+        - '!note.year'
+        - '!note.authors'
+        - 'note.authors.isEmpty()'
+    order:
+      - formula.paper
+      - note.authors
+      - note.year
+      - note.venue
+      - note.doi
+  - type: table
+    name: 未归课题
+    filters:
+      or:
+        - '!note.rd_projects'
+        - 'note.rd_projects.isEmpty()'
+    order:
+      - formula.paper
+      - note.tags
+      - note.rd_projects
+      - formula.reading
