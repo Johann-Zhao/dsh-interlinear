@@ -82,7 +82,7 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 
 **除此之外不需要任何配置**：归档库、数据目录和默认模型 `deepseek-flash` 都会自动选好。
 
-**初次使用时论文存在哪里？** 插件会自动选择归档库：优先使用 Obsidian **当前打开**的库；如果没有，就使用 Obsidian 注册的第一个可用库；都没有检测到时，使用默认归档目录 `~/Documents/Obsidian Vault`。论文与 PDF 写入 `<归档库>/Research/Papers/<论文>/`（第一次导入时才创建），**不会**放进插件安装目录或数据目录。`~/Documents/ResearchDesk` 只是缓存、上传暂存、备份与设置所在的数据目录，不是论文库。想换位置，可在「插件 → Interlinear → 设置 → 数据与关于 → 归档库」下拉里改选已发现的库、默认归档目录或「自定义路径…」。
+**初次使用时论文存在哪里？** 插件会自动选择归档库：优先使用 Obsidian **当前打开**的库；如果没有，就使用 Obsidian 注册的第一个可用库；都没有检测到时，使用默认归档目录 `~/Documents/Obsidian Vault`。插件启动或选定归档库时会准备好 `Research/` 目录，论文与 PDF 写入 `<归档库>/Research/Papers/<论文>/`，**不会**放进插件安装目录或数据目录。`~/Documents/ResearchDesk` 只是缓存、上传暂存、备份与设置所在的数据目录，不是论文库。想换位置，可在「插件 → Interlinear → 设置 → 数据与关于 → 归档库」下拉里改选已发现的库、默认归档目录或「自定义路径…」。
 
 ### 设置页（AI、阅读偏好与高级项）
 
@@ -130,7 +130,7 @@ dsh plugin --profile desktop add github:Johann-Zhao/dsh-interlinear
 先确认当前选的是哪个提供方。如果使用 DeepSeek 官方模型：在论文库顶部或「插件 → Interlinear → 设置 → AI 与密钥」检查并重新保存 DeepSeek API Key，确认密钥在 platform.deepseek.com 仍然有效、账户有可用余额。如果选择了其他提供方（例如 `opencode-go`）：到 DSH 的「设置 → 模型」检查对应凭据与模型状态，或回到 Interlinear 的「数据与关于」改回 DeepSeek 官方模型。
 
 **Q：初次使用，论文默认存放在哪里？**
-首次使用时会自动选归档库，顺序是：Obsidian 当前打开的库 → Obsidian 注册的第一个可用库 → 默认归档目录 `~/Documents/Obsidian Vault`。论文、PDF 和笔记保存在 `<归档库>/Research/Papers/<论文>/` 下（第一次导入时才创建目录），不会写进插件安装目录。`~/Documents/ResearchDesk` 是缓存、备份与设置所在的数据目录，不是论文库。若之前保存过归档库选择或插件配置过 `vaultPath`，会优先使用已保存的选择。也可以在「设置 → 数据与关于 → 归档库」下拉里改选。
+首次使用时会自动选归档库，顺序是：Obsidian 当前打开的库 → Obsidian 注册的第一个可用库 → 默认归档目录 `~/Documents/Obsidian Vault`。插件启动或选定归档库时会准备好 `Research/` 目录，论文、PDF 和笔记保存在 `<归档库>/Research/Papers/<论文>/` 下，不会写进插件安装目录。`~/Documents/ResearchDesk` 是缓存、备份与设置所在的数据目录，不是论文库。若之前保存过归档库选择或插件配置过 `vaultPath`，会优先使用已保存的选择。也可以在「设置 → 数据与关于 → 归档库」下拉里改选。
 
 **Q：没装 Obsidian 可以用吗？**
 可以。阅读、翻译、高亮、问 AI 和摘要都不依赖 Obsidian；归档会写到默认文件夹 `~/Documents/Obsidian Vault/Research/`。装了 Obsidian 后，插件会优先使用你当前打开的库。
